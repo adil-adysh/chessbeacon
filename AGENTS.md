@@ -2,7 +2,7 @@
 
 ## Purpose and current scope
 
-ChessBeacon is a keyboard-first chess add-on for the NVDA screen reader. The repository is [adil-adysh/chessbeacon](https://github.com/adil-adysh/chessbeacon). Its current implementation includes the offline board, PGN review, and local UCI engine analysis; it is not a live Lichess gameplay client. Preserve offline functionality as broadcast and authenticated online-play features evolve.
+ChessBeacon is a keyboard-first chess add-on for the NVDA screen reader. The repository is [adil-adysh/chessbeacon](https://github.com/adil-adysh/chessbeacon). Its current implementation includes offline chess, PGN review, local UCI engine analysis, and authenticated standard Lichess gameplay. Preserve offline functionality as broadcast and other online features evolve; live broadcast viewing is not implemented.
 
 **Names in the code are not fully rebranded:** the NVDA global-plugin package and installed add-on ID are currently `accessibleLichess`, its pure-Python package is `accessible_lichess`, and the artifact is `accessibleLichess-*.nvda-addon`. ChessBeacon is the product/repository name. Do not rename import paths or the manifest ID incidentally; coordinate changes across imports, SCons, packaging checks, docs, and upgrade compatibility.
 

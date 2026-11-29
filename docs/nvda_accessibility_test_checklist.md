@@ -30,6 +30,23 @@ Record one run per built add-on package. Use NVDA Speech Viewer and note its exa
 | Promotion choices | Promote once each to queen, rook, bishop, knight | Choice dialog preserves board/origin if cancelled; each choice produces the selected piece | | |
 | Check and result | Play check, checkmate, stalemate/draw positions | Move and status are accurate without a duplicate focus utterance | | |
 
+## Main menu and account navigation — current branch
+
+Installed-package run: 2026-11-29, NVDA 2026.3.1, built from this branch as `accessibleLichess-0.1.0.nvda-addon`, installed and activated after NVDA restart. Focus was checked through the NVDA bridge; Speech Viewer text was not captured for this run. An authorized Lichess account was used; no challenge or game was created.
+
+| Scenario | Action | Expected focus/speech | Observed text and focus name/role | Pass |
+| --- | --- | --- | --- | --- |
+| Open main menu | NVDA+Alt+C | Main menu heading and activity list; no unsolicited board summary | NVDA focus `Continue Game`, list item; account state exposed in menu ancestry | Pass |
+| Choose activity | Down/Enter on Play Offline; Up/Down/Enter on Play Online | Activity opens; focus moves to board square or account action | `E4, empty`, button; signed-out `Connect account`, signed-in `Refresh games`, buttons | Pass |
+| Return and preserve | Play `e2e4`, open menu, visit Online, return Offline | Same offline session and logical square remain | `E4, white pawn`, button; FEN showed e2-e4 and black to move after return | Pass |
+| Signed-out account | Restart NVDA, open Play Online | Focus starts at Connect account; status is signed out | `Connect account`, enabled; Disconnect and Refresh disabled | Pass |
+| Sign-in | Activate Connect account and complete browser OAuth | Connected username/status appears; no credential is spoken | Existing token first loaded; after sign-out, browser authorization completed and account reconnected. Username omitted here. | Pass |
+| Sign-out | Activate Disconnect and log out with no active games | Token revoked/cleared; Connect re-enabled and signed-in state removed | `Not connected`; Connect enabled, Disconnect and Refresh disabled; active-game count was zero | Pass |
+| Active-game disconnect guard | Try Disconnect and log out while a game is playing | Disconnect is refused; active game remains connected | | Not run — no active game available |
+| Refresh account lists | Activate Refresh games | Lists update without blocking NVDA | Lichess returned zero ongoing games and zero challenge rows; worker exited | Pass |
+| Context help | F1 from menu and workspace | Relevant help opens without changing game/session state | | Not run |
+| Live online move journey | Open active game, submit move, observe server confirmation/opponent reply | Server-authoritative position and clocks update without focus theft | No ongoing game was available; no challenge/game was created | Not run |
+
 ## Lichess commands and traversal
 
 | Scenario | Action | Expected focus/speech | Observed text and focus name/role | Pass |

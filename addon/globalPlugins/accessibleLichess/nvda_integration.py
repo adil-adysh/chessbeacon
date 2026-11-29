@@ -85,8 +85,13 @@ from .accessible_lichess.ui.main_menu import MainMenuDialog
 from .accessible_lichess.ui.navigation import (
 	Activity,
 	ApplicationCoordinator,
+	ContinueSource,
 	NavigationModel,
+	OngoingGameSummary,
 	WorkspacePage,
+	context_help_text,
+	continue_game_choices,
+	format_ongoing_game_label,
 	workspace_page_for,
 )
 
@@ -137,6 +142,7 @@ class ChessDialog(wx.Dialog):
 		parent: wx.Window,
 		on_destroy: Callable[[ChessDialog], None],
 		on_menu: Callable[[], None],
+		on_help: Callable[[Activity], None],
 	):
 		display = wx.GetDisplaySize()
 		size = (min(1440, max(800, display.width - 48)), min(900, max(560, display.height - 80)))
@@ -170,6 +176,7 @@ class ChessDialog(wx.Dialog):
 		self._selection_before_variation = self.controller.focused_square
 		self._on_destroy = on_destroy
 		self._on_menu = on_menu
+		self._on_help = on_help
 		self._activity = Activity.OFFLINE
 		self._last_announcement = ""
 		self._ray_indexes = {True: 0, False: 0}
@@ -195,6 +202,7 @@ class ChessDialog(wx.Dialog):
 		self._ongoing_games: list[OngoingGame] = []
 		self._online_timer = wx.Timer(self)
 		self._online_cancel = threading.Event()
+		self._logout_pending = False
 		self._online_action_lock = threading.Lock()
 		self._online_connect_lock = threading.Lock()
 		self._online_worker_slots = threading.BoundedSemaphore(4)
@@ -362,6 +370,8 @@ class ChessDialog(wx.Dialog):
 	def show(self) -> None:
 		self.Show()
 		self.Raise()
+		# wx may restore notebook focus after Show; reapply the activity's intended focus afterward.
+		wx.CallAfter(self.focus)
 
 	def hide(self) -> None:
 		self.Hide()
@@ -369,6 +379,11 @@ class ChessDialog(wx.Dialog):
 	def focus(self) -> None:
 		if self._activity is Activity.SETTINGS:
 			self.edit_game_preferences_button.SetFocus()
+		elif self._activity is Activity.ONLINE:
+			if self._online_account is None:
+				self.connect_account_button.SetFocus()
+			else:
+				self.refresh_lichess_button.SetFocus()
 		else:
 			self.focus_selected_square()
 
@@ -405,6 +420,9 @@ class ChessDialog(wx.Dialog):
 			return
 		if isinstance(self.FindFocus(), wx.TextCtrl):
 			event.Skip()
+			return
+		if event.GetKeyCode() == wx.WXK_F1:
+			self._on_help(self._activity)
 			return
 		if event.GetKeyCode() == wx.WXK_ESCAPE and self.FindFocus() not in self.square_buttons.values():
 			self._on_menu()
@@ -1484,14 +1502,21 @@ class ChessDialog(wx.Dialog):
 		section.Add(self.online_status, 0, wx.ALL | wx.EXPAND, 5)
 		connection_buttons = wx.BoxSizer(wx.HORIZONTAL)
 		for label, name, handler in (
-			("Connect account", "Connect ChessBeacon to Lichess", self._connect_lichess),
+			("Connect account", "Connect ChessBeacon to Lichess using browser sign-in", self._connect_lichess),
 			("Disconnect and log out", "Disconnect and revoke Lichess access", self._disconnect_lichess),
 			("Refresh games", "Refresh pending challenges and ongoing games", self._refresh_lichess_lists),
 		):
 			button = wx.Button(box, label=label)
 			button.SetName(name)
 			button.Bind(wx.EVT_BUTTON, lambda _event, action=handler: action())
+			if label == "Connect account":
+				self.connect_account_button = button
+			elif label == "Disconnect and log out":
+				self.disconnect_lichess_button = button
+			elif label == "Refresh games":
+				self.refresh_lichess_button = button
 			connection_buttons.Add(button, 0, wx.RIGHT, 5)
+		self._update_account_controls()
 		section.Add(connection_buttons, 0, wx.ALL, 5)
 
 		section.Add(wx.StaticText(box, label="Challenge a Lichess username"), 0, wx.LEFT | wx.RIGHT | wx.TOP, 5)
@@ -1590,6 +1615,7 @@ class ChessDialog(wx.Dialog):
 			self._announce("A Lichess connection is already in progress.", force=True)
 			return
 		self.online_status.SetLabel("Connecting to Lichess…")
+		self._update_account_controls()
 		self._online_cancel = threading.Event()
 
 		def connect() -> None:
@@ -1632,13 +1658,16 @@ class ChessDialog(wx.Dialog):
 		self._account_events = AccountEventService(api, on_publish=self._note_account_activity)
 		self._account_events.start()
 		self.online_status.SetLabel(f"Connected as {account.username}")
+		self._update_account_controls()
 		self._announce(f"Connected to Lichess as {account.username}.", force=True)
 		self._refresh_lichess_lists()
 
 	def _online_connection_failed(self, message: str) -> None:
 		if self._online_closed:
 			return
+		self._logout_pending = False
 		self.online_status.SetLabel("Lichess connection failed")
+		self._update_account_controls()
 		self._announce(f"Could not connect to Lichess. {message}", force=True)
 
 	def _refresh_lichess_lists(self) -> None:
@@ -1686,9 +1715,17 @@ class ChessDialog(wx.Dialog):
 		self.ongoing_games.Clear()
 		self._ongoing_games = list(games)
 		for game in games:
-			variant = "standard" if game.variant == "standard" else game.variant
 			self.ongoing_games.Append(
-				f"{game.opponent}, {game.color}, {variant}, {'your turn' if game.is_my_turn else 'opponent turn'}"
+				format_ongoing_game_label(
+					OngoingGameSummary(
+						game.game_id,
+						game.opponent,
+						game.color,
+						game.variant,
+						game.rated,
+						game.is_my_turn,
+					)
+				)
 			)
 		removed_ids = self.controller.reconcile_active_competitive_games(game.game_id for game in games)
 		if self._current_game_id in removed_ids:
@@ -1835,12 +1872,20 @@ class ChessDialog(wx.Dialog):
 			self._announce("Select an ongoing game first.", force=True)
 			return
 		game = self._ongoing_games[selection]
-		if game.variant != "standard":
-			self._announce(
-				f"This game uses the unsupported {game.variant} variant. Engine analysis stays disabled while it is active.",
-				force=True,
-			)
-		self._start_online_game(game.game_id, announce=f"Reconnecting to your game with {game.opponent}.")
+		self.continue_online_game(game.game_id)
+
+	def continue_online_game(self, game_id: str) -> None:
+		game = next((item for item in self._ongoing_games if item.game_id == game_id), None)
+		if game is not None:
+			if game.variant != "standard":
+				self._announce(
+					f"This game uses the unsupported {game.variant} variant. Engine analysis stays disabled while it is active.",
+					force=True,
+				)
+			announce = f"Reconnecting to your game with {game.opponent}."
+		else:
+			announce = "Reconnecting to your Lichess game."
+		self._start_online_game(game_id, announce=announce)
 
 	def _history_id(self) -> str | None:
 		game_id = self.history_game_id.GetValue().strip()
@@ -2152,10 +2197,15 @@ class ChessDialog(wx.Dialog):
 			self._announce("Finish or resign from the active game before disconnecting.", force=True)
 			return
 		oauth = self._online_oauth
+		self._logout_pending = oauth is not None
 		self._close_online_connections()
 		if oauth is None:
+			self.online_status.SetLabel("Not connected")
+			self._update_account_controls()
 			self._announce("Disconnected from Lichess.", force=True)
 			return
+		self.online_status.SetLabel("Disconnecting from Lichess…")
+		self._update_account_controls()
 
 		def logout() -> None:
 			try:
@@ -2193,12 +2243,21 @@ class ChessDialog(wx.Dialog):
 	def _online_logged_out(self) -> None:
 		if self._online_closed:
 			return
+		self._logout_pending = False
 		self.online_status.SetLabel("Not connected")
+		self._update_account_controls()
 		self.challenge_list.Clear()
 		self.ongoing_games.Clear()
 		self._challenge_ids.clear()
 		self._ongoing_games.clear()
 		self._announce("Disconnected from Lichess and revoked the access token.", force=True)
+
+	def _update_account_controls(self) -> None:
+		connected = self._online_account is not None
+		busy = self._online_connect_lock.locked() or self._logout_pending
+		self.connect_account_button.Enable(not connected and not busy)
+		self.disconnect_lichess_button.Enable((connected or self._online_oauth is not None) and not busy)
+		self.refresh_lichess_button.Enable(connected and not busy)
 
 	@staticmethod
 	def _add_spin(parent: wx.Window, name: str, value: int, minimum: int, maximum: int) -> wx.SpinCtrl:
@@ -2552,14 +2611,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 				self._menu,
 			)
 		elif activity is Activity.HELP:
-			wx.MessageBox(
-				"Use the arrow keys to move through the main menu and Enter to open an activity. "
-				"In the chess workspace, arrow keys move between squares and Space or Enter selects a move. "
-				"Escape returns to the main menu. Press NVDA+Alt+C to open the menu at any time.",
-				"ChessBeacon Help",
-				wx.OK | wx.ICON_INFORMATION,
-				self._menu,
-			)
+			self._show_context_help(Activity.MAIN_MENU)
 		else:
 			self._show_workspace(activity)
 
@@ -2568,7 +2620,12 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			return
 		try:
 			if self._dialog is None:
-				self._dialog = ChessDialog(gui.mainFrame, self._on_dialog_destroy, self._show_main_menu)
+				self._dialog = ChessDialog(
+					gui.mainFrame,
+					self._on_dialog_destroy,
+					self._show_main_menu,
+					self._show_context_help,
+				)
 			if self._coordinator is None:
 				if self._menu is None:
 					self._show_main_menu()
@@ -2583,43 +2640,55 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			log.exception("Could not open ChessBeacon activity %s", activity.value)
 			ui.message("Unable to open that ChessBeacon activity.")
 
+	def _show_context_help(self, activity: Activity) -> None:
+		wx.MessageBox(context_help_text(activity), "ChessBeacon Help", wx.OK | wx.ICON_INFORMATION, self._menu)
+
 	def _continue_game(self) -> None:
-		choices: list[tuple[str, Activity, str | None]] = []
 		dialog = self._dialog
+		offline_session_available = False
+		active_online_game_id = None
+		online_games: tuple[OngoingGameSummary, ...] = ()
 		if dialog is not None:
 			snapshot = dialog.session.snapshot
-			if (
+			offline_session_available = (
 				not dialog.session.settings.analysis_only
 				and snapshot.status.value in ("active", "paused", "engineError")
-			):
-				choices.append(("Continue the current offline game", Activity.OFFLINE, None))
-			known_online_ids: set[str] = set()
+			)
 			if (
 				dialog._current_game_id is not None
 				and dialog._game_session is not None
 				and dialog._game_session.snapshot is not None
 			):
-				choices.append(("Continue the current Lichess game", Activity.ONLINE, dialog._current_game_id))
-				known_online_ids.add(dialog._current_game_id)
-			for game in dialog._ongoing_games:
-				if game.game_id in known_online_ids:
-					continue
-				choices.append((f"{game.opponent}, {game.color}, {game.variant}", Activity.ONLINE, game.game_id))
-				known_online_ids.add(game.game_id)
-		if not choices:
+				active_online_game_id = dialog._current_game_id
+			online_games = tuple(
+				OngoingGameSummary(
+					game.game_id,
+					game.opponent,
+					game.color,
+					game.variant,
+					game.rated,
+					game.is_my_turn,
+				)
+				for game in dialog._ongoing_games
+			)
+		choices = continue_game_choices(
+			offline_session_available=offline_session_available,
+			active_online_game_id=active_online_game_id,
+			ongoing_games=online_games,
+		)
+		if not any(choice.source is not ContinueSource.SAVED_PGN for choice in choices):
 			wx.MessageBox(
 				"No unfinished game is currently open. You can browse for a saved offline PGN or connect to Lichess to find ongoing games.",
 				"No current game",
 				wx.OK | wx.ICON_INFORMATION,
 				self._menu,
 			)
-		choices.append(("Choose an unfinished saved offline game…", Activity.OFFLINE, None))
 		if len(choices) > 1:
 			selection = wx.SingleChoiceDialog(
 				self._menu,
 				"Choose a game to continue:",
 				"Continue Game",
-				[choice[0] for choice in choices],
+				[choice.label for choice in choices],
 			)
 			try:
 				if selection.ShowModal() != wx.ID_OK:
@@ -2629,12 +2698,12 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 				selection.Destroy()
 		else:
 			choice = choices[0]
-		self._show_workspace(choice[1])
-		if choice[2] is not None and self._dialog is not None:
-			self._dialog._start_online_game(choice[2], announce="Reconnecting to your Lichess game.")
-		elif self._dialog is not None and choice[0].startswith("Choose an unfinished"):
+		activity = Activity.ONLINE if choice.source is ContinueSource.ONLINE_GAME else Activity.OFFLINE
+		self._show_workspace(activity)
+		if choice.source is ContinueSource.ONLINE_GAME and choice.game_id is not None and self._dialog is not None:
+			self._dialog.continue_online_game(choice.game_id)
+		elif choice.source is ContinueSource.SAVED_PGN and self._dialog is not None:
 			self._dialog._resume_pgn()
-
 	def _on_dialog_destroy(self, dialog: ChessDialog) -> None:
 		if self._dialog is dialog:
 			self._dialog = None

@@ -6,9 +6,13 @@ from addon.globalPlugins.accessibleLichess.accessible_lichess.ui.navigation impo
 	MAIN_MENU_ENTRIES,
 	Activity,
 	ApplicationCoordinator,
+	ContinueSource,
 	NavigationModel,
+	OngoingGameSummary,
 	WorkspacePage,
 	account_status_label,
+	context_help_text,
+	continue_game_choices,
 	workspace_page_for,
 )
 
@@ -180,10 +184,57 @@ def test_main_menu_entries_have_the_requested_order_and_unavailable_broadcast_la
 
 
 def test_account_status_shows_username_or_signed_out_state_without_secrets() -> None:
-	assert account_status_label(None) == "Lichess: Not connected"
-	assert account_status_label("ChessFriend") == "Lichess: Connected as ChessFriend"
+	assert account_status_label(None) == "Lichess: Not connected. Connect or sign in from Play Online."
+	assert account_status_label("ChessFriend") == (
+		"Lichess: Connected as ChessFriend. Manage sign-out in Play Online."
+	)
 
 
 def test_workspace_page_mapping_rejects_untyped_activity() -> None:
 	with pytest.raises(TypeError, match="Activity"):
 		workspace_page_for("online")
+
+
+def test_continue_game_offers_saved_game_when_no_active_game_is_known() -> None:
+	choices = continue_game_choices(
+		offline_session_available=False,
+		active_online_game_id=None,
+		ongoing_games=(),
+	)
+
+	assert len(choices) == 1
+	assert choices[0].source is ContinueSource.SAVED_PGN
+	assert choices[0].game_id is None
+
+
+def test_continue_game_lists_all_distinct_sessions_with_online_details() -> None:
+	choices = continue_game_choices(
+		offline_session_available=True,
+		active_online_game_id="game-1",
+		ongoing_games=(
+			OngoingGameSummary("game-1", "Alice", "white", "standard", True, True),
+			OngoingGameSummary("game-2", "Bob", "black", "chess960", False, False),
+		),
+	)
+
+	assert [choice.source for choice in choices] == [
+		ContinueSource.OFFLINE_SESSION,
+		ContinueSource.ONLINE_GAME,
+		ContinueSource.ONLINE_GAME,
+		ContinueSource.SAVED_PGN,
+	]
+	assert choices[1].game_id == "game-1"
+	assert "Alice" in choices[1].label
+	assert "rated" in choices[1].label
+	assert "your turn" in choices[1].label
+	assert "Bob" in choices[2].label
+	assert "black" in choices[2].label
+	assert "casual" in choices[2].label
+	assert "chess960" in choices[2].label
+	assert "opponent turn" in choices[2].label
+
+
+def test_context_help_explains_the_current_activity() -> None:
+	assert "Lichess" in context_help_text(Activity.ONLINE)
+	assert "engine" in context_help_text(Activity.REVIEW_ANALYZE).casefold()
+	assert "Escape" in context_help_text(Activity.MAIN_MENU)

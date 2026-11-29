@@ -93,10 +93,10 @@
 - The menu account summary displays “Not connected” or the username. The Play Online page uses existing connect/logout methods and never displays tokens.
 - Watch Live shows the exact unavailable message; Settings and Help open accessible activity views.
 
-- [ ] **Step 1: Add failing tests** for no-game routing, offline/online session selection, online reconnect gating, account summary formatting, and Watch Live unavailable wording.
-- [ ] **Step 2: Run** `python -m pytest tests/unit/test_ui_navigation.py -q`; confirm the new behaviors fail.
-- [ ] **Step 3: Implement** menu routing by calling existing PGN/OAuth/game/session methods; do not mutate online board state before stream synchronization.
-- [ ] **Step 4: Run** targeted tests, full pytest, and Ruff.
+- [x] **Step 1: Add failing tests** for no-game choices, offline/online session selection, account summary formatting, and Watch Live unavailable wording.
+- [x] **Step 2: Run** `python -m pytest tests/unit/test_ui_navigation.py -q`; confirm the new behavior failed before implementation.
+- [x] **Step 3: Implement** menu routing by calling existing PGN/OAuth/game/session methods; do not mutate online board state before stream synchronization.
+- [x] **Step 4: Run** targeted tests, full pytest, and Ruff.
 
 ### Task 5: Documentation, package build, and acceptance record
 
@@ -108,6 +108,6 @@
 - Modify: `docs/nvda_accessibility_test_checklist.md`
 - Create: `docs/ui_navigation.md`
 
-- [ ] **Step 1: Document** menu entries, account login/logout, activity pages, navigation keys, focus restoration, session retention, reconnect gating, and fair-play behavior.
-- [ ] **Step 2: Run** `python -m pytest`, `python -m ruff check addon/globalPlugins/accessibleLichess tests scripts`, `scons`, and `python scripts/validate_addon_package.py`.
-- [ ] **Step 3: Record** exact results and manual NVDA/real-Lichess journeys that could not be exercised; do not state rated-play readiness without end-to-end evidence.
+- [x] **Step 1: Document** menu entries, account login/logout, activity pages, navigation keys, focus restoration, session retention, reconnect gating, and fair-play behavior.
+- [x] **Step 2: Run** `python -m pytest`, `python -m ruff check addon/globalPlugins/accessibleLichess tests scripts`, `scons`, and `python scripts/validate_addon_package.py`.
+- [x] **Step 3: Record** exact results and manual NVDA/real-Lichess journeys that could not be exercised; no rated-play readiness claim is made.

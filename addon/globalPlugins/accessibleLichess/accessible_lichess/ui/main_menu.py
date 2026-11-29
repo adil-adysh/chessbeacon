@@ -89,6 +89,8 @@ class MainMenuDialog(wx.Dialog):
 	def _on_key(self, event: wx.KeyEvent) -> None:
 		if event.GetKeyCode() in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER):
 			self._activate_selection()
+		elif event.GetKeyCode() == wx.WXK_F1:
+			self._on_activate(Activity.HELP)
 		elif event.GetKeyCode() == wx.WXK_ESCAPE:
 			self._on_back()
 		else:

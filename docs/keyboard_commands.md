@@ -2,7 +2,7 @@
 
 ## Open and navigate the board
 
-Press **NVDA+Alt+C** in any application. The dialog opens with focus on e4. It exposes the chessboard as an 8×8 grid of labeled square buttons. Commands are captured only while the dialog is active.
+Press **NVDA+Alt+C** in any application to open the ChessBeacon main menu. Use Up/Down to choose an activity, Enter or Open to activate it, Tab/Shift+Tab to move among controls, Escape/Back to return, and F1 for contextual help. The menu reports whether Lichess is connected and points to Play Online for sign-in or sign-out. Play Offline opens the workspace with focus on e4. Play Online focuses Connect account when signed out and Refresh games when connected. The workspace exposes the chessboard as an 8×8 grid of labeled square buttons. Board commands are captured only while a board square has focus; text controls retain their normal typing behavior.
 
 | Key | Action |
 | --- | --- |
@@ -25,7 +25,7 @@ Press **NVDA+Alt+C** in any application. The dialog opens with focus on e4. It e
 | Ctrl+F | Announce the current FEN. |
 | V / G / Shift+G | In eligible offline analysis, announce evaluation / best move / play the best move. Shift+G does not alter an archived PGN. |
 | Alt+Shift+A / Alt+Shift+D | In eligible analysis, select previous / next engine variation. |
-| Escape | Close the dialog, or return from command input to the board. |
+| Escape | Return to the main menu from the workspace, or return from command input to the board. |
 
 Moves in the analysis board and current game are applied through their state owner. A loaded PGN is read-only; move-history navigation does not alter the active game. The focused square's accessible name includes its coordinate and piece (or “empty”). Focus does not mark a chess piece as selected. Only the active move origin is identified as “move origin.”
 
@@ -73,7 +73,7 @@ When analysis completes, the dialog announces the depth, candidate count and fir
 
 Engine settings are saved in NVDA's user configuration. The engine executable is external; ChessBeacon does not bundle, download or install it. See [the engine integration guide](engine_integration.md) for setup, score, fair-play and manual-test details.
 
-See the **Lichess online play** panel for account connection, challenge lists, active games, clock reading, draw controls, resignation, and completed-game import/save. Square selection works on an active online board; selected moves are submitted to Lichess and the board changes only when the game stream confirms them. Type SAN or UCI in the command field to submit a move online. Network operations run in the background, and an incoming move does not change keyboard focus. Engine analysis is unavailable while any account-level competitive game remains active. The `c`/`clock`, `l`/`last`, and `o` commands work in the command field; `o` cannot report a rating. Analysis commands never expose engine data during a live game.
+In **Play Online**, the account section provides **Connect account**, **Disconnect and log out**, and **Refresh games**. Connect opens the existing Lichess OAuth PKCE flow in the browser and uses Windows Credential Manager for token storage; ChessBeacon never asks for a Lichess password or announces a token. The status and main menu show the connected username. Disconnect revokes and clears access, but the request is refused while an online game is actively playing; finish or resign first. The page lists challenges and ongoing games, and provides clock reading, draw controls, resignation, and completed-game import/save. Square selection works on an active online board; selected moves are submitted to Lichess and the board changes only when the game stream confirms them. Type SAN or UCI in the command field to submit a move online. Network operations run in the background, and an incoming move does not change keyboard focus. Engine analysis is unavailable while any account-level competitive game remains active. The `c`/`clock`, `l`/`last`, and `o` commands work in the command field; `o` cannot report a rating. Analysis commands never expose engine data during a live game.
 
 Online play currently supports standard chess and direct challenges. Broadcast viewing, puzzles and network matchmaking are not implemented. See [the Lichess Blind Mode tutorial](https://lichess.org/page/blind-mode-tutorial) for the reference interaction model.
 

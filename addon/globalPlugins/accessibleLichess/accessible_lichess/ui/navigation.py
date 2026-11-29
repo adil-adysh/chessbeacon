@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass
 from enum import Enum
 from typing import Protocol
@@ -30,6 +31,63 @@ class MenuEntry:
 	description: str
 
 
+class ContinueSource(str, Enum):
+	OFFLINE_SESSION = "offlineSession"
+	ONLINE_GAME = "onlineGame"
+	SAVED_PGN = "savedPgn"
+
+
+@dataclass(frozen=True)
+class OngoingGameSummary:
+	game_id: str
+	opponent: str
+	color: str
+	variant: str
+	rated: bool
+	is_my_turn: bool
+
+
+@dataclass(frozen=True)
+class ContinueGameChoice:
+	label: str
+	source: ContinueSource
+	game_id: str | None = None
+
+
+def continue_game_choices(
+	*,
+	offline_session_available: bool,
+	active_online_game_id: str | None,
+	ongoing_games: Iterable[OngoingGameSummary],
+) -> tuple[ContinueGameChoice, ...]:
+	choices: list[ContinueGameChoice] = []
+	games = tuple(ongoing_games)
+	game_by_id = {game.game_id: game for game in games}
+	if offline_session_available:
+		choices.append(ContinueGameChoice("Continue the current offline game", ContinueSource.OFFLINE_SESSION))
+	seen_game_ids: set[str] = set()
+	if active_online_game_id:
+		current_game = game_by_id.get(active_online_game_id)
+		label = format_ongoing_game_label(current_game) if current_game is not None else "Continue the current Lichess game"
+		choices.append(
+			ContinueGameChoice(label, ContinueSource.ONLINE_GAME, active_online_game_id)
+		)
+		seen_game_ids.add(active_online_game_id)
+	for game in games:
+		if game.game_id in seen_game_ids:
+			continue
+		seen_game_ids.add(game.game_id)
+		choices.append(ContinueGameChoice(format_ongoing_game_label(game), ContinueSource.ONLINE_GAME, game.game_id))
+	choices.append(ContinueGameChoice("Choose an unfinished saved offline game…", ContinueSource.SAVED_PGN))
+	return tuple(choices)
+
+
+def format_ongoing_game_label(game: OngoingGameSummary) -> str:
+	rating = "rated" if game.rated else "casual"
+	turn = "your turn" if game.is_my_turn else "opponent turn"
+	return f"{game.opponent}, {game.color}, {rating}, {game.variant}, {turn}"
+
+
 MAIN_MENU_ENTRIES = (
 	MenuEntry(Activity.CONTINUE_GAME, "Continue Game", "Resume an available offline or Lichess game."),
 	MenuEntry(Activity.OFFLINE, "Play Offline", "Start, resume, or manage an offline chess game."),
@@ -46,7 +104,43 @@ MAIN_MENU_ENTRIES = (
 
 
 def account_status_label(username: str | None) -> str:
-	return f"Lichess: Connected as {username}" if username else "Lichess: Not connected"
+	if username:
+		return f"Lichess: Connected as {username}. Manage sign-out in Play Online."
+	return "Lichess: Not connected. Connect or sign in from Play Online."
+
+
+def context_help_text(activity: Activity) -> str:
+	if not isinstance(activity, Activity):
+		raise TypeError("activity must be an Activity value")
+	help_text = {
+		Activity.MAIN_MENU: (
+			"Main menu: use the arrow keys to choose an activity, Enter to open it, Tab or Shift+Tab to move "
+			"between controls, and Escape to return to the previous screen. NVDA+Alt+C opens this menu."
+		),
+		Activity.CONTINUE_GAME: (
+			"Continue Game lists unfinished offline and Lichess sessions. Lichess games reconnect and synchronize "
+			"before moves are enabled. Choose a saved PGN to resume an offline game."
+		),
+		Activity.OFFLINE: (
+			"Offline chess: use New game to choose analysis, local players, or an engine opponent. Use the game "
+			"controls to pause, undo, save, or resume. Escape returns to the menu without closing the game."
+		),
+		Activity.ONLINE: (
+			"Play Online: connect to Lichess in your browser, review challenges and ongoing games, or create a "
+			"challenge. Moves are confirmed by the Lichess game stream. Escape returns to the menu without resigning."
+		),
+		Activity.REVIEW_ANALYZE: (
+			"Review and Analyze: open or resume a PGN, navigate the move history, and use engine analysis only "
+			"when the current account and game context permit it."
+		),
+		Activity.SETTINGS: (
+			"Settings: edit default offline opponent, color, clock, increment, and orientation. Engine preferences "
+			"are shared with eligible analysis."
+		),
+		Activity.HELP: "Choose an activity from the main menu or press NVDA+Alt+C to reopen it.",
+		Activity.WATCH_LIVE: "Live broadcasts are not available in this version.",
+	}
+	return help_text[activity]
 
 
 def workspace_page_for(activity: Activity) -> WorkspacePage:

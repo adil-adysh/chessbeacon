@@ -6,7 +6,7 @@ ChessBeacon is a keyboard-first NVDA add-on for offline chess, PGN review, local
 
 Build `accessibleLichess-0.1.0.nvda-addon` as described below, then open the file in Windows and approve NVDA's add-on installer. Restart NVDA when prompted.
 
-Press **NVDA+Alt+C** to open the chess board.
+Press **NVDA+Alt+C** to open the ChessBeacon main menu. Choose **Continue Game**, **Play Offline**, **Play Online**, **Watch Live**, **Review & Analyze**, **Settings**, or **Help**. Watch Live is explicitly unavailable in this version. Play Online starts at the Lichess account controls: connect with browser sign-in, see the connected username, refresh games, or disconnect and revoke access. No Lichess password is entered into ChessBeacon. Returning to the menu hides the workspace without closing its game session.
 
 ## Board interaction
 
@@ -17,6 +17,8 @@ The **Offline game** controls create a local or engine-opponent game, pause/resu
 Engine-opponent moves use the UCI `play` operation and are validated against the current session revision before acceptance. Engine analysis is a separate feature: it is available on the analysis board, completed-game review, and paused engine-opponent practice games. It remains disabled throughout local human-vs-human games, including while paused. Engine startup/search failure pauses a computer game without assigning a result and exposes retry. PGN parsing and writing run on background workers; malformed entries do not replace the current game.
 
 PGN review remains read-only and supports previous/next move navigation. Local engine analysis is also available for completed-game review. Connect from the **Lichess online play** panel to authenticate in your browser, challenge players, resume standard games, submit moves, read clocks, and use game actions. Online state follows Lichess server streams; an active game disables engine recommendations through controller and service policy. Completed games can be imported by game ID for offline review or saved as PGN. PGN parsing errors leave the current position unchanged.
+
+The persistent workspace has separate Offline, Online, Review & Analyze, and Settings pages. Online pages begin with account controls; when connected, focus starts at **Refresh games**, otherwise at **Connect account**. Disconnect is blocked during an active game. See [docs/ui_navigation.md](docs/ui_navigation.md) for navigation, focus, account, and session details.
 
 ## Development
 
