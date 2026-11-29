@@ -90,4 +90,4 @@
 - [x] Document manual NVDA tests without claiming they ran.
 - [x] Run `python -m pytest -q`, `python -m ruff check .`, `scons`, and `python scripts/validate_addon_package.py`.
 - [x] Inspect archive contents and git diff; commit only feature-branch changes.
-- [ ] Rebase on merged main, push feature branch, and open a draft PR based on main.
+- [x] Rebase on merged main, push feature branch, and open draft PR #3 based on main.
