@@ -36,7 +36,7 @@ class ChessDialog(wx.Dialog):
 	"""A screen-reader-friendly, keyboard-driven offline chess board."""
 
 	def __init__(self, parent: wx.Window, on_destroy: Callable[[ChessDialog], None]):
-		super().__init__(parent, title="Accessible Lichess", size=(660, 630), style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER)
+		super().__init__(parent, title="ChessBeacon", size=(660, 630), style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER)
 		self.controller = ChessController()
 		self.controller.select_square("e4")
 		self._on_destroy = on_destroy
@@ -406,7 +406,7 @@ class ChessDialog(wx.Dialog):
 			dialog.Destroy()
 		if announcement:
 			if load_failed:
-				wx.MessageBox(announcement, "Accessible Lichess", wx.OK | wx.ICON_WARNING, self)
+				wx.MessageBox(announcement, "ChessBeacon", wx.OK | wx.ICON_WARNING, self)
 			else:
 				self._announce(announcement, force=True)
 		self.focus_selected_square()
@@ -442,7 +442,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		self._dialog: ChessDialog | None = None
 		self._terminated = False
 
-	@script(description="Open the Accessible Lichess chess board", gesture="kb:NVDA+alt+c")
+	@script(description="Open the ChessBeacon chess board", gesture="kb:NVDA+alt+c")
 	def script_openChessBoard(self, gesture) -> None:
 		if self._terminated:
 			return
