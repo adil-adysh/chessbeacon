@@ -16,11 +16,12 @@ class Option:
 
 
 class FakeAnalysis:
-	def __init__(self, infos: list[dict], *, block: bool = False):
+	def __init__(self, infos: list[dict], *, block: bool = False, ignore_stop: bool = False):
 		self.multipv = infos
 		self.stopped = threading.Event()
 		self.release = threading.Event()
 		self.block = block
+		self.ignore_stop = ignore_stop
 
 	def wait(self) -> None:
 		if self.block:
@@ -28,7 +29,8 @@ class FakeAnalysis:
 
 	def stop(self) -> None:
 		self.stopped.set()
-		self.release.set()
+		if not self.ignore_stop:
+			self.release.set()
 
 
 class FakeEngine:
@@ -43,6 +45,7 @@ class FakeEngine:
 		self.analysis_handle: FakeAnalysis | None = None
 		self.analysis_multipv: int | None = None
 		self.analysis_limit = None
+		self.closed_event = threading.Event()
 
 	def ping(self) -> None:
 		return None
@@ -78,6 +81,7 @@ class FakeEngine:
 
 	def close(self) -> None:
 		self.closed = True
+		self.closed_event.set()
 
 
 def _options(tmp_path, **kwargs) -> EngineOptions:
@@ -130,10 +134,15 @@ def test_depth_limit_takes_precedence_over_time_limit(tmp_path) -> None:
 	service.shutdown()
 
 
-def test_service_keeps_mate_score_separate_and_handles_missing_info(tmp_path) -> None:
+def test_service_keeps_mate_score_separate_from_centipawns(tmp_path) -> None:
 	class MateEngine(FakeEngine):
 		def analysis(self, board, limit, *, multipv=None):
-			self.analysis_handle = FakeAnalysis([{"score": chess.engine.PovScore(chess.engine.Mate(3), chess.WHITE)}])
+			self.analysis_handle = FakeAnalysis(
+				[{
+					"score": chess.engine.PovScore(chess.engine.Mate(3), chess.WHITE),
+					"pv": [chess.Move.from_uci("e2e4")],
+				}]
+			)
 			return self.analysis_handle
 
 	engine = MateEngine()
@@ -150,8 +159,32 @@ def test_service_keeps_mate_score_separate_and_handles_missing_info(tmp_path) ->
 	variation = results[0].variations[0]
 	assert variation.mate == 3
 	assert variation.score_cp is None
-	assert variation.san_moves == ()
+	assert variation.san_moves == ("e4",)
 	assert results[0].depth is None
+	service.shutdown()
+
+
+def test_score_only_info_does_not_become_a_selectable_candidate(tmp_path) -> None:
+	class ScoreOnlyEngine(FakeEngine):
+		def analysis(self, board, limit, *, multipv=None):
+			self.analysis_handle = FakeAnalysis(
+				[{"score": chess.engine.PovScore(chess.engine.Mate(3), chess.WHITE)}]
+			)
+			return self.analysis_handle
+
+	engine = ScoreOnlyEngine()
+	service = EngineService(engine_factory=lambda *_args, **_kwargs: engine)
+	completed = threading.Event()
+	results = []
+	service.start_analysis(
+		chess.STARTING_FEN,
+		_options(tmp_path, multipv=1),
+		position_id="position-1",
+		callback=lambda result: (results.append(result), completed.set()),
+	)
+	assert completed.wait(2)
+	assert results[0].variations == ()
+	assert results[0].best_move_uci is None
 	assert results[0].nodes is None
 	service.shutdown()
 
@@ -224,6 +257,66 @@ def test_stop_analysis_stops_the_active_uci_search_and_reports_cancelled(tmp_pat
 	assert engine.analysis_handle.stopped.wait(1)
 	assert completed.wait(2)
 	assert results[0].status is AnalysisStatus.CANCELLED
+	service.shutdown()
+
+
+def test_cancel_during_analysis_handle_creation_stops_new_handle(tmp_path) -> None:
+	class CreatingEngine(FakeEngine):
+		def __init__(self):
+			super().__init__()
+			self.creation_entered = threading.Event()
+			self.release_creation = threading.Event()
+
+		def analysis(self, board, limit, *, multipv=None):
+			self.creation_entered.set()
+			self.release_creation.wait(2)
+			self.analysis_handle = FakeAnalysis([], block=True)
+			return self.analysis_handle
+
+	engine = CreatingEngine()
+	service = EngineService(engine_factory=lambda *_args, **_kwargs: engine)
+	completed = threading.Event()
+	results = []
+	service.start_analysis(
+		chess.STARTING_FEN,
+		_options(tmp_path),
+		position_id="position-1",
+		callback=lambda result: (results.append(result), completed.set()),
+	)
+	assert engine.creation_entered.wait(2)
+	assert service.stop_analysis() is True
+	engine.release_creation.set()
+	assert completed.wait(2)
+	assert engine.analysis_handle.stopped.is_set()
+	assert results[0].status is AnalysisStatus.CANCELLED
+	service.shutdown()
+
+
+def test_search_deadline_force_closes_engine_and_returns_timeout_error(tmp_path) -> None:
+	class StubbornEngine(FakeEngine):
+		def analysis(self, board, limit, *, multipv=None):
+			self.analysis_handle = FakeAnalysis([], block=True, ignore_stop=True)
+			self.analysis_handle.release = self.closed_event
+			return self.analysis_handle
+
+	engine = StubbornEngine()
+	service = EngineService(
+		engine_factory=lambda *_args, **_kwargs: engine,
+		max_search_seconds=0.02,
+		shutdown_timeout=0.02,
+	)
+	completed = threading.Event()
+	results = []
+	service.start_analysis(
+		chess.STARTING_FEN,
+		_options(tmp_path),
+		position_id="position-1",
+		callback=lambda result: (results.append(result), completed.set()),
+	)
+	assert completed.wait(2)
+	assert engine.closed
+	assert results[0].status is AnalysisStatus.ERROR
+	assert results[0].error.code == "search_timeout"
 	service.shutdown()
 
 

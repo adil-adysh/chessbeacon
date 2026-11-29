@@ -21,6 +21,7 @@ REQUIRED_ENTRIES = {
 	"globalPlugins/accessibleLichess/vendor/chess/LICENSE.txt",
 	"doc/python-chess-LICENSE.txt",
 	"doc/en/readme.html",
+	"doc/en/engine_integration.html",
 }
 
 

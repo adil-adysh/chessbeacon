@@ -1,11 +1,16 @@
 from dataclasses import replace
 from pathlib import Path
+from typing import Protocol
 
 from .models import EngineOptions
 
 
 class EngineConfigurationError(ValueError):
 	"""Raised when an engine executable or preference is invalid."""
+
+
+class ConfigSection(Protocol):
+	def __setitem__(self, key: str, value: object) -> None: ...
 
 
 def validate_engine_options(options: EngineOptions) -> EngineOptions:
@@ -36,6 +41,26 @@ def validate_engine_options(options: EngineOptions) -> EngineOptions:
 	if options.verbosity not in {"minimal", "standard", "detailed"}:
 		raise EngineConfigurationError("Speech verbosity must be minimal, standard, or detailed")
 	return replace(options, path=path_value)
+
+
+def serialize_engine_options(options: EngineOptions) -> dict[str, int | str]:
+	"""Convert engine preferences to values accepted by NVDA's config spec."""
+	return {
+		"path": options.path or "",
+		"threads": options.threads,
+		"hashMb": options.hash_mb,
+		"multipv": options.multipv,
+		"timeLimit": int(options.time_limit),
+		"depthLimit": options.depth_limit or 0,
+		"pvLength": options.pv_length,
+		"verbosity": options.verbosity,
+	}
+
+
+def save_engine_options(settings: ConfigSection, options: EngineOptions) -> None:
+	"""Assign serialized preferences through NVDA's item-assignment config API."""
+	for key, value in serialize_engine_options(options).items():
+		settings[key] = value
 
 
 def _is_int_in_range(value: object, minimum: int, maximum: int) -> bool:

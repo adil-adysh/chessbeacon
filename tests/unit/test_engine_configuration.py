@@ -4,6 +4,8 @@ import pytest
 
 from globalPlugins.accessibleLichess.accessible_lichess.engine.configuration import (
 	EngineConfigurationError,
+	save_engine_options,
+	serialize_engine_options,
 	validate_engine_options,
 )
 from globalPlugins.accessibleLichess.accessible_lichess.engine.models import EngineOptions
@@ -14,6 +16,26 @@ def test_default_options_use_three_variations_and_a_bounded_time_limit() -> None
 	assert options.multipv == 3
 	assert options.time_limit == 2.0
 	assert options.depth_limit is None
+
+
+def test_time_limit_preferences_match_the_integer_nvda_config_spec() -> None:
+	preferences = serialize_engine_options(EngineOptions(time_limit=2.0))
+	assert preferences["timeLimit"] == 2
+	assert isinstance(preferences["timeLimit"], int)
+
+
+def test_saving_options_uses_only_nvda_config_item_assignment() -> None:
+	class ItemAssignmentSection:
+		def __init__(self):
+			self.values = {}
+
+		def __setitem__(self, key, value):
+			self.values[key] = value
+
+	section = ItemAssignmentSection()
+	save_engine_options(section, EngineOptions())
+	assert section.values["timeLimit"] == 2
+	assert section.values["multipv"] == 3
 
 
 def test_valid_options_normalize_an_existing_executable_path() -> None:

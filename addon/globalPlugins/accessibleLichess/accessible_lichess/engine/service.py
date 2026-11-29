@@ -187,6 +187,7 @@ class EngineService:
 		callback: Callable[[AnalysisResult], None] | None,
 	) -> None:
 		started = time.monotonic()
+		timed_out = threading.Event()
 		try:
 			with self._lock:
 				if search_id != self._active_search_id:
@@ -224,13 +225,26 @@ class EngineService:
 			analysis = engine.analysis(board, limit, multipv=multipv)
 			with self._lock:
 				self._analysis = analysis
-			watchdog = threading.Timer(self._max_search_seconds, self._stop_handle, args=(analysis,))
+				cancelled_after_creation = (
+					search_id != self._active_search_id or search_id in self._cancelled_searches
+				)
+			if cancelled_after_creation:
+				self._stop_handle(analysis)
+			wait_finished = threading.Event()
+			watchdog = threading.Timer(
+				self._max_search_seconds,
+				self._stop_handle_at_deadline,
+				args=(analysis, engine, wait_finished, timed_out),
+			)
 			watchdog.daemon = True
 			watchdog.start()
 			try:
 				analysis.wait()
 			finally:
+				wait_finished.set()
 				watchdog.cancel()
+			if timed_out.is_set():
+				raise TimeoutError(f"Engine search exceeded {self._max_search_seconds:g} seconds")
 			infos = analysis.multipv
 			with self._lock:
 				cancelled = search_id in self._cancelled_searches
@@ -269,7 +283,13 @@ class EngineService:
 					self._status = AnalysisStatus.ERROR
 			if not isinstance(error, EngineConfigurationError):
 				self._close_engine()
-			code = "invalid_configuration" if isinstance(error, EngineConfigurationError) else "engine_error"
+			code = (
+				"invalid_configuration"
+				if isinstance(error, EngineConfigurationError)
+				else "search_timeout"
+				if timed_out.is_set()
+				else "engine_error"
+			)
 			self._deliver(callback, self._error_result(fen, search_id, position_id, code, str(error), started))
 
 	def _finish_cancelled(
@@ -320,7 +340,7 @@ class EngineService:
 			san_moves.append(variation_board.san(move))
 			uci_moves.append(move.uci())
 			variation_board.push(move)
-		if score is None and not san_moves:
+		if not san_moves:
 			return None
 		depth = info.get("depth")
 		return Variation(
@@ -360,6 +380,27 @@ class EngineService:
 			analysis.stop()
 		except Exception:
 			log.exception("Could not stop UCI analysis at its time bound")
+
+	def _stop_handle_at_deadline(
+		self,
+		analysis: Any,
+		engine: Any,
+		wait_finished: threading.Event,
+		timed_out: threading.Event,
+	) -> None:
+		self._stop_handle(analysis)
+		def force_close() -> None:
+			if wait_finished.is_set():
+				return
+			timed_out.set()
+			try:
+				engine.close()
+			except Exception:
+				log.exception("Could not force-close UCI engine after search timeout")
+
+		grace = threading.Timer(self._shutdown_timeout, force_close)
+		grace.daemon = True
+		grace.start()
 
 	@staticmethod
 	def _error_result(
