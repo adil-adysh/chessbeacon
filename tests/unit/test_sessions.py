@@ -1,0 +1,80 @@
+from dataclasses import FrozenInstanceError
+
+import pytest
+
+from globalPlugins.accessibleLichess.accessible_lichess.chess_core.board import MoveRecord
+from globalPlugins.accessibleLichess.accessible_lichess.sessions.base import SessionEventBus
+from globalPlugins.accessibleLichess.accessible_lichess.sessions.models import (
+	ClockSnapshot,
+	PositionChanged,
+	PlayerKind,
+	PlayerRole,
+	SessionAction,
+	SessionSnapshot,
+	SessionStatus,
+	SessionType,
+)
+
+
+def test_session_snapshot_freezes_move_and_action_collections() -> None:
+	move = MoveRecord("e2e4", "e4", "e2", "e4", "white", False, None, "white pawn", ("e2", "e4"))
+	snapshot = SessionSnapshot(
+		session_id="game-1",
+		session_type=SessionType.OFFLINE,
+		position_revision=1,
+		initial_fen="rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+		fen="rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1",
+		move_uci=["e2e4"],
+		move_history=[move],
+		white=PlayerRole("white", PlayerKind.HUMAN, "You"),
+		black=PlayerRole("black", PlayerKind.HUMAN, "Opponent"),
+		turn="black",
+		status=SessionStatus.ACTIVE,
+		result=None,
+		actions={SessionAction.PAUSE},
+		clock=ClockSnapshot(300, 300, active_side="black", paused=False),
+	)
+	assert snapshot.move_uci == ("e2e4",)
+	assert snapshot.move_history == (move,)
+	assert snapshot.actions == frozenset({SessionAction.PAUSE})
+	with pytest.raises(FrozenInstanceError):
+		snapshot.position_revision = 2
+	with pytest.raises(AttributeError):
+		snapshot.actions.add(SessionAction.RESIGN)
+
+
+def test_event_unsubscribe_stops_future_delivery() -> None:
+	bus = SessionEventBus()
+	received = []
+	listener = lambda event: received.append(event)  # noqa: E731
+	unsubscribe = bus.subscribe(listener)
+	bus.publish(PositionChanged("game-1", 1))
+	unsubscribe()
+	bus.publish(PositionChanged("game-1", 2))
+	assert [(event.session_id, event.position_revision) for event in received] == [("game-1", 1)]
+
+
+def test_snapshot_rebuilds_an_independent_board_with_move_stack() -> None:
+	move = MoveRecord("e2e4", "e4", "e2", "e4", "white", False, None, "white pawn", ("e2", "e4"))
+	snapshot = SessionSnapshot(
+		session_id="game-1",
+		session_type=SessionType.OFFLINE,
+		position_revision=1,
+		initial_fen="rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+		fen="rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1",
+		move_uci=("e2e4",),
+		move_history=(move,),
+		white=PlayerRole("white", PlayerKind.HUMAN, "You"),
+		black=PlayerRole("black", PlayerKind.HUMAN, "Opponent"),
+		turn="black",
+		status=SessionStatus.ACTIVE,
+		result=None,
+		actions=frozenset(),
+		clock=None,
+	)
+	board = snapshot.to_board_state()
+	assert board.fen == snapshot.fen
+	assert board.last_move is not None and board.last_move.uci == "e2e4"
+	board.push_uci("e7e5")
+	assert snapshot.fen.endswith("b KQkq - 0 1")
+
