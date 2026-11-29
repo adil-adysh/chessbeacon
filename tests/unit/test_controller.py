@@ -1,6 +1,7 @@
 import pytest
 
 from globalPlugins.accessibleLichess.accessible_lichess.controller.controller import AppMode, ChessController
+from globalPlugins.accessibleLichess.accessible_lichess.chess_core.board import BoardState
 from globalPlugins.accessibleLichess.accessible_lichess.policies.capabilities import Capability, GameContext, PolicyError
 
 
@@ -135,3 +136,16 @@ def test_controller_context_blocks_engine_and_ai_capabilities_during_competition
 def test_analysis_capabilities_are_allowed_outside_active_competition(context: GameContext) -> None:
 	controller = ChessController(context=context)
 	assert controller.capability_allowed(Capability.ENGINE_RECOMMENDATIONS) is True
+
+
+def test_controller_requires_explicit_promotion_piece() -> None:
+	controller = ChessController()
+	controller._board = BoardState("4k3/P7/8/8/8/8/8/4K3 w - - 0 1")
+	with pytest.raises(ValueError, match="Invalid or illegal UCI move"):
+		controller.play_move("a7", "a8")
+	assert controller.board.describe_square("a7").piece == "white pawn"
+	with pytest.raises(ValueError, match="Promotion must"):
+		controller.play_move("a7", "a8", promotion="x")
+	move = controller.play_move("a7", "a8", promotion="n")
+	assert move.uci == "a7a8n"
+	assert controller.board.describe_square("a8").piece == "white knight"
