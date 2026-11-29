@@ -42,6 +42,7 @@ class FakeEngine:
 		self.block = block
 		self.analysis_handle: FakeAnalysis | None = None
 		self.analysis_multipv: int | None = None
+		self.analysis_limit = None
 
 	def ping(self) -> None:
 		return None
@@ -51,6 +52,7 @@ class FakeEngine:
 
 	def analysis(self, board, limit, *, multipv=None):
 		self.analysis_multipv = multipv
+		self.analysis_limit = limit
 		infos = []
 		for rank, move in enumerate(("e2e4", "d2d4", "g1f3"), start=1):
 			if multipv is None and rank > 1:
@@ -109,6 +111,22 @@ def test_service_returns_genuine_multipv_with_san_and_white_perspective(tmp_path
 	assert result.depth == 18
 	assert result.nodes == 500
 	assert engine.analysis_multipv == 3
+	service.shutdown()
+
+
+def test_depth_limit_takes_precedence_over_time_limit(tmp_path) -> None:
+	engine = FakeEngine()
+	service = EngineService(engine_factory=lambda *_args, **_kwargs: engine)
+	completed = threading.Event()
+	service.start_analysis(
+		chess.STARTING_FEN,
+		_options(tmp_path, time_limit=30, depth_limit=18, multipv=1),
+		position_id="position-1",
+		callback=lambda _result: completed.set(),
+	)
+	assert completed.wait(2)
+	assert engine.analysis_limit.depth == 18
+	assert engine.analysis_limit.time is None
 	service.shutdown()
 
 

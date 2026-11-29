@@ -41,4 +41,12 @@ Press **I**, type one command, then press Enter. Escape returns to the selected 
 | `e2e4`, `a7a8n` | Play a legal UCI move; promotion suffixes `q`, `r`, `b`, or `n` are supported. |
 | `help` | Read the supported command forms. |
 
-Online play, engine moves, evaluation, clocks, puzzles and network commands are not implemented. See [the Lichess Blind Mode tutorial](https://lichess.org/page/blind-mode-tutorial) for the reference interaction model.
+## Engine analysis controls
+
+Use the labeled controls in the **Engine analysis** section; no global shortcut is added. Choose an installed UCI executable with Browse or enter its path, set Threads, Hash, candidate count, time or depth, PV length and speech verbosity, then activate **Analyze current position**. **Stop analysis** sends a stop request to the running engine. **Read status** announces the current service state.
+
+When analysis completes, the dialog announces the depth, candidate count and first move. The candidate list contains only lines returned by the engine. Select a candidate to view its temporary position. Use **Previous PV move** and **Next PV move** to step through the line, and focus a square button or press O to inspect the temporary board. **Return to game position** restores the original review position. If the underlying position changes, the old candidates and PV are rejected.
+
+Engine settings are saved in NVDA's user configuration. The engine executable is external; ChessBeacon does not bundle, download or install it. See [the engine integration guide](engine_integration.md) for setup, score, fair-play and manual-test details.
+
+Online play, clocks, puzzles and network gameplay commands are not implemented. See [the Lichess Blind Mode tutorial](https://lichess.org/page/blind-mode-tutorial) for the reference interaction model.
