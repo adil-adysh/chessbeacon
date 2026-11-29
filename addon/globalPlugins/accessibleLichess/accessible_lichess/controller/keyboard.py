@@ -20,12 +20,18 @@ def map_board_gesture(
 	*,
 	board_focused: bool,
 	command_focused: bool,
+	spectator_mode: bool = False,
 ) -> BoardKeyAction | None:
 	if command_focused or not board_focused:
 		return None
 	key = gesture.key.upper()
 	if gesture.shift and key in "!@#$%^&*":
 		key = "12345678"["!@#$%^&*".index(key)]
+	if spectator_mode and not gesture.shift and not gesture.control and not gesture.alt:
+		if key == "HOME":
+			return BoardKeyAction("return_live")
+		if key == "END":
+			return BoardKeyAction("latest_position")
 	if gesture.control:
 		if gesture.shift or gesture.alt:
 			return None

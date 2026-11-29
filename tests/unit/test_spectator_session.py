@@ -1,0 +1,135 @@
+from __future__ import annotations
+
+import pytest
+from globalPlugins.accessibleLichess.accessible_lichess.controller.controller import ChessController
+from globalPlugins.accessibleLichess.accessible_lichess.policies.capabilities import Capability, PolicyError
+from globalPlugins.accessibleLichess.accessible_lichess.sessions.spectator import (
+	SpectatorAnalysisPositionSource,
+	SpectatorCursor,
+)
+
+START = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
+AFTER_E4 = "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1"
+AFTER_E5 = "rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2"
+PGN = '[Event "Test"]\n[White "Alice"]\n[Black "Bob"]\n\n1. e4 e5 *\n'
+
+
+def test_historical_cursor_stays_put_while_live_position_advances() -> None:
+	cursor = SpectatorCursor("abcd1234")
+	cursor.load_pgn(PGN, expected_fen=AFTER_E5)
+	cursor.update_live(_snapshot(AFTER_E5, 2))
+	assert cursor.previous_move() is True
+	assert cursor.view.fen == AFTER_E4
+	cursor.update_live(_snapshot(AFTER_E5, 2, revision=7))
+	assert cursor.view.fen == AFTER_E4
+	assert cursor.view.following_live is False
+	assert cursor.view.plies_behind_live == 1
+
+
+def test_return_to_live_selects_newest_position_and_full_move_number() -> None:
+	cursor = SpectatorCursor("abcd1234")
+	cursor.load_pgn(PGN, expected_fen=AFTER_E5)
+	cursor.update_live(_snapshot(AFTER_E5, 2))
+	cursor.previous_move()
+	cursor.update_live(_snapshot(AFTER_E5, 2, revision=3))
+	assert cursor.return_to_live() is True
+	assert cursor.view.fen == AFTER_E5
+	assert cursor.view.following_live is True
+	assert cursor.view.full_move_number == 2
+	assert cursor.view.side_to_move == "white"
+
+
+def test_missing_or_mismatched_pgn_does_not_create_guessed_history() -> None:
+	cursor = SpectatorCursor("abcd1234")
+	cursor.update_live(_snapshot(AFTER_E5, 2))
+	assert cursor.view.fen == AFTER_E5
+	assert cursor.view.history_available is False
+	assert cursor.previous_move() is False
+	assert cursor.load_pgn(PGN, expected_fen="rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR b KQkq - 0 1") is False
+	assert cursor.view.history_available is False
+	assert cursor.view.fen == AFTER_E5
+
+
+def test_history_is_limited_to_the_latest_server_confirmed_position() -> None:
+	cursor = SpectatorCursor("abcd1234")
+	cursor.update_live(_snapshot(AFTER_E4, 1))
+	assert cursor.load_pgn(PGN, expected_fen=AFTER_E4) is True
+	assert cursor.view.history_available is True
+	assert cursor.previous_move() is True
+	assert cursor.view.fen == START
+	assert cursor.next_move() is True
+	assert cursor.view.fen == AFTER_E4
+	assert cursor.next_move() is False
+
+
+def test_from_position_spectator_games_use_their_standard_chess_fen() -> None:
+	from globalPlugins.accessibleLichess.accessible_lichess.lichess.spectator_stream import SpectatorSession
+
+	fen = "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1"
+	session = SpectatorSession("abcd1234")
+	assert session.apply_event({
+		"id": "abcd1234",
+		"variant": {"key": "fromPosition"},
+		"fen": fen,
+		"turns": 1,
+		"status": "started",
+	}) is True
+	assert session.snapshot is not None
+	assert session.snapshot.variant == "fromPosition"
+	assert session.snapshot.fen == fen
+
+
+def test_first_position_and_next_move_navigate_only_validated_export_history() -> None:
+	cursor = SpectatorCursor("abcd1234")
+	assert cursor.load_pgn(PGN, expected_fen=AFTER_E5) is True
+	cursor.update_live(_snapshot(AFTER_E5, 2))
+	assert cursor.first_position() is True
+	assert cursor.view.fen == START
+	assert cursor.next_move() is True
+	assert cursor.view.fen == AFTER_E4
+
+
+def test_spectator_analysis_checks_account_guard_and_tracks_only_viewed_position() -> None:
+	cursor = SpectatorCursor("abcd1234")
+	cursor.load_pgn(PGN, expected_fen=AFTER_E5)
+	cursor.update_live(_snapshot(AFTER_E5, 2))
+	guard = ChessController()
+	source = SpectatorAnalysisPositionSource(cursor, guard)
+	fired = []
+	source.subscribe_position_changes(lambda: fired.append(source.position_id))
+	assert source.engine_position_snapshot() == (AFTER_E5, source.position_id)
+	cursor.previous_move()
+	assert fired == [source.position_id]
+	fired.clear()
+	cursor.update_live(_snapshot(AFTER_E5, 2, revision=3))
+	assert fired == []
+	guard.register_active_competitive_game("other1ab")
+	with pytest.raises(PolicyError):
+		source.require_capability(Capability.ENGINE_RECOMMENDATIONS)
+	assert source.engine_position_is_current(source.position_id) is False
+	source.close()
+
+
+def test_spectator_analysis_can_target_a_temporary_variation_position() -> None:
+	cursor = SpectatorCursor("abcd1234")
+	cursor.update_live(_snapshot(AFTER_E5, 2))
+	source = SpectatorAnalysisPositionSource(cursor, ChessController())
+	changes = []
+	source.subscribe_position_changes(lambda: changes.append(source.position_id))
+	variation_id = f"{cursor.position_id}:pv:2:1:{AFTER_E4}"
+	source.set_analysis_position(AFTER_E4, variation_id)
+	assert source.engine_position_snapshot() == (AFTER_E4, variation_id)
+	assert changes == [variation_id]
+	source.set_analysis_position(None, None)
+	assert source.engine_position_snapshot() == (AFTER_E5, cursor.position_id)
+	source.close()
+
+
+def _snapshot(fen: str, turns: int, revision: int = 1):
+	from globalPlugins.accessibleLichess.accessible_lichess.lichess.spectator import SpectatorPlayer
+	from globalPlugins.accessibleLichess.accessible_lichess.lichess.spectator_stream import SpectatorSnapshot
+
+	return SpectatorSnapshot(
+		"abcd1234", fen, START, turns, "started", None, SpectatorPlayer(), SpectatorPlayer(), "standard", None,
+		False, None, None, None, revision,
+	)

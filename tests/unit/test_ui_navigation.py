@@ -1,0 +1,242 @@
+from __future__ import annotations
+
+import pytest
+
+from addon.globalPlugins.accessibleLichess.accessible_lichess.ui.navigation import (
+	MAIN_MENU_ENTRIES,
+	Activity,
+	ApplicationCoordinator,
+	ContinueSource,
+	NavigationModel,
+	OngoingGameSummary,
+	WorkspacePage,
+	account_status_label,
+	context_help_text,
+	continue_game_choices,
+	workspace_page_for,
+)
+
+
+def test_navigation_can_open_each_menu_activity() -> None:
+	model = NavigationModel()
+	activities = (
+		Activity.CONTINUE_GAME,
+		Activity.OFFLINE,
+		Activity.ONLINE,
+		Activity.REVIEW_ANALYZE,
+		Activity.SETTINGS,
+		Activity.HELP,
+		Activity.WATCH_LIVE,
+	)
+
+	for activity in activities:
+		assert model.open(activity) is activity
+		model.back()
+
+
+def test_back_returns_to_previous_activity() -> None:
+	model = NavigationModel()
+	model.open(Activity.ONLINE)
+
+	assert model.open(Activity.REVIEW_ANALYZE) is Activity.REVIEW_ANALYZE
+	assert model.back() is Activity.ONLINE
+
+
+def test_back_without_history_returns_to_main_menu() -> None:
+	model = NavigationModel()
+
+	assert model.back() is Activity.MAIN_MENU
+
+
+def test_selected_board_square_survives_menu_round_trip() -> None:
+	model = NavigationModel()
+	model.remember_square("a7")
+	model.open(Activity.OFFLINE)
+	model.open(Activity.MAIN_MENU)
+
+	assert model.remembered_square == "a7"
+
+
+@pytest.mark.parametrize("coordinate", ["A1", "i4", "e0", "e9", "ee4", ""])
+def test_rejects_invalid_remembered_square(coordinate: str) -> None:
+	model = NavigationModel()
+
+	with pytest.raises(ValueError, match="square"):
+		model.remember_square(coordinate)
+
+
+def test_navigation_model_does_not_own_game_sessions() -> None:
+	model = NavigationModel()
+
+	assert not hasattr(model, "session")
+	assert not hasattr(model, "close_session")
+
+
+def test_open_rejects_non_activity_values() -> None:
+	model = NavigationModel()
+
+	with pytest.raises(TypeError, match="activity"):
+		model.open("online")
+
+
+class FakeMenu:
+	def __init__(self) -> None:
+		self.visible = False
+		self.focus_count = 0
+
+	def show(self) -> None:
+		self.visible = True
+
+	def hide(self) -> None:
+		self.visible = False
+
+	def focus(self) -> None:
+		self.focus_count += 1
+
+
+class FakeWorkspace:
+	def __init__(self) -> None:
+		self.visible = False
+		self.focus_count = 0
+		self.close_count = 0
+		self.activity: Activity | None = None
+
+	def show(self) -> None:
+		self.visible = True
+
+	def hide(self) -> None:
+		self.visible = False
+
+	def focus(self) -> None:
+		self.focus_count += 1
+
+	def show_activity(self, activity: Activity) -> None:
+		self.activity = activity
+
+
+def test_application_navigation_hides_workspace_without_closing_it() -> None:
+	navigation = NavigationModel()
+	menu = FakeMenu()
+	workspace = FakeWorkspace()
+	coordinator = ApplicationCoordinator(navigation, menu, workspace)
+
+	coordinator.open_activity(Activity.ONLINE)
+	coordinator.show_menu()
+
+	assert menu.visible
+	assert not workspace.visible
+	assert workspace.activity is Activity.ONLINE
+	assert workspace.close_count == 0
+	assert navigation.current_activity is Activity.MAIN_MENU
+
+
+def test_application_navigation_restores_previous_workspace_from_menu() -> None:
+	navigation = NavigationModel()
+	menu = FakeMenu()
+	workspace = FakeWorkspace()
+	coordinator = ApplicationCoordinator(navigation, menu, workspace)
+	coordinator.open_activity(Activity.OFFLINE)
+	coordinator.show_menu()
+
+	assert coordinator.back() is Activity.OFFLINE
+	assert not menu.visible
+	assert workspace.visible
+	assert workspace.activity is Activity.OFFLINE
+	assert workspace.focus_count == 2
+	assert workspace.close_count == 0
+
+
+@pytest.mark.parametrize(
+	("activity", "page"),
+	[
+		(Activity.OFFLINE, WorkspacePage.OFFLINE),
+		(Activity.ONLINE, WorkspacePage.ONLINE),
+		(Activity.REVIEW_ANALYZE, WorkspacePage.REVIEW_ANALYZE),
+		(Activity.SETTINGS, WorkspacePage.SETTINGS),
+	],
+)
+def test_workspace_activity_selects_its_matching_page(activity: Activity, page: WorkspacePage) -> None:
+	assert workspace_page_for(activity) is page
+
+
+@pytest.mark.parametrize(
+	"activity",
+	[Activity.MAIN_MENU, Activity.CONTINUE_GAME, Activity.HELP, Activity.WATCH_LIVE],
+)
+def test_non_workspace_destinations_do_not_map_to_a_workspace_page(activity: Activity) -> None:
+	with pytest.raises(ValueError, match="workspace page"):
+		workspace_page_for(activity)
+
+
+def test_main_menu_exposes_a_tournament_watching_destination() -> None:
+	assert [entry.activity for entry in MAIN_MENU_ENTRIES] == [
+		Activity.CONTINUE_GAME,
+		Activity.OFFLINE,
+		Activity.ONLINE,
+		Activity.WATCH_LIVE,
+		Activity.REVIEW_ANALYZE,
+		Activity.SETTINGS,
+		Activity.HELP,
+	]
+	watch_live = next(entry for entry in MAIN_MENU_ENTRIES if entry.activity is Activity.WATCH_LIVE)
+	assert watch_live.label == "Watch Live"
+	assert "tournament" in watch_live.description.casefold()
+	assert "games" in watch_live.description.casefold()
+
+
+def test_account_status_shows_username_or_signed_out_state_without_secrets() -> None:
+	assert account_status_label(None) == "Lichess: Not connected. Connect or sign in from Play Online."
+	assert account_status_label("ChessFriend") == (
+		"Lichess: Connected as ChessFriend. Manage sign-out in Play Online."
+	)
+
+
+def test_workspace_page_mapping_rejects_untyped_activity() -> None:
+	with pytest.raises(TypeError, match="Activity"):
+		workspace_page_for("online")
+
+
+def test_continue_game_offers_saved_game_when_no_active_game_is_known() -> None:
+	choices = continue_game_choices(
+		offline_session_available=False,
+		active_online_game_id=None,
+		ongoing_games=(),
+	)
+
+	assert len(choices) == 1
+	assert choices[0].source is ContinueSource.SAVED_PGN
+	assert choices[0].game_id is None
+
+
+def test_continue_game_lists_all_distinct_sessions_with_online_details() -> None:
+	choices = continue_game_choices(
+		offline_session_available=True,
+		active_online_game_id="game-1",
+		ongoing_games=(
+			OngoingGameSummary("game-1", "Alice", "white", "standard", True, True),
+			OngoingGameSummary("game-2", "Bob", "black", "chess960", False, False),
+		),
+	)
+
+	assert [choice.source for choice in choices] == [
+		ContinueSource.OFFLINE_SESSION,
+		ContinueSource.ONLINE_GAME,
+		ContinueSource.ONLINE_GAME,
+		ContinueSource.SAVED_PGN,
+	]
+	assert choices[1].game_id == "game-1"
+	assert "Alice" in choices[1].label
+	assert "rated" in choices[1].label
+	assert "your turn" in choices[1].label
+	assert "Bob" in choices[2].label
+	assert "black" in choices[2].label
+	assert "casual" in choices[2].label
+	assert "chess960" in choices[2].label
+	assert "opponent turn" in choices[2].label
+
+
+def test_context_help_explains_the_current_activity() -> None:
+	assert "Lichess" in context_help_text(Activity.ONLINE)
+	assert "engine" in context_help_text(Activity.REVIEW_ANALYZE).casefold()
+	assert "Escape" in context_help_text(Activity.MAIN_MENU)
+	assert "tournament" in context_help_text(Activity.WATCH_LIVE).casefold()
