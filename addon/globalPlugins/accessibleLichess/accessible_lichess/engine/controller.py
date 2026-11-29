@@ -1,3 +1,4 @@
+import threading
 from collections.abc import Callable
 
 from ..controller.controller import ChessController
@@ -12,6 +13,8 @@ class EngineAnalysisController:
 	def __init__(self, chess_controller: ChessController, service: EngineService):
 		self._chess_controller = chess_controller
 		self._service = service
+		self._lock = threading.RLock()
+		self._generation = 0
 		self._active_search_id: str | None = None
 		self._unsubscribe = chess_controller.subscribe_position_changes(self._on_position_change)
 
@@ -24,40 +27,71 @@ class EngineAnalysisController:
 		self._chess_controller.require_capability(Capability.ENGINE_RECOMMENDATIONS)
 		fen = self._chess_controller.fen
 		position_id = self._chess_controller.position_id
+		with self._lock:
+			self._generation += 1
+			generation = self._generation
+			self._active_search_id = None
 		pending_results: list[AnalysisResult] = []
 
 		def deliver(result: AnalysisResult) -> None:
-			if self._active_search_id is None:
-				pending_results.append(result)
-				return
+			with self._lock:
+				if generation != self._generation:
+					return
+				if self._active_search_id is None:
+					pending_results.append(result)
+					return
+				if result.search_id != self._active_search_id:
+					return
 			if not self.is_result_current(result):
 				return
 			if callback is not None:
 				callback(result)
 
-		self._active_search_id = None
 		search_id = self._service.start_analysis(fen, options, position_id=position_id, callback=deliver)
-		self._active_search_id = search_id
-		for result in pending_results:
+		with self._lock:
+			search_is_current = (
+				generation == self._generation
+				and position_id == self._chess_controller.position_id
+				and self._chess_controller.capability_allowed(Capability.ENGINE_RECOMMENDATIONS)
+			)
+			if search_is_current:
+				self._active_search_id = search_id
+				ready_results = tuple(pending_results)
+			else:
+				ready_results = ()
+		if not search_is_current:
+			self._service.stop_analysis(search_id)
+			return search_id
+		for result in ready_results:
 			deliver(result)
 		return search_id
 
 	def stop_analysis(self) -> bool:
-		return self._service.stop_analysis()
+		with self._lock:
+			search_id = self._active_search_id
+			self._active_search_id = None
+			self._generation += 1
+		return self._service.stop_analysis(search_id) if search_id is not None else False
 
 	def is_result_current(self, result: AnalysisResult) -> bool:
-		return (
-			result.search_id == self._active_search_id
-			and result.position_id == self._chess_controller.position_id
-			and self._chess_controller.capability_allowed(Capability.ENGINE_RECOMMENDATIONS)
-		)
+		with self._lock:
+			return (
+				result.search_id == self._active_search_id
+				and result.position_id == self._chess_controller.position_id
+				and self._chess_controller.capability_allowed(Capability.ENGINE_RECOMMENDATIONS)
+			)
 
 	def shutdown(self) -> None:
 		self._unsubscribe()
-		self._active_search_id = None
+		with self._lock:
+			self._generation += 1
+			self._active_search_id = None
 		self._service.shutdown()
 
 	def _on_position_change(self) -> None:
-		if self._active_search_id is not None:
-			self._service.stop_analysis()
+		with self._lock:
+			self._generation += 1
+			search_id = self._active_search_id
 			self._active_search_id = None
+		if search_id is not None:
+			self._service.stop_analysis(search_id)

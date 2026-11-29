@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import threading
 from collections.abc import Callable
 from itertools import pairwise
 
@@ -19,7 +18,7 @@ from .accessible_lichess.controller.keyboard import KeyGesture, map_board_gestur
 from .accessible_lichess.engine.configuration import save_engine_options
 from .accessible_lichess.engine.controller import EngineAnalysisController
 from .accessible_lichess.engine.models import AnalysisResult, AnalysisStatus, EngineOptions
-from .accessible_lichess.engine.presentation import format_variation
+from .accessible_lichess.engine.presentation import format_engine_error, format_variation
 from .accessible_lichess.engine.service import EngineService
 from .accessible_lichess.engine.variation import (
 	StaleVariationError,
@@ -29,7 +28,7 @@ from .accessible_lichess.engine.variation import (
 	move_variation_selection,
 	scan_variation_ray,
 )
-from .accessible_lichess.policies.capabilities import PolicyError
+from .accessible_lichess.policies.capabilities import Capability, PolicyError
 from .accessible_lichess.presentation.announcements import (
 	format_move_announcement,
 	format_pgn_boundary,
@@ -71,10 +70,16 @@ class ChessDialog(wx.Dialog):
 	"""A screen-reader-friendly, keyboard-driven offline chess board."""
 
 	def __init__(self, parent: wx.Window, on_destroy: Callable[[ChessDialog], None]):
-		super().__init__(parent, title="ChessBeacon", size=(1440, 900), style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER)
+		display = wx.GetDisplaySize()
+		size = (min(1440, max(800, display.width - 48)), min(900, max(560, display.height - 80)))
+		super().__init__(parent, title="ChessBeacon", size=size, style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER)
+		self.SetMinSize((min(size[0], 960), min(size[1], 640)))
+		self.Centre()
 		self.controller = ChessController()
 		self.controller.select_square("e4")
-		self.engine_service = EngineService()
+		self.engine_service = EngineService(
+			authorize=lambda: self.controller.require_capability(Capability.ENGINE_RECOMMENDATIONS),
+		)
 		self.engine_controller = EngineAnalysisController(self.controller, self.engine_service)
 		self._engine_shutdown = False
 		self._analysis_result: AnalysisResult | None = None
@@ -716,8 +721,11 @@ class ChessDialog(wx.Dialog):
 				options,
 				callback=lambda result: wx.CallAfter(self._on_engine_result, result, options.verbosity),
 			)
-		except (OSError, PolicyError, RuntimeError, ValueError) as error:
-			self._announce(str(error), force=True)
+		except PolicyError:
+			self._announce("Engine analysis is disabled during an active competitive game.", force=True)
+		except (OSError, RuntimeError, ValueError):
+			log.exception("Could not start engine analysis")
+			self._announce("Unable to start engine analysis. Check the engine path and settings.", force=True)
 
 	def _stop_engine_analysis(self, _event: wx.CommandEvent) -> None:
 		stopped = self.engine_controller.stop_analysis()
@@ -733,7 +741,7 @@ class ChessDialog(wx.Dialog):
 			return
 		self.engine_status.SetLabel(result.status.value.replace("_", " ").capitalize())
 		if result.status is AnalysisStatus.ERROR:
-			self._announce(result.error.message if result.error else "Engine analysis failed.", force=True)
+			self._announce(format_engine_error(result.error.code) if result.error else "Engine analysis failed.", force=True)
 			return
 		if result.status is AnalysisStatus.CANCELLED:
 			self._announce("Engine analysis cancelled.", force=True)
@@ -764,8 +772,11 @@ class ChessDialog(wx.Dialog):
 			self._variation_square = self._selection_before_variation
 			self._render_all()
 			self._announce(format_variation(variation, "detailed"), force=True)
-		except (ValueError, StaleVariationError) as error:
-			self._announce(str(error), force=True)
+		except StaleVariationError:
+			self._announce("This engine variation is no longer available.", force=True)
+		except ValueError:
+			log.exception("Could not select the engine variation")
+			self._announce("Unable to open this engine variation.", force=True)
 
 	def _step_variation_forward(self) -> None:
 		if self._variation_navigator is None:
@@ -813,8 +824,7 @@ class ChessDialog(wx.Dialog):
 		if self._engine_shutdown:
 			return
 		self._engine_shutdown = True
-		self.engine_controller.stop_analysis()
-		threading.Thread(target=self.engine_controller.shutdown, name="ChessBeaconEngineShutdown", daemon=True).start()
+		self.engine_controller.shutdown()
 
 	def _on_close(self, event: wx.CloseEvent) -> None:
 		try:
@@ -869,6 +879,10 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		self._terminated = True
 		if self._dialog is not None:
 			dialog = self._dialog
+			try:
+				dialog._shutdown_engine()
+			except Exception:
+				log.exception("Could not stop the chess engine during add-on termination")
 			wx.CallAfter(self._destroy_dialog, dialog)
 			self._dialog = None
 		super().terminate()

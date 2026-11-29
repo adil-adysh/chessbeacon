@@ -198,17 +198,28 @@ def test_board_items_include_all_squares_in_current_orientation() -> None:
 
 
 def test_controller_context_blocks_engine_and_ai_capabilities_during_competition() -> None:
-	controller = ChessController(context=GameContext.ACTIVE_COMPETITIVE_GAME)
-	for capability in (Capability.ENGINE_RECOMMENDATIONS, Capability.AI_MOVE_SUGGESTIONS, Capability.EXTERNAL_EVALUATIONS):
-		assert controller.capability_allowed(capability) is False
-		with pytest.raises(PolicyError):
-			controller.require_capability(capability)
+	for context in (GameContext.ACTIVE_COMPETITIVE_GAME, GameContext.CORRESPONDENCE_GAME):
+		controller = ChessController(context=context)
+		for capability in (
+			Capability.ENGINE_RECOMMENDATIONS,
+			Capability.AI_MOVE_SUGGESTIONS,
+			Capability.EXTERNAL_EVALUATIONS,
+		):
+			assert controller.capability_allowed(capability) is False
+			with pytest.raises(PolicyError):
+				controller.require_capability(capability)
 
 
 @pytest.mark.parametrize("context", [GameContext.OFFLINE_ANALYSIS, GameContext.COMPLETED_GAME_REVIEW, GameContext.TRAINING])
 def test_analysis_capabilities_are_allowed_outside_active_competition(context: GameContext) -> None:
 	controller = ChessController(context=context)
 	assert controller.capability_allowed(Capability.ENGINE_RECOMMENDATIONS) is True
+
+
+@pytest.mark.parametrize("context", [GameContext.LIVE_SPECTATOR, GameContext.CORRESPONDENCE_GAME])
+def test_engine_analysis_fails_closed_in_unreviewed_or_correspondence_contexts(context: GameContext) -> None:
+	controller = ChessController(context=context)
+	assert controller.capability_allowed(Capability.ENGINE_RECOMMENDATIONS) is False
 
 
 def test_controller_requires_explicit_promotion_piece() -> None:

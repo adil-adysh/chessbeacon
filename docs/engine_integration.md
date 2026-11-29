@@ -30,7 +30,7 @@ Select a candidate in the result list to put the board display into temporary va
 
 ## Fair-play boundary
 
-Before a search starts, `EngineAnalysisController` calls `require_capability(Capability.ENGINE_RECOMMENDATIONS)`. The policy allows offline analysis, training and completed-game review, but denies active competitive games, including correspondence games. The controller cancels and invalidates searches when the context or position changes. The engine service is not connected to the Lichess Board API, and online engine-assisted gameplay is not implemented.
+Before a search starts, both `EngineAnalysisController` and `EngineService` require an explicit fair-play authorization guard. The policy allows only offline analysis, training and completed-game review. It denies active competitive games, correspondence games and live spectator positions; future context values are denied by default for engine recommendations. The worker rechecks authorization before engine startup and before searching. Context or position changes cancel and invalidate searches. The engine service is not connected to the Lichess Board API, and online engine-assisted gameplay is not implemented.
 
 Any future gameplay or MCP surface must use the same capability-checked controller and must not call the engine service with a competitive position. Do not weaken this boundary to expose engine output during active games.
 

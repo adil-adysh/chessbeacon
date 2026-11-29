@@ -11,6 +11,7 @@ from typing import Any
 import chess
 import chess.engine
 
+from ..policies.capabilities import PolicyError
 from .configuration import EngineConfigurationError, validate_engine_options
 from .models import AnalysisResult, AnalysisStatus, EngineErrorInfo, EngineOptions, Variation
 
@@ -28,11 +29,13 @@ class EngineService:
 		startup_timeout: float = 10.0,
 		shutdown_timeout: float = 2.0,
 		max_search_seconds: float = 600.0,
+		authorize: Callable[[], None] | None = None,
 	):
 		self._engine_factory = engine_factory
 		self._startup_timeout = startup_timeout
 		self._shutdown_timeout = shutdown_timeout
 		self._max_search_seconds = max_search_seconds
+		self._authorize = authorize
 		self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ChessBeaconEngine")
 		self._lock = threading.RLock()
 		self._engine: Any | None = None
@@ -46,6 +49,7 @@ class EngineService:
 		self._shutdown = False
 
 	def configure_engine(self, options: EngineOptions) -> Future[None]:
+		self._require_authorized()
 		validated = validate_engine_options(options)
 		if validated.path is None:
 			raise EngineConfigurationError("Choose a UCI engine executable first")
@@ -54,7 +58,7 @@ class EngineService:
 			if self._shutdown:
 				raise RuntimeError("Engine service is shut down")
 			self._options = validated
-		return self._executor.submit(self._ensure_engine, validated)
+			return self._executor.submit(self._ensure_engine, validated)
 
 	def start_analysis(
 		self,
@@ -64,6 +68,7 @@ class EngineService:
 		position_id: str,
 		callback: Callable[[AnalysisResult], None] | None = None,
 	) -> str:
+		self._require_authorized()
 		search_id = uuid.uuid4().hex
 		self.stop_analysis()
 		try:
@@ -82,16 +87,41 @@ class EngineService:
 			selected_options = options or self._options
 			self._active_search_id = search_id
 			self._status = AnalysisStatus.STARTING
-		self._executor.submit(self._run_analysis, board, fen, selected_options, search_id, position_id, callback)
+		try:
+			with self._lock:
+				if self._shutdown:
+					self._active_search_id = None
+					self._status = AnalysisStatus.SHUTDOWN
+					shutdown = True
+				else:
+					shutdown = False
+					self._executor.submit(
+						self._run_analysis, board, fen, selected_options, search_id, position_id, callback
+					)
+		except RuntimeError as error:
+			with self._lock:
+				self._active_search_id = None
+				self._status = AnalysisStatus.ERROR
+			self._deliver(
+				callback,
+				self._error_result(fen, search_id, position_id, "shutdown", "Engine service is shutting down"),
+			)
+			log.debug("Engine search submission was rejected during shutdown: %s", error)
+			return search_id
+		if shutdown:
+			self._deliver(
+				callback,
+				self._error_result(fen, search_id, position_id, "shutdown", "Engine service is shut down"),
+			)
 		return search_id
 
-	def stop_analysis(self) -> bool:
+	def stop_analysis(self, search_id: str | None = None) -> bool:
 		with self._lock:
 			analysis = self._analysis
-			search_id = self._active_search_id
-			if search_id is None:
+			active_search_id = self._active_search_id
+			if active_search_id is None or (search_id is not None and active_search_id != search_id):
 				return False
-			self._cancelled_searches.add(search_id)
+			self._cancelled_searches.add(active_search_id)
 			self._status = AnalysisStatus.STOPPING
 		if analysis is not None:
 			try:
@@ -105,15 +135,27 @@ class EngineService:
 			return self._status
 
 	def shutdown(self, timeout: float | None = None) -> None:
-		self.stop_analysis()
 		with self._lock:
 			if self._shutdown:
 				return
 			self._shutdown = True
 			self._status = AnalysisStatus.SHUTDOWN
-		cleanup = self._executor.submit(self._close_engine)
+			active_search_id = self._active_search_id
+			if active_search_id is not None:
+				self._cancelled_searches.add(active_search_id)
+				self._status = AnalysisStatus.SHUTDOWN
+				analysis = self._analysis
+			else:
+				analysis = None
+			try:
+				cleanup = self._executor.submit(self._close_engine)
+			except RuntimeError:
+				cleanup = None
+		if analysis is not None:
+			self._stop_handle(analysis)
 		try:
-			cleanup.result(timeout=self._shutdown_timeout if timeout is None else timeout)
+			if cleanup is not None:
+				cleanup.result(timeout=self._shutdown_timeout if timeout is None else timeout)
 		except TimeoutError:
 			with self._lock:
 				engine = self._engine or self._closing_engine
@@ -122,9 +164,25 @@ class EngineService:
 					engine.close()
 				except Exception:
 					log.exception("Could not force-close UCI engine after shutdown timeout")
+				self._wait_for_engine_exit(engine, self._shutdown_timeout)
+		if cleanup is None:
+			with self._lock:
+				engine = self._engine or self._closing_engine
+			if engine is not None:
+				try:
+					engine.close()
+				except Exception:
+					log.exception("Could not close UCI engine transport during shutdown")
+				self._wait_for_engine_exit(engine, self._shutdown_timeout)
 		self._executor.shutdown(wait=False, cancel_futures=True)
 
+	def _require_authorized(self) -> None:
+		if self._authorize is None:
+			raise PolicyError("Engine access requires an explicit fair-play authorization guard")
+		self._authorize()
+
 	def _ensure_engine(self, options: EngineOptions) -> None:
+		self._require_authorized()
 		with self._lock:
 			if self._engine is not None and self._engine_path == options.path:
 				engine = self._engine
@@ -139,11 +197,13 @@ class EngineService:
 		try:
 			engine.ping()
 			self._configure_options(engine, options)
+			self._require_authorized()
 		except Exception:
 			try:
 				engine.close()
 			except Exception:
 				log.exception("Could not close UCI engine after initialization failure")
+			self._wait_for_engine_exit(engine, self._shutdown_timeout)
 			raise
 		with self._lock:
 			shutting_down = self._shutdown
@@ -158,6 +218,7 @@ class EngineService:
 				engine.quit()
 			finally:
 				engine.close()
+				self._wait_for_engine_exit(engine, self._shutdown_timeout)
 
 	@staticmethod
 	def _configure_options(engine: Any, options: EngineOptions) -> None:
@@ -190,6 +251,7 @@ class EngineService:
 		started = time.monotonic()
 		timed_out = threading.Event()
 		try:
+			self._require_authorized()
 			with self._lock:
 				if search_id != self._active_search_id:
 					return
@@ -203,6 +265,7 @@ class EngineService:
 			if options.path is None:
 				raise EngineConfigurationError("Choose a UCI engine executable first")
 			self._ensure_engine(options)
+			self._require_authorized()
 			with self._lock:
 				engine = self._engine
 				if search_id != self._active_search_id:
@@ -371,9 +434,22 @@ class EngineService:
 			except Exception:
 				log.exception("Could not close UCI engine transport")
 			finally:
+				self._wait_for_engine_exit(engine, self._shutdown_timeout)
 				with self._lock:
 					if self._closing_engine is engine:
 						self._closing_engine = None
+
+	@staticmethod
+	def _wait_for_engine_exit(engine: Any, timeout: float) -> None:
+		returncode = getattr(engine, "returncode", None)
+		if returncode is None or not hasattr(returncode, "result"):
+			return
+		try:
+			returncode.result(timeout=timeout)
+		except TimeoutError:
+			log.error("UCI engine process did not exit within %.1f seconds", timeout)
+		except Exception:
+			log.debug("UCI engine process exited with an error", exc_info=True)
 
 	@staticmethod
 	def _stop_handle(analysis: Any) -> None:

@@ -28,17 +28,32 @@ def format_variation(variation: Variation, verbosity: str = "standard") -> str:
 	return text
 
 
+def format_engine_error(code: str) -> str:
+	"""Return a short, actionable announcement without exposing exception internals."""
+	return {
+		"invalid_position": "This chess position cannot be analyzed.",
+		"invalid_configuration": "Check the engine path and analysis settings.",
+		"search_timeout": "Engine analysis timed out. Check the engine and try again.",
+		"engine_error": "The chess engine stopped unexpectedly. Check its configuration.",
+		"shutdown": "Engine analysis is no longer available.",
+		"cancelled": "Engine analysis cancelled.",
+	}.get(code, "Engine analysis failed. Check the engine configuration and try again.")
+
+
 def speak_san_move(san: str) -> str:
 	"""Expand standard algebraic notation into concise spoken move names."""
 	value = san.strip()
-	if value in {"O-O", "0-0"}:
-		return "king-side castle"
-	if value in {"O-O-O", "0-0-0"}:
-		return "queen-side castle"
 	suffix = ""
 	if value.endswith(("+", "#")):
 		suffix = " checkmate" if value.endswith("#") else " check"
 		value = value[:-1]
+	castle = value.replace("0", "O")
+	if castle == "O-O":
+		return f"king-side castle{suffix}"
+	if castle == "O-O-O":
+		return f"queen-side castle{suffix}"
+	if value.endswith(" e.p."):
+		value = value[:-5].rstrip()
 	promotion = ""
 	match = re.search(r"=([QRBN])$", value)
 	if match:
@@ -55,10 +70,19 @@ def speak_san_move(san: str) -> str:
 		disambiguation = prefix[1:]
 		origin = ""
 		if disambiguation:
-			origin = f" from {'file' if disambiguation[0] in 'abcdefgh' else 'rank'} {disambiguation[0]}"
+			if re.fullmatch(r"[a-h][1-8]", disambiguation):
+				origin = f" from {disambiguation}"
+			elif len(disambiguation) == 1 and disambiguation in "abcdefgh":
+				origin = f" from file {disambiguation}"
+			elif len(disambiguation) == 1 and disambiguation in "12345678":
+				origin = f" from rank {disambiguation}"
+			else:
+				return san
 		move = f"{piece}{origin} {'captures' if capture else 'to'} {destination}"
 	else:
-		origin = f" from file {prefix[0]}" if prefix else ""
+		if prefix and (len(prefix) != 1 or prefix not in "abcdefgh"):
+			return san
+		origin = f" from file {prefix}" if prefix else ""
 		move = f"pawn{origin} {'captures' if capture else 'to'} {destination}{promotion}"
 	return f"{move}{suffix}"
 

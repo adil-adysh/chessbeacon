@@ -1,3 +1,6 @@
+import threading
+from concurrent.futures import ThreadPoolExecutor
+
 import pytest
 from globalPlugins.accessibleLichess.accessible_lichess.controller.controller import ChessController
 from globalPlugins.accessibleLichess.accessible_lichess.engine.controller import EngineAnalysisController
@@ -13,13 +16,15 @@ class FakeService:
 	def __init__(self):
 		self.starts = []
 		self.stop_calls = 0
+		self.stopped_ids = []
 
 	def start_analysis(self, fen, options, *, position_id, callback):
 		self.starts.append((fen, options, position_id, callback))
 		return f"search-{len(self.starts)}"
 
-	def stop_analysis(self):
+	def stop_analysis(self, search_id=None):
 		self.stop_calls += 1
+		self.stopped_ids.append(search_id)
 		return True
 
 	def shutdown(self):
@@ -98,3 +103,30 @@ def test_competitive_context_transition_cancels_active_analysis() -> None:
 	engine_controller.start_analysis(EngineOptions(path="unused"), callback=lambda _result: None)
 	controller.set_context(GameContext.ACTIVE_COMPETITIVE_GAME)
 	assert service.stop_calls == 1
+
+
+def test_context_change_during_search_registration_cancels_the_new_search() -> None:
+	registration_barrier = threading.Barrier(2)
+
+	class ContextChangingService(FakeService):
+		def start_analysis(self, fen, options, *, position_id, callback):
+			search_id = super().start_analysis(fen, options, position_id=position_id, callback=callback)
+			registration_barrier.wait(timeout=2)
+			controller.set_context(GameContext.ACTIVE_COMPETITIVE_GAME)
+			return search_id
+
+	service = ContextChangingService()
+	controller = ChessController()
+	engine_controller = EngineAnalysisController(controller, service)
+	results = []
+	with ThreadPoolExecutor(max_workers=1) as executor:
+		future = executor.submit(
+			engine_controller.start_analysis,
+			EngineOptions(path="unused"),
+			callback=results.append,
+		)
+		registration_barrier.wait(timeout=2)
+		assert future.result(timeout=2) == "search-1"
+	assert service.stop_calls == 1
+	assert engine_controller._active_search_id is None
+	assert results == []

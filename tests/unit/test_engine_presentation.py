@@ -1,5 +1,7 @@
+from globalPlugins.accessibleLichess.accessible_lichess.chess_core.board import BoardState
 from globalPlugins.accessibleLichess.accessible_lichess.engine.models import Variation
 from globalPlugins.accessibleLichess.accessible_lichess.engine.presentation import (
+	format_engine_error,
 	format_variation,
 	speak_san_move,
 )
@@ -29,3 +31,29 @@ def test_san_speech_expands_captures_castling_disambiguation_and_promotion() -> 
 	assert speak_san_move("O-O-O") == "queen-side castle"
 	assert speak_san_move("Raxd1") == "rook from file a captures d1"
 	assert speak_san_move("e8=Q#") == "pawn to e8, promotes to queen checkmate"
+
+
+def test_san_speech_preserves_castling_check_suffixes_and_zero_notation() -> None:
+	assert speak_san_move("O-O+") == "king-side castle check"
+	assert speak_san_move("O-O-O#") == "queen-side castle checkmate"
+	assert speak_san_move("0-0+") == "king-side castle check"
+
+
+def test_san_speech_reads_full_square_and_rank_disambiguation() -> None:
+	assert speak_san_move("Nb1d2") == "knight from b1 to d2"
+	assert speak_san_move("N1d2") == "knight from rank 1 to d2"
+	board = BoardState("4k3/8/8/8/8/1N6/8/KN3N2 w - - 0 1")
+	assert board.push_uci("b1d2").san == "Nb1d2"
+
+
+def test_san_speech_keeps_capture_promotion_and_check_details() -> None:
+	assert speak_san_move("exd8=Q+") == "pawn from file e captures d8, promotes to queen check"
+	assert speak_san_move("d8=N#") == "pawn to d8, promotes to knight checkmate"
+
+
+def test_engine_errors_are_translated_to_short_user_messages() -> None:
+	assert format_engine_error("engine_error") == "The chess engine stopped unexpectedly. Check its configuration."
+	assert format_engine_error("invalid_configuration") == "Check the engine path and analysis settings."
+	assert format_engine_error("unknown_internal_error") == (
+		"Engine analysis failed. Check the engine configuration and try again."
+	)

@@ -1,12 +1,19 @@
 import threading
 import time
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 
 import chess
 import chess.engine
+import pytest
+from globalPlugins.accessibleLichess.accessible_lichess.controller.controller import ChessController
 from globalPlugins.accessibleLichess.accessible_lichess.engine.models import AnalysisStatus, EngineOptions
 from globalPlugins.accessibleLichess.accessible_lichess.engine.service import EngineService
+from globalPlugins.accessibleLichess.accessible_lichess.policies.capabilities import (
+	Capability,
+	GameContext,
+	PolicyError,
+)
 
 
 @dataclass
@@ -45,6 +52,7 @@ class FakeEngine:
 		self.analysis_multipv: int | None = None
 		self.analysis_limit = None
 		self.closed_event = threading.Event()
+		self.returncode: Future[int] = Future()
 
 	def ping(self) -> None:
 		return None
@@ -81,6 +89,13 @@ class FakeEngine:
 	def close(self) -> None:
 		self.closed = True
 		self.closed_event.set()
+		if not self.returncode.done():
+			self.returncode.set_result(0)
+
+
+def _service(*args, **kwargs) -> EngineService:
+	kwargs.setdefault("authorize", lambda: None)
+	return EngineService(*args, **kwargs)
 
 
 def _options(tmp_path, **kwargs) -> EngineOptions:
@@ -89,13 +104,63 @@ def _options(tmp_path, **kwargs) -> EngineOptions:
 	return EngineOptions(path=str(path), **kwargs)
 
 
+def test_service_fails_closed_without_authorization_guard(tmp_path) -> None:
+	created = threading.Event()
+	engine = FakeEngine()
+	service = EngineService(engine_factory=lambda *_args, **_kwargs: (created.set(), engine)[1])
+	try:
+		with pytest.raises(PolicyError):
+			service.start_analysis(chess.STARTING_FEN, _options(tmp_path), position_id="position-1")
+		with pytest.raises(PolicyError):
+			service.configure_engine(_options(tmp_path))
+		assert not created.is_set()
+	finally:
+		service.shutdown()
+
+
+def test_worker_rechecks_fair_play_policy_before_starting_search(tmp_path) -> None:
+	controller = ChessController()
+	entered_ping = threading.Event()
+	release_ping = threading.Event()
+
+	class GuardedEngine(FakeEngine):
+		def ping(self) -> None:
+			entered_ping.set()
+			assert release_ping.wait(2)
+
+	engine = GuardedEngine()
+	service = _service(
+		engine_factory=lambda *_args, **_kwargs: engine,
+		authorize=lambda: controller.require_capability(Capability.ENGINE_RECOMMENDATIONS),
+	)
+	completed = threading.Event()
+	results = []
+	try:
+		service.start_analysis(
+			chess.STARTING_FEN,
+			_options(tmp_path),
+			position_id="position-1",
+			callback=lambda result: (results.append(result), completed.set()),
+		)
+		assert entered_ping.wait(2)
+		controller.set_context(GameContext.ACTIVE_COMPETITIVE_GAME)
+		release_ping.set()
+		assert completed.wait(2)
+		assert engine.closed
+		assert engine.analysis_handle is None
+		assert results[0].status is AnalysisStatus.ERROR
+	finally:
+		release_ping.set()
+		service.shutdown()
+
+
 def _wait(future: Future, timeout: float = 2):
 	return future.result(timeout=timeout)
 
 
 def test_service_returns_genuine_multipv_with_san_and_white_perspective(tmp_path) -> None:
 	engine = FakeEngine()
-	service = EngineService(engine_factory=lambda *_args, **_kwargs: engine)
+	service = _service(engine_factory=lambda *_args, **_kwargs: engine)
 	completed = threading.Event()
 	results = []
 	search_id = service.start_analysis(
@@ -119,7 +184,7 @@ def test_service_returns_genuine_multipv_with_san_and_white_perspective(tmp_path
 
 def test_depth_limit_takes_precedence_over_time_limit(tmp_path) -> None:
 	engine = FakeEngine()
-	service = EngineService(engine_factory=lambda *_args, **_kwargs: engine)
+	service = _service(engine_factory=lambda *_args, **_kwargs: engine)
 	completed = threading.Event()
 	service.start_analysis(
 		chess.STARTING_FEN,
@@ -145,7 +210,7 @@ def test_service_keeps_mate_score_separate_from_centipawns(tmp_path) -> None:
 			return self.analysis_handle
 
 	engine = MateEngine()
-	service = EngineService(engine_factory=lambda *_args, **_kwargs: engine)
+	service = _service(engine_factory=lambda *_args, **_kwargs: engine)
 	completed = threading.Event()
 	results = []
 	service.start_analysis(
@@ -172,7 +237,7 @@ def test_score_only_info_does_not_become_a_selectable_candidate(tmp_path) -> Non
 			return self.analysis_handle
 
 	engine = ScoreOnlyEngine()
-	service = EngineService(engine_factory=lambda *_args, **_kwargs: engine)
+	service = _service(engine_factory=lambda *_args, **_kwargs: engine)
 	completed = threading.Event()
 	results = []
 	service.start_analysis(
@@ -203,7 +268,7 @@ def test_black_perspective_score_is_stored_from_white_perspective_and_pv_length_
 			return self.analysis_handle
 
 	engine = BlackScoreEngine()
-	service = EngineService(engine_factory=lambda *_args, **_kwargs: engine)
+	service = _service(engine_factory=lambda *_args, **_kwargs: engine)
 	completed = threading.Event()
 	results = []
 	service.start_analysis(
@@ -222,7 +287,7 @@ def test_black_perspective_score_is_stored_from_white_perspective_and_pv_length_
 
 def test_engine_without_multipv_option_returns_one_line_without_inventing_candidates(tmp_path) -> None:
 	engine = FakeEngine(multipv_supported=False)
-	service = EngineService(engine_factory=lambda *_args, **_kwargs: engine)
+	service = _service(engine_factory=lambda *_args, **_kwargs: engine)
 	completed = threading.Event()
 	results = []
 	service.start_analysis(
@@ -239,7 +304,7 @@ def test_engine_without_multipv_option_returns_one_line_without_inventing_candid
 
 def test_stop_analysis_stops_the_active_uci_search_and_reports_cancelled(tmp_path) -> None:
 	engine = FakeEngine(block=True)
-	service = EngineService(engine_factory=lambda *_args, **_kwargs: engine)
+	service = _service(engine_factory=lambda *_args, **_kwargs: engine)
 	completed = threading.Event()
 	results = []
 	service.start_analysis(
@@ -273,7 +338,7 @@ def test_cancel_during_analysis_handle_creation_stops_new_handle(tmp_path) -> No
 			return self.analysis_handle
 
 	engine = CreatingEngine()
-	service = EngineService(engine_factory=lambda *_args, **_kwargs: engine)
+	service = _service(engine_factory=lambda *_args, **_kwargs: engine)
 	completed = threading.Event()
 	results = []
 	service.start_analysis(
@@ -299,7 +364,7 @@ def test_search_deadline_force_closes_engine_and_returns_timeout_error(tmp_path)
 			return self.analysis_handle
 
 	engine = StubbornEngine()
-	service = EngineService(
+	service = _service(
 		engine_factory=lambda *_args, **_kwargs: engine,
 		max_search_seconds=0.02,
 		shutdown_timeout=0.02,
@@ -327,7 +392,7 @@ def test_reconfiguration_restarts_one_owned_engine_and_shutdown_quits_it(tmp_pat
 		engines.append(engine)
 		return engine
 
-	service = EngineService(engine_factory=factory)
+	service = _service(engine_factory=factory)
 	_wait(service.configure_engine(_options(tmp_path)))
 	other_path = tmp_path / "stockfish-2.exe"
 	other_path.write_text("mock executable")
@@ -347,7 +412,7 @@ def test_missing_engine_path_reports_structured_error_without_starting_process(t
 		created = True
 		raise AssertionError("engine must not start")
 
-	service = EngineService(engine_factory=factory)
+	service = _service(engine_factory=factory)
 	completed = threading.Event()
 	results = []
 	service.start_analysis(
@@ -364,7 +429,7 @@ def test_missing_engine_path_reports_structured_error_without_starting_process(t
 
 
 def test_engine_startup_timeout_is_returned_as_a_structured_error(tmp_path) -> None:
-	service = EngineService(engine_factory=lambda *_args, **_kwargs: (_ for _ in ()).throw(TimeoutError("UCI startup timeout")))
+	service = _service(engine_factory=lambda *_args, **_kwargs: (_ for _ in ()).throw(TimeoutError("UCI startup timeout")))
 	completed = threading.Event()
 	results = []
 	service.start_analysis(
@@ -382,7 +447,7 @@ def test_engine_startup_timeout_is_returned_as_a_structured_error(tmp_path) -> N
 
 def test_engine_advertised_option_bounds_are_enforced(tmp_path) -> None:
 	engine = FakeEngine()
-	service = EngineService(engine_factory=lambda *_args, **_kwargs: engine)
+	service = _service(engine_factory=lambda *_args, **_kwargs: engine)
 	completed = threading.Event()
 	results = []
 	service.start_analysis(
@@ -395,6 +460,7 @@ def test_engine_advertised_option_bounds_are_enforced(tmp_path) -> None:
 	assert results[0].status is AnalysisStatus.ERROR
 	assert results[0].error.code == "invalid_configuration"
 	assert engine.closed
+	assert engine.returncode.done()
 	service.shutdown()
 
 
@@ -404,7 +470,7 @@ def test_engine_option_configuration_failure_closes_the_unusable_process(tmp_pat
 			raise RuntimeError("engine rejected option")
 
 	engine = ConfigurationFailureEngine()
-	service = EngineService(engine_factory=lambda *_args, **_kwargs: engine)
+	service = _service(engine_factory=lambda *_args, **_kwargs: engine)
 	completed = threading.Event()
 	results = []
 	service.start_analysis(
@@ -416,6 +482,7 @@ def test_engine_option_configuration_failure_closes_the_unusable_process(tmp_pat
 	assert completed.wait(2)
 	assert results[0].status is AnalysisStatus.ERROR
 	assert engine.closed
+	assert engine.returncode.done()
 	service.shutdown()
 
 
@@ -431,7 +498,7 @@ def test_engine_crash_is_cleaned_up_and_the_next_search_restarts_it(tmp_path) ->
 		engines.append(engine)
 		return engine
 
-	service = EngineService(engine_factory=factory)
+	service = _service(engine_factory=factory)
 	first_done = threading.Event()
 	first_results = []
 	options = _options(tmp_path)
@@ -460,7 +527,7 @@ def test_engine_crash_is_cleaned_up_and_the_next_search_restarts_it(tmp_path) ->
 
 def test_rapid_new_search_stops_the_old_search_and_only_new_search_finishes_last(tmp_path) -> None:
 	engine = FakeEngine(block=True)
-	service = EngineService(engine_factory=lambda *_args, **_kwargs: engine)
+	service = _service(engine_factory=lambda *_args, **_kwargs: engine)
 	first_done = threading.Event()
 	second_done = threading.Event()
 	results = []
@@ -504,7 +571,49 @@ def test_shutdown_timeout_force_closes_the_engine_transport(tmp_path) -> None:
 			self.release_quit.set()
 
 	engine = SlowQuitEngine()
-	service = EngineService(engine_factory=lambda *_args, **_kwargs: engine)
+	service = _service(engine_factory=lambda *_args, **_kwargs: engine)
 	service.configure_engine(_options(tmp_path)).result(timeout=2)
 	service.shutdown(timeout=0.01)
 	assert engine.closed
+	assert engine.returncode.done()
+
+
+def test_search_submission_and_shutdown_are_serialized_without_losing_process_cleanup(tmp_path) -> None:
+	engine = FakeEngine()
+	created = threading.Event()
+	service = _service(engine_factory=lambda *_args, **_kwargs: (created.set(), engine)[1])
+	original_submit = service._executor.submit
+	submission_entered = threading.Event()
+	release_submission = threading.Event()
+	shutdown_entered = threading.Event()
+	results = []
+
+	def gated_submit(function, *args, **kwargs):
+		if getattr(function, "__name__", "") == "_run_analysis":
+			submission_entered.set()
+			assert release_submission.wait(2)
+		return original_submit(function, *args, **kwargs)
+
+	service._executor.submit = gated_submit
+
+	with ThreadPoolExecutor(max_workers=2) as executor:
+		start_future = executor.submit(
+			service.start_analysis,
+			chess.STARTING_FEN,
+			_options(tmp_path),
+			position_id="position-1",
+			callback=results.append,
+		)
+		assert submission_entered.wait(2)
+
+		def shutdown() -> None:
+			shutdown_entered.set()
+			service.shutdown()
+
+		shutdown_future = executor.submit(shutdown)
+		assert shutdown_entered.wait(2)
+		release_submission.set()
+		start_future.result(timeout=2)
+		shutdown_future.result(timeout=3)
+	assert not created.is_set() or engine.closed
+	assert not created.is_set() or engine.returncode.done()

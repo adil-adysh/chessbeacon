@@ -7,6 +7,7 @@ class GameContext(str, Enum):
 	TRAINING = "training"
 	LIVE_SPECTATOR = "liveSpectator"
 	ACTIVE_COMPETITIVE_GAME = "activeCompetitiveGame"
+	CORRESPONDENCE_GAME = "correspondenceGame"
 
 
 class Capability(str, Enum):
@@ -20,10 +21,16 @@ class PolicyError(PermissionError):
 
 
 def capability_allowed(context: GameContext, capability: Capability) -> bool:
-	if context is GameContext.ACTIVE_COMPETITIVE_GAME:
+	if context in {GameContext.ACTIVE_COMPETITIVE_GAME, GameContext.CORRESPONDENCE_GAME}:
 		return capability not in {
 			Capability.ENGINE_RECOMMENDATIONS,
 			Capability.AI_MOVE_SUGGESTIONS,
 			Capability.EXTERNAL_EVALUATIONS,
+		}
+	if capability is Capability.ENGINE_RECOMMENDATIONS:
+		return context in {
+			GameContext.OFFLINE_ANALYSIS,
+			GameContext.COMPLETED_GAME_REVIEW,
+			GameContext.TRAINING,
 		}
 	return True
