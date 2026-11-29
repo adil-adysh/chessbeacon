@@ -134,6 +134,29 @@ def format_game_status(*, side_to_move: str, status: str, result: str | None = N
 	return text
 
 
+def format_online_result(status: str, winner: str | None) -> str:
+	"""Present a terminal Lichess status without exposing API status identifiers."""
+	if winner not in (None, "white", "black"):
+		winner = None
+	if status == "mate":
+		return f"Checkmate. {winner.capitalize()} wins." if winner else "Checkmate."
+	if status == "resign":
+		return f"{winner.capitalize()} wins by resignation." if winner else "Game ended by resignation."
+	if status in {"outoftime", "timeout"}:
+		return f"{winner.capitalize()} wins on time." if winner else "Game drawn on time."
+	if status == "stalemate":
+		return "Game drawn by stalemate."
+	if status in {"draw", "variantEnd"} and winner is None:
+		return "Game drawn."
+	if status == "aborted" or status == "noStart":
+		return "Game aborted."
+	if status == "cheat":
+		return f"{winner.capitalize()} wins by forfeit." if winner else "Game ended by forfeit."
+	if status == "unknownFinish":
+		return f"{winner.capitalize()} wins. Game ended." if winner else "Game ended."
+	return f"{winner.capitalize()} wins. Game ended." if winner else "Game ended."
+
+
 def format_clock_announcement(side: str, seconds: float) -> str:
 	if side not in ("white", "black"):
 		raise ValueError("Side must be white or black")

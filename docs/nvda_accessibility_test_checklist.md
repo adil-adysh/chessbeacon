@@ -89,13 +89,25 @@ Known limitation: if the spectator stream reconnects several plies ahead, End ma
 
 ## Lifecycle and focus ownership
 
+Remediation branch acceptance: partial. NVDA 2026.3.1 exercised the branch's `main_menu.py` as an isolated temporary modeless dialog. The installed add-on was not replaced or reloaded because its workspace contains an active offline session. Full installed-package, workspace, modal Watch Live and lifecycle acceptance remains pending.
+
 | Scenario | Action | Expected focus/speech | Observed text and focus name/role | Pass |
 | --- | --- | --- | --- | --- |
 | Reopen | Close and reopen board | Initial board focus is announced once | | |
 | Close | Escape | Dialog closes and focus returns to parent | | |
+| Modeless hide/show | Open menu, return to workspace, reopen menu | Workspace and game remain alive; each surface restores its last valid focus target | | |
+| Menu close key scope | Press Enter on list, Open, and Back; press Escape on list and Open | One action per activation; unrelated/native controls keep wx behavior; forced close never vetoes | | |
+| Modal close/destroy | Close Watch Live viewer and browser from title bar and Back | Modal loops return; each owner destroys its dialog once; stream/timer cleanup completes | | |
+| Repeated open/close | Open and close menu/workspace repeatedly, then reopen with NVDA+Alt+C | No stale plugin references, duplicate callbacks, or redundant activity history | | |
 | Outside navigation | Navigate in another application | ChessBeacon shortcuts do not intercept keys | | |
 | Add-on reload/disable | Reload or disable ChessBeacon | Dialog closes safely; no add-on errors | | |
+| Forced shutdown | Disable/reload with a dialog open and no veto available | Dialogs are destroyed; cleanup runs without a save prompt or ordinary Back navigation | | |
+| Speech ownership | Switch activities while background online/spectator/save events arrive | Hidden background speech is suppressed; stale session events are discarded; critical outcomes remain announced | | |
 | External board update | Apply a test update without a board action | Names/summary update with no focus theft | | |
+
+### Isolated branch menu run
+
+On 2026-11-29, the branch's `main_menu.py` and `ui/navigation.py` were imported from the workspace into the running NVDA process as a temporary test dialog. The installed ChessBeacon add-on was left untouched. NVDA UI Automation observed the dialog role, the focused list item name `Continue Game — Resume unfinished play`, and the concise labels for all seven activities. Enter on the list called its test activation callback once; Tab then Enter on **Open** called it once; Tab then Enter on **Back** called only the back callback. F1 called the help callback once, and Escape called the back callback once. A forced `Close(True)` destroyed the temporary dialog and NVDA focus returned to the existing ChessBeacon board at `E1, white king`. No NVDA errors were reported in the health snapshot. Speech Viewer text was not captured, and this did not verify the installed package, actual application navigation callbacks, or modal dialogs.
 
 ## Offline gameplay acceptance — pending for this implementation
 

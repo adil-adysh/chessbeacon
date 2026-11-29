@@ -2,7 +2,7 @@
 
 ## Open and navigate the board
 
-Press **NVDA+Alt+C** in any application to open the ChessBeacon main menu. Use Up/Down to choose an activity, Enter or Open to activate it, Tab/Shift+Tab to move among controls, Escape/Back to return, and F1 for contextual help. The menu reports whether Lichess is connected and points to Play Online for sign-in or sign-out. Play Offline opens the workspace with focus on e4. Play Online focuses Connect account when signed out and Refresh games when connected. The workspace exposes the chessboard as an 8×8 grid of labeled square buttons. Board commands are captured only while a board square has focus; text controls retain their normal typing behavior.
+Press **NVDA+Alt+C** in any application to open the ChessBeacon main menu. Use Up/Down to choose an activity; Enter on the activity list or the Open button activates it. Tab/Shift+Tab uses native control traversal. Escape on the activity list or Open, or activate Back, to return to the previous ChessBeacon screen. F1 opens contextual help. The menu reports whether Lichess is connected and points to Play Online for sign-in or sign-out. Play Offline opens the workspace with focus on the remembered logical control. Play Online focuses Connect account when signed out and Refresh games when connected. The workspace exposes the chessboard as an 8×8 grid of labeled square buttons. Board commands are captured only while a board square has focus; text controls retain their normal typing behavior.
 
 | Key | Action |
 | --- | --- |

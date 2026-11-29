@@ -7,12 +7,19 @@ from addon.globalPlugins.accessibleLichess.accessible_lichess.ui.navigation impo
 	Activity,
 	ApplicationCoordinator,
 	ContinueSource,
+	FocusPolicy,
+	MenuCloseAction,
+	MenuKeyAction,
+	NavigationAction,
 	NavigationModel,
 	OngoingGameSummary,
 	WorkspacePage,
 	account_status_label,
 	context_help_text,
 	continue_game_choices,
+	menu_accessible_labels,
+	menu_close_action,
+	menu_key_action,
 	workspace_page_for,
 )
 
@@ -77,6 +84,74 @@ def test_open_rejects_non_activity_values() -> None:
 
 	with pytest.raises(TypeError, match="activity"):
 		model.open("online")
+
+
+@pytest.mark.parametrize(
+	("key", "focus", "expected"),
+	[
+		("enter", "activities", MenuKeyAction.ACTIVATE),
+		("enter", "open", MenuKeyAction.PASS),
+		("enter", "back", MenuKeyAction.PASS),
+		("enter", "other", MenuKeyAction.PASS),
+		("escape", "activities", MenuKeyAction.BACK),
+		("escape", "open", MenuKeyAction.BACK),
+		("escape", "back", MenuKeyAction.PASS),
+		("f1", "activities", MenuKeyAction.HELP),
+		("f1", "other", MenuKeyAction.HELP),
+		("down", "activities", MenuKeyAction.PASS),
+	],
+)
+def test_main_menu_key_action_is_scoped_to_owned_key_and_focus(key, focus, expected) -> None:
+	assert menu_key_action(key, focus) is expected
+
+
+def test_main_menu_close_vetoes_only_normal_close_requests() -> None:
+	assert menu_close_action(can_veto=True) is MenuCloseAction.VETO_AND_BACK
+	assert menu_close_action(can_veto=False) is MenuCloseAction.DESTROY
+
+
+def test_return_to_menu_does_not_push_menu_into_navigation_history() -> None:
+	model = NavigationModel()
+	model.open(Activity.OFFLINE)
+	model.return_to_main_menu()
+	model.open(Activity.ONLINE)
+	model.return_to_main_menu()
+
+	assert model.back() is Activity.ONLINE
+	assert model.back() is Activity.MAIN_MENU
+	assert model.current_activity is Activity.MAIN_MENU
+	assert model.history == ()
+
+
+def test_closing_transient_dialog_returns_to_menu_without_reopening_old_activity() -> None:
+	model = NavigationModel()
+	model.open(Activity.OFFLINE)
+	model.return_to_main_menu()
+	model.open(Activity.WATCH_LIVE)
+
+	assert model.close_current_dialog() is Activity.MAIN_MENU
+	assert model.back() is Activity.MAIN_MENU
+
+
+def test_navigation_actions_name_distinct_transitions() -> None:
+	assert {item.value for item in NavigationAction} == {
+		"openActivity",
+		"returnToMainMenu",
+		"back",
+		"closeCurrentDialog",
+		"returnToPreviousActivity",
+		"closeChessBeacon",
+	}
+
+
+def test_focus_policy_restores_only_existing_enabled_targets() -> None:
+	policy = FocusPolicy()
+	policy.remember(Activity.OFFLINE, "square:e4")
+	policy.remember(Activity.ONLINE, "challenge:alice")
+
+	assert policy.target(Activity.OFFLINE, lambda value: value == "square:e4", "square:d4") == "square:e4"
+	assert policy.target(Activity.ONLINE, lambda _value: False, "button:refresh") == "button:refresh"
+	assert policy.target(Activity.OFFLINE, lambda _value: False, None) is None
 
 
 class FakeMenu:
@@ -184,6 +259,14 @@ def test_main_menu_exposes_a_tournament_watching_destination() -> None:
 	assert "games" in watch_live.description.casefold()
 
 
+def test_menu_list_item_names_include_a_concise_purpose_once() -> None:
+	labels = menu_accessible_labels()
+
+	assert labels[1] == "Play Offline — Start or resume local chess"
+	assert labels[2] == "Play Online — Lichess games and challenges"
+	assert len(labels) == len(set(labels)) == 7
+
+
 def test_account_status_shows_username_or_signed_out_state_without_secrets() -> None:
 	assert account_status_label(None) == "Lichess: Not connected. Connect or sign in from Play Online."
 	assert account_status_label("ChessFriend") == (
@@ -203,9 +286,23 @@ def test_continue_game_offers_saved_game_when_no_active_game_is_known() -> None:
 		ongoing_games=(),
 	)
 
-	assert len(choices) == 1
+	assert len(choices) == 2
 	assert choices[0].source is ContinueSource.SAVED_PGN
 	assert choices[0].game_id is None
+	assert choices[1].source is ContinueSource.CONNECT_ACCOUNT
+	assert "connect" in choices[1].label.casefold()
+
+
+def test_connected_account_with_no_games_offers_direct_saved_game_only() -> None:
+	choices = continue_game_choices(
+		offline_session_available=False,
+		active_online_game_id=None,
+		ongoing_games=(),
+		account_connected=True,
+	)
+
+	assert len(choices) == 1
+	assert choices[0].source is ContinueSource.SAVED_PGN
 
 
 def test_continue_game_lists_all_distinct_sessions_with_online_details() -> None:

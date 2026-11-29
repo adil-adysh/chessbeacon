@@ -6,6 +6,7 @@ from globalPlugins.accessibleLichess.accessible_lichess.presentation.announcemen
 	format_game_status,
 	format_history_move,
 	format_move_announcement,
+	format_online_result,
 	format_pgn_boundary,
 	format_position,
 	format_square,
@@ -113,3 +114,12 @@ def test_clock_warning_is_concise_and_not_repeated_per_tick() -> None:
 	assert format_clock_announcement("black", 75) == "Black has 1 minute 15 seconds remaining."
 	tracker.reset()
 	assert tracker.warning("white", 59) == "White has 60 seconds remaining."
+
+
+def test_online_result_uses_human_wording_without_raw_status_codes() -> None:
+	assert format_online_result("mate", "white") == "Checkmate. White wins."
+	assert format_online_result("resign", "black") == "Black wins by resignation."
+	assert format_online_result("outoftime", "white") == "White wins on time."
+	assert format_online_result("draw", None) == "Game drawn."
+	assert format_online_result("aborted", None) == "Game aborted."
+	assert format_online_result("someFutureStatus", "black") == "Black wins. Game ended."
