@@ -110,6 +110,20 @@ class OfflineGameController:
 		if not self.capability_allowed(capability):
 			raise PolicyError(f"{capability.value} is disabled during an active competitive game")
 
+	def engine_position_snapshot(self) -> tuple[str, str]:
+		self.require_capability(Capability.ENGINE_RECOMMENDATIONS)
+		snapshot = self._session.snapshot
+		if self._review_board_is_active():
+			fen, board_position_id = self._board_controller.engine_position_snapshot()
+			return fen, f"{snapshot.session_id}:review:{board_position_id}"
+		return snapshot.fen, f"{snapshot.session_id}:{snapshot.position_revision}:{snapshot.fen}"
+
+	def engine_position_is_current(self, position_id: str) -> bool:
+		try:
+			return self.engine_position_snapshot()[1] == position_id
+		except PolicyError:
+			return False
+
 	def request_move(self, uci: str, actor: PlayerKind = PlayerKind.HUMAN) -> str:
 		if self._closed:
 			raise ValueError("Game controller is closed")
@@ -173,11 +187,14 @@ class OfflineGameController:
 		self._rendering_session = True
 		try:
 			if self._board_controller.mode.value != "pgnReview":
-				self._board_controller.set_position_snapshot(
-					snapshot,
-					context=self._context_for(snapshot),
-					preserve_focus=mover_role is not None and mover_role.kind is PlayerKind.ENGINE,
-				)
+				try:
+					self._board_controller.set_position_snapshot(
+						snapshot,
+						context=self._context_for(snapshot),
+						preserve_focus=mover_role is not None and mover_role.kind is PlayerKind.ENGINE,
+					)
+				except PolicyError:
+					pass
 		finally:
 			self._rendering_session = False
 		for listener in tuple(self._listeners):

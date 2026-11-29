@@ -1,11 +1,18 @@
 import pytest
 from globalPlugins.accessibleLichess.accessible_lichess.chess_core.board import BoardState
+from globalPlugins.accessibleLichess.accessible_lichess.chess_core.pgn import PGNReview
 from globalPlugins.accessibleLichess.accessible_lichess.controller.controller import AppMode, ChessController
+from globalPlugins.accessibleLichess.accessible_lichess.offline.game_settings import (
+	GameSettings,
+	OpponentKind,
+	PlayerColor,
+)
 from globalPlugins.accessibleLichess.accessible_lichess.policies.capabilities import (
 	Capability,
 	GameContext,
 	PolicyError,
 )
+from globalPlugins.accessibleLichess.accessible_lichess.sessions.offline import OfflineGameSession
 
 
 def test_controller_moves_selected_square_and_clamps_at_board_edges() -> None:
@@ -233,6 +240,22 @@ def test_online_game_context_cannot_be_downgraded_before_server_completion() -> 
 	controller.finish_online_game("game-1", "mate")
 	assert controller.context is GameContext.COMPLETED_GAME_REVIEW
 	assert controller.capability_allowed(Capability.ENGINE_RECOMMENDATIONS) is True
+
+
+def test_active_account_game_blocks_direct_pgn_and_offline_snapshot_mutations() -> None:
+	controller = ChessController()
+	controller.begin_online_game("game-1")
+	review = PGNReview.from_text('[Event "Study"]\n\n1. e4 *')
+	offline_snapshot = OfflineGameSession(GameSettings(OpponentKind.HUMAN, PlayerColor.WHITE)).snapshot
+
+	with pytest.raises(PolicyError, match="active"):
+		controller.load_review(review)
+	with pytest.raises(PolicyError, match="active"):
+		controller.set_position_snapshot(offline_snapshot, context=GameContext.OFFLINE_ANALYSIS)
+
+	assert controller.mode is AppMode.ONLINE_GAME
+	assert controller.context is GameContext.ACTIVE_COMPETITIVE_GAME
+	assert controller.capability_allowed(Capability.ENGINE_RECOMMENDATIONS) is False
 
 
 def test_engine_stays_disabled_until_every_account_game_is_server_terminal() -> None:

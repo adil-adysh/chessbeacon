@@ -1213,7 +1213,11 @@ class ChessDialog(wx.Dialog):
 		if action == "review":
 			if game.review is None:
 				return
-			self.controller.load_review(game.review)
+			try:
+				self.controller.load_review(game.review)
+			except (PolicyError, ValueError) as error:
+				self._announce(f"Could not open PGN review. {error}", force=True)
+				return
 			self._render_all()
 			self._update_game_controls()
 			self.focus_selected_square()
@@ -1239,7 +1243,11 @@ class ChessDialog(wx.Dialog):
 
 	def _return_to_game(self) -> None:
 		self._variation_navigator = None
-		self.controller.set_position_snapshot(self.session.snapshot, context=self.game_controller.context)
+		try:
+			self.controller.set_position_snapshot(self.session.snapshot, context=self.game_controller.context)
+		except PolicyError as error:
+			self._announce(str(error), force=True)
+			return
 		self._render_all()
 		self._update_game_controls()
 		self.focus_selected_square()

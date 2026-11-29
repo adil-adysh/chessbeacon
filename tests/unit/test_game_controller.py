@@ -12,7 +12,7 @@ from globalPlugins.accessibleLichess.accessible_lichess.offline.game_settings im
 	OpponentKind,
 	PlayerColor,
 )
-from globalPlugins.accessibleLichess.accessible_lichess.policies.capabilities import PolicyError
+from globalPlugins.accessibleLichess.accessible_lichess.policies.capabilities import Capability, PolicyError
 from globalPlugins.accessibleLichess.accessible_lichess.sessions.offline import OfflineGameSession
 
 
@@ -51,6 +51,35 @@ def test_game_controller_renders_only_accepted_session_revision():
 	assert board.fen == session.snapshot.fen
 	assert board.last_move is not None and board.last_move.uci == "e2e4"
 	assert len(changes) == 1
+	game.close()
+
+
+def test_engine_position_snapshot_is_atomic_for_offline_game_controller():
+	session = OfflineGameSession(GameSettings(OpponentKind.HUMAN, PlayerColor.WHITE, analysis_only=True))
+	game = OfflineGameController(session, ChessController())
+
+	fen, position_id = game.engine_position_snapshot()
+	assert fen == session.snapshot.fen
+	assert position_id == game.position_id
+	assert game.engine_position_is_current(position_id) is True
+
+	session.request_move("e2e4", session.snapshot.position_revision)
+	assert game.engine_position_is_current(position_id) is False
+	game.close()
+
+
+def test_offline_session_render_cannot_replace_board_during_active_account_game():
+	session = OfflineGameSession(GameSettings(OpponentKind.HUMAN, PlayerColor.WHITE, analysis_only=True))
+	board = ChessController()
+	game = OfflineGameController(session, board)
+	board.begin_online_game("game-1")
+	online_fen = board.fen
+
+	session.request_move("e2e4", session.snapshot.position_revision)
+
+	assert board.fen == online_fen
+	assert board.context.value == "activeCompetitiveGame"
+	assert board.capability_allowed(Capability.ENGINE_RECOMMENDATIONS) is False
 	game.close()
 
 

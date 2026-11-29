@@ -255,6 +255,7 @@ class ChessController:
 		)
 		self._notify_position_changed()
 
+	@_controller_locked
 	def set_position_snapshot(
 		self,
 		snapshot: SessionSnapshot,
@@ -263,6 +264,8 @@ class ChessController:
 		preserve_focus: bool = False,
 	) -> None:
 		"""Render one authoritative session snapshot while retaining board navigation state."""
+		if self._active_competitive_game_ids:
+			raise PolicyError("Cannot replace the board while an online or account game is active")
 		new_context = self._context if context is None else GameContext(context)
 		key = (
 			snapshot.session_id,
@@ -454,7 +457,10 @@ class ChessController:
 		review = PGNReview.from_text(text)
 		self.load_review(review)
 
+	@_controller_locked
 	def load_review(self, review: PGNReview) -> None:
+		if self._active_competitive_game_ids:
+			raise PolicyError("Cannot open PGN review while an online or account game is active")
 		if not isinstance(review, PGNReview):
 			raise TypeError("Review must be a PGNReview")
 		self._pgn = review
