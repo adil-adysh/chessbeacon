@@ -32,10 +32,23 @@ class HTTPResponse:
 
 
 Transport = Callable[[str, float, dict[str, str]], HTTPResponse]
+RequestTransport = Callable[[str, float, dict[str, str], str, bytes | None], HTTPResponse]
 
 
 def urllib_transport(url: str, timeout: float, headers: dict[str, str]) -> HTTPResponse:
-	request = Request(url, headers=headers, method="GET")
+	return urllib_request_transport(url, timeout, headers, "GET", None)
+
+
+def urllib_request_transport(
+	url: str,
+	timeout: float,
+	headers: dict[str, str],
+	method: str,
+	body: bytes | None,
+) -> HTTPResponse:
+	if method not in {"GET", "POST", "DELETE"}:
+		raise ValueError("Only GET, POST, and DELETE requests are supported")
+	request = Request(url, data=body, headers=headers, method=method)
 	try:
 		response = urlopen(request, timeout=timeout)
 		return HTTPResponse(response.status, response.headers, stream=response)

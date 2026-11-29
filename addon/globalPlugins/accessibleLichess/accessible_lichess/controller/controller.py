@@ -28,6 +28,7 @@ class ChessController:
 		self._mode = AppMode.OFFLINE_BOARD
 		self._position_revision = 0
 		self._change_listeners: list[Callable[[], None]] = []
+		self._online_game_id: str | None = None
 
 	@property
 	def mode(self) -> AppMode:
@@ -82,9 +83,41 @@ class ChessController:
 
 	def set_context(self, context: GameContext | str) -> None:
 		new_context = GameContext(context)
+		if self._online_game_id is not None and new_context is not GameContext.ACTIVE_COMPETITIVE_GAME:
+			raise PolicyError("Game context cannot change during an active online game")
 		if new_context is self._context:
 			return
 		self._context = new_context
+		self._notify_position_changed()
+
+	def begin_online_game(self, game_id: str) -> None:
+		if not game_id:
+			raise ValueError("game_id must not be empty")
+		if self._online_game_id is not None and self._online_game_id != game_id:
+			raise ValueError("Another online game is already active")
+		self._online_game_id = game_id
+		self._context = GameContext.ACTIVE_COMPETITIVE_GAME
+		self._mode = AppMode.ONLINE_GAME
+		self._pgn = None
+		self._move_origin = None
+		self._notify_position_changed()
+
+	def set_online_position(self, fen: str) -> None:
+		if self._online_game_id is None or self._mode is not AppMode.ONLINE_GAME:
+			raise ValueError("Online position updates require an active online game")
+		self._board = BoardState(fen)
+		self._move_origin = None
+		self._notify_position_changed()
+
+	def finish_online_game(self, game_id: str, server_status: str) -> None:
+		if self._online_game_id != game_id:
+			raise ValueError("game_id does not match the active online game")
+		if not server_status or server_status == "started":
+			raise ValueError("Online game can finish only after a server terminal status")
+		self._online_game_id = None
+		self._context = GameContext.COMPLETED_GAME_REVIEW
+		self._mode = AppMode.OFFLINE_BOARD
+		self._move_origin = None
 		self._notify_position_changed()
 
 	@property
@@ -226,6 +259,8 @@ class ChessController:
 		]
 
 	def load_pgn(self, text: str) -> None:
+		if self._online_game_id is not None:
+			raise ValueError("Cannot replace the board during an active online game")
 		review = PGNReview.from_text(text)
 		self._pgn = review
 		self._board = review.board

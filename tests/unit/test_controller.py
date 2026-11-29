@@ -210,6 +210,19 @@ def test_controller_context_blocks_engine_and_ai_capabilities_during_competition
 				controller.require_capability(capability)
 
 
+def test_online_game_context_cannot_be_downgraded_before_server_completion() -> None:
+	controller = ChessController()
+	controller.begin_online_game("game-1")
+	with pytest.raises(PolicyError, match="active online game"):
+		controller.set_context(GameContext.OFFLINE_ANALYSIS)
+	with pytest.raises(ValueError, match="active online game"):
+		controller.load_pgn('[Event "Study"]\n\n1. e4 *')
+	assert controller.capability_allowed(Capability.ENGINE_RECOMMENDATIONS) is False
+	controller.finish_online_game("game-1", "mate")
+	assert controller.context is GameContext.COMPLETED_GAME_REVIEW
+	assert controller.capability_allowed(Capability.ENGINE_RECOMMENDATIONS) is True
+
+
 @pytest.mark.parametrize("context", [GameContext.OFFLINE_ANALYSIS, GameContext.COMPLETED_GAME_REVIEW, GameContext.TRAINING])
 def test_analysis_capabilities_are_allowed_outside_active_competition(context: GameContext) -> None:
 	controller = ChessController(context=context)

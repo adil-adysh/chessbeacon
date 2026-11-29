@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from itertools import pairwise
+import threading
 
 import chess
 import config
@@ -27,6 +28,21 @@ from .accessible_lichess.engine.variation import (
 	legal_variation_moves,
 	move_variation_selection,
 	scan_variation_ray,
+)
+from .accessible_lichess.lichess.auth import LichessAccount, LichessOAuth, OAuthError
+from .accessible_lichess.lichess.challenges import ChallengeLists, LichessChallenges
+from .accessible_lichess.lichess.client import AuthenticatedLichessClient
+from .accessible_lichess.lichess.credentials import WindowsCredentialStore
+from .accessible_lichess.lichess.games import LichessGames, OngoingGame
+from .accessible_lichess.lichess.game_history import LichessGameHistory
+from .accessible_lichess.lichess.models import MoveSubmissionState, OnlineGameSnapshot, OnlineSessionState
+from .accessible_lichess.lichess.online_session import OnlineGameSession
+from .accessible_lichess.lichess.streams import (
+	AccountConnectionState,
+	AccountEvent,
+	AccountEventKind,
+	AccountEventService,
+	OnlineGameStreamService,
 )
 from .accessible_lichess.policies.capabilities import Capability, PolicyError
 from .accessible_lichess.presentation.announcements import (
@@ -90,6 +106,32 @@ class ChessDialog(wx.Dialog):
 		self._last_announcement = ""
 		self._ray_indexes = {True: 0, False: 0}
 		self._ray_square = self.controller.focused_square
+		self._online_closed = False
+		self._online_oauth: LichessOAuth | None = None
+		self._online_api: AuthenticatedLichessClient | None = None
+		self._online_account: LichessAccount | None = None
+		self._account_events: AccountEventService | None = None
+		self._challenges: LichessChallenges | None = None
+		self._games: LichessGames | None = None
+		self._history: LichessGameHistory | None = None
+		self._game_session: OnlineGameSession | None = None
+		self._game_stream: OnlineGameStreamService | None = None
+		self._current_game_id: str | None = None
+		self._challenge_streams = []
+		self._last_online_snapshot: OnlineGameSnapshot | None = None
+		self._last_account_connection: AccountConnectionState | None = None
+		self._last_game_connection: OnlineSessionState | None = None
+		self._last_pending_move: tuple[str, MoveSubmissionState] | None = None
+		self._challenge_ids: list[str] = []
+		self._outgoing_challenge_ids: set[str] = set()
+		self._ongoing_games: list[OngoingGame] = []
+		self._online_timer = wx.Timer(self)
+		self._online_cancel = threading.Event()
+		self._active_game_guard = WindowsCredentialStore("ChessBeacon/Lichess/ActiveGame")
+		active_game_id = self._active_game_guard.load()
+		self._active_game_guard_saved = bool(active_game_id)
+		if active_game_id:
+			self.controller.begin_online_game(active_game_id)
 		panel = wx.Panel(self)
 		layout = wx.BoxSizer(wx.HORIZONTAL)
 		board_container = wx.Panel(panel)
@@ -136,10 +178,13 @@ class ChessDialog(wx.Dialog):
 		self.command_input.Bind(wx.EVT_TEXT_ENTER, self._on_command_enter)
 		board_layout.Add(self.command_input, 0, wx.ALL | wx.EXPAND, 8)
 		board_container.SetSizer(board_layout)
-		self.engine_panel = wx.Panel(panel)
+		self.engine_panel = wx.ScrolledWindow(panel, style=wx.VSCROLL)
+		self.engine_panel.SetScrollRate(0, 12)
 		engine_layout = wx.BoxSizer(wx.VERTICAL)
 		self._build_engine_controls(self.engine_panel, engine_layout)
+		self._build_online_controls(self.engine_panel, engine_layout)
 		self.engine_panel.SetSizer(engine_layout)
+		self.engine_panel.FitInside()
 		layout.Add(board_container, 3, wx.ALL | wx.EXPAND, 8)
 		layout.Add(self.engine_panel, 2, wx.ALL | wx.EXPAND, 8)
 		panel.SetSizer(layout)
@@ -148,6 +193,7 @@ class ChessDialog(wx.Dialog):
 		self.SetSizer(outer)
 		self.Bind(wx.EVT_CHAR_HOOK, self._on_key)
 		self.Bind(wx.EVT_CLOSE, self._on_close)
+		self.Bind(wx.EVT_TIMER, self._poll_online, self._online_timer)
 		self.view = BoardViewDriver(
 			self._focused_button_coordinate,
 			self._focus_square_button,
@@ -157,6 +203,9 @@ class ChessDialog(wx.Dialog):
 		)
 		self._render_all()
 		self.focus_selected_square()
+		self._online_timer.Start(250)
+		if active_game_id:
+			self.online_status.SetLabel("A prior online game may still be active. Connect to Lichess to restore its state.")
 
 	def _square_accessible_name(self, coordinate: str) -> str:
 		return square_accessible_name(
@@ -218,6 +267,9 @@ class ChessDialog(wx.Dialog):
 				self.focus_selected_square()
 			else:
 				event.Skip()
+			return
+		if isinstance(self.FindFocus(), wx.TextCtrl):
+			event.Skip()
 			return
 		if event.GetKeyCode() == wx.WXK_ESCAPE and self.FindFocus() not in self.square_buttons.values():
 			self.Close()
@@ -357,6 +409,12 @@ class ChessDialog(wx.Dialog):
 				promotion = choices[dialog.GetSelection()][1]
 			finally:
 				dialog.Destroy()
+		if self.controller.mode is AppMode.ONLINE_GAME:
+			uci = origin + coordinate + (promotion or "")
+			self.controller.cancel_move_selection()
+			self.view.update_squares({origin: self._square_accessible_name(origin)})
+			self._submit_online_move(uci)
+			return
 		try:
 			move = self.controller.play_selected_destination(coordinate, promotion=promotion)
 		except ValueError:
@@ -505,6 +563,16 @@ class ChessDialog(wx.Dialog):
 		if command.name == "move":
 			if self._variation_navigator is not None:
 				self._announce("Engine variations are read only.", force=True)
+				return
+			if self.controller.mode is AppMode.ONLINE_GAME:
+				try:
+					move = self.controller.board.board.parse_san(command.argument)
+				except ValueError:
+					try:
+						move = self.controller.board.board.parse_uci(command.argument.lower())
+					except ValueError as error:
+						raise ValueError("Enter a legal SAN or UCI move for the current server position") from error
+				self._submit_online_move(move.uci())
 				return
 			move = self.controller.play_notation(command.argument)
 			self._reset_ray_cycle()
@@ -668,6 +736,629 @@ class ChessDialog(wx.Dialog):
 		section.Add(variation_row, 0, wx.ALL, 5)
 		layout.Add(section, 0, wx.ALL | wx.EXPAND, 8)
 
+	def _build_online_controls(self, parent: wx.Window, layout: wx.BoxSizer) -> None:
+		section = wx.StaticBoxSizer(wx.VERTICAL, parent, label="Lichess online play")
+		box = section.GetStaticBox()
+		self.online_status = wx.StaticText(box, label="Not connected")
+		self.online_status.SetName("Lichess account and game connection status")
+		section.Add(self.online_status, 0, wx.ALL | wx.EXPAND, 5)
+		connection_buttons = wx.BoxSizer(wx.HORIZONTAL)
+		for label, name, handler in (
+			("Connect account", "Connect ChessBeacon to Lichess", self._connect_lichess),
+			("Disconnect and log out", "Disconnect and revoke Lichess access", self._disconnect_lichess),
+			("Refresh games", "Refresh pending challenges and ongoing games", self._refresh_lichess_lists),
+		):
+			button = wx.Button(box, label=label)
+			button.SetName(name)
+			button.Bind(wx.EVT_BUTTON, lambda _event, action=handler: action())
+			connection_buttons.Add(button, 0, wx.RIGHT, 5)
+		section.Add(connection_buttons, 0, wx.ALL, 5)
+
+		section.Add(wx.StaticText(box, label="Challenge a Lichess username"), 0, wx.LEFT | wx.RIGHT | wx.TOP, 5)
+		self.challenge_username = wx.TextCtrl(box)
+		self.challenge_username.SetName("Username to challenge")
+		self.challenge_username.SetHint("Lichess username")
+		section.Add(self.challenge_username, 0, wx.ALL | wx.EXPAND, 5)
+		challenge_settings = wx.BoxSizer(wx.HORIZONTAL)
+		self.challenge_minutes = wx.SpinCtrl(box, min=1, max=180, initial=5)
+		self.challenge_minutes.SetName("Challenge initial clock in minutes")
+		self.challenge_increment = wx.SpinCtrl(box, min=0, max=60, initial=0)
+		self.challenge_increment.SetName("Challenge clock increment in seconds")
+		self.challenge_rated = wx.CheckBox(box, label="Rated")
+		self.challenge_rated.SetName("Rated challenge")
+		self.challenge_color = wx.Choice(box, choices=["Random color", "White", "Black"])
+		self.challenge_color.SetName("Challenge color")
+		self.challenge_color.SetSelection(0)
+		for label, control in (
+			("Minutes", self.challenge_minutes),
+			("Increment", self.challenge_increment),
+			("Color", self.challenge_color),
+		):
+			challenge_settings.Add(wx.StaticText(box, label=label), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 4)
+			challenge_settings.Add(control, 0, wx.RIGHT, 8)
+		challenge_settings.Add(self.challenge_rated, 0, wx.ALIGN_CENTER_VERTICAL)
+		section.Add(challenge_settings, 0, wx.ALL | wx.EXPAND, 5)
+		create_challenge = wx.Button(box, label="Send challenge")
+		create_challenge.SetName("Send Lichess challenge")
+		create_challenge.Bind(wx.EVT_BUTTON, lambda _event: self._create_challenge())
+		section.Add(create_challenge, 0, wx.ALL, 5)
+
+		section.Add(wx.StaticText(box, label="Pending challenges"), 0, wx.LEFT | wx.RIGHT | wx.TOP, 5)
+		self.challenge_list = wx.ListBox(box, name="Pending Lichess challenges", size=(-1, 80))
+		self.challenge_list.SetName("Pending Lichess challenges")
+		section.Add(self.challenge_list, 0, wx.ALL | wx.EXPAND, 5)
+		challenge_actions = wx.BoxSizer(wx.HORIZONTAL)
+		for label, name, handler in (
+			("Accept", "Accept selected incoming challenge", self._accept_challenge),
+			("Decline", "Decline selected incoming challenge", self._decline_challenge),
+			("Cancel outgoing", "Cancel selected outgoing challenge", self._cancel_challenge),
+		):
+			button = wx.Button(box, label=label)
+			button.SetName(name)
+			button.Bind(wx.EVT_BUTTON, lambda _event, action=handler: action())
+			challenge_actions.Add(button, 0, wx.RIGHT, 5)
+		section.Add(challenge_actions, 0, wx.ALL, 5)
+
+		section.Add(wx.StaticText(box, label="Your ongoing games"), 0, wx.LEFT | wx.RIGHT | wx.TOP, 5)
+		self.ongoing_games = wx.ListBox(box, name="Ongoing Lichess games", size=(-1, 70))
+		self.ongoing_games.SetName("Ongoing Lichess games")
+		section.Add(self.ongoing_games, 0, wx.ALL | wx.EXPAND, 5)
+		resume_game = wx.Button(box, label="Open selected game")
+		resume_game.SetName("Open selected ongoing Lichess game")
+		resume_game.Bind(wx.EVT_BUTTON, lambda _event: self._resume_selected_game())
+		section.Add(resume_game, 0, wx.ALL, 5)
+		self.online_clock = wx.StaticText(box, label="Clock: unavailable")
+		self.online_clock.SetName("Online game clock")
+		section.Add(self.online_clock, 0, wx.ALL, 5)
+		action_row = wx.BoxSizer(wx.HORIZONTAL)
+		for label, name, handler in (
+			("Read clock", "Read online game clocks", self._read_online_clock),
+			("Offer draw", "Offer or accept an online draw", self._offer_draw),
+			("Accept draw", "Accept opponent draw offer", self._accept_draw),
+			("Decline draw", "Decline opponent draw offer", self._decline_draw),
+			("Resign…", "Resign from online game with confirmation", self._resign_online_game),
+		):
+			button = wx.Button(box, label=label)
+			button.SetName(name)
+			button.Bind(wx.EVT_BUTTON, lambda _event, action=handler: action())
+			action_row.Add(button, 0, wx.RIGHT, 5)
+		section.Add(action_row, 0, wx.ALL, 5)
+		section.Add(wx.StaticText(box, label="Import a completed game by ID"), 0, wx.LEFT | wx.RIGHT | wx.TOP, 5)
+		self.history_game_id = wx.TextCtrl(box)
+		self.history_game_id.SetName("Completed Lichess game ID")
+		self.history_game_id.SetHint("Eight character game ID")
+		section.Add(self.history_game_id, 0, wx.ALL | wx.EXPAND, 5)
+		history_buttons = wx.BoxSizer(wx.HORIZONTAL)
+		for label, name, handler in (
+			("Open for review", "Import completed game into offline PGN review", self._import_history_game),
+			("Save PGN…", "Save completed Lichess game as PGN", self._save_history_game),
+		):
+			button = wx.Button(box, label=label)
+			button.SetName(name)
+			button.Bind(wx.EVT_BUTTON, lambda _event, action=handler: action())
+			history_buttons.Add(button, 0, wx.RIGHT, 5)
+		section.Add(history_buttons, 0, wx.ALL, 5)
+		layout.Add(section, 0, wx.ALL | wx.EXPAND, 8)
+
+	def _connect_lichess(self) -> None:
+		if self._online_closed:
+			return
+		if self._account_events is not None:
+			self._refresh_lichess_lists()
+			return
+		self.online_status.SetLabel("Connecting to Lichess…")
+		self._online_cancel = threading.Event()
+
+		def connect() -> None:
+			oauth = LichessOAuth("chessbeacon-nvda")
+			try:
+				try:
+					account = oauth.current_account()
+				except OAuthError:
+					account = oauth.authorize()
+				if self._online_cancel.is_set():
+					oauth.logout()
+					return
+				api = oauth.authenticated_client()
+			except Exception as error:
+				wx.CallAfter(self._online_connection_failed, str(error))
+				return
+			wx.CallAfter(self._online_connected, oauth, account, api)
+
+		threading.Thread(target=connect, name="ChessBeaconLichessConnect", daemon=True).start()
+
+	def _online_connected(
+		self,
+		oauth: LichessOAuth,
+		account: LichessAccount,
+		api: AuthenticatedLichessClient,
+	) -> None:
+		if self._online_closed:
+			threading.Thread(target=oauth.logout, name="ChessBeaconLichessLateLogout", daemon=True).start()
+			return
+		self._online_oauth = oauth
+		self._online_account = account
+		self._online_api = api
+		self._challenges = LichessChallenges(api)
+		self._games = LichessGames(api)
+		self._history = LichessGameHistory(api, self.controller)
+		self._account_events = AccountEventService(api)
+		self._account_events.start()
+		self.online_status.SetLabel(f"Connected as {account.username}")
+		self._announce(f"Connected to Lichess as {account.username}.", force=True)
+		self._refresh_lichess_lists()
+
+	def _online_connection_failed(self, message: str) -> None:
+		if self._online_closed:
+			return
+		self.online_status.SetLabel("Lichess connection failed")
+		self._announce(f"Could not connect to Lichess. {message}", force=True)
+
+	def _refresh_lichess_lists(self) -> None:
+		challenges, games = self._challenges, self._games
+		if challenges is None or games is None:
+			self._announce("Connect to Lichess before refreshing challenges and games.", force=True)
+			return
+
+		def refresh() -> None:
+			try:
+				challenge_lists = challenges.list_challenges()
+				ongoing_games = games.list_ongoing()
+			except Exception as error:
+				wx.CallAfter(self._online_list_refresh_failed, str(error))
+				return
+			wx.CallAfter(self._online_lists_refreshed, challenge_lists, ongoing_games)
+
+		threading.Thread(target=refresh, name="ChessBeaconLichessRefresh", daemon=True).start()
+
+	def _online_list_refresh_failed(self, message: str) -> None:
+		if not self._online_closed:
+			self._announce(f"Could not refresh Lichess games. {message}", force=True)
+
+	def _online_lists_refreshed(self, challenge_lists: ChallengeLists, games: tuple[OngoingGame, ...]) -> None:
+		if self._online_closed:
+			return
+		self.challenge_list.Clear()
+		self._challenge_ids = []
+		self._outgoing_challenge_ids = {challenge.id for challenge in challenge_lists.outgoing}
+		for label, items in (("Incoming", challenge_lists.incoming), ("Outgoing", challenge_lists.outgoing)):
+			for challenge in items:
+				self.challenge_list.Append(f"{label}: {challenge.opponent}, {challenge.status}, {'rated' if challenge.rated else 'casual'}")
+				self._challenge_ids.append(challenge.id)
+		self.ongoing_games.Clear()
+		self._ongoing_games = list(games)
+		for game in games:
+			variant = "standard" if game.variant == "standard" else game.variant
+			self.ongoing_games.Append(
+				f"{game.opponent}, {game.color}, {variant}, {'your turn' if game.is_my_turn else 'opponent turn'}"
+			)
+		if games and self._current_game_id is None:
+			game = next((item for item in games if item.variant == "standard"), games[0])
+			if game.variant != "standard":
+				self._announce(
+					f"An ongoing {game.variant} game is not supported. Engine analysis stays disabled while it is active.",
+					force=True,
+				)
+			self._start_online_game(game.game_id, announce="Reconnecting to your ongoing Lichess game.")
+		elif not games:
+			stale_id = self._active_game_guard.load()
+			inactive_stream = self._game_session is None or self._game_session.state in {
+				OnlineSessionState.ERROR,
+				OnlineSessionState.RECONNECTING,
+			}
+			if stale_id and (self._current_game_id is None or inactive_stream):
+				if self._game_stream is not None:
+					service, self._game_stream = self._game_stream, None
+					threading.Thread(target=service.close, name="ChessBeaconStaleGameClose", daemon=True).start()
+				self._game_session = None
+				self._current_game_id = None
+				try:
+					self.controller.finish_online_game(stale_id, "gameNoLongerActive")
+				except ValueError:
+					self._announce("Lichess reports no active game, but the saved game marker could not be reconciled. Engine access stays locked.", force=True)
+				else:
+					self._clear_active_game_marker()
+					self._announce("Lichess reports no active game. Offline engine analysis is available again.", force=True)
+		self._announce(
+			f"Found {len(challenge_lists.incoming)} incoming challenges, {len(challenge_lists.outgoing)} outgoing challenges, and {len(games)} ongoing games.",
+			force=True,
+		)
+
+	def _create_challenge(self) -> None:
+		challenges = self._challenges
+		username = self.challenge_username.GetValue().strip()
+		if challenges is None:
+			self._announce("Connect to Lichess before creating a challenge.", force=True)
+			return
+		if not username:
+			self._announce("Enter a Lichess username to challenge.", force=True)
+			self.challenge_username.SetFocus()
+			return
+		color = ["random", "white", "black"][self.challenge_color.GetSelection()]
+		rated = self.challenge_rated.GetValue()
+		initial_seconds = self.challenge_minutes.GetValue() * 60
+		increment_seconds = self.challenge_increment.GetValue()
+		self._announce(f"Sending challenge to {username}.", force=True)
+
+		def keep_alive() -> None:
+			try:
+				stream = challenges.create(
+					username,
+					rated=rated,
+					initial_seconds=initial_seconds,
+					increment_seconds=increment_seconds,
+					color=color,
+				)
+			except Exception as error:
+				wx.CallAfter(self._announce_online_action, f"Could not create challenge. {error}")
+				return
+			if self._online_cancel.is_set() or self._online_closed:
+				stream.close()
+				return
+			self._challenge_streams.append(stream)
+			wx.CallAfter(self._announce_online_action, f"Challenge sent to {username}; waiting for a response.")
+			try:
+				for _event in stream.iter_events(self._online_cancel):
+					if self._online_cancel.is_set():
+						return
+			finally:
+				stream.close()
+				if stream in self._challenge_streams:
+					self._challenge_streams.remove(stream)
+
+		threading.Thread(target=keep_alive, name="ChessBeaconChallengeKeepAlive", daemon=True).start()
+
+	def _submit_online_move(self, uci: str) -> None:
+		session = self._game_session
+		if session is None:
+			self._announce("There is no active online game.", force=True)
+			return
+		self._run_online_action(lambda: session.submit_move(uci), f"Move {uci} submitted; waiting for Lichess to confirm it.")
+
+	def _clear_active_game_marker(self) -> None:
+		try:
+			self._active_game_guard.clear()
+			self._active_game_guard_saved = False
+		except OSError:
+			self._active_game_guard_saved = True
+			self._announce(
+				"Could not clear the protected game marker. Engine access will stay locked until Lichess status is checked again.",
+				force=True,
+			)
+
+	def _selected_challenge_id(self) -> str | None:
+		selection = self.challenge_list.GetSelection()
+		if selection == wx.NOT_FOUND or not 0 <= selection < len(self._challenge_ids):
+			self._announce("Select a challenge first.", force=True)
+			return None
+		return self._challenge_ids[selection]
+
+	def _accept_challenge(self) -> None:
+		challenge_id = self._selected_challenge_id()
+		if challenge_id is None or self._challenges is None:
+			return
+		self._run_online_action(lambda: self._challenges.accept(challenge_id), "Challenge accepted.")
+
+	def _decline_challenge(self) -> None:
+		challenge_id = self._selected_challenge_id()
+		if challenge_id is None or self._challenges is None:
+			return
+		self._run_online_action(lambda: self._challenges.decline(challenge_id), "Challenge declined.")
+
+	def _cancel_challenge(self) -> None:
+		selection = self.challenge_list.GetSelection()
+		if selection == wx.NOT_FOUND or not 0 <= selection < len(self._challenge_ids):
+			self._announce("Select an outgoing challenge first.", force=True)
+			return
+		challenge_id = self._challenge_ids[selection]
+		if challenge_id not in self._outgoing_challenge_ids or self._challenges is None:
+			self._announce("Select one of your outgoing challenges.", force=True)
+			return
+		self._run_online_action(lambda: self._challenges.cancel(challenge_id), "Challenge canceled.")
+
+	def _resume_selected_game(self) -> None:
+		selection = self.ongoing_games.GetSelection()
+		if selection == wx.NOT_FOUND or not 0 <= selection < len(self._ongoing_games):
+			self._announce("Select an ongoing game first.", force=True)
+			return
+		game = self._ongoing_games[selection]
+		if game.variant != "standard":
+			self._announce(
+				f"This game uses the unsupported {game.variant} variant. Engine analysis stays disabled while it is active.",
+				force=True,
+			)
+		self._start_online_game(game.game_id, announce=f"Reconnecting to your game with {game.opponent}.")
+
+	def _history_id(self) -> str | None:
+		game_id = self.history_game_id.GetValue().strip()
+		if len(game_id) != 8 or not game_id.isalnum():
+			self._announce("Enter the eight character ID of a completed Lichess game.", force=True)
+			self.history_game_id.SetFocus()
+			return None
+		return game_id
+
+	def _import_history_game(self) -> None:
+		game_id = self._history_id()
+		if game_id is None or self._history is None:
+			return
+		history = self._history
+		self._announce("Importing completed game.", force=True)
+
+		def fetch() -> None:
+			try:
+				pgn = history.fetch_game(game_id)
+			except Exception as error:
+				wx.CallAfter(self._announce_online_action, f"Could not import game. {error}")
+				return
+			wx.CallAfter(self._load_history_pgn, pgn)
+
+		threading.Thread(target=fetch, name="ChessBeaconHistoryImport", daemon=True).start()
+
+	def _load_history_pgn(self, pgn: str) -> None:
+		if self._online_closed:
+			return
+		try:
+			self.controller.load_pgn(pgn)
+		except ValueError as error:
+			self._announce(f"Could not open imported game. {error}", force=True)
+			return
+		self._render_all()
+		self._announce("Completed game imported for offline review.", force=True)
+
+	def _save_history_game(self) -> None:
+		game_id = self._history_id()
+		if game_id is None or self._history is None:
+			return
+		dialog = wx.FileDialog(
+			self,
+			message="Save Lichess game as PGN",
+			defaultFile=f"{game_id}.pgn",
+			wildcard="Portable Game Notation (*.pgn)|*.pgn",
+			style=wx.FD_SAVE | wx.FD_OVERWRITE_PROMPT,
+		)
+		try:
+			if dialog.ShowModal() != wx.ID_OK:
+				return
+			path = dialog.GetPath()
+		finally:
+			dialog.Destroy()
+		history = self._history
+		self._run_online_action(lambda: history.save_game(game_id, path), "PGN saved.")
+
+	def _start_online_game(self, game_id: str, *, announce: str | None = None) -> None:
+		if self._online_api is None or self._online_account is None:
+			return
+		if self._current_game_id == game_id and self._game_stream is not None:
+			return
+		if self._current_game_id is not None and self._current_game_id != game_id:
+			self._announce("Another online game session is still active.", force=True)
+			return
+		try:
+			self.controller.begin_online_game(game_id)
+		except ValueError as error:
+			self._announce(str(error), force=True)
+			return
+		try:
+			self._active_game_guard.save(game_id)
+			self._active_game_guard_saved = True
+		except OSError:
+			self._active_game_guard_saved = False
+			self._announce(
+				"Windows could not persist the active-game protection. Engine analysis stays disabled while this dialog remains open.",
+				force=True,
+			)
+		self._current_game_id = game_id
+		self._last_online_snapshot = None
+		self._game_session = OnlineGameSession(self._online_api, self._online_account.id, self.controller)
+		self._game_stream = OnlineGameStreamService(self._online_api, self._game_session, game_id)
+		self._game_stream.start()
+		self.online_status.SetLabel(f"Connected to game {game_id}")
+		if announce:
+			self._announce(announce, force=True)
+
+	def _poll_online(self, _event: wx.TimerEvent) -> None:
+		if self._online_closed:
+			return
+		if self._account_events is not None:
+			account_state = self._account_events.state
+			if account_state is AccountConnectionState.RECONNECTING and self._last_account_connection is not account_state:
+				self._announce("Lichess account stream disconnected. Reconnecting.", force=True)
+			elif account_state is AccountConnectionState.CONNECTED and self._last_account_connection is AccountConnectionState.RECONNECTING:
+				self._announce("Lichess account stream reconnected.", force=True)
+			elif account_state is AccountConnectionState.FAILED and self._last_account_connection is not account_state:
+				self._announce("Lichess account stream could not reconnect. Refresh challenges and games manually.", force=True)
+			self._last_account_connection = account_state
+		if self._game_session is not None:
+			game_state = self._game_session.state
+			if game_state is OnlineSessionState.RECONNECTING and self._last_game_connection is not game_state:
+				self._announce("Game connection lost. Waiting to reconnect; the server position is preserved.", force=True)
+			elif game_state is OnlineSessionState.PLAYING and self._last_game_connection is OnlineSessionState.RECONNECTING:
+				self._announce("Game connection restored.", force=True)
+			elif game_state is OnlineSessionState.ERROR and self._last_game_connection is not game_state:
+				self._announce("Could not reconnect to the Lichess game stream. Refresh games to retry.", force=True)
+			self._last_game_connection = game_state
+			pending = self._game_session.pending_move
+			pending_key = (pending.uci, pending.state) if pending is not None else None
+			if pending_key != self._last_pending_move and pending is not None:
+				if pending.state is MoveSubmissionState.CONFIRMED:
+					self._announce(f"Lichess confirmed move {pending.uci}.", force=True)
+				elif pending.state is MoveSubmissionState.REJECTED:
+					self._announce(f"Lichess did not accept move {pending.uci}.", force=True)
+			self._last_pending_move = pending_key
+		for _ in range(16):
+			event = self._account_events.get_event(timeout=0) if self._account_events is not None else None
+			if event is None:
+				break
+			self._handle_account_event(event)
+		if self._game_stream is None:
+			return
+		for _ in range(16):
+			snapshot = self._game_stream.get_snapshot(timeout=0)
+			if snapshot is None:
+				break
+			previous = self._last_online_snapshot
+			self._last_online_snapshot = snapshot
+			self._render_all()
+			self.online_clock.SetLabel(self._format_online_clock())
+			if previous is not None and snapshot.moves != previous.moves:
+				self._announce_online_moves(previous, snapshot)
+			if (
+				previous is not None
+				and snapshot.draw_offered_by is not None
+				and snapshot.draw_offered_by != previous.draw_offered_by
+				and snapshot.draw_offered_by != snapshot.player_color
+			):
+				self._announce("Your opponent offered a draw. Choose Accept draw or Decline draw.", force=True)
+			if snapshot.status != "started":
+				self._clear_active_game_marker()
+				self._announce(f"Online game finished with status {snapshot.status}.", force=True)
+				self.online_status.SetLabel(f"Game finished: {snapshot.status}")
+				service, self._game_stream = self._game_stream, None
+				threading.Thread(target=service.close, name="ChessBeaconGameClose", daemon=True).start()
+				self._current_game_id = None
+				break
+
+	def _handle_account_event(self, event: AccountEvent) -> None:
+		if event.kind is AccountEventKind.CHALLENGE:
+			self._announce("You received a Lichess challenge.", force=True)
+			self._refresh_lichess_lists()
+		elif event.kind in {AccountEventKind.CHALLENGE_CANCELED, AccountEventKind.CHALLENGE_DECLINED}:
+			self._announce("A Lichess challenge was canceled or declined.", force=True)
+			self._refresh_lichess_lists()
+		elif event.kind is AccountEventKind.GAME_START:
+			game = event.payload.get("game", {})
+			opponent = game.get("opponent", {}).get("username", "opponent") if isinstance(game, dict) else "opponent"
+			self._start_online_game(event.entity_id, announce=f"Game started against {opponent}.")
+		elif event.kind is AccountEventKind.GAME_FINISH:
+			self._announce("A Lichess game has finished; synchronizing its final position.", force=True)
+
+	def _announce_online_moves(self, previous: OnlineGameSnapshot, current: OnlineGameSnapshot) -> None:
+		try:
+			board = chess.Board(previous.fen)
+			for uci in current.moves[len(previous.moves):]:
+				move = chess.Move.from_uci(uci)
+				actor = "white" if board.turn else "black"
+				san = board.san(move)
+				board.push(move)
+				if actor != current.player_color:
+					detail = " Checkmate." if board.is_checkmate() else " Check." if board.is_check() else ""
+					self._announce(f"Opponent moved {san}.{detail}", force=True)
+		except ValueError:
+			self._announce("The server position changed. The board is synchronized.", force=True)
+
+	def _format_online_clock(self) -> str:
+		if self._game_session is None:
+			return "Clock: unavailable"
+		white, black = self._game_session.clock.remaining_white, self._game_session.clock.remaining_black
+		if white is None or black is None:
+			return "Clock: waiting for server"
+		return f"White {self._format_seconds(white)}, Black {self._format_seconds(black)}"
+
+	@staticmethod
+	def _format_seconds(seconds: float) -> str:
+		whole_seconds = max(0, int(seconds))
+		return f"{whole_seconds // 60}:{whole_seconds % 60:02d}"
+
+	def _read_online_clock(self) -> None:
+		self._announce(self._format_online_clock(), force=True)
+
+	def _offer_draw(self) -> None:
+		if self._game_session is None:
+			self._announce("There is no active online game.", force=True)
+			return
+		self._run_online_action(self._game_session.offer_draw, "Draw offer sent.")
+
+	def _accept_draw(self) -> None:
+		if self._game_session is None:
+			self._announce("There is no active online game.", force=True)
+			return
+		self._run_online_action(self._game_session.accept_draw, "Draw accepted.")
+
+	def _decline_draw(self) -> None:
+		if self._game_session is None:
+			self._announce("There is no active online game.", force=True)
+			return
+		self._run_online_action(self._game_session.decline_draw, "Draw offer declined.")
+
+	def _resign_online_game(self) -> None:
+		if self._game_session is None:
+			self._announce("There is no active online game.", force=True)
+			return
+		dialog = wx.MessageDialog(self, "Resign this Lichess game?", "Confirm resignation", wx.YES_NO | wx.ICON_WARNING)
+		try:
+			if dialog.ShowModal() != wx.ID_YES:
+				return
+		finally:
+			dialog.Destroy()
+		self._run_online_action(lambda: self._game_session.resign(confirm=True), "Resignation sent to Lichess.")
+
+	def _run_online_action(self, action: Callable[[], None], success_message: str) -> None:
+		def run() -> None:
+			try:
+				action()
+			except Exception as error:
+				wx.CallAfter(self._announce_online_action, f"Online action failed. {error}")
+			else:
+				wx.CallAfter(self._announce_online_action, success_message)
+
+		threading.Thread(target=run, name="ChessBeaconOnlineAction", daemon=True).start()
+
+	def _announce_online_action(self, message: str) -> None:
+		if not self._online_closed:
+			self._announce(message, force=True)
+
+	def _disconnect_lichess(self) -> None:
+		if self._game_session is not None and self._game_session.state.value == "playing":
+			self._announce("Finish or resign from the active game before disconnecting.", force=True)
+			return
+		oauth = self._online_oauth
+		self._close_online_connections()
+		if oauth is None:
+			self._announce("Disconnected from Lichess.", force=True)
+			return
+
+		def logout() -> None:
+			try:
+				oauth.logout()
+			except Exception as error:
+				wx.CallAfter(self._online_connection_failed, str(error))
+			else:
+				wx.CallAfter(self._online_logged_out)
+
+		threading.Thread(target=logout, name="ChessBeaconLichessLogout", daemon=True).start()
+
+	def _close_online_connections(self) -> None:
+		self._online_cancel.set()
+		account, self._account_events = self._account_events, None
+		game, self._game_stream = self._game_stream, None
+		streams, self._challenge_streams = self._challenge_streams, []
+		self._online_api = None
+		self._online_account = None
+		self._challenges = None
+		self._games = None
+		self._game_session = None
+		self._online_oauth = None
+
+		def close_streams() -> None:
+			if account is not None:
+				account.close()
+			if game is not None:
+				game.close()
+			for stream in streams:
+				stream.close()
+
+		threading.Thread(target=close_streams, name="ChessBeaconOnlineShutdown", daemon=True).start()
+
+	def _online_logged_out(self) -> None:
+		if self._online_closed:
+			return
+		self.online_status.SetLabel("Not connected")
+		self.challenge_list.Clear()
+		self.ongoing_games.Clear()
+		self._challenge_ids.clear()
+		self._ongoing_games.clear()
+		self._announce("Disconnected from Lichess and revoked the access token.", force=True)
+
 	@staticmethod
 	def _add_spin(parent: wx.Window, name: str, value: int, minimum: int, maximum: int) -> wx.SpinCtrl:
 		control = wx.SpinCtrl(parent, min=minimum, max=maximum, initial=value)
@@ -825,8 +1516,22 @@ class ChessDialog(wx.Dialog):
 			return
 		self._engine_shutdown = True
 		self.engine_controller.shutdown()
+		self._shutdown_online()
+
+	def _shutdown_online(self) -> None:
+		if self._online_closed:
+			return
+		self._online_closed = True
+		self._online_timer.Stop()
+		self._close_online_connections()
 
 	def _on_close(self, event: wx.CloseEvent) -> None:
+		if self.controller.mode is AppMode.ONLINE_GAME and not self._active_game_guard_saved:
+			self._announce(
+				"Keep ChessBeacon open until this online game finishes because its protected active-game marker could not be saved.",
+				force=True,
+			)
+			return
 		try:
 			self._shutdown_engine()
 			self._on_destroy(self)

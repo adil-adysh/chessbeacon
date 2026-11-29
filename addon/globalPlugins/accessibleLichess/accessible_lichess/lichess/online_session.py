@@ -1,0 +1,347 @@
+from __future__ import annotations
+
+import threading
+from dataclasses import dataclass
+from time import monotonic
+from typing import Any
+from urllib.parse import quote
+
+import chess
+from ..controller.controller import ChessController
+
+from .client import LichessConnectionError, LichessHTTPError, LichessTimeoutError
+from .models import MoveSubmissionState, OnlineGameSnapshot, OnlineSessionState, PendingMove
+
+
+@dataclass(frozen=True)
+class ClockReading:
+	white_seconds: float
+	black_seconds: float
+	increment_seconds: float
+	turn: str
+	received_at: float
+
+
+class OnlineClock:
+	def __init__(self, monotonic_clock=monotonic):
+		self._clock = monotonic_clock
+		self._reading: ClockReading | None = None
+		self._lock = threading.Lock()
+
+	def update(self, white_ms: int, black_ms: int, increment_seconds: float, turn: str) -> None:
+		if min(white_ms, black_ms) < 0 or increment_seconds < 0 or turn not in {"white", "black"}:
+			raise ValueError("invalid server clock values")
+		with self._lock:
+			self._reading = ClockReading(white_ms / 1000.0, black_ms / 1000.0, increment_seconds, turn, self._clock())
+
+	@property
+	def reading(self) -> ClockReading | None:
+		with self._lock:
+			return self._reading
+
+	@property
+	def remaining_white(self) -> float | None:
+		return self._remaining("white")
+
+	@property
+	def remaining_black(self) -> float | None:
+		return self._remaining("black")
+
+	def _remaining(self, color: str) -> float | None:
+		with self._lock:
+			reading = self._reading
+		if reading is None:
+			return None
+		base = reading.white_seconds if color == "white" else reading.black_seconds
+		elapsed = max(0.0, self._clock() - reading.received_at) if color == reading.turn else 0.0
+		return max(0.0, base - elapsed)
+
+
+class OnlineGameSession:
+	"""Server-authoritative standard-chess session, called from a worker thread."""
+
+	def __init__(
+		self,
+		api,
+		account_id: str,
+		chess_controller: ChessController,
+		*,
+		monotonic=monotonic,
+	):
+		if not account_id:
+			raise ValueError("account_id must not be empty")
+		self._api = api
+		self._account_id = account_id.casefold()
+		self._monotonic = monotonic
+		self._clock = OnlineClock(monotonic)
+		self._chess_controller = chess_controller
+		self._initial_fen: str | None = None
+		self._increment_seconds = 0.0
+		self._board: chess.Board | None = None
+		self._snapshot: OnlineGameSnapshot | None = None
+		self._pending: PendingMove | None = None
+		self._state = OnlineSessionState.DISCONNECTED
+		self._lock = threading.RLock()
+
+	@property
+	def state(self) -> OnlineSessionState:
+		with self._lock:
+			return self._state
+
+	@property
+	def snapshot(self) -> OnlineGameSnapshot | None:
+		with self._lock:
+			return self._snapshot
+
+	@property
+	def clock(self) -> OnlineClock:
+		return self._clock
+
+	@property
+	def pending_move(self) -> PendingMove | None:
+		with self._lock:
+			return self._pending
+
+	def mark_reconnecting(self) -> None:
+		with self._lock:
+			if self._state not in {OnlineSessionState.COMPLETED, OnlineSessionState.CLOSED}:
+				self._state = OnlineSessionState.RECONNECTING
+
+	def mark_error(self) -> None:
+		with self._lock:
+			if self._state not in {OnlineSessionState.COMPLETED, OnlineSessionState.CLOSED}:
+				self._state = OnlineSessionState.ERROR
+
+	def close(self) -> None:
+		with self._lock:
+			self._state = OnlineSessionState.CLOSED
+
+	def apply_event(self, event: dict[str, Any]) -> bool:
+		if not isinstance(event, dict):
+			raise ValueError("game stream event must be an object")
+		type_value = event.get("type")
+		with self._lock:
+			if type_value == "gameFull":
+				return self._apply_full(event)
+			if type_value == "gameState":
+				return self._apply_state(event)
+			return False
+
+	def submit_move(self, uci: str) -> PendingMove:
+		with self._lock:
+			if self._snapshot is None or self._board is None or self._state is not OnlineSessionState.PLAYING:
+				raise ValueError("No active online game")
+			if self._pending and self._pending.state in {
+				MoveSubmissionState.SUBMITTING,
+				MoveSubmissionState.PENDING_CONFIRMATION,
+			}:
+				raise ValueError("A move is already awaiting server confirmation")
+			local_turn = "white" if self._board.turn else "black"
+			if local_turn != self._snapshot.player_color:
+				raise ValueError("It is not your turn")
+			try:
+				move = self._board.parse_uci(uci.lower())
+			except (ValueError, chess.InvalidMoveError, chess.IllegalMoveError) as error:
+				raise ValueError("Move is not legal in the current server position") from error
+			if move not in self._board.legal_moves:
+				raise ValueError("Move is not legal in the current server position")
+			move_uci = move.uci()
+			base_moves = self._snapshot.moves
+			self._pending = PendingMove(move_uci, base_moves, MoveSubmissionState.SUBMITTING)
+			path = f"/api/board/game/{quote(self._snapshot.game_id, safe='')}/move/{move_uci}"
+		try:
+			self._api.post(path)
+		except LichessHTTPError:
+			with self._lock:
+				self._pending = PendingMove(move_uci, base_moves, MoveSubmissionState.REJECTED)
+			raise
+		except (TimeoutError, OSError, LichessTimeoutError, LichessConnectionError):
+			with self._lock:
+				self._pending = PendingMove(move_uci, base_moves, MoveSubmissionState.PENDING_CONFIRMATION)
+			return self._pending
+		with self._lock:
+			self._pending = PendingMove(move_uci, base_moves, MoveSubmissionState.PENDING_CONFIRMATION)
+			return self._pending
+
+	def offer_draw(self) -> None:
+		with self._lock:
+			snapshot = self._require_playing()
+			if snapshot.draw_offered_by == self._opponent_color(snapshot.player_color):
+				raise ValueError("The opponent has offered a draw; accept or decline that offer")
+			if snapshot.draw_offered_by == snapshot.player_color:
+				raise ValueError("You have already offered a draw")
+			path = self._game_action_path(snapshot.game_id, "draw/yes")
+		self._api.post(path)
+
+	def accept_draw(self) -> None:
+		with self._lock:
+			snapshot = self._require_playing()
+			if snapshot.draw_offered_by != self._opponent_color(snapshot.player_color):
+				raise ValueError("There is no opponent draw offer to accept")
+			path = self._game_action_path(snapshot.game_id, "draw/yes")
+		self._api.post(path)
+
+	def decline_draw(self) -> None:
+		with self._lock:
+			snapshot = self._require_playing()
+			if snapshot.draw_offered_by != self._opponent_color(snapshot.player_color):
+				raise ValueError("There is no opponent draw offer to decline")
+			path = self._game_action_path(snapshot.game_id, "draw/no")
+		self._api.post(path)
+
+	def resign(self, *, confirm: bool) -> None:
+		if confirm is not True:
+			raise ValueError("Resignation requires explicit confirmation")
+		with self._lock:
+			snapshot = self._require_playing()
+			path = self._game_action_path(snapshot.game_id, "resign")
+		self._api.post(path)
+
+	def abort(self, *, confirm: bool) -> None:
+		if confirm is not True:
+			raise ValueError("Aborting a game requires explicit confirmation")
+		with self._lock:
+			snapshot = self._require_playing()
+			path = self._game_action_path(snapshot.game_id, "abort")
+		self._api.post(path)
+
+	@staticmethod
+	def _opponent_color(color: str) -> str:
+		return "black" if color == "white" else "white"
+
+	@staticmethod
+	def _game_action_path(game_id: str, action: str) -> str:
+		return f"/api/board/game/{quote(game_id, safe='')}/{action}"
+
+	def _require_playing(self) -> OnlineGameSnapshot:
+		if self._snapshot is None or self._state is not OnlineSessionState.PLAYING:
+			raise ValueError("This action is unavailable because there is no active game")
+		return self._snapshot
+
+	def _apply_full(self, event: dict[str, Any]) -> bool:
+		game_id = event.get("id")
+		variant = event.get("variant")
+		if not isinstance(game_id, str) or not game_id or not isinstance(variant, dict):
+			raise ValueError("gameFull event is missing game id or variant")
+		if variant.get("key") != "standard":
+			raise ValueError("Only standard chess games are currently supported")
+		white, black = event.get("white"), event.get("black")
+		state, clock = event.get("state"), event.get("clock")
+		if not all(isinstance(item, dict) for item in (white, black, state)):
+			raise ValueError("gameFull event is missing player or state information")
+		if clock is None:
+			clock = {}
+		elif not isinstance(clock, dict):
+			raise ValueError("gameFull event contains invalid clock information")
+		full_moves = state.get("moves")
+		if not isinstance(full_moves, str) or not isinstance(state.get("status"), str):
+			raise ValueError("gameFull event contains an invalid game state")
+		incoming_moves = tuple(full_moves.split())
+		if self._snapshot is not None and self._snapshot.game_id == game_id:
+			if self._snapshot.status != "started":
+				return False
+			if incoming_moves[: len(self._snapshot.moves)] != self._snapshot.moves:
+				return False
+		white_id, black_id = white.get("id"), black.get("id")
+		if not isinstance(white_id, str) or not isinstance(black_id, str):
+			raise ValueError("gameFull event is missing player ids")
+		if self._account_id == white_id.casefold():
+			player_color, opponent_data = "white", black
+		elif self._account_id == black_id.casefold():
+			player_color, opponent_data = "black", white
+		else:
+			raise ValueError("Lichess game does not include the connected account")
+		initial_fen = event.get("initialFen", "startpos")
+		if not isinstance(initial_fen, str):
+			raise ValueError("gameFull event contains an invalid initial position")
+		initial_fen_value = None if initial_fen == "startpos" else initial_fen
+		increment = clock.get("increment", 0)
+		if not isinstance(increment, (int, float)) or isinstance(increment, bool) or increment < 0:
+			raise ValueError("gameFull event contains an invalid clock increment")
+		try:
+			board = chess.Board() if initial_fen_value is None else chess.Board(initial_fen_value)
+		except ValueError as error:
+			raise ValueError("gameFull event contains an invalid FEN") from error
+		try:
+			for move in incoming_moves:
+				board.push_uci(move)
+		except (ValueError, chess.InvalidMoveError, chess.IllegalMoveError) as error:
+			raise ValueError("gameFull event contains an invalid server move list") from error
+		self._chess_controller.begin_online_game(game_id)
+		self._initial_fen = initial_fen_value
+		self._increment_seconds = float(increment)
+		self._board = board
+		self._snapshot = OnlineGameSnapshot(
+			game_id=game_id,
+			player_color=player_color,
+			opponent=str(opponent_data.get("name") or opponent_data.get("id") or "Opponent"),
+			variant="standard",
+			rated=event.get("rated") is True,
+			moves=(),
+			fen=board.fen(),
+			turn="white",
+			status="started",
+			winner=None,
+			draw_offered_by=None,
+		)
+		self._state = OnlineSessionState.PLAYING
+		return self._apply_state(state)
+
+	def _apply_state(self, event: dict[str, Any]) -> bool:
+		if self._snapshot is None or self._initial_fen is None and self._board is None:
+			raise ValueError("gameState received before gameFull")
+		moves_value = event.get("moves")
+		status = event.get("status")
+		if not isinstance(moves_value, str) or not isinstance(status, str):
+			raise ValueError("gameState event is missing moves or status")
+		moves = tuple(moves_value.split())
+		if moves[: len(self._snapshot.moves)] != self._snapshot.moves:
+			return False
+		board = chess.Board() if self._initial_fen is None else chess.Board(self._initial_fen)
+		try:
+			for move in moves:
+				board.push_uci(move)
+		except (ValueError, chess.InvalidMoveError, chess.IllegalMoveError) as error:
+			raise ValueError("gameState contains an invalid server move list") from error
+		if len(moves) < len(self._snapshot.moves):
+			return False
+		turn = "white" if board.turn else "black"
+		winner_value = event.get("winner")
+		if winner_value is not None and winner_value not in {"white", "black"}:
+			raise ValueError("gameState contains an invalid winner")
+		draw_offer = None
+		if event.get("wdraw") is True:
+			draw_offer = "white"
+		elif event.get("bdraw") is True:
+			draw_offer = "black"
+		self._board = board
+		self._snapshot = OnlineGameSnapshot(
+			self._snapshot.game_id,
+			self._snapshot.player_color,
+			self._snapshot.opponent,
+			self._snapshot.variant,
+			self._snapshot.rated,
+			moves,
+			board.fen(),
+			turn,
+			status,
+			winner_value,
+			draw_offer,
+		)
+		self._chess_controller.set_online_position(board.fen())
+		clock_values = event.get("wtime"), event.get("btime")
+		if all(isinstance(value, int) and not isinstance(value, bool) for value in clock_values):
+			self._clock.update(clock_values[0], clock_values[1], self._increment_seconds, turn)
+		if self._pending and self._pending.state in {
+			MoveSubmissionState.SUBMITTING,
+			MoveSubmissionState.PENDING_CONFIRMATION,
+		}:
+			base = self._pending.base_moves
+			if len(moves) > len(base) and moves[: len(base)] == base and moves[len(base)] == self._pending.uci:
+				self._pending = PendingMove(self._pending.uci, base, MoveSubmissionState.CONFIRMED)
+			elif len(moves) > len(base) or status != "started":
+				self._pending = PendingMove(self._pending.uci, base, MoveSubmissionState.REJECTED)
+		self._state = OnlineSessionState.PLAYING if status == "started" else OnlineSessionState.COMPLETED
+		if status != "started":
+			self._chess_controller.finish_online_game(self._snapshot.game_id, status)
+		return True

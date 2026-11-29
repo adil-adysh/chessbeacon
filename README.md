@@ -1,6 +1,6 @@
 # Accessible Lichess for NVDA
 
-ChessBeacon is a keyboard-first NVDA add-on for offline chess, PGN review and local UCI engine analysis. It provides board navigation, piece inspection, legal-move listing, FEN output, PGN navigation, and a small public Lichess user lookup client. Local chess features do not require a network connection or account.
+ChessBeacon is a keyboard-first NVDA add-on for offline chess, PGN review, local UCI engine analysis and standard Lichess online games. Offline chess remains available without a network connection or account.
 
 ## Install
 
@@ -12,7 +12,7 @@ Press **NVDA+Alt+C** to open the chess board.
 
 The board uses an 8×8 grid of labeled square buttons and Lichess Blind Mode's core keyboard conventions. Arrow keys navigate spatially; **Space** selects and moves pieces on the offline board; **O**, **C**, **L**, **M**, and **F** announce the square, last capture, last move, legal moves, and board orientation. Use **I** for square/piece/rank/file commands. See [docs/keyboard_commands.md](docs/keyboard_commands.md) for the full command reference.
 
-PGN review remains read-only and supports previous/next move navigation. Local engine analysis is available for offline positions and completed-game review. Online play and clocks are not implemented. PGN parsing errors leave the current position unchanged.
+PGN review remains read-only and supports previous/next move navigation. Local engine analysis is available for offline positions and completed-game review. Connect from the **Lichess online play** panel to authenticate in your browser, challenge players, resume standard games, submit moves, read clocks, and use game actions. Online state follows Lichess server streams; an active game disables engine recommendations through controller and service policy. Completed games can be imported by game ID for offline review or saved as PGN. PGN parsing errors leave the current position unchanged.
 
 ## Development
 
@@ -25,8 +25,8 @@ python -m ruff check .
 scons
 ```
 
-The NVDA dialog itself requires a running NVDA instance and is not verified by the normal Python unit tests. The test suite validates the chess core, engine service with mocked UCI engines, controller fair-play policy and mocked Lichess HTTP client independently.
+The NVDA dialog itself requires a running NVDA instance and is not verified by the normal Python unit tests. The test suite validates the chess core, engine service with mocked UCI engines, controller fair-play policy and mocked Lichess HTTP/stream clients independently. Real account authorization, Credential Manager behavior, online play, clocks and screen-reader speech still require manual NVDA acceptance.
 
 ## Scope
 
-ChessBeacon does not implement online gameplay, broadcast consumption, OAuth, puzzles or MCP. See [docs/roadmap.md](docs/roadmap.md) and the [engine integration guide](docs/engine_integration.md).
+Broadcast discovery/spectating, matchmaking, puzzles and MCP are not implemented. Online play currently supports standard chess and direct challenges. See [docs/roadmap.md](docs/roadmap.md) and the [engine integration guide](docs/engine_integration.md).

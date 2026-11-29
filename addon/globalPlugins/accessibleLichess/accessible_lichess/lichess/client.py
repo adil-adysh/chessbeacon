@@ -6,10 +6,11 @@ import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from time import monotonic
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urlencode
 
-from .transport import HTTPResponse, Transport, urllib_transport
+from .transport import HTTPResponse, RequestTransport, Transport, urllib_request_transport, urllib_transport
 
 log = logging.getLogger("nvda.accessible_lichess")
 BASE_URL = "https://lichess.org"
@@ -155,3 +156,254 @@ class LichessClient:
 			retry_after = next((v for k, v in response.headers.items() if k.lower() == "retry-after"), None)
 			raise LichessRateLimitError(retry_after)
 		raise LichessHTTPError(response.status_code)
+
+
+class LichessStream:
+	"""An independently owned NDJSON response; closing it releases only this stream."""
+
+	def __init__(self, response: HTTPResponse):
+		self._response = response
+		self._closed = False
+
+	def iter_events(self, cancel_event: threading.Event | None = None) -> Iterator[dict[str, Any]]:
+		if self._closed:
+			return
+		for line in self._response.iter_lines():
+			if self._closed or (cancel_event is not None and cancel_event.is_set()):
+				return
+			if not line.strip():
+				continue
+			try:
+				item = json.loads(line.decode("utf-8"))
+			except (UnicodeDecodeError, json.JSONDecodeError) as error:
+				raise ValueError("Lichess stream contains invalid NDJSON") from error
+			if not isinstance(item, dict):
+				raise ValueError("Lichess stream event must be a JSON object")
+			yield item
+
+	def read_events(self) -> list[dict[str, Any]]:
+		return list(self.iter_events())
+
+	def close(self) -> None:
+		if not self._closed:
+			self._closed = True
+			self._response.close()
+
+	def __enter__(self) -> LichessStream:
+		return self
+
+	def __exit__(self, exc_type, exc_value, traceback) -> None:
+		self.close()
+
+
+class LichessTextStream:
+	"""An independently owned text export response such as a multi-game PGN stream."""
+
+	def __init__(self, response: HTTPResponse):
+		self._response = response
+		self._closed = False
+
+	def iter_lines(self) -> Iterator[str]:
+		if self._closed:
+			return
+		for line in self._response.iter_lines():
+			if self._closed:
+				return
+			try:
+				yield line.decode("utf-8")
+			except UnicodeDecodeError as error:
+				raise ValueError("Lichess text stream contains invalid UTF-8") from error
+
+	def close(self) -> None:
+		if not self._closed:
+			self._closed = True
+			self._response.close()
+
+	def __enter__(self) -> LichessTextStream:
+		return self
+
+	def __exit__(self, exc_type, exc_value, traceback) -> None:
+		self.close()
+
+
+class AuthenticatedLichessClient:
+	"""Authenticated synchronous Board API client; call requests from a worker thread."""
+
+	def __init__(
+		self,
+		token: str,
+		*,
+		transport: RequestTransport = urllib_request_transport,
+		timeout: float = 5.0,
+		clock=monotonic,
+	):
+		if not isinstance(token, str) or not token.strip():
+			raise ValueError("token must not be empty")
+		if timeout <= 0:
+			raise ValueError("timeout must be greater than zero")
+		self._token = token.strip()
+		self._transport = transport
+		self._timeout = timeout
+		self._clock = clock
+		self._request_lock = threading.Lock()
+		self._cooldown_until = 0.0
+
+	def get_json(self, path: str) -> Any:
+		with self._open_request(path, "GET", None, "application/json") as response:
+			try:
+				return json.loads(response.read().decode("utf-8"))
+			except TimeoutError as error:
+				raise LichessTimeoutError("Lichess response timed out") from error
+			except OSError as error:
+				raise LichessConnectionError("Could not read Lichess response") from error
+			except (UnicodeDecodeError, json.JSONDecodeError) as error:
+				raise ValueError("Lichess response contains invalid JSON") from error
+
+	def get_text(self, path: str, *, accept: str = "text/plain") -> str:
+		with self._open_request(path, "GET", None, "application/json", accept=accept) as response:
+			try:
+				return response.read().decode("utf-8")
+			except TimeoutError as error:
+				raise LichessTimeoutError("Lichess response timed out") from error
+			except OSError as error:
+				raise LichessConnectionError("Could not read Lichess response") from error
+			except UnicodeDecodeError as error:
+				raise ValueError("Lichess response contains invalid UTF-8") from error
+
+	def post_form(self, path: str, values: dict[str, str]) -> bytes:
+		body = urlencode(values).encode("utf-8")
+		with self._open_request(path, "POST", body, "application/x-www-form-urlencoded") as response:
+			try:
+				return response.read()
+			except TimeoutError as error:
+				raise LichessTimeoutError("Lichess response timed out") from error
+			except OSError as error:
+				raise LichessConnectionError("Could not read Lichess response") from error
+
+	def post_text(self, path: str, value: str, content_type: str = "text/plain") -> bytes:
+		with self._open_request(path, "POST", value.encode("utf-8"), content_type) as response:
+			return response.read()
+
+	def post(self, path: str) -> bytes:
+		with self._open_request(path, "POST", None, "application/json") as response:
+			return response.read()
+
+	def delete(self, path: str) -> None:
+		with self._open_request(path, "DELETE", None, "application/json"):
+			pass
+
+	def open_stream(
+		self,
+		path: str,
+		*,
+		method: str = "GET",
+		form: dict[str, str] | None = None,
+		accept: str = "application/x-ndjson",
+	) -> LichessStream:
+		self._validate_path(path)
+		if method not in {"GET", "POST"} or (method == "GET" and form is not None):
+			raise ValueError("streams support GET or form-encoded POST requests")
+		body = urlencode(form).encode("utf-8") if form is not None else None
+		content_type = "application/x-www-form-urlencoded" if body is not None else None
+		response = self._open_stream_request(path, method, body, accept, content_type)
+		return LichessStream(response)
+
+	def open_text_stream(self, path: str, *, accept: str = "application/x-chess-pgn") -> LichessTextStream:
+		self._validate_path(path)
+		response = self._open_stream_request(path, "GET", None, accept, None)
+		return LichessTextStream(response)
+
+	def _open_stream_request(
+		self,
+		path: str,
+		method: str,
+		body: bytes | None,
+		accept: str,
+		content_type: str | None,
+	) -> HTTPResponse:
+		"""Serialize only stream establishment; the returned response owns a separate connection."""
+		if not self._request_lock.acquire(timeout=self._timeout):
+			raise LichessTimeoutError("Timed out waiting to open a Lichess stream")
+		response: HTTPResponse | None = None
+		try:
+			remaining = self._cooldown_until - self._clock()
+			if remaining > 0:
+				raise LichessRateLimitError(str(max(1, int(remaining + 0.999))))
+			try:
+				response = self._transport(
+					BASE_URL + path,
+					self._timeout,
+					self._headers(accept, content_type),
+					method,
+					body,
+				)
+			except TimeoutError as error:
+				raise LichessTimeoutError("Lichess stream request timed out") from error
+			except OSError as error:
+				raise LichessConnectionError("Could not connect to Lichess stream") from error
+			if response.status_code >= 400:
+				self._raise_http_error(response)
+			return response
+		except BaseException:
+			if response is not None:
+				response.close()
+			raise
+		finally:
+			self._request_lock.release()
+
+	@contextmanager
+	def _open_request(
+		self, path: str, method: str, body: bytes | None, content_type: str, *, accept: str = "application/json"
+	) -> Iterator[HTTPResponse]:
+		self._validate_path(path)
+		if not self._request_lock.acquire(timeout=self._timeout):
+			raise LichessTimeoutError("Timed out waiting for another Lichess request to finish")
+		response: HTTPResponse | None = None
+		try:
+			remaining = self._cooldown_until - self._clock()
+			if remaining > 0:
+				raise LichessRateLimitError(str(max(1, int(remaining + 0.999))))
+			try:
+				response = self._transport(
+					BASE_URL + path,
+					self._timeout,
+					self._headers(accept, content_type if body is not None else None),
+					method,
+					body,
+				)
+			except TimeoutError as error:
+				raise LichessTimeoutError("Lichess request timed out") from error
+			except OSError as error:
+				raise LichessConnectionError("Could not connect to Lichess") from error
+			if response.status_code == 429:
+				self._raise_http_error(response)
+			if response.status_code >= 400:
+				LichessClient._raise_http_error(response)
+			yield response
+		finally:
+			try:
+				if response is not None:
+					response.close()
+			finally:
+				self._request_lock.release()
+
+	def _headers(self, accept: str, content_type: str | None = None) -> dict[str, str]:
+		headers = {"Accept": accept, "Authorization": f"Bearer {self._token}", "User-Agent": USER_AGENT}
+		if content_type is not None:
+			headers["Content-Type"] = content_type
+		return headers
+
+	def _raise_http_error(self, response: HTTPResponse) -> None:
+		if response.status_code == 429:
+			retry_after = next((v for k, v in response.headers.items() if k.lower() == "retry-after"), None)
+			try:
+				cooldown = max(1.0, float(retry_after)) if retry_after is not None else 60.0
+			except ValueError:
+				cooldown = 60.0
+			self._cooldown_until = self._clock() + cooldown
+		LichessClient._raise_http_error(response)
+
+	@staticmethod
+	def _validate_path(path: str) -> None:
+		if not path.startswith("/") or path.startswith("//"):
+			raise ValueError("path must be an absolute Lichess API path")
