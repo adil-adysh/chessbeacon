@@ -1,22 +1,24 @@
 from io import StringIO
 
-import chess
 import pytest
-
-from globalPlugins.accessibleLichess.accessible_lichess.chess_core.board import BoardState, InvalidSquareError, parse_square
+from globalPlugins.accessibleLichess.accessible_lichess.chess_core.board import (
+	BoardState,
+	InvalidSquareError,
+	parse_square,
+)
 from globalPlugins.accessibleLichess.accessible_lichess.chess_core.pgn import InvalidPGNError, PGNReview
 
 
 def test_starting_position_has_twenty_legal_moves_and_white_to_move() -> None:
 	state = BoardState()
-	assert state.board.fen() == chess.STARTING_FEN
+	assert state.board.fen() == "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
 	assert len(state.legal_moves()) == 20
 	assert state.side_to_move == "white"
 
 
 @pytest.mark.parametrize("coordinate", ["a1", "h8", "e4"])
 def test_square_coordinates_round_trip(coordinate: str) -> None:
-	assert chess.square_name(parse_square(coordinate)) == coordinate
+	assert parse_square(coordinate) == {"a1": 0, "e4": 28, "h8": 63}[coordinate]
 
 
 @pytest.mark.parametrize("coordinate", ["", "a0", "i4", "e44", "E4"])
@@ -46,6 +48,22 @@ def test_uci_move_converts_to_san_and_updates_position() -> None:
 	assert state.side_to_move == "black"
 	assert state.describe_square("e4").piece == "white pawn"
 	assert state.parse_san("e5").uci == "e7e5"
+
+
+def test_san_move_is_applied_and_recorded() -> None:
+	state = BoardState()
+	move = state.push_san("e4")
+	assert move.uci == "e2e4"
+	assert move.san == "e4"
+	assert state.describe_square("e4").piece == "white pawn"
+
+
+def test_invalid_san_move_does_not_change_board() -> None:
+	state = BoardState()
+	before = state.fen
+	with pytest.raises(ValueError, match="Invalid or illegal SAN move"):
+		state.push_san("Qh9")
+	assert state.fen == before
 
 
 def test_capture_record_names_captured_piece_including_en_passant() -> None:

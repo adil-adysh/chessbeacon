@@ -3,7 +3,6 @@ from email.message import Message
 from urllib.error import HTTPError
 
 import pytest
-
 from globalPlugins.accessibleLichess.accessible_lichess.lichess.client import (
 	LichessClient,
 	LichessConnectionError,
@@ -11,7 +10,10 @@ from globalPlugins.accessibleLichess.accessible_lichess.lichess.client import (
 	LichessRateLimitError,
 	LichessTimeoutError,
 )
-from globalPlugins.accessibleLichess.accessible_lichess.lichess.transport import HTTPResponse, urllib_transport
+from globalPlugins.accessibleLichess.accessible_lichess.lichess.transport import (
+	HTTPResponse,
+	urllib_transport,
+)
 
 
 class FakeTransport:

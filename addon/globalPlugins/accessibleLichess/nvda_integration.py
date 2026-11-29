@@ -3,17 +3,20 @@ from __future__ import annotations
 from collections.abc import Callable
 
 import chess
-import wx
-
-import gui
 import globalPluginHandler
+import gui
 import logHandler
 import ui
+import wx
 from scriptHandler import script
 
 from .accessible_lichess.controller.commands import BoardCommand, parse_board_command
 from .accessible_lichess.controller.controller import AppMode, ChessController
-from .accessible_lichess.presentation.announcements import format_position, format_square, position_announcement
+from .accessible_lichess.presentation.announcements import (
+	format_position,
+	format_square,
+	position_announcement,
+)
 
 log = logHandler.log
 _PIECE_KEYS = "kqrbnp"
@@ -342,7 +345,13 @@ class ChessDialog(wx.Dialog):
 			self.focus_selected_square()
 
 	def _execute_command(self, command: BoardCommand) -> None:
-		if command.name == "board":
+		if command.name == "move":
+			move = self.controller.play_notation(command.argument)
+			self._move_origin = None
+			self._reset_ray_cycle()
+			self._refresh()
+			self._announce_move(move)
+		elif command.name == "board":
 			self.controller.select_square(command.argument)
 			self._reset_ray_cycle()
 			self._refresh()
@@ -351,7 +360,7 @@ class ChessDialog(wx.Dialog):
 		elif command.name == "scan":
 			self._announce_rank_or_file(command.argument)
 		elif command.name == "help":
-			self._announce("Commands: b e4 goes to a square; p N lists white knights; p n lists black knights; s 1 reads a rank; s a reads a file.", force=True)
+			self._announce("Commands: type a SAN move such as e4 or Nf3, a UCI move such as e2e4, b e4 to go to a square, p N or p n to list knights, s 1 to read a rank, or s a to read a file.", force=True)
 
 	def _announce_pieces(self, prefix: str) -> None:
 		color = "white" if prefix.isupper() else "black"

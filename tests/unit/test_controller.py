@@ -1,8 +1,11 @@
 import pytest
-
-from globalPlugins.accessibleLichess.accessible_lichess.controller.controller import AppMode, ChessController
 from globalPlugins.accessibleLichess.accessible_lichess.chess_core.board import BoardState
-from globalPlugins.accessibleLichess.accessible_lichess.policies.capabilities import Capability, GameContext, PolicyError
+from globalPlugins.accessibleLichess.accessible_lichess.controller.controller import AppMode, ChessController
+from globalPlugins.accessibleLichess.accessible_lichess.policies.capabilities import (
+	Capability,
+	GameContext,
+	PolicyError,
+)
 
 
 def test_controller_moves_selected_square_and_clamps_at_board_edges() -> None:
@@ -30,11 +33,11 @@ def test_controller_reads_position_rank_in_file_order() -> None:
 
 def test_controller_lists_rank_and_file_in_display_order() -> None:
 	controller = ChessController()
-	assert controller.squares_on_rank(1) == list("a1 b1 c1 d1 e1 f1 g1 h1".split())
-	assert controller.squares_on_file("a") == list("a8 a7 a6 a5 a4 a3 a2 a1".split())
+	assert controller.squares_on_rank(1) == ["a1", "b1", "c1", "d1", "e1", "f1", "g1", "h1"]
+	assert controller.squares_on_file("a") == ["a8", "a7", "a6", "a5", "a4", "a3", "a2", "a1"]
 	controller.set_orientation(white_at_bottom=False)
-	assert controller.squares_on_rank(1) == list("h1 g1 f1 e1 d1 c1 b1 a1".split())
-	assert controller.squares_on_file("a") == list("a1 a2 a3 a4 a5 a6 a7 a8".split())
+	assert controller.squares_on_rank(1) == ["h1", "g1", "f1", "e1", "d1", "c1", "b1", "a1"]
+	assert controller.squares_on_file("a") == ["a1", "a2", "a3", "a4", "a5", "a6", "a7", "a8"]
 
 
 def test_controller_scans_diagonal_and_orthogonal_rays_from_selected_square() -> None:
@@ -77,6 +80,28 @@ def test_controller_plays_moves_offline_and_rejects_them_in_pgn_review() -> None
 	fen = controller.fen
 	with pytest.raises(ValueError, match="PGN review"):
 		controller.play_move("g1", "f3")
+	assert controller.fen == fen
+
+
+def test_controller_plays_typed_san_and_uci_moves_offline() -> None:
+	controller = ChessController()
+	assert controller.play_notation("e4").uci == "e2e4"
+	assert controller.play_notation("e7e5").san == "e5"
+	assert controller.selected_square == "e5"
+	assert controller.mode is AppMode.ANALYSIS
+
+
+def test_controller_rejects_invalid_or_pgn_typed_moves_without_mutation() -> None:
+	controller = ChessController()
+	fen = controller.fen
+	with pytest.raises(ValueError, match="Invalid or illegal"):
+		controller.play_notation("Qh9")
+	assert controller.fen == fen
+
+	controller.load_pgn('[Event "Test"]\n\n1. e4 *')
+	fen = controller.fen
+	with pytest.raises(ValueError, match="PGN review"):
+		controller.play_notation("e5")
 	assert controller.fen == fen
 
 

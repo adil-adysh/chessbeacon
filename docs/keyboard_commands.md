@@ -37,6 +37,8 @@ Press **I**, type one command, then press Enter. Escape returns to the selected 
 | `p A` / `p a` | List all white / black pieces. |
 | `s 1` | Read rank 1. |
 | `s a` | Read file a. |
+| `e4`, `Nf3` | Play a legal SAN move on the offline board. |
+| `e2e4`, `a7a8n` | Play a legal UCI move; promotion suffixes `q`, `r`, `b`, or `n` are supported. |
 | `help` | Read the supported command forms. |
 
 Online play, engine moves, evaluation, clocks, puzzles and network commands are not implemented. See [the Lichess Blind Mode tutorial](https://lichess.org/page/blind-mode-tutorial) for the reference interaction model.

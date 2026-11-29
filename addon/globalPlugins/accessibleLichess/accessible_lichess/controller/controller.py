@@ -114,16 +114,32 @@ class ChessController:
 		return rays
 
 	def play_move(self, from_square: str, to_square: str, promotion: str | None = None) -> MoveRecord:
+		self._require_offline_move_context()
+		if promotion is not None and promotion not in ("q", "r", "b", "n"):
+			raise ValueError("Promotion must be q, r, b, or n")
+		move = self._board.push_uci(from_square + to_square + (promotion or ""))
+		self._finish_local_move(move)
+		return move
+
+	def play_notation(self, notation: str) -> MoveRecord:
+		self._require_offline_move_context()
+		is_uci = len(notation) in (4, 5) and all(character in "abcdefgh12345678" for character in notation[:4].lower())
+		if is_uci:
+			move = self._board.push_uci(notation.lower())
+		else:
+			move = self._board.push_san(notation)
+		self._finish_local_move(move)
+		return move
+
+	def _require_offline_move_context(self) -> None:
 		if self._mode is AppMode.PGN_REVIEW:
 			raise ValueError("Moves are disabled during PGN review")
 		if self._mode not in (AppMode.OFFLINE_BOARD, AppMode.ANALYSIS) or self._context is not GameContext.OFFLINE_ANALYSIS:
 			raise ValueError("Local moves are only available on the offline analysis board")
-		if promotion is not None and promotion not in ("q", "r", "b", "n"):
-			raise ValueError("Promotion must be q, r, b, or n")
-		move = self._board.push_uci(from_square + to_square + (promotion or ""))
+
+	def _finish_local_move(self, move: MoveRecord) -> None:
 		self._mode = AppMode.ANALYSIS
-		self._selected_square = to_square
-		return move
+		self._selected_square = move.to_square
 
 	def set_orientation(self, white_at_bottom: bool) -> None:
 		self._white_at_bottom = white_at_bottom

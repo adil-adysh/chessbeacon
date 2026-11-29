@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-from io import StringIO
 import re
+from io import StringIO
 from typing import TextIO
 
 import chess
@@ -31,11 +31,7 @@ def _validate_movetext(text: str) -> None:
 				raise InvalidPGNError("PGN contains an unterminated comment")
 			clean.append(" ")
 			i = end + 1
-		elif body[i] == ";":
-			end = body.find("\n", i)
-			i = len(body) if end < 0 else end
-			clean.append(" ")
-		elif body[i] == "%" and (i == 0 or body[i - 1] == "\n"):
+		elif body[i] == ";" or body[i] == "%" and (i == 0 or body[i - 1] == "\n"):
 			end = body.find("\n", i)
 			i = len(body) if end < 0 else end
 			clean.append(" ")
@@ -53,9 +49,7 @@ def _validate_movetext(text: str) -> None:
 			depth -= 1
 			if depth < 0:
 				raise InvalidPGNError("PGN has an unmatched variation close")
-		elif token in {"*", "1-0", "0-1", "1/2-1/2"} or token.startswith("$") and token[1:].isdigit():
-			continue
-		elif token in {"!", "?", "!!", "??", "!?", "?!", "e.p."} or _MOVE_NUMBER.fullmatch(token) or _SAN_TOKEN.fullmatch(token):
+		elif token in {"*", "1-0", "0-1", "1/2-1/2"} or token.startswith("$") and token[1:].isdigit() or token in {"!", "?", "!!", "??", "!?", "?!", "e.p."} or _MOVE_NUMBER.fullmatch(token) or _SAN_TOKEN.fullmatch(token):
 			continue
 		else:
 			raise InvalidPGNError(f"Invalid PGN token: {token}")
