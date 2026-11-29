@@ -2,7 +2,7 @@
 
 ## Purpose and current scope
 
-ChessBeacon is a keyboard-first chess add-on for the NVDA screen reader. The repository is [adil-adysh/chessbeacon](https://github.com/adil-adysh/chessbeacon). Its current implementation is the **M0 offline board and PGN-review foundation**, not a finished live Lichess client. Preserve offline functionality while incrementally adding broadcasts, UCI engine analysis, and eventually authenticated online play.
+ChessBeacon is a keyboard-first chess add-on for the NVDA screen reader. The repository is [adil-adysh/chessbeacon](https://github.com/adil-adysh/chessbeacon). Its current implementation includes the offline board, PGN review, and local UCI engine analysis; it is not a live Lichess gameplay client. Preserve offline functionality as broadcast and authenticated online-play features evolve.
 
 **Names in the code are not fully rebranded:** the NVDA global-plugin package and installed add-on ID are currently `accessibleLichess`, its pure-Python package is `accessible_lichess`, and the artifact is `accessibleLichess-*.nvda-addon`. ChessBeacon is the product/repository name. Do not rename import paths or the manifest ID incidentally; coordinate changes across imports, SCons, packaging checks, docs, and upgrade compatibility.
 
@@ -21,6 +21,7 @@ ChessBeacon is a keyboard-first chess add-on for the NVDA screen reader. The rep
 - `addon/globalPlugins/accessibleLichess/accessible_lichess/chess_core/board.py`: `BoardState`, `SquareInfo`, `MoveRecord`, validation, legal moves, FEN, SAN/UCI, move recording.
 - `.../chess_core/pgn.py`: `PGNReview`, parsing/validation, mainline seek and previous/next.
 - `.../controller/controller.py`: `ChessController`, `AppMode`, square selection, orientation, navigation, PGN state, capability enforcement.
+- `.../engine/`: UCI engine models, configuration, asynchronous process ownership, fair-play controller, result presentation, and temporary-board variation navigation. Read `docs/engine_integration.md` before changing engine behavior.
 - `.../controller/commands.py`: parsed board-command grammar (`b`, `p`, `s`, `help`); keep input validation separate from wx handlers.
 - `.../presentation/announcements.py`: semantic chess information -> speech text, `Verbosity`, `PositionAnnouncement`. Keep output concise and testable.
 - `.../policies/capabilities.py`: `GameContext`, `Capability`, `PolicyError`, `capability_allowed`.
@@ -65,7 +66,7 @@ Some documentation may lag the code (for example the architecture prose refers t
 
 ## Engine and fair-play boundary
 
-- A future local UCI integration should use `chess.engine` from python-chess, with an external user-configured executable, worker execution, bounded engine lifecycle, cancellation, stale-result protection, and temporary boards for MultiPV exploration. Do not ship or silently download Stockfish by default.
+- The local UCI integration uses `chess.engine` from python-chess, an external user-configured executable, worker execution, bounded engine lifecycle, cancellation, stale-result protection, and temporary boards for MultiPV exploration. Preserve these boundaries. Do not ship or silently download Stockfish by default.
 - **Never make engine evaluation, candidate moves, AI coaching, tablebase evaluation or external assistance available in an active competitive game against a human**, including correspondence play. Enforce capabilities at the controller/service boundary, not only by hiding UI controls; all future MCP routes obey the same policy.
 - Recheck the game context at search start and on every transition that might invalidate a running search; cancel and discard disallowed results.
 - Do not treat present policy stubs as evidence that future online gameplay already enforces fair play.
@@ -92,10 +93,10 @@ scons
 python scripts/validate_addon_package.py
 ```
 
-**Known main-branch CI issue at time of writing:** `.github/workflows/build.yml` includes a nonexistent `addon/globalPlugins/accessible_lichess` path in the Ruff command. Audit PR #1 proposes a fix; inspect the current branch/CI before assuming it is resolved.
+The Ruff command in `.github/workflows/build.yml` checks `addon/globalPlugins/accessibleLichess`, `tests`, and `scripts`. Check the current workflow and PR diagnostics before treating a CI failure as a code failure; the Ruff version used in CI may enable newer rules than a local install.
 
 For a meaningful change, run targeted tests while developing, then the full suite, Ruff, SCons and packaging validation. Report exact commands, results and skipped checks. The validator expects exactly one `*.nvda-addon` in the repository root; remove extra old build artifacts before running it, without deleting user data.
 
-Manual NVDA acceptance checklist: install the built package, restart NVDA, open/close/reopen with `NVDA+Alt+C`, navigate edges and both orientations, inspect names/speech/focus, enter normal and special moves, load valid/invalid PGN, navigate back/forward, verify shortcuts do not hijack text fields, unload/reload the add-on. For future engine/live features additionally verify cancellation, reconnect and clean process shutdown.
+Manual NVDA acceptance checklist: install the built package, restart NVDA, open/close/reopen with `NVDA+Alt+C`, navigate edges and both orientations, inspect names/speech/focus, enter normal and special moves, load valid/invalid PGN, navigate back/forward, verify shortcuts do not hijack text fields, unload/reload the add-on. For local engine analysis, configure an installed UCI executable, check MultiPV selection and next/previous line navigation on a temporary board, return to the unchanged game position, cancel analysis, and confirm the process exits on close/unload. Live authenticated gameplay is not implemented.
 
 Update docs/keyboard commands, tests, and add-on metadata when behavior changes. In the final work report include files changed, user-visible behavior, tests/build evidence, unverified NVDA scenarios, known limitations, and the branch/PR link. Do not claim that a draft PR is merged or that the add-on is ready for rated play until the relevant tests and manual acceptance checks pass.
