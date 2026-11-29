@@ -113,12 +113,14 @@ class ChessController:
 			rays.append(ray)
 		return rays
 
-	def play_move(self, from_square: str, to_square: str) -> MoveRecord:
+	def play_move(self, from_square: str, to_square: str, promotion: str | None = None) -> MoveRecord:
 		if self._mode is AppMode.PGN_REVIEW:
 			raise ValueError("Moves are disabled during PGN review")
 		if self._mode not in (AppMode.OFFLINE_BOARD, AppMode.ANALYSIS) or self._context is not GameContext.OFFLINE_ANALYSIS:
 			raise ValueError("Local moves are only available on the offline analysis board")
-		move = self._board.push_uci(from_square + to_square)
+		if promotion is not None and promotion not in ("q", "r", "b", "n"):
+			raise ValueError("Promotion must be q, r, b, or n")
+		move = self._board.push_uci(from_square + to_square + (promotion or ""))
 		self._mode = AppMode.ANALYSIS
 		self._selected_square = to_square
 		return move
