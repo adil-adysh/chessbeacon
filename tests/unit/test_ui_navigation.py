@@ -4,6 +4,7 @@ import pytest
 
 from addon.globalPlugins.accessibleLichess.accessible_lichess.ui.navigation import (
 	Activity,
+	ApplicationCoordinator,
 	NavigationModel,
 )
 
@@ -11,6 +12,7 @@ from addon.globalPlugins.accessibleLichess.accessible_lichess.ui.navigation impo
 def test_navigation_can_open_each_menu_activity() -> None:
 	model = NavigationModel()
 	activities = (
+		Activity.CONTINUE_GAME,
 		Activity.OFFLINE,
 		Activity.ONLINE,
 		Activity.REVIEW_ANALYZE,
@@ -67,3 +69,70 @@ def test_open_rejects_non_activity_values() -> None:
 
 	with pytest.raises(TypeError, match="activity"):
 		model.open("online")
+
+
+class FakeMenu:
+	def __init__(self) -> None:
+		self.visible = False
+		self.focus_count = 0
+
+	def show(self) -> None:
+		self.visible = True
+
+	def hide(self) -> None:
+		self.visible = False
+
+	def focus(self) -> None:
+		self.focus_count += 1
+
+
+class FakeWorkspace:
+	def __init__(self) -> None:
+		self.visible = False
+		self.focus_count = 0
+		self.close_count = 0
+		self.activity: Activity | None = None
+
+	def show(self) -> None:
+		self.visible = True
+
+	def hide(self) -> None:
+		self.visible = False
+
+	def focus(self) -> None:
+		self.focus_count += 1
+
+	def show_activity(self, activity: Activity) -> None:
+		self.activity = activity
+
+
+def test_application_navigation_hides_workspace_without_closing_it() -> None:
+	navigation = NavigationModel()
+	menu = FakeMenu()
+	workspace = FakeWorkspace()
+	coordinator = ApplicationCoordinator(navigation, menu, workspace)
+
+	coordinator.open_activity(Activity.ONLINE)
+	coordinator.show_menu()
+
+	assert menu.visible
+	assert not workspace.visible
+	assert workspace.activity is Activity.ONLINE
+	assert workspace.close_count == 0
+	assert navigation.current_activity is Activity.MAIN_MENU
+
+
+def test_application_navigation_restores_previous_workspace_from_menu() -> None:
+	navigation = NavigationModel()
+	menu = FakeMenu()
+	workspace = FakeWorkspace()
+	coordinator = ApplicationCoordinator(navigation, menu, workspace)
+	coordinator.open_activity(Activity.OFFLINE)
+	coordinator.show_menu()
+
+	assert coordinator.back() is Activity.OFFLINE
+	assert not menu.visible
+	assert workspace.visible
+	assert workspace.activity is Activity.OFFLINE
+	assert workspace.focus_count == 2
+	assert workspace.close_count == 0

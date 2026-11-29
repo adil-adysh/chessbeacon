@@ -81,6 +81,7 @@ from .accessible_lichess.presentation.announcements import (
 from .accessible_lichess.presentation.board_view import BoardViewDriver
 from .accessible_lichess.sessions.models import MoveRejected, SessionStatus
 from .accessible_lichess.sessions.offline import OfflineGameSession
+from .accessible_lichess.ui.navigation import Activity, ApplicationCoordinator, NavigationModel
 
 log = logHandler.log
 _ENGINE_CONFIG_SECTION = "chessbeaconEngine"
@@ -121,10 +122,115 @@ class _NamedAccessible(wx.Accessible):
 		return wx.ACC_NOT_IMPLEMENTED, ""
 
 
+class MainMenuDialog(wx.Dialog):
+	"""Native keyboard-first activity menu shown before opening the chess workspace."""
+
+	_ACTIVITIES = (
+		(Activity.CONTINUE_GAME, "Continue Game", "Resume an available offline or Lichess game."),
+		(Activity.OFFLINE, "Play Offline", "Start, resume, or manage an offline chess game."),
+		(Activity.ONLINE, "Play Online", "Connect to Lichess, manage challenges, and open games."),
+		(Activity.WATCH_LIVE, "Watch Live — unavailable", "Live broadcasts are not available in this version."),
+		(Activity.REVIEW_ANALYZE, "Review & Analyze", "Review a PGN or analyze an eligible position."),
+		(Activity.SETTINGS, "Settings", "Configure saved game and engine preferences."),
+		(Activity.HELP, "Help", "Read ChessBeacon navigation and keyboard help."),
+	)
+
+	def __init__(
+		self,
+		parent: wx.Window,
+		on_activate: Callable[[Activity], None],
+		on_back: Callable[[], None],
+	):
+		super().__init__(parent, title="ChessBeacon — Main Menu", size=(520, 540))
+		self._on_activate = on_activate
+		self._on_back = on_back
+		panel = wx.Panel(self)
+		layout = wx.BoxSizer(wx.VERTICAL)
+		heading = wx.StaticText(panel, label="Choose an activity")
+		heading.SetName("ChessBeacon main menu")
+		layout.Add(heading, 0, wx.ALL | wx.EXPAND, 12)
+		instructions = wx.StaticText(panel, label="Use the arrow keys to choose an activity, then press Enter. Escape returns to the previous screen.")
+		instructions.Wrap(480)
+		layout.Add(instructions, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 12)
+		self.account_status = wx.StaticText(panel, label="Lichess: Not connected")
+		self.account_status.SetName("Lichess account status")
+		layout.Add(self.account_status, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 12)
+		self.activity_list = wx.ListBox(
+			panel,
+			choices=[label for _activity, label, _description in self._ACTIVITIES],
+			style=wx.LB_SINGLE,
+		)
+		self.activity_list.SetName("ChessBeacon activities")
+		self.activity_list.SetSelection(0)
+		self.activity_list.Bind(wx.EVT_LISTBOX, self._on_selection_changed)
+		layout.Add(self.activity_list, 1, wx.LEFT | wx.RIGHT | wx.EXPAND, 12)
+		self.description = wx.StaticText(panel, label=self._ACTIVITIES[0][2])
+		self.description.SetName("Selected activity description")
+		self.description.Wrap(480)
+		layout.Add(self.description, 0, wx.ALL | wx.EXPAND, 12)
+		buttons = wx.BoxSizer(wx.HORIZONTAL)
+		open_button = wx.Button(panel, label="Open")
+		open_button.SetName("Open selected ChessBeacon activity")
+		open_button.Bind(wx.EVT_BUTTON, lambda _event: self._activate_selection())
+		buttons.Add(open_button, 0, wx.RIGHT, 8)
+		close_button = wx.Button(panel, wx.ID_CANCEL, label="Back")
+		close_button.SetName("Return to the previous ChessBeacon screen")
+		close_button.Bind(wx.EVT_BUTTON, lambda _event: self._on_back())
+		buttons.Add(close_button)
+		layout.Add(buttons, 0, wx.ALL | wx.ALIGN_RIGHT, 12)
+		panel.SetSizer(layout)
+		outer = wx.BoxSizer(wx.VERTICAL)
+		outer.Add(panel, 1, wx.EXPAND)
+		self.SetSizer(outer)
+		self.Bind(wx.EVT_CHAR_HOOK, self._on_key)
+		self.Bind(wx.EVT_CLOSE, self._on_close)
+
+	def show(self) -> None:
+		self.Show()
+		self.Raise()
+
+	def hide(self) -> None:
+		self.Hide()
+
+	def focus(self) -> None:
+		self.activity_list.SetFocus()
+
+	def set_account_status(self, username: str | None) -> None:
+		label = f"Lichess: Connected as {username}" if username else "Lichess: Not connected"
+		self.account_status.SetLabel(label)
+
+	def _on_selection_changed(self, _event: wx.CommandEvent) -> None:
+		selection = self.activity_list.GetSelection()
+		if selection != wx.NOT_FOUND:
+			self.description.SetLabel(self._ACTIVITIES[selection][2])
+
+	def _activate_selection(self) -> None:
+		selection = self.activity_list.GetSelection()
+		if selection != wx.NOT_FOUND:
+			self._on_activate(self._ACTIVITIES[selection][0])
+
+	def _on_key(self, event: wx.KeyEvent) -> None:
+		if event.GetKeyCode() in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER):
+			self._activate_selection()
+		elif event.GetKeyCode() == wx.WXK_ESCAPE:
+			self._on_back()
+		else:
+			event.Skip()
+
+	def _on_close(self, event: wx.CloseEvent) -> None:
+		event.Veto()
+		self._on_back()
+
+
 class ChessDialog(wx.Dialog):
 	"""A screen-reader-friendly, keyboard-driven offline chess board."""
 
-	def __init__(self, parent: wx.Window, on_destroy: Callable[[ChessDialog], None]):
+	def __init__(
+		self,
+		parent: wx.Window,
+		on_destroy: Callable[[ChessDialog], None],
+		on_menu: Callable[[], None],
+	):
 		display = wx.GetDisplaySize()
 		size = (min(1440, max(800, display.width - 48)), min(900, max(560, display.height - 80)))
 		super().__init__(parent, title="ChessBeacon", size=size, style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER)
@@ -156,6 +262,8 @@ class ChessDialog(wx.Dialog):
 		self._variation_square = "e4"
 		self._selection_before_variation = self.controller.focused_square
 		self._on_destroy = on_destroy
+		self._on_menu = on_menu
+		self._activity = Activity.OFFLINE
 		self._last_announcement = ""
 		self._ray_indexes = {True: 0, False: 0}
 		self._ray_square = self.controller.focused_square
@@ -210,6 +318,10 @@ class ChessDialog(wx.Dialog):
 		)
 		instructions.Wrap(720)
 		board_layout.Add(instructions, 0, wx.ALL | wx.EXPAND, 8)
+		menu_button = wx.Button(board_container, label="Main menu")
+		menu_button.SetName("Return to the ChessBeacon main menu without ending the game")
+		menu_button.Bind(wx.EVT_BUTTON, lambda _event: self._on_menu())
+		board_layout.Add(menu_button, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
 		board_layout.Add(wx.StaticText(board_container, label="Current position"), 0, wx.LEFT | wx.RIGHT | wx.TOP, 8)
 		self.position = wx.TextCtrl(board_container, style=wx.TE_MULTILINE | wx.TE_READONLY | wx.TE_RICH2)
 		self.position.SetName("Chessboard position and selected square")
@@ -277,7 +389,6 @@ class ChessDialog(wx.Dialog):
 		self._clock_timer.Start(1000)
 		self._render_all()
 		self._update_game_controls()
-		self.focus_selected_square()
 		self._online_timer.Start(250)
 		if active_game_id:
 			self.online_status.SetLabel("A prior online game may still be active. Connect to Lichess to restore its state.")
@@ -326,6 +437,29 @@ class ChessDialog(wx.Dialog):
 	def focus_selected_square(self) -> None:
 		self.view.focus_square(self._display_square)
 
+	def show(self) -> None:
+		self.Show()
+		self.Raise()
+
+	def hide(self) -> None:
+		self.Hide()
+
+	def focus(self) -> None:
+		self.focus_selected_square()
+
+	def show_activity(self, activity: Activity) -> None:
+		self._activity = activity
+		self.controller.select_square(self.navigation_square)
+		self._render_all()
+
+	@property
+	def navigation_square(self) -> str:
+		return self.controller.focused_square
+
+	@property
+	def account_username(self) -> str | None:
+		return self._online_account.username if self._online_account is not None else None
+
 	def _on_square_button(self, coordinate: str) -> None:
 		if self._variation_navigator is not None:
 			self._variation_square = coordinate
@@ -347,7 +481,7 @@ class ChessDialog(wx.Dialog):
 			event.Skip()
 			return
 		if event.GetKeyCode() == wx.WXK_ESCAPE and self.FindFocus() not in self.square_buttons.values():
-			self.Close()
+			self._on_menu()
 			return
 		gesture = self._gesture_from_event(event)
 		board_focused = self.FindFocus() in self.square_buttons.values()
@@ -357,7 +491,7 @@ class ChessDialog(wx.Dialog):
 			return
 		try:
 			if action.name == "escape":
-				self.Close()
+				self._on_menu()
 			elif action.name == "move_focus" and action.argument == "up":
 				self._move_square(0, 1)
 			elif action.name == "move_focus" and action.argument == "down":
@@ -2359,46 +2493,151 @@ class ChessDialog(wx.Dialog):
 
 
 class GlobalPlugin(globalPluginHandler.GlobalPlugin):
-	"""Register one gesture to open the chess dialog; other keys stay untouched."""
+	"""Register the ChessBeacon main menu and retain one workspace across navigation."""
 
 	def __init__(self):
 		super().__init__()
 		_register_engine_config()
 		self._dialog: ChessDialog | None = None
+		self._menu: MainMenuDialog | None = None
+		self._navigation = NavigationModel()
+		self._coordinator: ApplicationCoordinator | None = None
+		self._menu_return_activity = Activity.MAIN_MENU
 		self._terminated = False
 
-	@script(description="Open the ChessBeacon chess board", gesture="kb:NVDA+alt+c")
+	@script(description="Open the ChessBeacon main menu", gesture="kb:NVDA+alt+c")
 	def script_openChessBoard(self, gesture) -> None:
 		if self._terminated:
 			return
 		try:
-			wx.CallAfter(self._show_dialog)
+			wx.CallAfter(self._show_main_menu)
 		except Exception:
-			log.exception("Could not schedule the chess dialog")
-			ui.message("Unable to open the chess board.")
+			log.exception("Could not schedule the ChessBeacon main menu")
+			ui.message("Unable to open the ChessBeacon main menu.")
 
-	def _show_dialog(self) -> None:
+	def _show_main_menu(self) -> None:
 		if self._terminated:
 			return
 		try:
-			if self._dialog is not None and self._dialog.IsShown():
-				self._dialog.Raise()
-				self._dialog.focus_selected_square()
+			if self._menu is None:
+				self._menu = MainMenuDialog(gui.mainFrame, self._activate_menu_item, self._return_from_menu)
+				self._coordinator = ApplicationCoordinator(self._navigation, self._menu, self._dialog)
+			if self._menu.IsShown():
+				self._menu.Raise()
+				self._menu.focus()
 				return
-			self._dialog = ChessDialog(gui.mainFrame, self._on_dialog_destroy)
-			self._dialog.Show()
-			self._dialog.Raise()
-			self._dialog.focus_selected_square()
+			self._menu_return_activity = self._navigation.current_activity
+			if self._dialog is not None:
+				self._navigation.remember_square(self._dialog.controller.focused_square)
+			self._menu.set_account_status(self._dialog.account_username if self._dialog is not None else None)
+			self._coordinator.show_menu()
 		except Exception:
-			log.exception("Could not create the chess dialog")
-			ui.message("Unable to open the chess board.")
+			log.exception("Could not create the ChessBeacon main menu")
+			ui.message("Unable to open the ChessBeacon main menu.")
+
+	def _return_from_menu(self) -> None:
+		if self._menu is None or self._coordinator is None:
+			return
+		if self._menu_return_activity is Activity.MAIN_MENU:
+			self._menu.hide()
+			return
+		activity = self._coordinator.back()
+		if activity is not Activity.MAIN_MENU and self._dialog is not None:
+			self._navigation.remember_square(self._dialog.controller.focused_square)
+
+	def _activate_menu_item(self, activity: Activity) -> None:
+		if activity is Activity.CONTINUE_GAME:
+			self._continue_game()
+		elif activity is Activity.WATCH_LIVE:
+			wx.MessageBox(
+				"Live broadcasts are not available in this version.",
+				"Watch Live",
+				wx.OK | wx.ICON_INFORMATION,
+				self._menu,
+			)
+		elif activity is Activity.HELP:
+			wx.MessageBox(
+				"Use the arrow keys to move through the main menu and Enter to open an activity. "
+				"In the chess workspace, arrow keys move between squares and Space or Enter selects a move. "
+				"Escape returns to the main menu. Press NVDA+Alt+C to open the menu at any time.",
+				"ChessBeacon Help",
+				wx.OK | wx.ICON_INFORMATION,
+				self._menu,
+			)
+		else:
+			self._show_workspace(activity)
+
+	def _show_workspace(self, activity: Activity) -> None:
+		if self._terminated:
+			return
+		try:
+			if self._dialog is None:
+				self._dialog = ChessDialog(gui.mainFrame, self._on_dialog_destroy, self._show_main_menu)
+			if self._coordinator is None:
+				if self._menu is None:
+					self._show_main_menu()
+				if self._menu is None:
+					return
+				self._coordinator = ApplicationCoordinator(self._navigation, self._menu, self._dialog)
+			else:
+				self._coordinator.set_workspace(self._dialog)
+			self._dialog.controller.select_square(self._navigation.remembered_square)
+			self._coordinator.open_activity(activity)
+		except Exception:
+			log.exception("Could not open ChessBeacon activity %s", activity.value)
+			ui.message("Unable to open that ChessBeacon activity.")
+
+	def _continue_game(self) -> None:
+		choices: list[tuple[str, Activity, str | None]] = []
+		dialog = self._dialog
+		if dialog is not None:
+			snapshot = dialog.session.snapshot
+			if (
+				not dialog.session.settings.analysis_only
+				and snapshot.status.value in ("active", "paused", "engineError")
+			):
+				choices.append(("Continue the current offline game", Activity.OFFLINE, None))
+			if (
+				dialog._current_game_id is not None
+				and dialog._game_session is not None
+				and dialog._game_session.snapshot is not None
+			):
+				choices.append(("Continue the current Lichess game", Activity.ONLINE, dialog._current_game_id))
+			for game in dialog._ongoing_games:
+				choices.append((f"{game.opponent}, {game.color}, {game.variant}", Activity.ONLINE, game.game_id))
+		choices.append(("Choose an unfinished saved offline game…", Activity.OFFLINE, None))
+		if len(choices) > 1:
+			selection = wx.SingleChoiceDialog(
+				self._menu,
+				"Choose a game to continue:",
+				"Continue Game",
+				[choice[0] for choice in choices],
+			)
+			try:
+				if selection.ShowModal() != wx.ID_OK:
+					return
+				choice = choices[selection.GetSelection()]
+			finally:
+				selection.Destroy()
+		else:
+			choice = choices[0]
+		self._show_workspace(choice[1])
+		if choice[2] is not None and self._dialog is not None:
+			self._dialog._start_online_game(choice[2], announce="Reconnecting to your Lichess game.")
+		elif self._dialog is not None and choice[0].startswith("Choose an unfinished"):
+			self._dialog._resume_pgn()
 
 	def _on_dialog_destroy(self, dialog: ChessDialog) -> None:
 		if self._dialog is dialog:
 			self._dialog = None
+			if self._coordinator is not None:
+				self._coordinator.set_workspace(None)
 
 	def terminate(self) -> None:
 		self._terminated = True
+		if self._menu is not None:
+			menu, self._menu = self._menu, None
+			wx.CallAfter(menu.Destroy)
 		if self._dialog is not None:
 			dialog = self._dialog
 			try:

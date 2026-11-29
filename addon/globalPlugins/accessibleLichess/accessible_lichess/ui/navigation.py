@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 from enum import Enum
+from typing import Protocol
 
 
 class Activity(str, Enum):
 	MAIN_MENU = "mainMenu"
+	CONTINUE_GAME = "continueGame"
 	OFFLINE = "offline"
 	ONLINE = "online"
 	REVIEW_ANALYZE = "reviewAnalyze"
@@ -51,3 +53,66 @@ class NavigationModel:
 		):
 			raise ValueError("square must be a coordinate from a1 through h8")
 		self._remembered_square = coordinate
+
+
+class MenuSurface(Protocol):
+	def show(self) -> None: ...
+
+	def hide(self) -> None: ...
+
+	def focus(self) -> None: ...
+
+
+class WorkspaceSurface(Protocol):
+	def show(self) -> None: ...
+
+	def hide(self) -> None: ...
+
+	def focus(self) -> None: ...
+
+	def show_activity(self, activity: Activity) -> None: ...
+
+
+class ApplicationCoordinator:
+	"""Switch visible surfaces while leaving game and worker ownership untouched."""
+
+	def __init__(self, navigation: NavigationModel, menu: MenuSurface, workspace: WorkspaceSurface | None = None):
+		self.navigation = navigation
+		self.menu = menu
+		self.workspace = workspace
+
+	def set_workspace(self, workspace: WorkspaceSurface | None) -> None:
+		self.workspace = workspace
+
+	def show_menu(self) -> None:
+		self.navigation.open(Activity.MAIN_MENU)
+		if self.workspace is not None:
+			self.workspace.hide()
+		self.menu.show()
+		self.menu.focus()
+
+	def open_activity(self, activity: Activity) -> None:
+		if activity is Activity.MAIN_MENU:
+			self.show_menu()
+			return
+		if self.workspace is None:
+			raise RuntimeError("workspace must be created before opening an activity")
+		self.navigation.open(activity)
+		self.menu.hide()
+		self.workspace.show_activity(activity)
+		self.workspace.show()
+		self.workspace.focus()
+
+	def back(self) -> Activity:
+		activity = self.navigation.back()
+		if activity is Activity.MAIN_MENU or self.workspace is None:
+			if self.workspace is not None:
+				self.workspace.hide()
+			self.menu.show()
+			self.menu.focus()
+		else:
+			self.menu.hide()
+			self.workspace.show_activity(activity)
+			self.workspace.show()
+			self.workspace.focus()
+		return activity
