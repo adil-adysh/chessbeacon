@@ -31,7 +31,7 @@ class FakeService:
 		self.analysis_starts.append((fen, position_id, callback))
 		return f"analysis-{len(self.analysis_starts)}"
 
-	def stop_analysis(self):
+	def stop_analysis(self, search_id=None):
 		self.stop_calls += 1
 		return True
 

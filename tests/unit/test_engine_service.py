@@ -7,6 +7,7 @@ import chess
 import chess.engine
 import pytest
 from globalPlugins.accessibleLichess.accessible_lichess.controller.controller import ChessController
+from globalPlugins.accessibleLichess.accessible_lichess.engine import service as engine_service
 from globalPlugins.accessibleLichess.accessible_lichess.engine.models import AnalysisStatus, EngineOptions
 from globalPlugins.accessibleLichess.accessible_lichess.engine.service import EngineService
 from globalPlugins.accessibleLichess.accessible_lichess.policies.capabilities import (
@@ -14,6 +15,37 @@ from globalPlugins.accessibleLichess.accessible_lichess.policies.capabilities im
 	GameContext,
 	PolicyError,
 )
+
+
+def test_default_engine_factory_suppresses_console_window_on_windows(monkeypatch):
+	calls = []
+	monkeypatch.setattr(engine_service.sys, "platform", "win32")
+	monkeypatch.setattr(engine_service.subprocess, "CREATE_NO_WINDOW", 0x08000000, raising=False)
+	monkeypatch.setattr(
+		engine_service.chess.engine.SimpleEngine,
+		"popen_uci",
+		lambda command, **kwargs: calls.append((command, kwargs)) or "engine",
+	)
+	factory = getattr(engine_service, "_default_engine_factory", None)
+	assert factory is not None, "EngineService needs a Windows-aware default process launcher"
+
+	assert factory("stockfish.exe", timeout=4.0) == "engine"
+	assert calls == [("stockfish.exe", {"timeout": 4.0, "creationflags": 0x08000000})]
+
+
+def test_default_engine_factory_preserves_default_process_options_off_windows(monkeypatch):
+	calls = []
+	monkeypatch.setattr(engine_service.sys, "platform", "linux")
+	monkeypatch.setattr(
+		engine_service.chess.engine.SimpleEngine,
+		"popen_uci",
+		lambda command, **kwargs: calls.append((command, kwargs)) or "engine",
+	)
+	factory = getattr(engine_service, "_default_engine_factory", None)
+	assert factory is not None, "EngineService needs a reusable default process launcher"
+
+	assert factory("stockfish", timeout=4.0) == "engine"
+	assert calls == [("stockfish", {"timeout": 4.0})]
 
 
 @dataclass
@@ -113,6 +145,29 @@ def test_service_fails_closed_without_authorization_guard(tmp_path) -> None:
 			service.start_analysis(chess.STARTING_FEN, _options(tmp_path), position_id="position-1")
 		with pytest.raises(PolicyError):
 			service.configure_engine(_options(tmp_path))
+		assert not created.is_set()
+	finally:
+		service.shutdown()
+
+
+def test_engine_opponent_fails_closed_without_offline_game_guard(tmp_path) -> None:
+	created = threading.Event()
+	engine = FakeEngine()
+	service = EngineService(engine_factory=lambda *_args, **_kwargs: (created.set(), engine)[1])
+	completed = threading.Event()
+	results = []
+	try:
+		service.start_opponent_move(
+			chess.STARTING_FEN,
+			_options(tmp_path),
+			"medium",
+			session_id="game-1",
+			position_revision=0,
+			callback=lambda result: (results.append(result), completed.set()),
+		)
+		assert completed.wait(2)
+		assert results[0].uci is None
+		assert "offline-game authorization guard" in results[0].error
 		assert not created.is_set()
 	finally:
 		service.shutdown()

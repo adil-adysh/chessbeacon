@@ -56,6 +56,7 @@ from .accessible_lichess.offline.persistence import (
 	resume_game,
 	serialize_session,
 )
+from .accessible_lichess.offline.preferences import save_game_preferences
 from .accessible_lichess.policies.capabilities import Capability, PolicyError
 from .accessible_lichess.presentation.announcements import (
 	ClockWarningTracker,
@@ -68,7 +69,7 @@ from .accessible_lichess.presentation.announcements import (
 	summary_announcement,
 )
 from .accessible_lichess.presentation.board_view import BoardViewDriver
-from .accessible_lichess.sessions.models import MoveRejected
+from .accessible_lichess.sessions.models import MoveRejected, SessionStatus
 from .accessible_lichess.sessions.offline import OfflineGameSession
 
 log = logHandler.log
@@ -97,8 +98,8 @@ def _register_engine_config() -> None:
 		"whiteName": 'string(default="White")',
 		"blackName": 'string(default="Black")',
 	}
-class _SquareAccessible(wx.Accessible):
-	"""Expose changing square contents as the native button's MSAA name."""
+class _NamedAccessible(wx.Accessible):
+	"""Expose an authored control name through the native MSAA accessibility API."""
 
 	def __init__(self, window: wx.Window, name: str):
 		super().__init__(window)
@@ -130,6 +131,7 @@ class ChessDialog(wx.Dialog):
 		)
 		self.engine_service = EngineService(
 			authorize=lambda: self.controller.require_capability(Capability.ENGINE_RECOMMENDATIONS),
+			authorize_opponent=self._authorize_engine_opponent,
 		)
 		self.engine_controller = EngineAnalysisController(self.controller, self.engine_service)
 		self._engine_shutdown = False
@@ -195,14 +197,14 @@ class ChessDialog(wx.Dialog):
 		self.board_panel.SetName("Chessboard squares")
 		self.board_grid = wx.GridSizer(rows=8, cols=8, vgap=1, hgap=1)
 		self.square_buttons: dict[str, wx.Button] = {}
-		self._square_accessibility: dict[str, _SquareAccessible] = {}
+		self._square_accessibility: dict[str, _NamedAccessible] = {}
 		for coordinate in self.controller.ordered_squares():
 			button = wx.Button(self.board_panel, label=coordinate.upper(), style=wx.BU_EXACTFIT)
 			accessible_name = self._square_accessible_name(coordinate)
 			if hasattr(button, "SetAccessibleName"):
 				button.SetAccessibleName(accessible_name)
 			else:
-				accessible = _SquareAccessible(button, accessible_name)
+				accessible = _NamedAccessible(button, accessible_name)
 				button.SetAccessible(accessible)
 				self._square_accessibility[coordinate] = accessible
 			button.SetMinSize((64, 38))
@@ -883,18 +885,27 @@ class ChessDialog(wx.Dialog):
 		layout = wx.BoxSizer(wx.VERTICAL)
 		fields = wx.FlexGridSizer(rows=0, cols=2, vgap=8, hgap=8)
 		opponent = wx.Choice(panel, choices=["Freeform analysis board", "Two local players", "Play against engine"])
+		opponent.SetName("Opponent")
 		opponent.SetSelection({"analysis": 0, "human": 1, "engine": 2}.get(defaults["opponent"], 0))
 		color = wx.Choice(panel, choices=["White", "Black", "Random"])
+		color.SetName("Your color")
 		color.SetSelection({"white": 0, "black": 1, "random": 2}.get(defaults["playerColor"], 0))
 		difficulty = wx.Choice(panel, choices=["Beginner", "Easy", "Medium", "Hard", "Maximum"])
+		difficulty.SetName("Engine strength")
 		difficulty.SetSelection({"beginner": 0, "easy": 1, "medium": 2, "hard": 3, "maximum": 4}.get(defaults["engineDifficulty"], 2))
 		engine_path = wx.TextCtrl(panel, value=self.engine_path.GetValue())
+		engine_path.SetName("Engine executable")
 		white_name = wx.TextCtrl(panel, value=defaults["whiteName"])
+		white_name.SetName("White player name")
 		black_name = wx.TextCtrl(panel, value=defaults["blackName"])
+		black_name.SetName("Black player name")
 		clock_minutes = wx.SpinCtrl(panel, min=0, max=240, initial=defaults["clockMinutes"])
+		clock_minutes.SetName("Clock minutes, zero disables the clock")
 		increment = wx.SpinCtrl(panel, min=0, max=120, initial=defaults["incrementSeconds"])
+		increment.SetName("Clock increment seconds")
 		auto_flip = wx.CheckBox(panel, label="Flip board automatically after each turn")
 		auto_flip.SetValue(defaults["autoFlip"])
+		named_accessibles: list[wx.Accessible] = []
 		for label, control in (
 			("Opponent", opponent),
 			("Your color", color),
@@ -905,6 +916,9 @@ class ChessDialog(wx.Dialog):
 			("Clock minutes (0 = off)", clock_minutes),
 			("Increment seconds", increment),
 		):
+			accessible = _NamedAccessible(control, label)
+			control.SetAccessible(accessible)
+			named_accessibles.append(accessible)
 			fields.Add(wx.StaticText(panel, label=label), 0, wx.ALIGN_CENTER_VERTICAL)
 			fields.Add(control, 1, wx.EXPAND)
 		fields.AddGrowableCol(1, 1)
@@ -964,16 +978,12 @@ class ChessDialog(wx.Dialog):
 				black_name=black_name.GetValue().strip(),
 				analysis_only=analysis_only,
 			)
-			config.conf[_GAME_CONFIG_SECTION].update({
-				"opponent": "analysis" if settings.analysis_only else settings.opponent.value,
-				"playerColor": settings.player_color.value,
-				"engineDifficulty": settings.engine_difficulty.value,
-				"clockMinutes": clock_preference,
-				"incrementSeconds": increment_preference,
-				"autoFlip": settings.auto_flip,
-				"whiteName": settings.white_name,
-				"blackName": settings.black_name,
-			})
+			save_game_preferences(
+				config.conf[_GAME_CONFIG_SECTION],
+				settings,
+				clock_minutes=clock_preference,
+				increment_seconds=increment_preference,
+			)
 			return settings
 		except ValueError as error:
 			self._announce(str(error), force=True)
@@ -1005,8 +1015,17 @@ class ChessDialog(wx.Dialog):
 		self._apply_auto_orientation(session.snapshot)
 		self._render_all()
 		self._update_game_controls()
+		self.focus_selected_square()
 		if engine_controller is not None:
 			engine_controller.start_if_engine_turn()
+
+	def _authorize_engine_opponent(self) -> None:
+		if (
+			self.controller.mode is AppMode.ONLINE_GAME
+			or self.session.settings.opponent is not OpponentKind.ENGINE
+			or self.session.snapshot.status is not SessionStatus.ACTIVE
+		):
+			raise PolicyError("Engine opponent access is limited to an active offline computer game")
 
 	def _confirm_replace(self, on_ready: Callable[[], None]) -> None:
 		if not self._dirty:
@@ -1636,6 +1655,9 @@ class ChessDialog(wx.Dialog):
 		if self._current_game_id is not None and self._current_game_id != game_id:
 			self._announce("Another online game session is still active.", force=True)
 			return
+		if self.engine_opponent_controller is not None:
+			self.engine_opponent_controller.cancel()
+		self.engine_controller.stop_analysis()
 		try:
 			self.controller.begin_online_game(game_id)
 		except ValueError as error:

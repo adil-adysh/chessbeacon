@@ -98,9 +98,15 @@ def _options(tmp_path, **kwargs) -> EngineOptions:
 	return EngineOptions(path=str(path), **kwargs)
 
 
+def _opponent_service(*args, **kwargs) -> EngineService:
+	kwargs.setdefault("authorize", lambda: None)
+	kwargs.setdefault("authorize_opponent", lambda: None)
+	return EngineService(*args, **kwargs)
+
+
 def test_opponent_search_uses_play_and_returns_legal_move_without_analysis_variations(tmp_path):
 	engine = FakeUciEngine()
-	service = EngineService(engine_factory=lambda *_args, **_kwargs: engine)
+	service = _opponent_service(engine_factory=lambda *_args, **_kwargs: engine)
 	completed = threading.Event()
 	results = []
 	request_id = service.start_opponent_move(
@@ -122,9 +128,40 @@ def test_opponent_search_uses_play_and_returns_legal_move_without_analysis_varia
 	service.shutdown()
 
 
+def test_engine_opponent_uses_distinct_authorization_from_analysis(tmp_path):
+	engine = FakeUciEngine()
+	analysis_denied = threading.Event()
+	opponent_authorized = threading.Event()
+
+	def deny_analysis():
+		analysis_denied.set()
+		raise AssertionError("engine-opponent play must not use the analysis authorization")
+
+	service = _opponent_service(
+		engine_factory=lambda *_args, **_kwargs: engine,
+		authorize=deny_analysis,
+		authorize_opponent=opponent_authorized.set,
+	)
+	completed = threading.Event()
+	results = []
+	service.start_opponent_move(
+		chess.STARTING_FEN,
+		_options(tmp_path),
+		EngineDifficulty.MEDIUM,
+		session_id="game-1",
+		position_revision=0,
+		callback=lambda result: (results.append(result), completed.set()),
+	)
+	assert completed.wait(2)
+	assert results[0].uci == "e2e4"
+	assert opponent_authorized.is_set()
+	assert not analysis_denied.is_set()
+	service.shutdown()
+
+
 def test_engine_difficulty_uses_advertised_strength_and_bounded_fallback(tmp_path):
 	engine = FakeUciEngine()
-	service = EngineService(engine_factory=lambda *_args, **_kwargs: engine)
+	service = _opponent_service(engine_factory=lambda *_args, **_kwargs: engine)
 	completed = threading.Event()
 	results = []
 	service.start_opponent_move(
@@ -142,7 +179,7 @@ def test_engine_difficulty_uses_advertised_strength_and_bounded_fallback(tmp_pat
 	service.shutdown()
 
 	weak_engine = FakeUciEngine(strengths=False)
-	fallback_service = EngineService(engine_factory=lambda *_args, **_kwargs: weak_engine)
+	fallback_service = _opponent_service(engine_factory=lambda *_args, **_kwargs: weak_engine)
 	fallback_complete = threading.Event()
 	fallback_results = []
 	fallback_service.start_opponent_move(
@@ -161,7 +198,7 @@ def test_engine_difficulty_uses_advertised_strength_and_bounded_fallback(tmp_pat
 
 def test_illegal_or_missing_engine_move_returns_typed_error(tmp_path):
 	engine = FakeUciEngine(illegal=True)
-	service = EngineService(engine_factory=lambda *_args, **_kwargs: engine)
+	service = _opponent_service(engine_factory=lambda *_args, **_kwargs: engine)
 	completed = threading.Event()
 	results = []
 	service.start_opponent_move(
@@ -180,7 +217,7 @@ def test_illegal_or_missing_engine_move_returns_typed_error(tmp_path):
 
 def test_stopping_opponent_search_cancels_uci_play(tmp_path):
 	engine = FakeUciEngine(block=True)
-	service = EngineService(engine_factory=lambda *_args, **_kwargs: engine)
+	service = _opponent_service(engine_factory=lambda *_args, **_kwargs: engine)
 	completed = threading.Event()
 	results = []
 	request_id = service.start_opponent_move(
@@ -229,7 +266,7 @@ def test_opponent_search_finishes_before_later_analysis_uses_engine(tmp_path):
 			})()
 
 	engine = SerialEngine()
-	service = EngineService(engine_factory=lambda *_args, **_kwargs: engine)
+	service = _opponent_service(engine_factory=lambda *_args, **_kwargs: engine)
 	opponent_done = threading.Event()
 	opponent_results = []
 	service.start_opponent_move(

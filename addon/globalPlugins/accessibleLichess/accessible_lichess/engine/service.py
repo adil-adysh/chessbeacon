@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import logging
+import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -27,23 +29,33 @@ log = logging.getLogger(__name__)
 _ENGINE_OPTIONS = {"Threads": "threads", "Hash": "hash_mb"}
 
 
+def _default_engine_factory(command: str, *, timeout: float) -> Any:
+	"""Start UCI engines without opening a console window on Windows."""
+	popen_options = {}
+	if sys.platform == "win32":
+		popen_options["creationflags"] = subprocess.CREATE_NO_WINDOW
+	return chess.engine.SimpleEngine.popen_uci(command, timeout=timeout, **popen_options)
+
+
 class EngineService:
 	"""Owns one external UCI process and serializes its lifecycle off the UI thread."""
 
 	def __init__(
 		self,
 		*,
-		engine_factory: Callable[..., Any] = chess.engine.SimpleEngine.popen_uci,
+		engine_factory: Callable[..., Any] = _default_engine_factory,
 		startup_timeout: float = 10.0,
 		shutdown_timeout: float = 2.0,
 		max_search_seconds: float = 600.0,
 		authorize: Callable[[], None] | None = None,
+		authorize_opponent: Callable[[], None] | None = None,
 	):
 		self._engine_factory = engine_factory
 		self._startup_timeout = startup_timeout
 		self._shutdown_timeout = shutdown_timeout
 		self._max_search_seconds = max_search_seconds
 		self._authorize = authorize
+		self._authorize_opponent = authorize_opponent
 		self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ChessBeaconEngine")
 		self._lock = threading.RLock()
 		self._engine: Any | None = None
@@ -243,8 +255,14 @@ class EngineService:
 			raise PolicyError("Engine access requires an explicit fair-play authorization guard")
 		self._authorize()
 
-	def _ensure_engine(self, options: EngineOptions) -> None:
-		self._require_authorized()
+	def _require_opponent_authorized(self) -> None:
+		if self._authorize_opponent is None:
+			raise PolicyError("Engine-opponent access requires an explicit offline-game authorization guard")
+		self._authorize_opponent()
+
+	def _ensure_engine(self, options: EngineOptions, *, opponent: bool = False) -> None:
+		authorize = self._require_opponent_authorized if opponent else self._require_authorized
+		authorize()
 		with self._lock:
 			if self._engine is not None and self._engine_path == options.path:
 				engine = self._engine
@@ -259,7 +277,7 @@ class EngineService:
 		try:
 			engine.ping()
 			self._configure_options(engine, options)
-			self._require_authorized()
+			authorize()
 		except Exception:
 			try:
 				engine.close()
@@ -439,7 +457,9 @@ class EngineService:
 			)
 			return
 		try:
-			self._ensure_engine(options)
+			self._require_opponent_authorized()
+			self._ensure_engine(options, opponent=True)
+			self._require_opponent_authorized()
 			with self._lock:
 				engine = self._engine
 				if engine is None:
@@ -458,7 +478,9 @@ class EngineService:
 					callback,
 				)
 				return
+			self._require_opponent_authorized()
 			play_result = engine.play(board.copy(stack=True), limit)
+			self._require_opponent_authorized()
 			move = getattr(play_result, "move", None)
 			with self._lock:
 				cancelled = request_id in self._cancelled_searches

@@ -39,6 +39,8 @@ The labeled **Offline chess** buttons do not add board-key shortcuts. They remai
 
 When replacing a changed game or closing the dialog, choose Save, Discard, or Cancel. File reading and writing run in background workers. The board can be reviewed without replacing the current session.
 
+The New Game dialog gives each choice and text/spin control an accessible name. After starting a game, focus returns to the selected board square.
+
 ## Command input
 
 Press **I**, type one command, then press Enter. Escape returns to the selected board square.

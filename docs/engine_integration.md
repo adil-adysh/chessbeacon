@@ -11,7 +11,7 @@ The same configured UCI executable can play the engine-opponent side of an offli
 3. Activate **Browse…** and select `stockfish.exe`, or type its full path in the executable field.
 4. Set the requested Threads and Hash MB, then activate **Analyze current position**.
 
-ChessBeacon checks that the selected path points to a file and waits for the UCI engine to initialize. Missing files, unsupported options, startup failures and engine crashes are reported in the dialog and through speech. The process starts only when analysis is requested.
+ChessBeacon checks that the selected path points to a file and waits for the UCI engine to initialize. Missing files, unsupported options, startup failures and engine crashes are reported in the dialog and through speech. The process starts only when analysis or an engine move is requested. On Windows, it starts with `CREATE_NO_WINDOW`, so it does not open a console window.
 
 Any UCI engine supported by python-chess's UCI protocol can be selected. Stockfish is the documented target. Options such as Threads, Hash and MultiPV are used only when the engine advertises them. If MultiPV is unavailable, ChessBeacon reports the single line actually returned. A request above an engine's advertised MultiPV maximum is capped to that maximum.
 
