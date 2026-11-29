@@ -37,13 +37,15 @@ ChessBeacon has one native 8×8 board and a separate command input. Keyboard boa
 
 ## Public spectator workspace
 
-Watch Live opens from the main menu and lists active Arena tournaments and their games that have status `started`. Selecting a game opens a separate, read-only board on the public game stream, which is delayed by three plies. Board focus gestures inspect or navigate the displayed position; Space/Enter only focus the square button and never select or submit chess moves. The command field accepts `prev`, `next`, `live`, `eval`, `best`, `prev line`, `next line`, and `stop`. SAN/UCI move commands are rejected in this workspace. PGN history navigation is available only after a validated export; otherwise previous/next history reports that it is unavailable. **Home** or `live` returns to the latest available stream position; **End** returns to the latest confirmed position in the exported PGN. Engine analysis and temporary PV navigation do not alter the server position and are disabled whenever the user's own account has an active competitive game.
+Watch Live opens from the main menu and lists active Arena tournaments and their games that have status `started`. Selecting a game opens a separate, read-only board on the public game stream, which is delayed by three plies. Board focus gestures inspect or navigate the displayed position; Space/Enter only focus the square button and never submit chess moves. The command field accepts `view`, `analyze`, `line`, `lines`, `nextline`, `selectline`, `readline`, branch-tree commands, `prev`, `next`, `live`, `eval`, `best`, `prev line`, `next line`, and `stop`. SAN/UCI input in View is rejected; in Analyze it changes only the copied branch. No command submits a move to the spectator game. PGN history navigation is available only after a validated export; otherwise previous/next history reports that it is unavailable. **Home** or `live` returns to the latest available stream position; **End** returns to the latest confirmed position in the exported PGN. Engine analysis and temporary branch exploration are disabled whenever the user's own account has an active competitive game.
 
 These controls are local workspace behavior, not Lichess page shortcuts. The stream may lag the playing site; “live” refers to Lichess's latest available spectator event.
 
 ## Engine analysis focus and commands
 
-These commands require an eligible offline analysis, training or completed-game review context and a current engine result. Controller and engine service capability checks remain authoritative. Active competitive account games deny engine recommendations even when another board is displayed.
+The `view`, `analyze`, `play`, `line`, `lines`, `nextline`, `selectline`, `readline`, `branch`, `parent`, `root`, `back`, `undo` and `redo` commands are ChessBeacon-specific extensions. They are not Lichess keyboard shortcuts. `line` and `lines` use bounded local staged MultiPV analysis; they do not invoke Lichess server analysis. See [branch exploration syntax](branch_exploration_syntax.md).
+
+These commands require an eligible offline analysis, training, completed-game review or guarded spectator context and a current engine result. Controller and engine service capability checks remain authoritative. Active competitive account games deny engine recommendations even when another board is displayed.
 
 | Lichess key or command | Lichess context | ChessBeacon behavior | Desired behavior and limitation | Status | Regression test |
 |---|---|---|---|---|---|
@@ -68,6 +70,6 @@ The tutorial documents puzzle-only `V` to view the solution and interactive “L
 
 - Board shortcuts are ignored when focus is outside a square button or is in the command field. Ctrl+O and Ctrl+F are likewise board-only gestures.
 - The command field supports existing ChessBeacon board commands plus the listed game-information and engine-analysis commands. Parsing does not grant permissions; the controller and engine service perform context checks.
-- `Shift+G` is unavailable while reviewing an archived PGN, unless the user starts a separate analysis branch in a future workflow. In the current UI it can step through a selected engine PV from its root.
+- `Shift+G` cannot play in View or alter an archived PGN. Analyze moves stay in the separate hypothetical branch; Play moves route through their owning game session.
 - Participant-game history is reconstructed from its authoritative UCI sequence. Watch Game history comes from validated PGN clipped to a FEN confirmed by the public stream; if it cannot be reconciled, no earlier positions are inferred. Reviewing history leaves the latest confirmed state intact, and Watch Game never submits moves.
 - This is keyboard-command compatibility, not a claim of feature parity with Lichess. Challenge setup, tournaments, puzzles, broadcasts, server analysis, takebacks, and computer-opponent play are not all implemented in ChessBeacon.

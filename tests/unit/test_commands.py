@@ -74,11 +74,13 @@ def test_parse_board_command_rejects_non_text_input() -> None:
 		("selectline 3", BoardCommand("analysis_select_line", "3")),
 		("readline", BoardCommand("analysis_read_line")),
 		("branch", BoardCommand("analysis_branch")),
+		("branch 2", BoardCommand("analysis_branch", "2")),
 		("parent", BoardCommand("analysis_parent")),
 		("root", BoardCommand("analysis_root")),
 		("back", BoardCommand("analysis_back")),
 		("undo", BoardCommand("analysis_undo")),
 		("redo", BoardCommand("analysis_redo")),
+		("redo 3", BoardCommand("analysis_redo", "3")),
 	],
 )
 def test_parse_analysis_mode_and_exploration_commands(text, expected):
@@ -91,6 +93,7 @@ def test_parse_analysis_mode_and_exploration_commands(text, expected):
 		"line 0(4)", "line 5(4)", "line 2>1(1)", "line 1>2>3>1>2>3>1>2>1(9)",
 		"line 1(11m)", "line 1(0)", "line 1(x)", "lines 0(4)", "lines 5(4)",
 		"lines 2(11m)", "line 1 4", "line 1((4))", "nextline 1(21)", "selectline 0",
+		"branch 0", "branch 5", "redo 0",
 	]
 )
 def test_parse_analysis_mode_commands_rejects_invalid_bounds(text):

@@ -148,3 +148,22 @@ The board-only observations above predate the offline-gameplay workflow. The dia
 | Resume PGN | Resume an unfinished local file and try a completed/online file | Eligible game restores full history paused; unsupported files are refused without changing the current session | | Not run |
 | Unsaved replacement | Start a replacement game or close with edits; choose Save, Discard, Cancel | Each choice behaves as labeled; Cancel leaves the current game and focus available | | Not run |
 | Unload cleanup | Close/reload NVDA during clock and engine activity | Timer stops, worker result is ignored, UCI process exits, and no orphan remains | | Not run |
+
+## Unified modes and branch exploration — current implementation
+
+Unit tests cover the branch/mode model, command grammar, deadlines, authorization rechecks and semantic speech. Live NVDA checks must be recorded against the rebuilt package below; do not mark runtime scenarios as passed from pytest alone.
+
+| Scenario | Action | Expected focus/speech | Observed text and focus name/role | Pass |
+| --- | --- | --- | --- | --- |
+| PGN View to Analyze | Load a PGN, type `analyze` | One Analyze mode message; board stays on source square and branch FEN matches the selected PGN position | | Not run |
+| Isolated move | In Analyze, enter `e4` or select e2/e4 | Hypothetical move is spoken; source PGN FEN/history remain unchanged | | Not run |
+| Resume branch | Type `view`, then `analyze` at the same source position | Existing branch tree and cursor return | | Not run |
+| Branch tree | Create sibling moves, type `branch`, then `branch 2` / `undo` / `redo` | Choices are spoken in SAN; selected child is rendered; focus stays on a square | | Not run |
+| Rank path | Configure UCI, run `line 2>1(4)` | Ranks are re-searched at successive positions; final score is from the exact final FEN | | Not run |
+| Root candidates | Run `lines 4(8)`, then `selectline 2` and `readline` | Only returned candidates are available; selection speaks concise summary; full line is read only on request | | Not run |
+| Browse selected line | Select a completed line; type `next line` then `prev line` | SAN moves are spoken one at a time; branch board advances and returns without changing source history | | Not run |
+| Partial PV and bounds | Use a short PV or invalid count/path/length | Partial status and actual count are spoken; invalid text stays editable | | Not run |
+| Cancellation/policy | Stop a search or make an account-policy transition during a stage | Search stops; stale or unauthorized result is not announced | | Not run |
+| Spectator live update | Analyze a spectator position while new stream snapshots arrive, then type `view` | Branch stays frozen during updates; source view restores selected snapshot; focus does not jump | | Not run |
+| Active-game denial | With any competitive account game active, type `analyze`, `line`, and `lines` in View | Analyze/engine actions are denied; no engine recommendation is spoken | | Not run |
+| Command typing | Focus command field and type mode/line text including `L` | Native text entry is preserved; successful command clears once; invalid command remains editable | | Not run |

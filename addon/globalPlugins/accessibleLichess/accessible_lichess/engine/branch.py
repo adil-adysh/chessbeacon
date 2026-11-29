@@ -68,6 +68,10 @@ class AnalysisBranch:
 		return self._nodes[self._current_node_id]
 
 	@property
+	def current_children(self) -> tuple[AnalysisNode, ...]:
+		return tuple(self._nodes[node_id] for node_id in self.current_node.child_ids)
+
+	@property
 	def current_fen(self) -> str:
 		return self.current_node.fen
 

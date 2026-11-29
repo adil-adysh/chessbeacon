@@ -69,6 +69,11 @@ class ChessController:
 	def interaction_mode(self) -> InteractionMode:
 		return self._interaction_mode.mode
 
+	@property
+	@_controller_locked
+	def interaction_mode_state(self) -> InteractionModeState:
+		return self._interaction_mode
+
 	@_controller_locked
 	def set_interaction_mode(
 		self,

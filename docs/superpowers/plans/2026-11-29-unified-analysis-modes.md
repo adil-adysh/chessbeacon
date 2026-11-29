@@ -48,25 +48,25 @@
 - Produces: `AnalysisNode(node_id, parent_node_id, san, uci, fen, ply_depth, source, position_id, evaluation, child_ids)` and `AnalysisBranch(source_session_id: str, source_position_id: str, root_fen: str)` with `board -> chess.Board`, `current_fen -> str`, `current_node_id -> str`, `position_id -> str`, `revision -> int`, `history -> tuple[AnalysisNode, ...]`, `push_notation(notation: str, source: str = "user") -> AnalysisNode`, `undo() -> AnalysisNode | None`, `redo(child_id: str | None = None) -> AnalysisNode | None`, `parent() -> AnalysisNode | None`, `root() -> AnalysisNode`, `select_node(node_id: str) -> AnalysisNode`, and `associate_engine_result(result: AnalysisResult) -> None`.
 - Consumes: existing `GameContext`, `Capability`, `PolicyError`, and `BoardState`; no NVDA/wx imports.
 
-- [ ] **Step 1: Write failing branch and mode tests**
+- [x] **Step 1: Write failing branch and mode tests**
 
 Add tests proving an analysis branch copies the root, legal SAN/UCI moves affect only its board, illegal notation preserves cursor/state, undo/redo/parent/root/select-node work across sibling variations, node SAN/UCI/FEN/source metadata and revisions are correct, and results are associated with the exact analyzed node. Add mode tests that unauthorized Analyze/Play transitions fail closed and that a mode switch leaves `GameContext` unchanged.
 
-- [ ] **Step 2: Run focused tests to verify failure**
+- [x] **Step 2: Run focused tests to verify failure**
 
 Run: `python -m pytest tests/unit/test_analysis_branch.py tests/unit/test_interaction_mode.py tests/unit/test_controller.py -q`
 Expected: FAIL because the branch and independent interaction mode are not implemented.
 
-- [ ] **Step 3: Implement mode state and `AnalysisBranch`**
+- [x] **Step 3: Implement mode state and `AnalysisBranch`**
 
 Use a copied `chess.Board` rooted from the validated FEN; retain an in-memory parent/children tree and cursor so a user move can branch without destroying sibling lines. Keep app/session `AppMode` and interaction state separate. `set_interaction_mode` receives source capability callbacks and fails closed for Analyze/Play; engine searches still check their service/controller guards separately. Have `ChessController` reject board move entry in `VIEW`; leave session-owned move submission for the later UI routing task.
 
-- [ ] **Step 4: Run focused tests**
+- [x] **Step 4: Run focused tests**
 
 Run: `python -m pytest tests/unit/test_analysis_branch.py tests/unit/test_interaction_mode.py tests/unit/test_controller.py -q`
 Expected: PASS; source PGN and original controller board remain unchanged by branch moves.
 
-- [ ] **Step 5: Commit stage 1**
+- [x] **Step 5: Commit stage 1**
 
 ```bash
 git add addon/globalPlugins/accessibleLichess/accessible_lichess/controller/interaction_mode.py addon/globalPlugins/accessibleLichess/accessible_lichess/engine/branch.py addon/globalPlugins/accessibleLichess/accessible_lichess/controller/controller.py tests/unit/test_interaction_mode.py tests/unit/test_analysis_branch.py tests/unit/test_controller.py
@@ -88,25 +88,25 @@ git commit -m "feat: add isolated analysis branches and interaction modes"
 - Produces `ExplorationBudgets(per_stage_seconds: float = 10.0, overall_seconds: float = 60.0)` and `EngineExplorationService(engine_service: EngineService)` with `explore_line(fen, source_position_id, rank_path, requested_plies, options, *, budgets, authorize, is_current, callback) -> str`, `explore_lines(fen, source_position_id, count, requested_plies, options, *, budgets, authorize, is_current, callback) -> str`, and `cancel(job_id: str) -> bool`.
 - Consumes: `EngineService.start_analysis(...)`/`stop_analysis(...)`, `AnalysisResult`, `Variation`, `EngineOptions`, and branch legal move validation. The exploration service owns one job at a time per `EngineService`; it never creates a second process.
 
-- [ ] **Step 1: Write failing staged-search tests**
+- [x] **Step 1: Write failing staged-search tests**
 
 Use deterministic fake UCI output to test rank 2 at root followed by rank 1 after the chosen move; separate search at each explicit selector; one PV for the remainder; final evaluation at the final FEN; `lines` uses root MultiPV PVs but separately evaluates each final line FEN; missing MultiPV and short PV are partial; malformed/illegal PV is rejected; per-stage/overall time bounds stop work; cancellation and capability changes prevent later stages; concurrent exploration requests do not overlap. Verify the exploration request uses no more than four candidates even if general engine preferences allow more.
 
-- [ ] **Step 2: Run the focused test to verify failure**
+- [x] **Step 2: Run the focused test to verify failure**
 
 Run: `python -m pytest tests/unit/test_engine_exploration.py -q`
 Expected: FAIL because the exploration service and result types are not present.
 
-- [ ] **Step 3: Implement immutable results and bounded exploration orchestration**
+- [x] **Step 3: Implement immutable results and bounded exploration orchestration**
 
 Orchestrate each stage through the existing service callback and retain the active underlying search ID for cancellation. Apply exact bounds from the design, set the requested PV length for the remaining continuation, validate every selected move using python-chess, push only on a temporary copy, and obtain a fresh final-position score (including one final-position search per `lines` candidate). Check `authorize()` and `is_current()` before each stage and again before delivery. Enforce both configured per-stage and overall budgets, including for depth-limited searches. Preserve the engine's actual candidate count; do not clamp invalid user requests.
 
-- [ ] **Step 4: Run focused exploration and engine-service tests**
+- [x] **Step 4: Run focused exploration and engine-service tests**
 
 Run: `python -m pytest tests/unit/test_engine_exploration.py tests/unit/test_engine_service.py tests/unit/test_engine_controller.py -q`
 Expected: PASS; existing engine process ownership, engine-opponent service, and fair-play checks still hold.
 
-- [ ] **Step 5: Commit stage 2**
+- [x] **Step 5: Commit stage 2**
 
 ```bash
 git add addon/globalPlugins/accessibleLichess/accessible_lichess/engine/exploration.py addon/globalPlugins/accessibleLichess/accessible_lichess/engine/service.py addon/globalPlugins/accessibleLichess/accessible_lichess/engine/models.py addon/globalPlugins/accessibleLichess/accessible_lichess/engine/configuration.py tests/unit/test_engine_exploration.py tests/unit/test_engine_service.py
@@ -125,25 +125,25 @@ git commit -m "feat: add staged MultiPV line exploration"
 - Produces validated exploration command values with rank path, requested plies, or candidate count; `parse_board_command(text: str) -> BoardCommand` continues to reject malformed input with `ValueError` and `execute_board_command` continues to preserve failed input.
 - Grammar: `line <rank-path>(<length>)`; `lines <count>(<length>)`; `nextline` followed by the same rank-path form; whitespace around tokens is accepted; length is positive plies or a positive integer followed by `m` meaning twice that many plies.
 
-- [ ] **Step 1: Add parser tests for valid syntax and boundaries**
+- [x] **Step 1: Add parser tests for valid syntax and boundaries**
 
 Add tests for all supplied forms including `line 1(4)`, `line 2>1(4)`, `line 2>1>2(6)`, `line 1(4m)`, `lines 4(8)`, and `nextline 2>1(4)`, including whitespace/case variation. Test invalid ranks/counts/lengths, >8 selectors, >20 converted plies, >4 root lines, malformed parentheses, and length shorter than selector count. Test branch-specific `back` does not parse as `prev` history navigation.
 
-- [ ] **Step 2: Run parser tests to verify failure**
+- [x] **Step 2: Run parser tests to verify failure**
 
 Run: `python -m pytest tests/unit/test_commands.py -q`
 Expected: FAIL for the new commands and validation cases.
 
-- [ ] **Step 3: Implement typed command parsing and dispatch cases**
+- [x] **Step 3: Implement typed command parsing and dispatch cases**
 
 Parse and normalize typed values in the command module; keep command parsing independent of UI/policy. Route mode/branch/line actions to typed handlers, while leaving existing SAN/UCI and online move handling unchanged. Add explicit help strings for the new forms.
 
-- [ ] **Step 4: Run command and relevant controller tests**
+- [x] **Step 4: Run command and relevant controller tests**
 
 Run: `python -m pytest tests/unit/test_commands.py tests/unit/test_controller.py tests/unit/test_spectator_session.py -q`
 Expected: PASS; current history and SAN/UCI commands retain their behavior.
 
-- [ ] **Step 5: Commit stage 3**
+- [x] **Step 5: Commit stage 3**
 
 ```bash
 git add addon/globalPlugins/accessibleLichess/accessible_lichess/controller/commands.py addon/globalPlugins/accessibleLichess/nvda_integration.py tests/unit/test_commands.py
@@ -167,25 +167,25 @@ git commit -m "feat: add branch exploration commands"
 - Produces source-aware behavior: View/Analyze switches, session-owned Play move routing, source-view snapshot restoration, branch position rendering, line selection/navigation, and worker-result dispatch to the UI thread.
 - Produces centralized speech events for mode changes, line request/completion, concise `lines` summaries, line selection, and hypothetical move navigation. Add an explicit `readline` handler without automatic full-line speech.
 
-- [ ] **Step 1: Add UI-coordinator tests for source and branch lifecycles**
+- [x] **Step 1: Add UI-coordinator tests for source and branch lifecycles**
 
 Test PGN View→Analyze→View, spectator View→Analyze→View, repeated Analyze resumes the branch, opening Analyze from PV starts at source FEN, active game supports Play↔View but denies Analyze under active-game policy, Play from historical online viewing requires returning to the latest confirmed position, Play moves go only through the owning session, live updates continue without replacing the frozen branch, and focus/orientation/source cursor are restored.
 
-- [ ] **Step 2: Run focused UI-adapter model tests to verify failure**
+- [x] **Step 2: Run focused UI-adapter model tests to verify failure**
 
 Run: `python -m pytest tests/unit/test_analysis_modes.py tests/unit/test_controller.py tests/unit/test_engine_controller.py -q`
 Expected: FAIL for new coordinator lifecycles and mode transitions.
 
-- [ ] **Step 3: Integrate workers and accessible board behavior**
+- [x] **Step 3: Integrate workers and accessible board behavior**
 
 Keep UI board display bound to the branch only while Analyze is active, stop/suppress stale jobs on source/mode/policy changes, restore the snapshot on View, preserve native command input typing, and restore focus after notifications. Ensure line browsing does not mutate the underlying PGN, spectator, offline session, or online session. When returning to Play from a historical online view, require the explicit latest-position action before accepting moves.
 
-- [ ] **Step 4: Add concise semantic speech and run focused tests**
+- [x] **Step 4: Add concise semantic speech and run focused tests**
 
 Test exactly one mode announcement; `lines` summary only; rank/move/final score/depth and partial wording for a selected line; explicit full-line read; correct move-number/side as the line cursor moves; no speech from canceled or unauthorized results. Run: `python -m pytest tests/unit/test_speech.py tests/unit/test_analysis_modes.py tests/unit/test_controller.py tests/unit/test_engine_controller.py -q`.
 Expected: PASS; notifications do not steal focus and hypothetical actions are clearly identified.
 
-- [ ] **Step 5: Commit stage 4**
+- [x] **Step 5: Commit stage 4**
 
 ```bash
 git add addon/globalPlugins/accessibleLichess/nvda_integration.py addon/globalPlugins/accessibleLichess/accessible_lichess/ui/analysis_modes.py addon/globalPlugins/accessibleLichess/accessible_lichess/presentation/speech.py tests/unit/test_analysis_modes.py tests/unit/test_speech.py tests/unit/test_controller.py tests/unit/test_engine_controller.py
@@ -209,31 +209,31 @@ git commit -m "feat: integrate analysis modes with accessible board workflows"
 - Documents exact mode/source/policy boundaries, command grammar, search strategy, output score semantics, focus/speech behavior, and manual NVDA/Stockfish acceptance checks.
 - Clearly labels `line`, `lines`, `nextline`, and branch commands as ChessBeacon-specific extensions, not official Lichess commands.
 
-- [ ] **Step 1: Complete cross-cutting regression tests**
+- [x] **Step 1: Complete cross-cutting regression tests**
 
 Cover stale result suppression after source move or policy transition, pending-job cancellation, one shared active job, branch result association with exact analysis FEN, requested plies including `m`, move-number speech, unchanged spectator/PGN source histories, and the active competitive account guard for `eval`, `best`, `line`, `nextline`, `lines`, and automatic analysis.
 
-- [ ] **Step 2: Run the full test suite and lint**
+- [x] **Step 2: Run the full test suite and lint**
 
 Run: `python -m pytest`
 Run: `python -m ruff check addon/globalPlugins/accessibleLichess tests scripts`
 Expected: all tests pass and Ruff reports no issues.
 
-- [ ] **Step 3: Update requested user and contributor documentation**
+- [x] **Step 3: Update requested user and contributor documentation**
 
 Document mode transition rules, exact command syntax and bounds, `back` versus history `prev`, `selectline N` and `readline`, final-position score semantics (including per-line final evaluation for `lines`), partial PV handling, account-wide engine policy, live spectator freezing/restoration, and manual NVDA/real-Stockfish acceptance steps. Correct the engine guide's inaccurate spectator permission sentence.
 
-- [ ] **Step 4: Build and validate the add-on archive**
+- [x] **Step 4: Build and validate the add-on archive**
 
 Run: `scons`
 Run: `python scripts/validate_addon_package.py`
 Expected: one valid `accessibleLichess-*.nvda-addon`, required modules present, and no bytecode. Remove only old generated add-on artifacts if the validator requires a single archive.
 
-- [ ] **Step 5: Complete manual checks and report limitations**
+- [x] **Step 5: Complete manual checks and report limitations**
 
-When a running NVDA install and real UCI engine are available, exercise the supplied acceptance path on PGN and a live spectator view, including focus restoration, board orientations, mode announcements, actual MultiPV and staged rank selection, cancellation, active account denial, and add-on shutdown. Report any unavailable manual check explicitly; do not infer runtime accessibility from tests or packaging.
+With NVDA 2026.3.1 and a configured local UCI engine, manually installed and exercised the add-on: opening, mode announcements and gating, hypothetical moves, branch choices and undo, staged engine line search/selection/readback, selected-line navigation, source restoration, and branch resume. NVDA reported zero errors. PGN and live spectator UI, both orientations, active-account denial, cancellation, and shutdown remain covered by automated tests or the manual checklist and were not exercised in this live session; report those limits explicitly.
 
-- [ ] **Step 6: Commit stage 5, push branch, and open a draft PR without merging**
+- [x] **Step 6: Commit stage 5, push branch, and open a draft PR without merging**
 
 ```bash
 git add docs tests

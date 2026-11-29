@@ -31,6 +31,8 @@ Watch Live loads the public current Arena tournament list in a background worker
 
 ## Shared board workspace
 
+The command field supports separate **View**, **Analyze**, and **Play** modes. View remains read-only while its source game and spectator stream continue. Analyze displays a copied branch and resumes its tree/cursor when revisited at the same source position. Play routes moves through the offline or online session owner; a historical online position must return to the latest confirmed state before Play accepts moves. On watched games, Analyze remains guarded by the account-wide engine policy and never submits a spectator move. See [analysis modes](analysis_modes.md).
+
 Offline, Online, Review & Analyze, and Settings use the same persistent modeless workspace window. Watch Live and its selected-game viewer are separate modal flows. Board navigation follows the existing Lichess Blind Mode-inspired commands documented in [keyboard_commands.md](keyboard_commands.md). Opening an activity restores its last valid logical control; if it was removed or disabled, the workspace chooses that activity's default control. Focus stays on its current square when asynchronous game snapshots update the board.
 
 Board keys are scoped to a board square. Command text controls and other native controls retain normal typing and navigation. Escape from a board returns to the menu; Escape in the command field clears/leaves the field according to its existing command-input behavior. F1 opens contextual help. Tab/Shift+Tab use native wx control traversal.

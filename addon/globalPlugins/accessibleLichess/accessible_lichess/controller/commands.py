@@ -53,6 +53,13 @@ def parse_board_command(text: str) -> BoardCommand:
 		}
 		if name in mode_actions:
 			return BoardCommand(mode_actions[name])
+	if name in ("branch", "redo"):
+		if len(parts) == 1:
+			return BoardCommand("analysis_branch" if name == "branch" else "analysis_redo")
+		if len(parts) == 2 and parts[1].isdigit() and 1 <= int(parts[1]) <= 4:
+			return BoardCommand("analysis_branch" if name == "branch" else "analysis_redo", parts[1])
+		if len(parts) == 2:
+			raise ValueError(f"{name.capitalize()} branch choice must be between 1 and 4")
 	if name in ("line", "lines", "nextline"):
 		match = _EXPLORATION.fullmatch(text.strip())
 		if match is None:
