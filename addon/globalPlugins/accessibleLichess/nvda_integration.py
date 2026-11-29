@@ -68,6 +68,7 @@ from .accessible_lichess.presentation.announcements import (
 	summary_announcement,
 )
 from .accessible_lichess.presentation.board_view import BoardViewDriver
+from .accessible_lichess.sessions.models import MoveRejected
 from .accessible_lichess.sessions.offline import OfflineGameSession
 
 log = logHandler.log
@@ -87,7 +88,7 @@ def _register_engine_config() -> None:
 		"verbosity": 'option("minimal", "standard", "detailed", default="standard")',
 	}
 	config.conf.spec[_GAME_CONFIG_SECTION] = {
-		"opponent": 'option("human", "engine", default="human")',
+		"opponent": 'option("analysis", "human", "engine", default="analysis")',
 		"playerColor": 'option("white", "black", "random", default="white")',
 		"engineDifficulty": 'option("beginner", "easy", "medium", "hard", "maximum", default="medium")',
 		"clockMinutes": "integer(default=0, min=0, max=240)",
@@ -241,8 +242,11 @@ class ChessDialog(wx.Dialog):
 			self.position.SetValue,
 			self._reorder_square_buttons,
 		)
-		self._game_unsubscribe = self.game_controller.subscribe_position_changes(
-			lambda: wx.CallAfter(self._on_game_position_change)
+		self._game_unsubscribe = (
+			self.game_controller.subscribe_position_changes(lambda: wx.CallAfter(self._on_game_position_change)),
+			self.game_controller.subscribe_move_rejections(
+				lambda event: wx.CallAfter(self._on_move_rejected, event)
+			),
 		)
 		self._clock_timer = wx.Timer(self)
 		self.Bind(wx.EVT_TIMER, self._on_clock_timer, self._clock_timer)
@@ -679,12 +683,13 @@ class ChessDialog(wx.Dialog):
 		self._announce(f"{label}: " + "; ".join(items), force=True)
 
 	def _build_game_controls(self, parent: wx.Window, layout: wx.BoxSizer) -> None:
-		section = wx.StaticBoxSizer(wx.VERTICAL, parent, label="Offline game")
+		section = wx.StaticBoxSizer(wx.VERTICAL, parent, label="Offline chess")
 		box = section.GetStaticBox()
 		buttons = wx.FlexGridSizer(rows=0, cols=3, vgap=4, hgap=4)
 		for label, name, handler in (
 			("New game…", "Start a new offline game", self._new_game),
 			("Pause / resume", "Pause or resume the game", self._toggle_pause),
+			("Retry engine", "Retry the engine opponent move", self._retry_engine),
 			("Undo turn", "Undo the last move or turn", self._undo_game),
 			("Resign", "Resign the current game", self._resign_game),
 			("Restart", "Restart the current game", self._restart_game),
@@ -703,6 +708,8 @@ class ChessDialog(wx.Dialog):
 			buttons.Add(button, 0, wx.EXPAND)
 			if label == "Pause / resume":
 				self.pause_button = button
+			elif label == "Retry engine":
+				self.retry_engine_button = button
 			elif label == "Resign":
 				self.resign_button = button
 			elif label == "Undo turn":
@@ -724,7 +731,8 @@ class ChessDialog(wx.Dialog):
 		snapshot = self.session.snapshot
 		analysis_only = self.session.settings.analysis_only
 		self.pause_button.SetLabel("Resume" if snapshot.status.value == "paused" else "Pause")
-		self.pause_button.Enable(not analysis_only and snapshot.status.value in ("active", "paused"))
+		self.pause_button.Enable(snapshot.status.value in ("active", "paused"))
+		self.retry_engine_button.Enable(snapshot.status.value == "engineError")
 		self.resign_button.Enable(not analysis_only)
 		self.undo_button.Enable("undo" in {action.value for action in snapshot.actions})
 		self.claim_button.Enable(not analysis_only and "claimDraw" in {action.value for action in snapshot.actions})
@@ -772,10 +780,16 @@ class ChessDialog(wx.Dialog):
 		self._last_announced_result = snapshot.result
 		if snapshot.status != self._last_announced_status:
 			self._dirty = True
+			if snapshot.status.value == "engineError":
+				self._announce("The engine could not make a move. The game is paused. Choose Retry engine to try again.", force=True)
 			self._last_announced_status = snapshot.status
 		self._apply_auto_orientation(snapshot)
 		self._render_all()
 		self._update_game_controls()
+
+	def _on_move_rejected(self, event: MoveRejected) -> None:
+		if not self._engine_shutdown and event.session_id == self.session.snapshot.session_id:
+			self._announce(event.reason, force=True)
 
 	def _apply_auto_orientation(self, snapshot) -> None:
 		if not self.session.settings.auto_flip:
@@ -799,13 +813,15 @@ class ChessDialog(wx.Dialog):
 		self._update_game_controls()
 
 	def _toggle_pause(self) -> None:
-		if self.session.settings.analysis_only:
-			return
 		snapshot = self.session.snapshot
 		if snapshot.status.value == "active":
 			self.game_controller.perform_action("pause")
 		elif snapshot.status.value == "paused":
 			self.game_controller.perform_action("resume")
+
+	def _retry_engine(self) -> None:
+		if self.engine_opponent_controller is not None:
+			self.engine_opponent_controller.retry()
 
 	def _undo_game(self) -> None:
 		snapshot = self.session.snapshot
@@ -866,8 +882,8 @@ class ChessDialog(wx.Dialog):
 		panel = wx.Panel(dialog)
 		layout = wx.BoxSizer(wx.VERTICAL)
 		fields = wx.FlexGridSizer(rows=0, cols=2, vgap=8, hgap=8)
-		opponent = wx.Choice(panel, choices=["Two local players", "Play against engine"])
-		opponent.SetSelection(1 if defaults["opponent"] == "engine" else 0)
+		opponent = wx.Choice(panel, choices=["Freeform analysis board", "Two local players", "Play against engine"])
+		opponent.SetSelection({"analysis": 0, "human": 1, "engine": 2}.get(defaults["opponent"], 0))
 		color = wx.Choice(panel, choices=["White", "Black", "Random"])
 		color.SetSelection({"white": 0, "black": 1, "random": 2}.get(defaults["playerColor"], 0))
 		difficulty = wx.Choice(panel, choices=["Beginner", "Easy", "Medium", "Hard", "Maximum"])
@@ -898,6 +914,17 @@ class ChessDialog(wx.Dialog):
 		browse.SetName("Browse for game engine executable")
 		browse.Bind(wx.EVT_BUTTON, lambda _event: self._browse_game_engine(dialog, engine_path))
 		layout.Add(browse, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 12)
+
+		def update_game_mode(_event=None) -> None:
+			analysis_mode = opponent.GetSelection() == 0
+			engine_mode = opponent.GetSelection() == 2
+			difficulty.Enable(engine_mode)
+			engine_path.Enable(engine_mode)
+			browse.Enable(engine_mode)
+			clock_minutes.Enable(not analysis_mode)
+			increment.Enable(not analysis_mode)
+		opponent.Bind(wx.EVT_CHOICE, update_game_mode)
+		update_game_mode()
 		panel.SetSizer(layout)
 		outer = wx.BoxSizer(wx.VERTICAL)
 		outer.Add(panel, 1, wx.EXPAND)
@@ -907,7 +934,8 @@ class ChessDialog(wx.Dialog):
 		try:
 			if dialog.ShowModal() != wx.ID_OK:
 				return None
-			is_engine = opponent.GetSelection() == 1
+			analysis_only = opponent.GetSelection() == 0
+			is_engine = opponent.GetSelection() == 2
 			path = engine_path.GetValue().strip()
 			if is_engine and not path:
 				self._announce("Choose an installed UCI engine executable first.", force=True)
@@ -919,9 +947,11 @@ class ChessDialog(wx.Dialog):
 				self._save_engine_options(engine_options)
 			color_value = (PlayerColor.WHITE, PlayerColor.BLACK, PlayerColor.RANDOM)[color.GetSelection()]
 			difficulty_value = ("beginner", "easy", "medium", "hard", "maximum")[difficulty.GetSelection()]
-			minutes = clock_minutes.GetValue()
+			clock_preference = clock_minutes.GetValue()
+			increment_preference = increment.GetValue()
+			minutes = 0 if analysis_only else clock_preference
 			seconds = float(minutes * 60) if minutes else None
-			inc = float(increment.GetValue()) if minutes else 0.0
+			inc = float(increment_preference) if minutes else 0.0
 			settings = GameSettings(
 				OpponentKind.ENGINE if is_engine else OpponentKind.HUMAN,
 				color_value,
@@ -932,13 +962,14 @@ class ChessDialog(wx.Dialog):
 				auto_flip=auto_flip.GetValue(),
 				white_name=white_name.GetValue().strip(),
 				black_name=black_name.GetValue().strip(),
+				analysis_only=analysis_only,
 			)
 			config.conf[_GAME_CONFIG_SECTION].update({
-				"opponent": settings.opponent.value,
+				"opponent": "analysis" if settings.analysis_only else settings.opponent.value,
 				"playerColor": settings.player_color.value,
 				"engineDifficulty": settings.engine_difficulty.value,
-				"clockMinutes": minutes,
-				"incrementSeconds": int(inc),
+				"clockMinutes": clock_preference,
+				"incrementSeconds": increment_preference,
 				"autoFlip": settings.auto_flip,
 				"whiteName": settings.white_name,
 				"blackName": settings.black_name,
@@ -1989,7 +2020,8 @@ class ChessDialog(wx.Dialog):
 		self._engine_shutdown = True
 		if self._clock_timer.IsRunning():
 			self._clock_timer.Stop()
-		self._game_unsubscribe()
+		for unsubscribe in self._game_unsubscribe:
+			unsubscribe()
 		self.game_controller.close()
 		self.engine_controller.stop_analysis()
 		threading.Thread(target=self.engine_controller.shutdown, name="ChessBeaconEngineShutdown", daemon=True).start()

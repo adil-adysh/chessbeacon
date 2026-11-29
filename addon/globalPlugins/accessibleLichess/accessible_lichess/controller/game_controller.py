@@ -32,6 +32,7 @@ class OfflineGameController:
 		self._board_controller = board_controller
 		self._engine_controller = engine_controller
 		self._listeners: list[Callable[[], None]] = []
+		self._rejection_listeners: list[Callable[[MoveRejected], None]] = []
 		self._dispatch = dispatch or (lambda callback: callback())
 		self._closed = False
 		self._rendering_session = False
@@ -92,6 +93,16 @@ class OfflineGameController:
 
 		return unsubscribe
 
+	def subscribe_move_rejections(self, listener: Callable[[MoveRejected], None]) -> Callable[[], None]:
+		if listener not in self._rejection_listeners:
+			self._rejection_listeners.append(listener)
+
+		def unsubscribe() -> None:
+			if listener in self._rejection_listeners:
+				self._rejection_listeners.remove(listener)
+
+		return unsubscribe
+
 	def capability_allowed(self, capability: Capability) -> bool:
 		return capability_allowed(self.context, capability)
 
@@ -135,6 +146,7 @@ class OfflineGameController:
 			self._engine_controller.close()
 		self._session.close()
 		self._listeners.clear()
+		self._rejection_listeners.clear()
 
 	def _on_session_event(self, event: SessionEvent) -> None:
 		if self._closed or event.session_id != self._session.snapshot.session_id:
@@ -143,7 +155,7 @@ class OfflineGameController:
 			snapshot = event.snapshot or self._session.snapshot
 			self._dispatch(lambda: self._render(snapshot))
 		elif isinstance(event, MoveRejected):
-			return
+			self._dispatch(lambda: self._notify_move_rejected(event))
 		elif isinstance(event, SessionClosed):
 			snapshot = self._session.snapshot
 			self._dispatch(lambda: self._render(snapshot))
@@ -176,6 +188,12 @@ class OfflineGameController:
 			return
 		for listener in tuple(self._listeners):
 			listener()
+
+	def _notify_move_rejected(self, event: MoveRejected) -> None:
+		if self._closed or event.session_id != self._session.snapshot.session_id:
+			return
+		for listener in tuple(self._rejection_listeners):
+			listener(event)
 
 	def _review_board_is_active(self) -> bool:
 		return (

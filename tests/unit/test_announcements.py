@@ -85,7 +85,9 @@ def test_game_announcement_reports_side_move_capture_check_and_terminal_result()
 		board.push_uci(uci)
 	move = board.push_uci("e4d5")
 	assert "White captures the black pawn on d5" in format_move_announcement(move, board)
-	assert "Black to move. Game active." == format_game_status(side_to_move="black", status="active")
+	assert "Black to move. Game status: active." == format_game_status(side_to_move="black", status="active")
+	assert "White to move. Analysis board." == format_game_status(side_to_move="white", status="analysis board")
+	assert "Game status: engine error." in format_game_status(side_to_move="white", status="engineError")
 
 	mate = BoardState()
 	for uci in ("f2f3", "e7e5", "g2g4"):

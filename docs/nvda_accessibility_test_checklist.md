@@ -62,3 +62,25 @@ Record one run per built add-on package. Use NVDA Speech Viewer and note its exa
 | Outside navigation | Navigate in another application | ChessBeacon shortcuts do not intercept keys | | |
 | Add-on reload/disable | Reload or disable ChessBeacon | Dialog closes safely; no add-on errors | | |
 | External board update | Apply a test update without a board action | Names/summary update with no focus theft | | |
+
+## Offline gameplay acceptance — pending for this implementation
+
+The board-only observations above predate the offline-gameplay workflow. The dialogs, clock, save/resume flow, and engine-opponent interaction below have **not** been run under NVDA for this branch. Record a fresh run before claiming these scenarios pass.
+
+| Scenario | Action | Expected focus/speech | Observed text and focus name/role | Pass |
+| --- | --- | --- | --- | --- |
+| New local game | Choose the freeform analysis board, two local players, both colors, and random color | Every setting has a spoken label; analysis mode has no clock; board orientation follows auto-flip only when enabled | | Not run |
+| New engine game | Choose an installed UCI engine, each strength, and confirm | Missing path is explained; engine turn starts asynchronously without freezing NVDA | | Not run |
+| Move against engine | Make a legal move; wait for engine response | Accepted move is announced once; engine move is announced once; focus stays on the same square button | | Not run |
+| Illegal/rejected move | Submit invalid UCI through command input | Error is spoken; board, focus, and move origin remain usable | | Not run |
+| Pause and retry | Pause/resume a game; simulate engine startup/search failure and retry | Clock freezes while paused/error; retry is explicit and does not assign a result | | Not run |
+| Engine-game undo | Make a full human/engine turn and undo | The last complete turn is removed and the matching board position is rendered | | Not run |
+| Local-human fair play | Pause a two-human game and activate Analyze | Policy error is announced and no engine search starts | | Not run |
+| Engine practice analysis | Pause a computer game and analyze, then resume | Analysis works only while paused; resume cancels it and no result leaks into the active game | | Not run |
+| Clock status | Set a clock, inspect it, and let it cross warning thresholds | Read Clock is concise; each low-time warning occurs once; no per-second speech | | Not run |
+| Clock result | Let a side flag, including a position with insufficient mating material | One accurate time-forfeit result is announced, with correct draw handling | | Not run |
+| Save PGN | Save an unfinished game to a user-selected path | Save runs without blocking the board; headers, moves, result and clock metadata are preserved | | Not run |
+| Multi-game review | Open a collection containing valid and malformed entries; navigate and return | Valid entries remain selectable; invalid entry is reported; current game and focus are restored | | Not run |
+| Resume PGN | Resume an unfinished local file and try a completed/online file | Eligible game restores full history paused; unsupported files are refused without changing the current session | | Not run |
+| Unsaved replacement | Start a replacement game or close with edits; choose Save, Discard, Cancel | Each choice behaves as labeled; Cancel leaves the current game and focus available | | Not run |
+| Unload cleanup | Close/reload NVDA during clock and engine activity | Timer stops, worker result is ignored, UCI process exits, and no orphan remains | | Not run |

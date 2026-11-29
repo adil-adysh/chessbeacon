@@ -1,6 +1,5 @@
 import globalPlugins.accessibleLichess  # noqa: F401 - adds the bundled chess package to sys.path
 import pytest
-
 from globalPlugins.accessibleLichess.accessible_lichess.engine.models import EngineOptions
 from globalPlugins.accessibleLichess.accessible_lichess.offline.game_settings import (
 	GameSettings,
@@ -104,6 +103,18 @@ def test_resume_unfinished_local_game_restores_paused_clock_and_full_move_stack(
 	assert resumed.snapshot.clock is not None and resumed.snapshot.clock.paused
 	assert resumed.snapshot.clock.white_seconds == pytest.approx(session.snapshot.clock.white_seconds)
 	assert resumed.snapshot.clock.black_seconds == pytest.approx(session.snapshot.clock.black_seconds)
+	assert len(resumed.clock_history) == 2
+	assert resumed.clock_history[0] is not None
+	assert resumed.clock_history[0].white_seconds == pytest.approx(session.clock_history[0].white_seconds, abs=0.01)
+	assert resumed.clock_history[0].black_seconds == pytest.approx(session.clock_history[0].black_seconds, abs=0.01)
+	assert resumed.clock_history[1] is not None
+	assert resumed.clock_history[1].white_seconds == pytest.approx(session.clock_history[1].white_seconds, abs=0.01)
+	assert resumed.clock_history[1].black_seconds == pytest.approx(session.clock_history[1].black_seconds, abs=0.01)
+	resumed.perform_action("undo")
+	session.perform_action("undo")
+	assert resumed.snapshot.fen == session.snapshot.fen
+	assert resumed.snapshot.clock.white_seconds == pytest.approx(session.snapshot.clock.white_seconds, abs=0.01)
+	assert resumed.snapshot.clock.black_seconds == pytest.approx(session.snapshot.clock.black_seconds, abs=0.01)
 
 
 def test_completed_or_unsupported_game_cannot_be_resumed():
@@ -111,6 +122,10 @@ def test_completed_or_unsupported_game_cannot_be_resumed():
 	assert completed.resumable is False
 	with pytest.raises(UnsupportedResumeError):
 		resume_game(completed, GameSettings(OpponentKind.HUMAN, PlayerColor.WHITE))
+	terminal_with_unfinished_header = parse_pgn_collection(
+		'[Event "Terminal"]\n[Result "*"]\n\n1. f3 e5 2. g4 Qh4# *'
+	)[0]
+	assert terminal_with_unfinished_header.resumable is False
 
 	unsupported = parse_pgn_collection(
 		'[Event "Remote"]\n[Result "*"]\n[ChessBeaconSessionType "online"]\n\n1. e4 *'
@@ -145,6 +160,26 @@ def test_review_seek_and_return_do_not_mutate_live_session():
 	loaded.review.seek(0)
 	loaded.review.seek(2)
 	assert session.snapshot == before
+
+
+def test_resumed_analysis_board_is_paused_but_can_resume_without_a_clock():
+	session = OfflineGameSession(GameSettings(
+		OpponentKind.HUMAN,
+		PlayerColor.WHITE,
+		analysis_only=True,
+	))
+	session.request_move("e2e4", 0)
+	session.perform_action("pause")
+	loaded = parse_pgn_collection(serialize_session(session))[0]
+
+	resumed = resume_game(loaded, GameSettings(OpponentKind.HUMAN, PlayerColor.WHITE))
+
+	assert resumed.settings.analysis_only is True
+	assert resumed.snapshot.status is SessionStatus.PAUSED
+	assert resumed.snapshot.clock is None
+	resumed.perform_action("resume")
+	resumed.request_move("e7e5", resumed.snapshot.position_revision)
+	assert resumed.snapshot.move_uci == ("e2e4", "e7e5")
 
 
 def test_engine_game_can_resume_only_with_an_engine_configuration():

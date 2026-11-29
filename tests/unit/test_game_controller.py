@@ -60,6 +60,8 @@ def test_rejected_move_preserves_board_focus_and_move_origin():
 	game = OfflineGameController(session, board)
 	board.select_move_origin("e2")
 	before = board.fen
+	rejections = []
+	game.subscribe_move_rejections(rejections.append)
 
 	game.request_move("e2e5")
 
@@ -67,6 +69,8 @@ def test_rejected_move_preserves_board_focus_and_move_origin():
 	assert board.focused_square == "e2"
 	assert board.move_origin == "e2"
 	assert session.snapshot.move_uci == ()
+	assert len(rejections) == 1
+	assert rejections[0].reason
 	game.close()
 
 

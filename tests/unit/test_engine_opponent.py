@@ -1,8 +1,8 @@
 import threading
 from dataclasses import dataclass
 
-import globalPlugins.accessibleLichess  # noqa: F401 - adds the bundled chess package to sys.path
 import chess
+import globalPlugins.accessibleLichess  # noqa: F401 - adds the bundled chess package to sys.path
 from globalPlugins.accessibleLichess.accessible_lichess.engine.models import (
 	EngineDifficulty,
 	EngineOptions,

@@ -1,5 +1,4 @@
 import pytest
-
 from globalPlugins.accessibleLichess.accessible_lichess.engine.models import EngineOptions
 from globalPlugins.accessibleLichess.accessible_lichess.offline.game_settings import (
 	GameSettings,
@@ -12,8 +11,8 @@ from globalPlugins.accessibleLichess.accessible_lichess.sessions.models import (
 	MoveAccepted,
 	MoveRejected,
 	PlayerKind,
-	SessionClosed,
 	SessionAction,
+	SessionClosed,
 	SessionStatus,
 )
 from globalPlugins.accessibleLichess.accessible_lichess.sessions.offline import OfflineGameSession

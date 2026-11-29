@@ -1,6 +1,5 @@
 import globalPlugins.accessibleLichess  # noqa: F401 - adds the bundled chess package to sys.path
 import pytest
-
 from globalPlugins.accessibleLichess.accessible_lichess.chess_core.pgn import PGNReview
 
 

@@ -118,7 +118,12 @@ def format_move(move: MoveRecord, verbosity: Verbosity = Verbosity.STANDARD) -> 
 def format_game_status(*, side_to_move: str, status: str, result: str | None = None) -> str:
 	if side_to_move not in ("white", "black"):
 		raise ValueError("Side to move must be white or black")
-	text = f"{side_to_move.capitalize()} to move. Game {status.replace('_', ' ')}."
+	status_text = "".join(f" {letter.lower()}" if letter.isupper() else letter for letter in status).replace("_", " ")
+	text = (
+		f"{side_to_move.capitalize()} to move. Analysis board."
+		if status_text.strip().lower() == "analysis board"
+		else f"{side_to_move.capitalize()} to move. Game status: {status_text.strip().lower()}."
+	)
 	if result:
 		text += f" Result: {result}."
 	return text

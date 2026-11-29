@@ -1,6 +1,6 @@
 # Accessible Lichess for NVDA
 
-ChessBeacon is a keyboard-first NVDA add-on for offline chess, PGN review, local UCI engine analysis and standard Lichess online games. Offline chess remains available without a network connection or account.
+ChessBeacon is a keyboard-first NVDA add-on for offline chess, PGN review, local UCI engine analysis and standard Lichess online games. Offline play supports a freeform analysis board, local two-player games, games against a configured UCI engine, optional clocks, PGN save/resume, and multi-game PGN review. Offline features do not require a network connection or account.
 
 ## Install
 
@@ -12,7 +12,11 @@ Press **NVDA+Alt+C** to open the chess board.
 
 The board uses an 8×8 grid of labeled square buttons and Lichess Blind Mode's core keyboard conventions. Arrow keys navigate spatially; **Space** selects and moves pieces on the offline board; **O**, **C**, **L**, **M**, and **F** announce the square, last capture, last move, legal moves, and board orientation. Use **I** for square/piece/rank/file commands. See [docs/keyboard_commands.md](docs/keyboard_commands.md) for the full command reference.
 
-PGN review remains read-only and supports previous/next move navigation. Local engine analysis is available for offline positions and completed-game review. Connect from the **Lichess online play** panel to authenticate in your browser, challenge players, resume standard games, submit moves, read clocks, and use game actions. Online state follows Lichess server streams; an active game disables engine recommendations through controller and service policy. Completed games can be imported by game ID for offline review or saved as PGN. PGN parsing errors leave the current position unchanged.
+The **Offline game** controls create a local or engine-opponent game, pause/resume, undo, resign, restart, claim an available draw, save a PGN, and load a PGN collection for review or resume. New Game settings include player color (including random), engine strength, optional time and increment, names, and board auto-flip. A game restored from PGN starts paused; offline time does not run while ChessBeacon is closed. The freeform analysis board remains available separately.
+
+Engine-opponent moves use the UCI `play` operation and are validated against the current session revision before acceptance. Engine analysis is a separate feature: it is available on the analysis board, completed-game review, and paused engine-opponent practice games. It remains disabled throughout local human-vs-human games, including while paused. Engine startup/search failure pauses a computer game without assigning a result and exposes retry. PGN parsing and writing run on background workers; malformed entries do not replace the current game.
+
+PGN review remains read-only and supports previous/next move navigation. Local engine analysis is also available for completed-game review. Connect from the **Lichess online play** panel to authenticate in your browser, challenge players, resume standard games, submit moves, read clocks, and use game actions. Online state follows Lichess server streams; an active game disables engine recommendations through controller and service policy. Completed games can be imported by game ID for offline review or saved as PGN. PGN parsing errors leave the current position unchanged.
 
 ## Development
 
@@ -21,11 +25,11 @@ Requires Python 3.11 or newer for development. `python-chess` 1.11.2 is bundled 
 ```powershell
 python -m pip install pytest ruff scons markdown
 python -m pytest
-python -m ruff check .
+python -m ruff check addon/globalPlugins/accessibleLichess tests scripts
 scons
 ```
 
-The NVDA dialog itself requires a running NVDA instance and is not verified by the normal Python unit tests. The test suite validates the chess core, engine service with mocked UCI engines, controller fair-play policy and mocked Lichess HTTP/stream clients independently. Real account authorization, Credential Manager behavior, online play, clocks and screen-reader speech still require manual NVDA acceptance.
+The NVDA dialog itself requires a running NVDA instance and is not verified by the normal Python unit tests. Tests cover chess rules, offline sessions and clocks, PGN persistence, mocked UCI requests, fair-play policy, and mocked Lichess HTTP/stream clients. Real Stockfish, Lichess account authorization, Credential Manager behavior, focus, and speech still require manual NVDA acceptance. See [docs/nvda_accessibility_test_checklist.md](docs/nvda_accessibility_test_checklist.md) for the gameplay checks.
 
 ## Scope
 

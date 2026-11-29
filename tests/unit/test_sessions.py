@@ -1,14 +1,13 @@
 from dataclasses import FrozenInstanceError
 
 import pytest
-
 from globalPlugins.accessibleLichess.accessible_lichess.chess_core.board import MoveRecord
 from globalPlugins.accessibleLichess.accessible_lichess.sessions.base import SessionEventBus
 from globalPlugins.accessibleLichess.accessible_lichess.sessions.models import (
 	ClockSnapshot,
-	PositionChanged,
 	PlayerKind,
 	PlayerRole,
+	PositionChanged,
 	SessionAction,
 	SessionSnapshot,
 	SessionStatus,
@@ -46,7 +45,7 @@ def test_session_snapshot_freezes_move_and_action_collections() -> None:
 def test_event_unsubscribe_stops_future_delivery() -> None:
 	bus = SessionEventBus()
 	received = []
-	listener = lambda event: received.append(event)  # noqa: E731
+	listener = lambda event: received.append(event)
 	unsubscribe = bus.subscribe(listener)
 	bus.publish(PositionChanged("game-1", 1))
 	unsubscribe()

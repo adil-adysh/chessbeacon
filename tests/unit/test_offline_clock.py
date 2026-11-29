@@ -1,5 +1,4 @@
 import pytest
-
 from globalPlugins.accessibleLichess.accessible_lichess.offline.clock import GameClock
 
 

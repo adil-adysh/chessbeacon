@@ -1,6 +1,8 @@
-# Local engine analysis
+# Local engine analysis and opponent play
 
 ChessBeacon can analyze offline positions and completed-game PGN review with an external UCI chess engine. It does not download, install, or bundle an engine. Analysis runs in a worker thread so the NVDA dialog remains available while the engine searches.
+
+The same configured UCI executable can play the engine-opponent side of an offline game. This uses a separate `play()` request, not analysis variations. The request is tagged with session and position revision; only a legal current response is accepted. If startup/search fails, the game pauses without changing the board, history or result. Retry starts a new request.
 
 ## Install and configure Stockfish
 
@@ -12,6 +14,8 @@ ChessBeacon can analyze offline positions and completed-game PGN review with an 
 ChessBeacon checks that the selected path points to a file and waits for the UCI engine to initialize. Missing files, unsupported options, startup failures and engine crashes are reported in the dialog and through speech. The process starts only when analysis is requested.
 
 Any UCI engine supported by python-chess's UCI protocol can be selected. Stockfish is the documented target. Options such as Threads, Hash and MultiPV are used only when the engine advertises them. If MultiPV is unavailable, ChessBeacon reports the single line actually returned. A request above an engine's advertised MultiPV maximum is capped to that maximum.
+
+Engine-opponent strength uses advertised `UCI_LimitStrength` with `UCI_Elo`, or `Skill Level` when that pair is unavailable. If neither is available, ChessBeacon uses a level-specific bounded time search and reports that the engine-specific strength control is unavailable. No engine binary is shipped or downloaded.
 
 ## Analysis controls and scores
 
@@ -30,7 +34,7 @@ Select a candidate in the result list to put the board display into temporary va
 
 ## Fair-play boundary
 
-Before a search starts, both `EngineAnalysisController` and `EngineService` require an explicit fair-play authorization guard. The policy allows only offline analysis, training and completed-game review. It denies active competitive games, correspondence games and live spectator positions; future context values are denied by default for engine recommendations. The worker rechecks authorization before engine startup and before searching. Context or position changes cancel and invalidate searches. The engine service is not connected to the Lichess Board API, and online engine-assisted gameplay is not implemented.
+Before a search starts, both `EngineAnalysisController` and `EngineService` require an explicit fair-play authorization guard. The policy allows the freeform offline analysis board, training, completed-game review, and paused engine-opponent practice. It denies local human-vs-human games even while paused, active competitive games (including correspondence), and live spectator positions; future context values are denied by default. The worker rechecks authorization before engine startup and before searching. Context or position changes cancel and invalidate searches. Analysis and opponent searches share one serialized UCI process and cannot overlap. The engine service is not connected to the Lichess Board API, and online engine-assisted gameplay is not implemented.
 
 Any future gameplay or MCP surface must use the same capability-checked controller and must not call the engine service with a competitive position. Do not weaken this boundary to expose engine output during active games.
 
@@ -38,7 +42,7 @@ Any future gameplay or MCP surface must use the same capability-checked controll
 
 Stockfish is distributed under GPL-3.0. ChessBeacon does not redistribute its binary. If a future release distributes Stockfish, the distributor must meet the engine's license requirements for the exact binary; consult the [official Stockfish license and distribution notes](https://github.com/official-stockfish/Stockfish#terms-of-use). Other UCI engines may have different licenses and option behavior; check their terms separately. The bundled python-chess library and its license remain part of the add-on.
 
-The service has only been exercised with mocked UCI engines in automated tests. NVDA/wx focus and speech behavior, a real Stockfish binary, and process termination on a live NVDA unload still require manual verification.
+Automated tests use mocked UCI engines. NVDA/wx focus and speech behavior, a real Stockfish game, real difficulty-option behavior, and process termination on a live NVDA unload still require manual verification.
 
 ## Manual NVDA checks
 
@@ -48,5 +52,7 @@ The service has only been exercised with mocked UCI engines in automated tests. 
 4. Confirm MultiPV candidates and accessible SAN speech. Try an engine without MultiPV if available.
 5. Select a candidate, step forward and backward, inspect squares and return. Confirm the PGN/game position and focus are restored.
 6. Navigate the PGN or change the offline board during analysis; confirm cancellation and stale-result rejection.
-7. Exercise an active-competitive `GameContext` through the controller and verify no engine process starts.
-8. Close the dialog and disable/reload the add-on during a search. Confirm the engine process exits and no orphan remains.
+7. Start a local-human game, pause it, and verify engine analysis remains denied. Start a computer game, pause it, and verify practice analysis is allowed.
+8. Play a move against the engine. Check the selected difficulty's advertised UCI option or bounded fallback message, legal move application, single announcement and unchanged focus. Restart or undo during a search and confirm stale moves are discarded.
+9. Exercise an active-competitive `GameContext` through the controller and verify no engine process starts.
+10. Close the dialog and disable/reload the add-on during a search. Confirm the engine process exits and no orphan remains.

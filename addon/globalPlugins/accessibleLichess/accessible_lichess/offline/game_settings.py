@@ -41,6 +41,8 @@ class GameSettings:
 			raise TypeError("Analysis-only mode must be true or false")
 		if self.analysis_only and self.opponent is OpponentKind.ENGINE:
 			raise ValueError("Analysis-only mode does not use an engine opponent")
+		if self.analysis_only and (self.initial_seconds is not None or self.increment_seconds):
+			raise ValueError("Analysis-only mode does not use a game clock")
 		if self.opponent is OpponentKind.ENGINE and (
 			self.engine_options is None or not self.engine_options.path or not self.engine_options.path.strip()
 		):

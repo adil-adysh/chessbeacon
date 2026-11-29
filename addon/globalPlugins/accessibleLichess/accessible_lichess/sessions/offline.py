@@ -210,6 +210,30 @@ class OfflineGameSession:
 			self._status = SessionStatus.PAUSED
 			self._publish([PositionChanged(self._session_id, self._revision, self._snapshot())])
 
+	def restore_clock_history(self, history: tuple[ClockSnapshot | None, ...]) -> None:
+		"""Restore per-move clock annotations from a saved PGN before play resumes."""
+		if not isinstance(history, tuple) or any(
+			snapshot is not None and not isinstance(snapshot, ClockSnapshot) for snapshot in history
+		):
+			raise TypeError("Clock history must be a tuple of ClockSnapshot values")
+		with self._lock:
+			if len(history) != len(self._board.board.move_stack):
+				raise ValueError("Clock history length must match the move history")
+			self._clock_history = list(history)
+			if self._clock is not None:
+				initial = ClockSnapshot(
+					self._settings.initial_seconds,
+					self._settings.initial_seconds,
+					self._side(self._initial_board.board.turn),
+					True,
+					self._settings.increment_seconds,
+				)
+				last_known = initial
+				for index, (board, _clock_snapshot) in enumerate(self._undo_stack):
+					before_move = initial if index == 0 else self._clock_history[index - 1] or last_known
+					self._undo_stack[index] = (board, before_move)
+					last_known = self._clock_history[index] or last_known
+
 	def close(self) -> None:
 		with self._lock:
 			if self._status is SessionStatus.CLOSED:

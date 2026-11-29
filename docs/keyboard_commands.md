@@ -20,11 +20,24 @@ Press **NVDA+Alt+C** in any application. The dialog opens with focus on e4. It e
 | Page Up / Page Down | Aliases for previous / next PGN move. |
 | X / Alt+X | Read diagonal / rank-and-file rays from the focused square. Add Shift to scan in reverse order; repeat to continue around the board. |
 | I | Focus the command input. |
-| Ctrl+O | Load a PGN file. |
+| Ctrl+O | Open a PGN collection for review. |
 | Ctrl+F | Announce the current FEN. |
 | Escape | Close the dialog, or return from command input to the board. |
 
-Local moves are enabled on the offline board. A loaded PGN is read-only; move-history navigation does not alter it. The focused square's accessible name includes its coordinate and piece (or “empty”). Focus does not mark a chess piece as selected. Only the active move origin is identified as “move origin.”
+Moves in the analysis board and current game are applied through their state owner. A loaded PGN is read-only; move-history navigation does not alter the active game. The focused square's accessible name includes its coordinate and piece (or “empty”). Focus does not mark a chess piece as selected. Only the active move origin is identified as “move origin.”
+
+## Offline game controls
+
+The labeled **Offline chess** buttons do not add board-key shortcuts. They remain separate from command text entry and include:
+
+- **New game…**: choose a freeform analysis board, local players or a UCI opponent; game settings include your color or random, engine strength, optional clock/increment, player names and auto-flip.
+- **Pause / resume**, **Undo turn**, **Resign**, **Restart**, **Claim draw**, and **Retry engine**: use the actions available for the current session. Engine-game undo removes the latest complete player/engine turn when possible. Retry appears after an engine failure pauses the game.
+- **Save PGN…**: write a game to a user-selected `.pgn` file.
+- **Review PGN…**: select a game from a possibly multi-game PGN collection. Invalid entries are reported separately and do not damage the current game.
+- **Resume PGN…**: resume an unfinished local game. A resumed game starts paused and its clock remains paused until resumed.
+- **Return to game**, **Read status**, **Read clock**, and **Read last move**: inspect or return to the active session. Clock refreshes do not speak every second; short-time warnings are emitted once at configured thresholds.
+
+When replacing a changed game or closing the dialog, choose Save, Discard, or Cancel. File reading and writing run in background workers. The board can be reviewed without replacing the current session.
 
 ## Command input
 
@@ -43,7 +56,7 @@ Press **I**, type one command, then press Enter. Escape returns to the selected 
 
 ## Engine analysis controls
 
-Use the labeled controls in the **Engine analysis** section; no global shortcut is added. Choose an installed UCI executable with Browse or enter its path, set Threads, Hash, candidate count, time or depth, PV length and speech verbosity, then activate **Analyze current position**. **Stop analysis** sends a stop request to the running engine. **Read status** announces the current service state.
+Use the labeled controls in the **Engine analysis** section; no global shortcut is added. Choose an installed UCI executable with Browse or enter its path, set Threads, Hash, candidate count, time or depth, PV length and speech verbosity, then activate **Analyze current position**. **Stop analysis** sends a stop request to the running engine. **Read status** announces the current service state. Analysis is allowed on the freeform analysis board, completed-game review, and a paused engine-opponent practice game; it is denied during local human-vs-human games even when paused.
 
 When analysis completes, the dialog announces the depth, candidate count and first move. The candidate list contains only lines returned by the engine. Select a candidate to view its temporary position. Use **Previous PV move** and **Next PV move** to step through the line, and focus a square button or press O to inspect the temporary board. **Return to game position** restores the original review position. If the underlying position changes, the old candidates and PV are rejected.
 
@@ -52,3 +65,5 @@ Engine settings are saved in NVDA's user configuration. The engine executable is
 See the **Lichess online play** panel for account connection, challenge lists, active games, clock reading, draw controls, resignation, and completed-game import/save. Square selection works on an active online board; selected moves are submitted to Lichess and the board changes only when the game stream confirms them. Type SAN or UCI in the command field to submit a move online. Network operations run in the background, and an incoming move does not change keyboard focus. Engine analysis is unavailable during an active online game.
 
 Online play currently supports standard chess and direct challenges. Broadcast viewing, puzzles and network matchmaking are not implemented. See [the Lichess Blind Mode tutorial](https://lichess.org/page/blind-mode-tutorial) for the reference interaction model.
+
+The **Offline game** controls create a local or engine-opponent game, pause/resume, undo, resign, restart, claim an available draw, save a PGN, and load a PGN collection for review or resume. New Game settings include player color (including random), engine strength, optional time and increment, names, and board auto-flip. A restored game starts paused; offline time does not run while ChessBeacon is closed. The freeform analysis board remains available separately. Online games use Lichess clocks and server-confirmed moves.

@@ -27,6 +27,7 @@ class LoadedGame:
 	resume_error: str | None = None
 	error: str | None = None
 	clock_snapshot: ClockSnapshot | None = None
+	clock_history: tuple[ClockSnapshot | None, ...] = ()
 
 
 def serialize_session(session: OfflineGameSession, *, site: str = "ChessBeacon") -> str:
@@ -98,8 +99,18 @@ def parse_pgn_collection(text: str) -> tuple[LoadedGame, ...]:
 			game_text = game.accept(chess.pgn.StringExporter(headers=True, variations=False, comments=True))
 			review = PGNReview.from_text(game_text)
 			clock_snapshot = _clock_snapshot(headers)
+			clock_history = _pgn_clock_history(game, headers, review)
 			resume_error = _resume_error(game, headers, review)
-			loaded.append(LoadedGame(review, headers, result, resume_error is None, resume_error, None, clock_snapshot))
+			loaded.append(LoadedGame(
+				review,
+				headers,
+				result,
+				resume_error is None,
+				resume_error,
+				None,
+				clock_snapshot,
+				clock_history,
+			))
 		except (InvalidPGNError, ValueError) as error:
 			loaded.append(LoadedGame(None, headers, result, False, "PGN game is invalid", str(error)))
 	if not loaded:
@@ -168,6 +179,8 @@ def resume_game(loaded_game: LoadedGame, settings: GameSettings) -> OfflineGameS
 			raise UnsupportedResumeError("Saved game reached a terminal position")
 		if request_id is None:
 			raise UnsupportedResumeError("Saved move history could not be restored")
+	if loaded_game.clock_history and session.snapshot.clock is not None:
+		session.restore_clock_history(loaded_game.clock_history)
 
 	if loaded_game.clock_snapshot is not None:
 		if session.snapshot.clock is None:
@@ -204,10 +217,44 @@ def _clock_snapshot(headers: dict[str, str]) -> ClockSnapshot | None:
 	)
 
 
+def _pgn_clock_history(
+	game: chess.pgn.Game,
+	headers: dict[str, str],
+	review: PGNReview,
+) -> tuple[ClockSnapshot | None, ...]:
+	initial_seconds = _number_header(headers, "ChessBeaconInitialSeconds")
+	if initial_seconds is None:
+		return tuple(None for _ in range(review.move_count))
+	increment = _number_header(headers, "ChessBeaconIncrementSeconds") or 0.0
+	white_seconds = initial_seconds
+	black_seconds = initial_seconds
+	board = game.board()
+	history: list[ClockSnapshot | None] = []
+	for node in game.mainline():
+		mover = "white" if board.turn else "black"
+		seconds = node.clock()
+		if seconds is None:
+			history.append(None)
+		else:
+			if mover == "white":
+				white_seconds = seconds
+			else:
+				black_seconds = seconds
+			history.append(ClockSnapshot(
+				white_seconds,
+				black_seconds,
+				"black" if mover == "white" else "white",
+				True,
+				increment,
+			))
+		board.push(node.move)
+	return tuple(history)
+
+
 def _resume_error(game: chess.pgn.Game, headers: dict[str, str], review: PGNReview) -> str | None:
 	if headers.get("Result", "*") != "*":
 		return "Completed games cannot be resumed"
-	if game.board().outcome(claim_draw=False) is not None:
+	if game.end().board().outcome(claim_draw=False) is not None:
 		return "Terminal positions cannot be resumed"
 	if headers.get("ChessBeaconSessionType", "offline").lower() != "offline":
 		return "Only offline ChessBeacon games can be resumed"
