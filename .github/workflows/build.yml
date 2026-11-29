@@ -25,7 +25,7 @@ jobs:
       - name: Test and lint
         run: |
           python -m pytest
-          python -m ruff check addon/globalPlugins/accessible_lichess addon/globalPlugins/accessibleLichess tests scripts
+          python -m ruff check addon/globalPlugins/accessibleLichess tests scripts
       - name: Build NVDA add-on
         run: scons
       - name: Validate packaged add-on
