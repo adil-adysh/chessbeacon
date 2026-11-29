@@ -7,7 +7,7 @@ Press **NVDA+Alt+C** in any application. The dialog opens with focus on e4. It e
 | Key | Action |
 | --- | --- |
 | Arrow keys | Move focus to the adjacent square in the displayed board direction. Movement stops at board edges. |
-| Space | Select a piece, then select a legal destination to make a local move. Select another movable piece to change the origin. |
+| Space | Select a piece, then select a legal destination to make a local move. Select another movable piece to change the origin. Choose a promotion piece when prompted. |
 | O | Announce the focused square and its piece, or that it is empty. |
 | C | Announce the piece captured on the last move. |
 | L | Announce the last move. |
