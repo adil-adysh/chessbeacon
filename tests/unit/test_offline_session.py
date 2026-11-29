@@ -1,4 +1,5 @@
 import pytest
+from globalPlugins.accessibleLichess.accessible_lichess.chess_core.board import resolve_move_notation
 from globalPlugins.accessibleLichess.accessible_lichess.engine.models import EngineOptions
 from globalPlugins.accessibleLichess.accessible_lichess.offline.game_settings import (
 	GameSettings,
@@ -62,6 +63,16 @@ def test_local_human_session_accepts_both_turns_and_rejects_stale_revision() -> 
 	assert session.snapshot.fen == fen
 	_moves(session, "e7e5")
 	assert session.snapshot.position_revision == 2
+
+
+def test_lowercase_san_command_move_is_submitted_to_offline_session() -> None:
+	session = OfflineGameSession(_settings())
+	move = resolve_move_notation(session.snapshot.to_board_state().board, "nf3")
+
+	session.request_move(move.uci(), session.snapshot.position_revision)
+
+	assert session.snapshot.move_uci == ("g1f3",)
+	assert session.snapshot.position_revision == 1
 
 
 def test_engine_role_cannot_move_as_human_and_engine_actor_can_move() -> None:
