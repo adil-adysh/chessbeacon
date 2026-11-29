@@ -64,6 +64,40 @@ def test_position_change_cancels_search_and_rejects_its_result() -> None:
 	assert not engine_controller.is_result_current(result)
 
 
+def test_enabled_auto_analysis_restarts_for_each_new_position_until_stopped() -> None:
+	service = FakeService()
+	controller = ChessController()
+	engine_controller = EngineAnalysisController(controller, service)
+	options = EngineOptions(path="unused")
+
+	engine_controller.enable_auto_analysis(options, callback=lambda _result: None)
+	assert engine_controller.auto_analysis_enabled
+	assert len(service.starts) == 1
+
+	controller.play_move("e2", "e4")
+	assert service.stop_calls == 1
+	assert len(service.starts) == 2
+	assert service.starts[1][0] == controller.fen
+
+	engine_controller.stop_analysis()
+	controller.play_move("e7", "e5")
+	assert not engine_controller.auto_analysis_enabled
+	assert len(service.starts) == 2
+
+
+def test_auto_analysis_disables_itself_when_position_enters_competitive_context() -> None:
+	service = FakeService()
+	controller = ChessController()
+	engine_controller = EngineAnalysisController(controller, service)
+	engine_controller.enable_auto_analysis(EngineOptions(path="unused"), callback=lambda _result: None)
+
+	controller.set_context(GameContext.ACTIVE_COMPETITIVE_GAME)
+
+	assert not engine_controller.auto_analysis_enabled
+	assert service.stop_calls == 1
+	assert len(service.starts) == 1
+
+
 def test_pgn_navigation_cancels_engine_search_and_invalidates_snapshot() -> None:
 	service = FakeService()
 	controller = ChessController()

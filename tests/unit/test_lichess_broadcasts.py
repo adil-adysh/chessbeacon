@@ -1,0 +1,190 @@
+from __future__ import annotations
+
+import json
+import threading
+from importlib import import_module, util
+from urllib.parse import quote_plus
+
+import pytest
+from globalPlugins.accessibleLichess.accessible_lichess.lichess.client import (
+	AuthenticatedLichessClient,
+	LichessClient,
+)
+from globalPlugins.accessibleLichess.accessible_lichess.lichess.transport import HTTPResponse
+
+MODULE = "globalPlugins.accessibleLichess.accessible_lichess.lichess.broadcasts"
+
+
+def broadcasts_module():
+	spec = util.find_spec(MODULE)
+	assert spec is not None, "official broadcast API module is not implemented yet"
+	return import_module(MODULE)
+
+
+def test_parse_official_broadcast_and_embedded_rounds() -> None:
+	module = broadcasts_module()
+	tournament = module.parse_official_broadcast(
+		{
+			"tour": {
+				"id": "tour0001",
+				"name": "World Chess Championship",
+				"slug": "world-championship",
+				"url": "https://lichess.org/broadcast/world-championship/tournament1",
+				"dates": [1795900000000, 1796000000000],
+			},
+			"rounds": [
+				{
+					"id": "round001",
+					"name": "Game 1",
+					"slug": "game-1",
+					"url": "https://lichess.org/broadcast/world-championship/game-1/round001",
+					"ongoing": True,
+				}
+			],
+		}
+	)
+
+	assert tournament.name == "World Chess Championship"
+	assert tournament.rounds[0].name == "Game 1"
+	assert tournament.rounds[0].ongoing is True
+
+
+def test_official_broadcast_parser_rejects_invalid_ids_and_bad_rounds() -> None:
+	module = broadcasts_module()
+	with pytest.raises(ValueError, match="broadcast"):
+		module.parse_official_broadcast({"tour": {"id": "bad", "name": "Event", "url": "https://lichess.org"}, "rounds": []})
+	with pytest.raises(ValueError, match="round"):
+		module.parse_broadcast_round({"id": "round001", "name": "Game", "slug": "game", "url": "https://lichess.org", "ongoing": "yes"})
+
+
+def test_parse_broadcast_pgn_extracts_game_identity_position_and_move_history() -> None:
+	module = broadcasts_module()
+	pgn = '''[Event "World Chess Championship"]
+[Site "https://lichess.org/broadcast/world-championship/game-1/round001/game0001"]
+[GameURL "https://lichess.org/broadcast/world-championship/game-1/round001/game0001"]
+[White "Player One"]
+[Black "Player Two"]
+[Result "*"]
+[Variant "Standard"]
+
+1. e4 e5 2. Nf3 *
+'''
+
+	game = module.parse_broadcast_pgn(pgn)
+
+	assert game.game_id == "game0001"
+	assert game.white == "Player One"
+	assert game.black == "Player Two"
+	assert game.uci_moves == ("e2e4", "e7e5", "g1f3")
+	assert game.fen == "rnbqkbnr/pppp1ppp/8/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R b KQkq - 1 2"
+	assert hasattr(game, "fens"), "broadcast game should retain each validated position for move review"
+	assert len(game.fens) == 4
+	snapshot = module.broadcast_game_snapshot(game)
+	assert snapshot.turns == 3
+	assert snapshot.fen == game.fen
+	assert snapshot.white.name == "Player One"
+	assert snapshot.last_move == "g1f3"
+
+
+def test_parse_broadcast_pgn_rejects_missing_game_id_and_illegal_moves() -> None:
+	module = broadcasts_module()
+	with pytest.raises(ValueError, match="game id"):
+		module.parse_broadcast_pgn('[Event "No ID"]\n[White "A"]\n[Black "B"]\n\n1. e4 *\n')
+	with pytest.raises(ValueError, match="legal"):
+		module.parse_broadcast_pgn(
+			'[Event "Bad"]\n[GameURL "https://lichess.org/broadcast/a/b/round001/game0001"]\n'
+			'[White "A"]\n[Black "B"]\n\n1. e5 *\n'
+		)
+
+
+def test_public_official_index_uses_documented_ndjson_endpoint() -> None:
+	module = broadcasts_module()
+	calls = []
+	payload = {
+		"tour": {
+			"id": "tour0001",
+			"name": "World Chess Championship",
+			"url": "https://lichess.org/broadcast/world-championship/tour0001",
+		},
+		"rounds": [],
+	}
+
+	def transport(url, timeout, headers):
+		calls.append((url, headers))
+		return HTTPResponse(200, {}, (json.dumps(payload) + "\n").encode())
+
+	client = module.LichessBroadcastClient(LichessClient(transport=transport))
+	items = client.list_official(threading.Event())
+
+	assert items[0].name == "World Chess Championship"
+	assert calls[0][0] == "https://lichess.org/api/broadcast?nb=100"
+	assert calls[0][1]["Accept"] == "application/x-ndjson"
+
+
+def test_remote_broadcast_search_uses_authenticated_study_read_client() -> None:
+	module = broadcasts_module()
+	calls = []
+	payload = {
+		"currentPage": 2,
+		"maxPerPage": 15,
+		"currentPageResults": [
+			{
+				"tour": {
+					"id": "tour0001",
+					"name": "World Chess Championship",
+					"url": "https://lichess.org/broadcast/world-championship/tour0001",
+				},
+				"round": None,
+			}
+		],
+		"previousPage": 1,
+		"nextPage": None,
+	}
+
+	def transport(url, timeout, headers, method, body):
+		calls.append((url, headers, method, body))
+		return HTTPResponse(200, {}, json.dumps(payload).encode())
+
+	client = module.LichessBroadcastClient(
+		LichessClient(), AuthenticatedLichessClient("secret-token", transport=transport)
+	)
+	items = client.search("World Chess Championship", page=2)
+
+	assert items[0].name == "World Chess Championship"
+	assert calls[0][0] == f"https://lichess.org/api/broadcast/search?q={quote_plus('World Chess Championship')}&page=2"
+	assert calls[0][1]["Authorization"] == "Bearer secret-token"
+	assert calls[0][2] == "GET"
+
+
+def test_search_results_group_multiple_rounds_under_one_tournament() -> None:
+	module = broadcasts_module()
+	tournament = {
+		"id": "tour0001",
+		"name": "World Chess Championship",
+		"url": "https://lichess.org/broadcast/world-championship/tour0001",
+	}
+	items = module.parse_broadcast_search_page(
+		{
+			"currentPageResults": [
+				{"tour": tournament, "round": {"id": "round001", "name": "Round 1", "url": "https://lichess.org/broadcast/round/round001"}},
+				{"tour": tournament, "round": {"id": "round002", "name": "Round 2", "url": "https://lichess.org/broadcast/round/round002"}},
+			]
+		}
+	)
+
+	assert len(items) == 1
+	assert [round_item.name for round_item in items[0].rounds] == ["Round 1", "Round 2"]
+
+
+def test_remote_search_requires_auth_and_validates_page_and_query() -> None:
+	module = broadcasts_module()
+	client = module.LichessBroadcastClient(LichessClient())
+	with pytest.raises(PermissionError, match="study:read"):
+		client.search("World Chess Championship")
+
+	client = module.LichessBroadcastClient(LichessClient(), AuthenticatedLichessClient("secret-token"))
+	with pytest.raises(ValueError, match="1 to 100"):
+		client.search(" ")
+	with pytest.raises(ValueError, match="page"):
+		client.search("World Chess Championship", page=21)
+

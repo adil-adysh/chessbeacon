@@ -8,11 +8,12 @@ Press **NVDA+Alt+C** from any application to open ChessBeacon's native wx main m
 2. Play Offline
 3. Play Online
 4. Watch Live
-5. Review & Analyze
-6. Settings
-7. Help
+5. Official broadcasts
+6. Review & Analyze
+7. Settings
+8. Help
 
-Use Up/Down to choose an activity. Enter on the activity list opens it; Tab/Shift+Tab moves through the list, Open, and Back with native wx behavior. Escape on the activity list or Open returns to the previous ChessBeacon screen. The Back button also returns there. F1 opens contextual help. Each list item includes its short purpose in its accessible name. Watch Live opens a separate browser for current Arena tournaments and their ongoing games. The main menu shows Lichess account state and points to Play Online for account actions.
+Use Up/Down to choose an activity. Enter on the activity list opens it; Tab/Shift+Tab moves through the list, Open, and Back with native wx behavior. Escape on the activity list or Open returns to the previous ChessBeacon screen. The Back button also returns there. F1 opens contextual help. Each list item includes its short purpose in its accessible name. Watch Live opens a separate browser for current Arena tournaments and their ongoing games. Official broadcasts opens a separate public-event browser with local filtering and refresh; authenticated paged search and live round PGN streaming require `study:read`. It can be used to find and follow an official World Chess Championship broadcast when Lichess has published one. The main menu shows Lichess account state and points to Play Online for account actions.
 
 Continue Game offers the current unfinished offline game, active/ongoing Lichess games, and a saved offline PGN picker. If multiple sessions are available, choose one from the accessible list. An online selection first connects and synchronizes with Lichess; its cached position is not treated as authoritative. With no open session, the menu explains how to locate a saved game or connect to Lichess.
 

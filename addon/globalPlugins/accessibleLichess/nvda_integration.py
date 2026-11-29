@@ -32,6 +32,7 @@ from .accessible_lichess.engine.presentation import (
 	format_evaluation,
 	format_variation,
 	speak_san_move,
+	variation_by_rank,
 )
 from .accessible_lichess.engine.service import EngineService
 from .accessible_lichess.engine.variation import (
@@ -43,8 +44,16 @@ from .accessible_lichess.engine.variation import (
 	scan_variation_ray,
 )
 from .accessible_lichess.lichess.auth import LichessAccount, LichessOAuth, OAuthError
+from .accessible_lichess.lichess.broadcast_stream import BroadcastRoundStreamService
+from .accessible_lichess.lichess.broadcasts import (
+	BroadcastGame,
+	BroadcastRound,
+	BroadcastTournament,
+	LichessBroadcastClient,
+	broadcast_game_snapshot,
+)
 from .accessible_lichess.lichess.challenges import ChallengeLists, LichessChallenges
-from .accessible_lichess.lichess.client import AuthenticatedLichessClient, LichessAPIError
+from .accessible_lichess.lichess.client import AuthenticatedLichessClient, LichessAPIError, LichessClient
 from .accessible_lichess.lichess.credentials import WindowsCredentialStore
 from .accessible_lichess.lichess.game_history import LichessGameHistory
 from .accessible_lichess.lichess.games import LichessGames, OngoingGame
@@ -111,6 +120,7 @@ from .accessible_lichess.sessions.spectator import (
 	SpectatorHistory,
 	parse_spectator_history,
 )
+from .accessible_lichess.ui.dialog_lifecycle import dismiss_dialog
 from .accessible_lichess.ui.main_menu import MainMenuDialog
 from .accessible_lichess.ui.navigation import (
 	Activity,
@@ -213,6 +223,7 @@ class ChessDialog(wx.Dialog):
 		self._last_announced_status = self.session.snapshot.status
 		self._engine_shutdown_thread: threading.Thread | None = None
 		self._analysis_result: AnalysisResult | None = None
+		self._pending_engine_action: str | None = None
 		self._variation_navigator: VariationNavigator | None = None
 		self._variation_root_fen: str | None = None
 		self._variation_root_position_id: str | None = None
@@ -527,7 +538,17 @@ class ChessDialog(wx.Dialog):
 			return
 		gesture = self._gesture_from_event(event)
 		board_focused = self.FindFocus() in self.square_buttons.values()
-		action = map_board_gesture(gesture, board_focused=board_focused, command_focused=False)
+		engine_controls_focused = self.FindFocus() in {
+			getattr(self, "engine_toggle_button", None),
+			getattr(self, "engine_results", None),
+			getattr(self, "engine_status", None),
+		}
+		action = map_board_gesture(
+			gesture,
+			board_focused=board_focused,
+			command_focused=False,
+			engine_controls_focused=engine_controls_focused,
+		)
 		if action is None:
 			event.Skip()
 			return
@@ -571,7 +592,7 @@ class ChessDialog(wx.Dialog):
 				self._navigate_pgn(forward=True)
 			elif action.name in {
 				"announce_clock", "analysis_eval", "analysis_best", "analysis_play_best",
-				"analysis_prev_line", "analysis_next_line",
+				"analysis_prev_line", "analysis_next_line", "toggle_engine_analysis",
 			}:
 				self._execute_semantic_action(action.name, action.argument)
 			elif action.name in ("navigate_rank", "navigate_file"):
@@ -910,7 +931,7 @@ class ChessDialog(wx.Dialog):
 		elif command.name == "help":
 			self._announce(
 				"Commands: SAN or UCI moves, b <square>, p <piece>, s <rank or file>, "
-				"c/clock, l/last, o, eval, best, prev, next, prev line, next line, or help."
+				"c/clock, l/last, o, eval, best [1-128], prev, next, prev line, next line, or help."
 			)
 			return True
 		return False
@@ -929,9 +950,11 @@ class ChessDialog(wx.Dialog):
 		elif name == "analysis_eval":
 			self._announce_current_evaluation()
 		elif name == "analysis_best":
-			self._announce_best_move()
+			self._announce_best_move(int(argument) if argument else 1)
 		elif name == "analysis_play_best":
 			self._play_best_move()
+		elif name == "toggle_engine_analysis":
+			self._toggle_engine_analysis()
 		elif name == "analysis_prev_line":
 			self._cycle_analysis_line(forward=False)
 		elif name == "analysis_next_line":
@@ -1538,14 +1561,18 @@ class ChessDialog(wx.Dialog):
 		section.Add(settings_row, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 5)
 		buttons = wx.BoxSizer(wx.HORIZONTAL)
 		for label, name, handler in (
-			("Analyze current position", "Start engine analysis", self._start_engine_analysis),
-			("Stop analysis", "Stop engine analysis", self._stop_engine_analysis),
+			("Analyze current position", "Enable automatic engine analysis", self._start_engine_analysis),
+			("Stop analysis", "Disable automatic engine analysis", self._stop_engine_analysis),
 			("Read status", "Read engine analysis status", self._read_engine_status),
 		):
 			button = wx.Button(box, label=label)
 			button.SetName(name)
 			button.Bind(wx.EVT_BUTTON, handler)
 			buttons.Add(button, 0, wx.RIGHT, 6)
+		self.engine_toggle_button = wx.Button(box, label="Toggle local engine (Z)")
+		self.engine_toggle_button.SetName("Toggle automatic local engine analysis")
+		self.engine_toggle_button.Bind(wx.EVT_BUTTON, lambda _event: self._toggle_engine_analysis())
+		buttons.Add(self.engine_toggle_button, 0, wx.RIGHT, 6)
 		section.Add(buttons, 0, wx.ALL, 5)
 		self.engine_status = wx.StaticText(box, label="Engine not configured")
 		self.engine_status.SetName("Engine analysis status")
@@ -2557,7 +2584,7 @@ class ChessDialog(wx.Dialog):
 	def _save_engine_options(options: EngineOptions) -> None:
 		save_engine_options(config.conf[_ENGINE_CONFIG_SECTION], options)
 
-	def _start_engine_analysis(self, _event: wx.CommandEvent) -> None:
+	def _start_engine_analysis(self, _event: wx.CommandEvent | None = None) -> None:
 		try:
 			options = self._engine_options()
 			if options.path is None:
@@ -2569,18 +2596,27 @@ class ChessDialog(wx.Dialog):
 			if self._variation_navigator is not None:
 				self._leave_variation()
 			self.engine_status.SetLabel("Starting engine analysis")
-			self.engine_controller.start_analysis(
+			self._pending_engine_action = None
+			self.engine_controller.enable_auto_analysis(
 				options,
 				callback=lambda result: wx.CallAfter(self._on_engine_result, result, options.verbosity),
 			)
+			self.engine_status.SetLabel("Automatic analysis enabled")
 		except PolicyError:
 			self._announce("Engine analysis is disabled during an active competitive game.")
 		except (OSError, RuntimeError, ValueError):
 			log.exception("Could not start engine analysis")
 			self._announce("Unable to start engine analysis. Check the engine path and settings.")
 
+	def _toggle_engine_analysis(self) -> None:
+		if self.engine_controller.auto_analysis_enabled:
+			self._stop_engine_analysis(None)
+		else:
+			self._start_engine_analysis(None)
+
 	def _stop_engine_analysis(self, _event: wx.CommandEvent) -> None:
 		stopped = self.engine_controller.stop_analysis()
+		self._pending_engine_action = None
 		self.engine_status.SetLabel("Stopping analysis" if stopped else "No analysis is running")
 		self._announce("Stopping engine analysis." if stopped else "No engine analysis is running.")
 
@@ -2588,7 +2624,12 @@ class ChessDialog(wx.Dialog):
 		status = self.engine_service.get_analysis_status().value.replace("_", " ")
 		self._announce(f"Engine analysis status: {status}.")
 
-	def _current_engine_result(self, *, require_base_position: bool = True) -> AnalysisResult | None:
+	def _current_engine_result(
+		self,
+		*,
+		require_base_position: bool = True,
+		pending_action: str | None = None,
+	) -> AnalysisResult | None:
 		try:
 			self.controller.require_capability(Capability.ENGINE_RECOMMENDATIONS)
 		except PolicyError:
@@ -2600,7 +2641,11 @@ class ChessDialog(wx.Dialog):
 			or result.status is not AnalysisStatus.COMPLETE
 			or not self.engine_controller.is_result_current(result)
 		):
-			self._announce("No current engine analysis is available.")
+			if pending_action and self.engine_controller.auto_analysis_enabled:
+				self._pending_engine_action = pending_action
+				self._announce("Engine analysis is running. Your request will be announced when it finishes.")
+			else:
+				self._announce("No current engine analysis is available.")
 			return None
 		if require_base_position and self._variation_navigator is not None and self._variation_navigator.current_ply:
 			self._announce("No engine evaluation is available for this inspected variation position.")
@@ -2608,7 +2653,7 @@ class ChessDialog(wx.Dialog):
 		return result
 
 	def _announce_current_evaluation(self) -> None:
-		result = self._current_engine_result()
+		result = self._current_engine_result(pending_action="evaluation")
 		if result is None:
 			return
 		if not result.variations:
@@ -2620,15 +2665,22 @@ class ChessDialog(wx.Dialog):
 			priority=AnnouncementPriority.USER_REQUESTED,
 		)
 
-	def _announce_best_move(self) -> None:
-		result = self._current_engine_result()
+	def _announce_best_move(self, rank: int = 1) -> None:
+		result = self._current_engine_result(pending_action=f"best_move:{rank}")
 		if result is None:
 			return
-		if not result.variations or not result.variations[0].san_moves:
+		if not result.variations:
 			self._announce("No best move is available from the current analysis.")
 			return
+		variation = variation_by_rank(result.variations, rank)
+		if variation is None:
+			self._announce(f"Only {len(result.variations)} candidate moves are available for this position; best {rank} is unavailable.")
+			return
+		if not variation.san_moves:
+			self._announce(f"Candidate move {rank} is unavailable.")
+			return
 		self._announce(
-			f"Best move: {speak_san_move(result.variations[0].san_moves[0])}.",
+			f"Best move {rank}: {speak_san_move(variation.san_moves[0])}. {format_evaluation(variation)}",
 			category=AnnouncementCategory.USER_REQUESTED,
 			priority=AnnouncementPriority.USER_REQUESTED,
 		)
@@ -2637,7 +2689,7 @@ class ChessDialog(wx.Dialog):
 		if self.controller.mode is AppMode.PGN_REVIEW:
 			self._announce("Playing the best move is unavailable in an archived game. Start an analysis branch first.")
 			return
-		result = self._current_engine_result()
+		result = self._current_engine_result(pending_action="play_best_move")
 		if result is None:
 			return
 		if not result.variations or not result.variations[0].uci_moves:
@@ -2676,9 +2728,11 @@ class ChessDialog(wx.Dialog):
 			return
 		self.engine_status.SetLabel(result.status.value.replace("_", " ").capitalize())
 		if result.status is AnalysisStatus.ERROR:
+			self._pending_engine_action = None
 			self._announce(format_engine_error(result.error.code) if result.error else "Engine analysis failed.")
 			return
 		if result.status is AnalysisStatus.CANCELLED:
+			self._pending_engine_action = None
 			self._announce("Engine analysis cancelled.")
 			return
 		self._analysis_result = result
@@ -2687,6 +2741,17 @@ class ChessDialog(wx.Dialog):
 			self._announce("Analysis complete, but the engine returned no candidate line.")
 			return
 		depth = result.depth if result.depth is not None else "unavailable"
+		pending_action = self._pending_engine_action
+		self._pending_engine_action = None
+		if pending_action == "evaluation":
+			self._announce_current_evaluation()
+			return
+		if pending_action and pending_action.startswith("best_move:"):
+			self._announce_best_move(int(pending_action.split(":", 1)[1]))
+			return
+		if pending_action == "play_best_move":
+			self._play_best_move()
+			return
 		self._announce(
 			f"Analysis complete. Depth {depth}. {len(result.variations)} candidate moves. "
 			f"{format_variation(result.variations[0], verbosity)}",
@@ -2883,9 +2948,9 @@ class WatchLiveDialog(wx.Dialog):
 		self.watch_button.Bind(wx.EVT_BUTTON, lambda _event: self._watch_selected_game())
 		self.watch_button.Disable()
 		buttons.Add(self.watch_button, 0, wx.RIGHT, 8)
-		back_button = wx.Button(self, wx.ID_CANCEL, label="Main menu")
+		back_button = wx.Button(self, label="Main menu")
 		back_button.SetName("Return from Watch Live to the ChessBeacon main menu")
-		back_button.Bind(wx.EVT_BUTTON, lambda _event: self.Close())
+		back_button.Bind(wx.EVT_BUTTON, lambda _event: self._dismiss())
 		buttons.Add(back_button)
 		layout.Add(buttons, 0, wx.ALL | wx.ALIGN_RIGHT, 10)
 		self.SetSizer(layout)
@@ -3036,21 +3101,397 @@ class WatchLiveDialog(wx.Dialog):
 			elif self.FindFocus() is self.game_list:
 				self._watch_selected_game()
 		elif event.GetKeyCode() == wx.WXK_ESCAPE:
-			self.Close()
+			self._dismiss()
 		else:
 			event.Skip()
 
-	def _on_close(self, event: wx.CloseEvent) -> None:
+	def _dismiss(self) -> None:
+		self._begin_close()
+		dismiss_dialog(self, wx.ID_CANCEL)
+
+	def _begin_close(self) -> None:
 		if not self._closing:
 			self._closing = True
 			self._timer.Stop()
 			threading.Thread(target=self._service.close, name="ChessBeaconTournamentShutdown", daemon=True).start()
-		event.Skip()
+
+	def _on_close(self, event: wx.CloseEvent) -> None:
+		self._begin_close()
+		if self.IsModal():
+			self.EndModal(wx.ID_CANCEL)
+		else:
+			event.Skip()
 
 	def close_for_shutdown(self) -> None:
 		if self._watcher is not None:
 			self._watcher.Close()
-		self.Close()
+		self._dismiss()
+
+
+class OfficialBroadcastsDialog(wx.Dialog):
+	"""Discover official Lichess broadcasts and follow one round's live PGN updates."""
+
+	def __init__(self, parent, workspace: ChessDialog, speech: SpeechCoordinator):
+		super().__init__(parent, title="ChessBeacon — Official broadcasts", size=(980, 680))
+		self._workspace = workspace
+		self._speech = speech
+		self._public_client = LichessClient()
+		self._tournaments_client = LichessBroadcastClient(self._public_client)
+		self._all_tournaments: tuple[BroadcastTournament, ...] = ()
+		self._tournaments: tuple[BroadcastTournament, ...] = ()
+		self._rounds: tuple[BroadcastRound, ...] = ()
+		self._games: dict[str, BroadcastGame] = {}
+		self._search_page = 1
+		self._list_accessibility: list[wx.Accessible] = []
+		self._round_service: BroadcastRoundStreamService | None = None
+		self._watcher: WatchGameDialog | None = None
+		self._loading = False
+		self._closing = False
+		self._list_cancel = threading.Event()
+		root = wx.BoxSizer(wx.VERTICAL)
+		heading = wx.StaticText(self, label="Browse official Lichess broadcasts, then choose a round and game")
+		heading.SetName("Official broadcasts instructions")
+		root.Add(heading, 0, wx.ALL | wx.EXPAND, 10)
+		self.status = wx.StaticText(self, label="Loading the public official broadcast list…")
+		self.status.SetName("Official broadcast loading and authorization status")
+		root.Add(self.status, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 10)
+		search_row = wx.BoxSizer(wx.HORIZONTAL)
+		self.search_input = wx.TextCtrl(self, style=wx.TE_PROCESS_ENTER)
+		self.search_input.SetName("Filter or search official Lichess broadcasts")
+		self.search_input.SetHint("Search, for example: World Chess Championship")
+		self._search_accessibility = _NamedAccessible(self.search_input, "Tournament name for official broadcast search")
+		self.search_input.SetAccessible(self._search_accessibility)
+		search_label = wx.StaticText(self, label="Tournament name:")
+		search_label.SetName("Official broadcast search label")
+		self.search_input.Bind(wx.EVT_TEXT, self._on_local_filter)
+		self.search_input.Bind(wx.EVT_TEXT_ENTER, self._search_all)
+		search_row.Add(search_label, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
+		search_row.Add(self.search_input, 1, wx.RIGHT, 6)
+		search_button = wx.Button(self, label="Search all broadcasts")
+		search_button.SetName("Search recent official broadcasts on Lichess using study:read")
+		search_button.Bind(wx.EVT_BUTTON, self._search_all)
+		search_row.Add(search_button, 0, wx.RIGHT, 6)
+		refresh_button = wx.Button(self, label="Refresh official list")
+		refresh_button.SetName("Refresh the public official broadcasts list")
+		refresh_button.Bind(wx.EVT_BUTTON, lambda _event: self._load_official())
+		search_row.Add(refresh_button)
+		root.Add(search_row, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 8)
+		page_row = wx.BoxSizer(wx.HORIZONTAL)
+		self.previous_page_button = wx.Button(self, label="Previous search results")
+		self.previous_page_button.SetName("Show the previous page of remote broadcast search results")
+		self.previous_page_button.Disable()
+		self.previous_page_button.Bind(wx.EVT_BUTTON, lambda _event: self._search_page_by(-1))
+		page_row.Add(self.previous_page_button, 0, wx.RIGHT, 6)
+		self.next_page_button = wx.Button(self, label="Next search results")
+		self.next_page_button.SetName("Show the next page of remote broadcast search results")
+		self.next_page_button.Disable()
+		self.next_page_button.Bind(wx.EVT_BUTTON, lambda _event: self._search_page_by(1))
+		page_row.Add(self.next_page_button)
+		root.Add(page_row, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
+		columns = wx.BoxSizer(wx.HORIZONTAL)
+		self.tournament_list = wx.ListBox(self, choices=[])
+		self.tournament_list.SetName("Official Lichess broadcast tournaments")
+		self.tournament_list.Bind(wx.EVT_LISTBOX, self._on_tournament_selected)
+		columns.Add(self._labeled_column("Official tournaments", self.tournament_list), 2, wx.ALL | wx.EXPAND, 6)
+		self.round_list = wx.ListBox(self, choices=[])
+		self.round_list.SetName("Rounds in the selected official broadcast")
+		self.round_list.Bind(wx.EVT_LISTBOX, self._on_round_selected)
+		columns.Add(self._labeled_column("Rounds", self.round_list), 1, wx.ALL | wx.EXPAND, 6)
+		self.game_list = wx.ListBox(self, choices=[])
+		self.game_list.SetName("Games in the selected broadcast round")
+		self.game_list.Bind(wx.EVT_LISTBOX_DCLICK, lambda _event: self._watch_selected_game())
+		self.game_list.Bind(wx.EVT_LISTBOX, self._on_game_selected)
+		columns.Add(self._labeled_column("Live games", self.game_list), 2, wx.ALL | wx.EXPAND, 6)
+		root.Add(columns, 1, wx.EXPAND)
+		buttons = wx.BoxSizer(wx.HORIZONTAL)
+		self.connect_button = wx.Button(self, label="Connect Lichess")
+		self.connect_button.SetName("Connect to Lichess and authorize broadcast read access")
+		self.connect_button.Bind(wx.EVT_BUTTON, lambda _event: self._workspace._connect_lichess())
+		buttons.Add(self.connect_button, 0, wx.RIGHT, 8)
+		self.load_round_button = wx.Button(self, label="Load selected round games")
+		self.load_round_button.SetName("Open the authenticated live PGN stream for the selected round")
+		self.load_round_button.Disable()
+		self.load_round_button.Bind(wx.EVT_BUTTON, lambda _event: self._load_selected_round())
+		buttons.Add(self.load_round_button, 0, wx.RIGHT, 8)
+		self.watch_button = wx.Button(self, label="Watch selected game")
+		self.watch_button.SetName("Open the selected broadcast game in a read-only chess board")
+		self.watch_button.Disable()
+		self.watch_button.Bind(wx.EVT_BUTTON, lambda _event: self._watch_selected_game())
+		buttons.Add(self.watch_button, 0, wx.RIGHT, 8)
+		back_button = wx.Button(self, label="Main menu")
+		back_button.SetName("Return from official broadcasts to the ChessBeacon main menu")
+		back_button.Bind(wx.EVT_BUTTON, lambda _event: self._dismiss())
+		buttons.Add(back_button)
+		root.Add(buttons, 0, wx.ALL | wx.ALIGN_RIGHT, 10)
+		self.SetSizer(root)
+		self.Bind(wx.EVT_CHAR_HOOK, self._on_key)
+		self.Bind(wx.EVT_CLOSE, self._on_close)
+		self._timer = wx.Timer(self)
+		self.Bind(wx.EVT_TIMER, self._poll_round_stream, self._timer)
+		self._timer.Start(100)
+		self._load_official()
+		wx.CallAfter(self.tournament_list.SetFocus)
+
+	def _labeled_column(self, label: str, control: wx.Window) -> wx.BoxSizer:
+		column = wx.BoxSizer(wx.VERTICAL)
+		heading = wx.StaticText(control.GetParent(), label=label)
+		heading.SetName(f"{label} list")
+		accessible = _NamedAccessible(control, label)
+		control.SetAccessible(accessible)
+		self._list_accessibility.append(accessible)
+		column.Add(heading, 0, wx.BOTTOM, 4)
+		column.Add(control, 1, wx.EXPAND)
+		return column
+
+	def _auth_client(self) -> AuthenticatedLichessClient | None:
+		oauth = self._workspace._online_oauth
+		if oauth is None or self._workspace._online_account is None:
+			return None
+		try:
+			return oauth.authenticated_client()
+		except OAuthError:
+			return None
+
+	def _load_official(self) -> None:
+		if self._closing or self._loading:
+			return
+		self._loading = True
+		self.status.SetLabel("Loading official Lichess broadcasts in the background…")
+		def load() -> None:
+			try:
+				tournaments = self._tournaments_client.list_official(self._list_cancel)
+				error = None
+			except (LichessAPIError, OSError, TimeoutError, ValueError) as caught:
+				tournaments = ()
+				error = str(caught)
+			wx.CallAfter(self._official_loaded, tournaments, error)
+		threading.Thread(target=load, name="ChessBeaconBroadcastIndex", daemon=True).start()
+
+	def _official_loaded(self, tournaments: tuple[BroadcastTournament, ...], error: str | None) -> None:
+		self._loading = False
+		if self._closing:
+			return
+		if error:
+			self.status.SetLabel(f"Could not load official broadcasts: {error}")
+			return
+		self._search_page = 1
+		self.previous_page_button.Disable()
+		self.next_page_button.Disable()
+		self._all_tournaments = tournaments
+		self._apply_local_filter()
+		self.status.SetLabel(
+			f"Found {len(tournaments)} official broadcasts. Local filtering works while signed out; remote search and live rounds require study:read."
+		)
+
+	def _on_local_filter(self, _event: wx.CommandEvent) -> None:
+		self._apply_local_filter()
+
+	def _apply_local_filter(self) -> None:
+		query = self.search_input.GetValue().strip().casefold()
+		self._tournaments = tuple(
+			tournament
+			for tournament in self._all_tournaments
+			if not query
+			or query in tournament.name.casefold()
+			or (tournament.description is not None and query in tournament.description.casefold())
+		)
+		self.tournament_list.Set([tournament.label for tournament in self._tournaments])
+		self.round_list.Clear()
+		self.game_list.Clear()
+		self._rounds = ()
+		self._games.clear()
+		self.load_round_button.Disable()
+		self.watch_button.Disable()
+		if not self._tournaments:
+			self.status.SetLabel("No official broadcasts match this filter. Search all broadcasts when connected, or refresh the public list.")
+
+	def _search_all(self, _event: wx.CommandEvent) -> None:
+		query = self.search_input.GetValue().strip()
+		if not query:
+			self.status.SetLabel("Enter a tournament name to search recent official broadcasts.")
+			return
+		self._search_page = 1
+		self._request_search(query, self._search_page)
+
+	def _search_page_by(self, increment: int) -> None:
+		query = self.search_input.GetValue().strip()
+		page = self._search_page + increment
+		if not query or page < 1 or page > 20:
+			return
+		self._request_search(query, page)
+
+	def _request_search(self, query: str, page: int) -> None:
+		client = self._auth_client()
+		if client is None:
+			self.status.SetLabel("Remote search requires a Lichess account with study:read. Connect, then search again.")
+			self._workspace._connect_lichess()
+			return
+		if self._loading:
+			self.status.SetLabel("Wait for the current broadcast request to finish.")
+			return
+		self._loading = True
+		self.status.SetLabel("Searching recent official broadcasts in the background…")
+		def search() -> None:
+			try:
+				items = LichessBroadcastClient(self._public_client, client).search(query, page=page)
+				error = None
+			except (LichessAPIError, OSError, TimeoutError, ValueError, PermissionError) as caught:
+				items = ()
+				error = str(caught)
+			wx.CallAfter(self._search_complete, items, error, page)
+		threading.Thread(target=search, name="ChessBeaconBroadcastSearch", daemon=True).start()
+
+	def _search_complete(
+		self,
+		items: tuple[BroadcastTournament, ...],
+		error: str | None,
+		page: int,
+	) -> None:
+		self._loading = False
+		if self._closing:
+			return
+		if error:
+			self.status.SetLabel(f"Broadcast search failed: {error}")
+			return
+		self._search_page = page
+		self.previous_page_button.Enable(page > 1)
+		self.next_page_button.Enable(page < 20 and bool(items))
+		self._all_tournaments = items
+		self._apply_local_filter()
+		self.status.SetLabel(f"Search page {page} returned {len(items)} official broadcasts.")
+
+	def _on_tournament_selected(self, _event: wx.CommandEvent) -> None:
+		index = self.tournament_list.GetSelection()
+		self._rounds = self._tournaments[index].rounds if 0 <= index < len(self._tournaments) else ()
+		self.round_list.Set([round_item.label for round_item in self._rounds])
+		self.game_list.Clear()
+		self._games.clear()
+		self.load_round_button.Disable()
+		self.watch_button.Disable()
+		if not self._rounds:
+			self.status.SetLabel("The selected broadcast does not include round details. Search for it again or choose another event.")
+
+	def _on_round_selected(self, _event: wx.CommandEvent) -> None:
+		self.load_round_button.Enable(self.round_list.GetSelection() != wx.NOT_FOUND)
+
+	def _on_game_selected(self, _event: wx.CommandEvent) -> None:
+		self.watch_button.Enable(self.game_list.GetSelection() != wx.NOT_FOUND)
+
+	def _load_selected_round(self) -> None:
+		index = self.round_list.GetSelection()
+		if index == wx.NOT_FOUND or index >= len(self._rounds):
+			self.status.SetLabel("Choose a broadcast round first.")
+			return
+		client = self._auth_client()
+		if client is None:
+			self.status.SetLabel("Live broadcast games require a Lichess account with study:read. Connect, then load the round again.")
+			self._workspace._connect_lichess()
+			return
+		if self._round_service is not None:
+			previous, self._round_service = self._round_service, None
+			threading.Thread(
+				target=previous.close,
+				name="ChessBeaconBroadcastRoundSwitch",
+				daemon=True,
+			).start()
+		round_item = self._rounds[index]
+		self._games.clear()
+		self.game_list.Clear()
+		self.watch_button.Disable()
+		self._round_service = BroadcastRoundStreamService(client, round_item.id)
+		try:
+			self._round_service.start()
+		except RuntimeError as error:
+			self.status.SetLabel(str(error))
+			return
+		self.status.SetLabel(f"Following live PGN updates for {round_item.name}…")
+
+	def _poll_round_stream(self, _event: wx.TimerEvent) -> None:
+		if self._workspace._online_account is not None:
+			self.connect_button.SetLabel(f"Connected as {self._workspace._online_account.username}")
+		if self._round_service is None:
+			return
+		for event in self._round_service.drain_events():
+			if self._closing:
+				return
+			if event.kind == "game" and event.game is not None:
+				self._games[event.game.game_id] = event.game
+				selected = self.game_list.GetSelection()
+				selected_id = self._game_id_at(selected)
+				self.game_list.Set([game.label for game in self._games.values()])
+				if selected_id in self._games:
+					self.game_list.SetSelection(list(self._games).index(selected_id))
+				elif self.game_list.GetCount() == 1:
+					self.game_list.SetSelection(0)
+				self.watch_button.Enable(self.game_list.GetSelection() != wx.NOT_FOUND)
+				if self._watcher is not None:
+					self._watcher.apply_broadcast_game(event.game)
+				self.status.SetLabel(f"Received live update for {event.game.white} versus {event.game.black}.")
+			elif event.kind == "error":
+				self.status.SetLabel(f"Broadcast stream failed: {event.message or 'Lichess returned an error.'}")
+			elif event.kind == "complete":
+				self.status.SetLabel("Broadcast round stream ended. Refresh or select another round to reconnect.")
+
+	def _game_id_at(self, index: int) -> str | None:
+		ids = tuple(self._games)
+		return ids[index] if 0 <= index < len(ids) else None
+
+	def _watch_selected_game(self) -> None:
+		game_id = self._game_id_at(self.game_list.GetSelection())
+		game = self._games.get(game_id) if game_id is not None else None
+		if game is None:
+			self.status.SetLabel("Choose a game from the selected broadcast round.")
+			return
+		initiating_control = wx.Window.FindFocus()
+		watcher = WatchGameDialog(
+			self,
+			game.game_id,
+			self._workspace.controller,
+			self._workspace.engine_service,
+			self._workspace._engine_options(),
+			self._speech,
+			broadcast_game=game,
+		)
+		self._watcher = watcher
+		try:
+			watcher.ShowModal()
+		finally:
+			watcher.Destroy()
+			self._watcher = None
+		if not self._closing and initiating_control is not None and not initiating_control.IsBeingDeleted():
+			initiating_control.SetFocus()
+
+	def _begin_close(self) -> None:
+		if self._closing:
+			return
+		self._closing = True
+		self._list_cancel.set()
+		self._timer.Stop()
+		if self._watcher is not None:
+			self._watcher.Close()
+		if self._round_service is not None:
+			service, self._round_service = self._round_service, None
+			threading.Thread(target=service.close, name="ChessBeaconBroadcastShutdown", daemon=True).start()
+
+	def _dismiss(self) -> None:
+		self._begin_close()
+		dismiss_dialog(self, wx.ID_CANCEL)
+
+	def _on_key(self, event: wx.KeyEvent) -> None:
+		if event.GetKeyCode() == wx.WXK_ESCAPE:
+			self._dismiss()
+		else:
+			event.Skip()
+
+	def _on_close(self, event: wx.CloseEvent) -> None:
+		self._begin_close()
+		if self.IsModal():
+			self.EndModal(wx.ID_CANCEL)
+		else:
+			event.Skip()
+
+	def close_for_shutdown(self) -> None:
+		self._dismiss()
 
 
 class WatchGameDialog(wx.Dialog):
@@ -3064,21 +3505,29 @@ class WatchGameDialog(wx.Dialog):
 		engine_service: EngineService,
 		engine_options: EngineOptions,
 		speech: SpeechCoordinator | None = None,
+		broadcast_game: BroadcastGame | None = None,
 	):
-		super().__init__(parent, title="Watch Lichess Game", size=(1120, 760), style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER)
+		title = "Watch Official Broadcast Game" if broadcast_game is not None else "Watch Lichess Game"
+		super().__init__(parent, title=title, size=(1120, 760), style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER)
 		self._account_guard = account_guard
 		self._engine_service = engine_service
 		self._engine_options = engine_options
 		self._speech = speech or SpeechCoordinator()
+		self._broadcast_mode = broadcast_game is not None
 		self._speech_session_id = f"spectator-{game_id}-{uuid4().hex}"
-		self._client = LichessSpectator()
+		self._client = None if self._broadcast_mode else LichessSpectator()
 		self.session = SpectatorSession(game_id)
 		self.cursor = SpectatorCursor(game_id)
-		self.stream = SpectatorStreamService(self._client, self.session, game_id)
+		self.stream = (
+			None
+			if self._broadcast_mode
+			else SpectatorStreamService(self._client, self.session, game_id)
+		)
 		self.analysis_source = SpectatorAnalysisPositionSource(self.cursor, account_guard)
 		self.engine_controller = EngineAnalysisController(self.analysis_source, engine_service)
 		self._unsubscribe_cursor = self.cursor.subscribe_position_changes(self._on_view_position_changed)
 		self._analysis_result: AnalysisResult | None = None
+		self._pending_engine_action: str | None = None
 		self._variation_navigator: VariationNavigator | None = None
 		self._pgn_text: str | None = None
 		self._spectator_history: SpectatorHistory | None = None
@@ -3091,10 +3540,13 @@ class WatchGameDialog(wx.Dialog):
 		self._white_at_bottom = True
 		self._focused_square = "e4"
 		root = wx.BoxSizer(wx.VERTICAL)
-		self.game_info = wx.StaticText(self, label=f"Lichess game {game_id}")
+		self.game_info = wx.StaticText(self, label=f"Official broadcast game {game_id}" if self._broadcast_mode else f"Lichess game {game_id}")
 		self.game_info.SetName("Watched game and player information")
 		root.Add(self.game_info, 0, wx.ALL | wx.EXPAND, 8)
-		self.connection_info = wx.StaticText(self, label="Connecting to public spectator stream")
+		self.connection_info = wx.StaticText(
+			self,
+			label="Waiting for official broadcast PGN updates" if self._broadcast_mode else "Connecting to public spectator stream",
+		)
 		self.connection_info.SetName("Spectator connection state")
 		root.Add(self.connection_info, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 8)
 		self.position_info = wx.StaticText(self, label="Waiting for the first spectator position")
@@ -3103,13 +3555,22 @@ class WatchGameDialog(wx.Dialog):
 		columns = wx.BoxSizer(wx.HORIZONTAL)
 		board_panel = wx.Panel(self)
 		board_layout = wx.BoxSizer(wx.VERTICAL)
+		feed_instruction = (
+			"Official broadcast PGN updates are supplied by Lichess."
+			if self._broadcast_mode
+			else "The public Lichess spectator feed is delayed by three plies."
+		)
 		board_instructions = wx.StaticText(
 			board_panel,
-			label="Arrows: navigate. O: square. L: last move. C: last capture. M: legal moves. F: flip. "
+			label=(
+				"Arrows: navigate. O: square. L: last move. C: last capture. M: legal moves. F: flip. "
 			"Shift+A/D: previous/next move. Home: return to the latest available live position. "
 			"End: return to the latest confirmed PGN position. "
-			"V/G: evaluation/best move. Alt+Shift+A/D: previous/next engine line. I: commands. Escape: close. "
-			"The public Lichess spectator feed is delayed by three plies.",
+			"Z: toggle local engine analysis. V/G: evaluation/best move; best N in commands speaks candidate N. "
+			"Alt+Shift+A/D: previous/next engine line. Shift+G cannot play a watched move. "
+			"I: commands. Escape: close. "
+				+ feed_instruction
+			),
 		)
 		board_instructions.Wrap(650)
 		board_layout.Add(board_instructions, 0, wx.ALL | wx.EXPAND, 5)
@@ -3136,7 +3597,7 @@ class WatchGameDialog(wx.Dialog):
 		board_layout.Add(self.board_panel, 1, wx.ALL | wx.EXPAND, 5)
 		self.command_input = wx.TextCtrl(board_panel, style=wx.TE_PROCESS_ENTER)
 		self.command_input.SetName("Spectator command input")
-		self.command_input.SetHint("Commands: prev, next, live, eval, best, prev line, next line, stop")
+		self.command_input.SetHint("Commands: prev, next, live, eval, best [1-128], prev line, next line, stop")
 		self.command_input.Bind(wx.EVT_TEXT_ENTER, self._on_command)
 		board_layout.Add(self.command_input, 0, wx.ALL | wx.EXPAND, 5)
 		board_panel.SetSizer(board_layout)
@@ -3165,13 +3626,17 @@ class WatchGameDialog(wx.Dialog):
 		analysis = wx.StaticBoxSizer(wx.VERTICAL, controls, label="Engine analysis of viewed position")
 		analysis_buttons = wx.BoxSizer(wx.HORIZONTAL)
 		for label, name, callback in (
-			("Analyze current position", "Analyze the current spectator position with the configured UCI engine", self._start_analysis),
-			("Stop analysis", "Stop spectator engine analysis", self._stop_analysis),
+			("Analyze current position", "Enable automatic analysis of the viewed position", self._start_analysis),
+			("Stop analysis", "Disable automatic analysis of the viewed position", self._stop_analysis),
 		):
 			button = wx.Button(analysis.GetStaticBox(), label=label)
 			button.SetName(name)
 			button.Bind(wx.EVT_BUTTON, lambda _event, action=callback: action())
 			analysis_buttons.Add(button, 0, wx.RIGHT | wx.BOTTOM, 4)
+		self.engine_toggle_button = wx.Button(analysis.GetStaticBox(), label="Toggle local engine (Z)")
+		self.engine_toggle_button.SetName("Toggle automatic local engine analysis")
+		self.engine_toggle_button.Bind(wx.EVT_BUTTON, lambda _event: self._toggle_analysis())
+		analysis_buttons.Add(self.engine_toggle_button, 0, wx.RIGHT | wx.BOTTOM, 4)
 		analysis.Add(analysis_buttons, 0, wx.ALL, 5)
 		self.analysis_status = wx.StaticText(analysis.GetStaticBox(), label="Engine analysis is not running")
 		self.analysis_status.SetName("Spectator engine analysis status")
@@ -3209,10 +3674,17 @@ class WatchGameDialog(wx.Dialog):
 		self.Bind(wx.EVT_CLOSE, self._on_close)
 		self._timer = wx.Timer(self)
 		self.Bind(wx.EVT_TIMER, self._poll_stream, self._timer)
-		self.stream.start()
+		if self.stream is not None:
+			self.stream.start()
 		self._speech.set_foreground_session(self._speech_session_id)
 		self._timer.Start(100)
-		threading.Thread(target=self._load_export, name="ChessBeaconSpectatorExport", daemon=True).start()
+		if self._broadcast_mode:
+			self.session.mark_connecting()
+			self.session.mark_connected()
+			if broadcast_game is not None:
+				self.apply_broadcast_game(broadcast_game)
+		else:
+			threading.Thread(target=self._load_export, name="ChessBeaconSpectatorExport", daemon=True).start()
 		wx.CallAfter(self.square_buttons[self._focused_square].SetFocus)
 
 	def _load_export(self) -> None:
@@ -3236,6 +3708,40 @@ class WatchGameDialog(wx.Dialog):
 		self._time_control = history.time_control
 		self._reconcile_export_history()
 
+	def apply_broadcast_game(self, game: BroadcastGame) -> None:
+		if not self._broadcast_mode or self._closing or game.game_id != self.session.game_id:
+			return
+		if self._last_snapshot is not None and game.revision <= self._last_snapshot.revision:
+			return
+		snapshot = broadcast_game_snapshot(game)
+		previous = self._last_snapshot
+		followed_live = previous is None or self.cursor.view.following_live
+		self.cursor.update_live(snapshot)
+		history = SpectatorHistory(game.fens, game.uci_moves, None)
+		self.cursor.load_history(history, expected_fen=game.fen)
+		self._spectator_history = history
+		self._pgn_text = game.pgn
+		self._last_snapshot = snapshot
+		self._render_position()
+		self.game_info.SetLabel(f"{game.white} versus {game.black}, official broadcast game {game.game_id}")
+		self.connection_info.SetLabel("Broadcast connection: connected")
+		self.status_info.SetLabel("Validated live broadcast PGN history is available through the latest update.")
+		if previous is None:
+			self._announce(
+				f"Official broadcast game loaded. {game.white} versus {game.black}. Latest available position: move "
+				f"{snapshot.move_number}.",
+				category=AnnouncementCategory.APPLICATION_STATE,
+				event_id=f"broadcast-game-loaded:{game.game_id}",
+				revision=game.revision,
+			)
+		elif followed_live and snapshot.turns > previous.turns and game.last_move_san:
+			color = "White" if snapshot.turns % 2 else "Black"
+			self._announce(
+				f"{color} played {game.last_move_san}.",
+				event_id=f"broadcast-move:{game.game_id}:{game.revision}",
+				revision=game.revision,
+			)
+
 	def _reconcile_export_history(self) -> None:
 		if self._spectator_history is None or self._last_snapshot is None or self.cursor.view.history_available:
 			return
@@ -3246,7 +3752,7 @@ class WatchGameDialog(wx.Dialog):
 		self._render_position()
 
 	def _poll_stream(self, _event: wx.TimerEvent) -> None:
-		while (snapshot := self.stream.get_snapshot(timeout=0)) is not None:
+		while self.stream is not None and (snapshot := self.stream.get_snapshot(timeout=0)) is not None:
 			previous = self._last_snapshot
 			followed_live = (
 				(self._last_snapshot is None or self.cursor.view.following_live)
@@ -3373,13 +3879,16 @@ class WatchGameDialog(wx.Dialog):
 	def _on_view_position_changed(self) -> None:
 		if self._closing or not hasattr(self, "engine_results"):
 			return
-		self.engine_controller.stop_analysis()
 		self._analysis_result = None
+		self._pending_engine_action = None
 		self._variation_navigator = None
 		self._variation_root_fen = None
 		self._variation_root_position_id = None
 		self.engine_results.Clear()
-		self.analysis_status.SetLabel("Position changed. Start analysis to inspect this position.")
+		self.analysis_status.SetLabel(
+			"Analyzing the new position" if self.engine_controller.auto_analysis_enabled
+			else "Position changed. Start analysis to inspect this position."
+		)
 		self._render_position()
 
 	def _on_square_button(self, coordinate: str) -> None:
@@ -3409,11 +3918,17 @@ class WatchGameDialog(wx.Dialog):
 			self.Close()
 			return
 		board_focused = self.FindFocus() in self.square_buttons.values()
+		engine_controls_focused = self.FindFocus() in {
+			getattr(self, "engine_toggle_button", None),
+			getattr(self, "engine_results", None),
+			getattr(self, "analysis_status", None),
+		}
 		action = map_board_gesture(
 			ChessDialog._gesture_from_event(event),
 			board_focused=board_focused,
 			command_focused=False,
 			spectator_mode=True,
+			engine_controls_focused=engine_controls_focused,
 		)
 		if action is None:
 			event.Skip()
@@ -3452,7 +3967,8 @@ class WatchGameDialog(wx.Dialog):
 		elif action.name in {"next_move", "next_pgn"}:
 			self._next_move()
 		elif action.name in {
-			"analysis_eval", "analysis_best", "analysis_prev_line", "analysis_next_line", "return_live", "latest_position"
+			"analysis_eval", "analysis_best", "analysis_play_best", "analysis_prev_line", "analysis_next_line",
+			"return_live", "latest_position", "toggle_engine_analysis",
 		}:
 			self._execute_semantic_action(action.name)
 		elif action.name == "cycle_piece":
@@ -3477,15 +3993,15 @@ class WatchGameDialog(wx.Dialog):
 			"previous_move", "next_move", "return_live", "analysis_stop", "analysis_eval", "analysis_best",
 			"analysis_prev_line", "analysis_next_line",
 		}:
-			self._execute_semantic_action(command.name)
+			self._execute_semantic_action(command.name, command.argument)
 		elif command.name == "help":
-			self._announce("Commands: prev, next, live, eval, best, prev line, next line, stop.")
+			self._announce("Commands: prev, next, live, eval, best [1-128], prev line, next line, stop.")
 		elif command.name == "move":
 			raise ValueError("Moves cannot be submitted from Watch Game.")
 		else:
 			raise ValueError("That command is unavailable in the read-only spectator workspace.")
 
-	def _execute_semantic_action(self, name: str) -> None:
+	def _execute_semantic_action(self, name: str, argument: str | None = None) -> None:
 		if name == "previous_move":
 			self._previous_move()
 		elif name == "next_move":
@@ -3499,7 +4015,11 @@ class WatchGameDialog(wx.Dialog):
 		elif name == "analysis_eval":
 			self._announce_evaluation()
 		elif name == "analysis_best":
-			self._announce_best_move()
+			self._announce_best_move(int(argument) if argument else 1)
+		elif name == "analysis_play_best":
+			self._announce("Watched games are read only. Shift+G cannot play a move here.")
+		elif name == "toggle_engine_analysis":
+			self._toggle_analysis()
 		elif name == "analysis_prev_line":
 			self._cycle_variation(forward=False)
 		elif name == "analysis_next_line":
@@ -3647,11 +4167,12 @@ class WatchGameDialog(wx.Dialog):
 	def _start_analysis(self, _event: wx.CommandEvent | None = None) -> None:
 		try:
 			self._analysis_result = None
+			self._pending_engine_action = None
 			self.engine_results.Clear()
 			self._leave_variation()
-			self.analysis_status.SetLabel("Analyzing the currently viewed spectator position")
+			self.analysis_status.SetLabel("Automatic analysis enabled")
 			position_board = chess.Board(self.analysis_source.fen)
-			self.engine_controller.start_analysis(
+			self.engine_controller.enable_auto_analysis(
 				self._engine_options,
 				callback=lambda result: wx.CallAfter(self._on_engine_result, result),
 			)
@@ -3664,20 +4185,31 @@ class WatchGameDialog(wx.Dialog):
 			log.exception("Could not start spectator engine analysis")
 			self._announce("Unable to start engine analysis. Check the engine path and settings.")
 
+	def _toggle_analysis(self) -> None:
+		if self.engine_controller.auto_analysis_enabled:
+			self._stop_analysis()
+		else:
+			self._start_analysis()
+
 	def _stop_analysis(self, _event: wx.CommandEvent | None = None) -> None:
 		stopped = self.engine_controller.stop_analysis()
+		self._pending_engine_action = None
 		self.analysis_status.SetLabel("Stopping analysis" if stopped else "No analysis is running")
 		self._announce("Stopping engine analysis." if stopped else "No engine analysis is running.")
 
-	def _current_result(self) -> AnalysisResult | None:
+	def _current_result(self, *, pending_action: str | None = None) -> AnalysisResult | None:
 		result = self._analysis_result
 		if result is None or result.status is not AnalysisStatus.COMPLETE or not self.engine_controller.is_result_current(result):
-			self._announce("No current engine analysis is available for this viewed position.")
+			if pending_action and self.engine_controller.auto_analysis_enabled:
+				self._pending_engine_action = pending_action
+				self._announce("Engine analysis is running. Your request will be announced when it finishes.")
+			else:
+				self._announce("No current engine analysis is available for this viewed position.")
 			return None
 		return result
 
 	def _announce_evaluation(self) -> None:
-		result = self._current_result()
+		result = self._current_result(pending_action="evaluation")
 		if result and result.variations:
 			self._announce(
 				f"Viewed position evaluation: {format_evaluation(result.variations[0])}",
@@ -3685,11 +4217,20 @@ class WatchGameDialog(wx.Dialog):
 				priority=AnnouncementPriority.USER_REQUESTED,
 			)
 
-	def _announce_best_move(self) -> None:
-		result = self._current_result()
-		if result and result.variations and result.variations[0].san_moves:
+	def _announce_best_move(self, rank: int = 1) -> None:
+		result = self._current_result(pending_action=f"best_move:{rank}")
+		if result and result.variations:
+			variation = variation_by_rank(result.variations, rank)
+			if variation is None:
+				self._announce(
+					f"Only {len(result.variations)} candidate moves are available for this position; best {rank} is unavailable."
+				)
+				return
+			if not variation.san_moves:
+				self._announce(f"Candidate move {rank} is unavailable.")
+				return
 			self._announce(
-				f"Engine recommendation: {speak_san_move(result.variations[0].san_moves[0])}.",
+				f"Best move {rank}: {speak_san_move(variation.san_moves[0])}. {format_evaluation(variation)}",
 				category=AnnouncementCategory.USER_REQUESTED,
 				priority=AnnouncementPriority.USER_REQUESTED,
 			)
@@ -3699,12 +4240,22 @@ class WatchGameDialog(wx.Dialog):
 			return
 		self.analysis_status.SetLabel(result.status.value.replace("_", " ").capitalize())
 		if result.status is AnalysisStatus.ERROR:
+			self._pending_engine_action = None
 			self._announce(format_engine_error(result.error.code) if result.error else "Engine analysis failed.")
 		elif result.status is AnalysisStatus.CANCELLED:
+			self._pending_engine_action = None
 			self._announce("Engine analysis cancelled.")
 		elif result.variations:
 			self._analysis_result = result
 			self.engine_results.Set([format_variation(line) for line in result.variations])
+			pending_action = self._pending_engine_action
+			self._pending_engine_action = None
+			if pending_action == "evaluation":
+				self._announce_evaluation()
+				return
+			if pending_action and pending_action.startswith("best_move:"):
+				self._announce_best_move(int(pending_action.split(":", 1)[1]))
+				return
 			self._announce(f"Spectator-position analysis complete. {format_variation(result.variations[0])}")
 		else:
 			self._announce("Engine analysis returned no candidate lines.")
@@ -3835,19 +4386,21 @@ class WatchGameDialog(wx.Dialog):
 			)
 
 	def _on_close(self, event: wx.CloseEvent) -> None:
-		if self._closing:
+		if not self._closing:
+			self._closing = True
+			self._speech.invalidate_session(self._speech_session_id)
+			if self._speech.foreground_session == self._speech_session_id:
+				self._speech.set_foreground_session(None)
+			self._timer.Stop()
+			self._unsubscribe_cursor()
+			self.engine_controller.release()
+			self.analysis_source.close()
+			if self.stream is not None:
+				threading.Thread(target=self.stream.close, name="ChessBeaconSpectatorShutdown", daemon=True).start()
+		if self.IsModal():
+			self.EndModal(wx.ID_CANCEL)
+		else:
 			event.Skip()
-			return
-		self._closing = True
-		self._speech.invalidate_session(self._speech_session_id)
-		if self._speech.foreground_session == self._speech_session_id:
-			self._speech.set_foreground_session(None)
-		self._timer.Stop()
-		self._unsubscribe_cursor()
-		self.engine_controller.release()
-		self.analysis_source.close()
-		threading.Thread(target=self.stream.close, name="ChessBeaconSpectatorShutdown", daemon=True).start()
-		event.Skip()
 
 
 class GlobalPlugin(globalPluginHandler.GlobalPlugin):
@@ -3859,6 +4412,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		self._dialog: ChessDialog | None = None
 		self._menu: MainMenuDialog | None = None
 		self._watch_live_window: WatchLiveDialog | None = None
+		self._broadcast_window: OfficialBroadcastsDialog | None = None
 		self._navigation = NavigationModel()
 		self._speech = SpeechCoordinator()
 		self._coordinator: ApplicationCoordinator | None = None
@@ -3913,6 +4467,8 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			self._continue_game()
 		elif activity is Activity.WATCH_LIVE:
 			self._watch_live()
+		elif activity is Activity.OFFICIAL_BROADCASTS:
+			self._browse_official_broadcasts()
 		elif activity is Activity.HELP:
 			self._show_context_help(Activity.MAIN_MENU)
 		else:
@@ -3952,6 +4508,40 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			self._announce_application("Unable to open Watch Live.")
 		finally:
 			if self._navigation.current_activity is Activity.WATCH_LIVE:
+				self._navigation.close_current_dialog()
+			if self._menu is not None and not self._terminated:
+				self._menu.set_account_status(self._dialog.account_username if self._dialog is not None else None)
+				self._menu.show()
+				self._menu.focus()
+
+	def _browse_official_broadcasts(self) -> None:
+		if self._terminated or self._menu is None:
+			return
+		try:
+			if self._dialog is None:
+				self._dialog = ChessDialog(
+					gui.mainFrame,
+					self._on_dialog_destroy,
+					self._show_main_menu,
+					self._show_context_help,
+					self._speech,
+				)
+			if self._coordinator is not None:
+				self._coordinator.set_workspace(self._dialog)
+			self._navigation.open(Activity.OFFICIAL_BROADCASTS)
+			self._menu.hide()
+			browser = OfficialBroadcastsDialog(gui.mainFrame, self._dialog, self._speech)
+			self._broadcast_window = browser
+			try:
+				browser.ShowModal()
+			finally:
+				browser.Destroy()
+				self._broadcast_window = None
+		except Exception:
+			log.exception("Could not open the official broadcasts browser")
+			self._announce_application("Unable to open official broadcasts.")
+		finally:
+			if self._navigation.current_activity is Activity.OFFICIAL_BROADCASTS:
 				self._navigation.close_current_dialog()
 			if self._menu is not None and not self._terminated:
 				self._menu.set_account_status(self._dialog.account_username if self._dialog is not None else None)
@@ -4078,6 +4668,9 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		if self._watch_live_window is not None:
 			watch_live, self._watch_live_window = self._watch_live_window, None
 			wx.CallAfter(watch_live.close_for_shutdown)
+		if self._broadcast_window is not None:
+			broadcast_window, self._broadcast_window = self._broadcast_window, None
+			wx.CallAfter(broadcast_window.close_for_shutdown)
 		if self._menu is not None:
 			menu, self._menu = self._menu, None
 			wx.CallAfter(menu.Destroy)

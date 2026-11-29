@@ -22,6 +22,16 @@ def test_detailed_speech_includes_depth_and_complete_principal_variation() -> No
 	)
 
 
+def test_candidate_lookup_returns_requested_rank_without_reordering_engine_lines() -> None:
+	variations = (
+		Variation(1, 40, None, ("g1f3",), ("Nf3",), 18),
+		Variation(2, -20, None, ("d2d4",), ("d4",), 16),
+	)
+
+	assert presentation.variation_by_rank(variations, 2) is variations[1]
+	assert presentation.variation_by_rank(variations, 3) is None
+
+
 def test_mate_is_announced_explicitly_without_converting_to_pawns() -> None:
 	variation = Variation(1, None, 3, ("g1f3",), ("Nf3",), 12)
 	assert format_variation(variation) == "First choice: knight to f3. mate in 3 for White."

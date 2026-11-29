@@ -21,12 +21,23 @@ def map_board_gesture(
 	board_focused: bool,
 	command_focused: bool,
 	spectator_mode: bool = False,
+	engine_controls_focused: bool = False,
 ) -> BoardKeyAction | None:
-	if command_focused or not board_focused:
+	if command_focused:
 		return None
 	key = gesture.key.upper()
 	if gesture.shift and key in "!@#$%^&*":
 		key = "12345678"["!@#$%^&*".index(key)]
+	if (
+		key == "Z"
+		and not (gesture.shift or gesture.control or gesture.alt)
+		and (board_focused or engine_controls_focused)
+	):
+		return BoardKeyAction("toggle_engine_analysis")
+	if not board_focused:
+		if engine_controls_focused and key == "L" and not (gesture.shift or gesture.control or gesture.alt):
+			return BoardKeyAction("toggle_engine_analysis")
+		return None
 	if spectator_mode and not gesture.shift and not gesture.control and not gesture.alt:
 		if key == "HOME":
 			return BoardKeyAction("return_live")

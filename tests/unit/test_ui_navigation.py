@@ -236,7 +236,7 @@ def test_workspace_activity_selects_its_matching_page(activity: Activity, page: 
 
 @pytest.mark.parametrize(
 	"activity",
-	[Activity.MAIN_MENU, Activity.CONTINUE_GAME, Activity.HELP, Activity.WATCH_LIVE],
+	[Activity.MAIN_MENU, Activity.CONTINUE_GAME, Activity.HELP, Activity.WATCH_LIVE, Activity.OFFICIAL_BROADCASTS],
 )
 def test_non_workspace_destinations_do_not_map_to_a_workspace_page(activity: Activity) -> None:
 	with pytest.raises(ValueError, match="workspace page"):
@@ -249,6 +249,7 @@ def test_main_menu_exposes_a_tournament_watching_destination() -> None:
 		Activity.OFFLINE,
 		Activity.ONLINE,
 		Activity.WATCH_LIVE,
+		Activity.OFFICIAL_BROADCASTS,
 		Activity.REVIEW_ANALYZE,
 		Activity.SETTINGS,
 		Activity.HELP,
@@ -264,7 +265,7 @@ def test_menu_list_item_names_include_a_concise_purpose_once() -> None:
 
 	assert labels[1] == "Play Offline — Start or resume local chess"
 	assert labels[2] == "Play Online — Lichess games and challenges"
-	assert len(labels) == len(set(labels)) == 7
+	assert len(labels) == len(set(labels)) == 8
 
 
 def test_account_status_shows_username_or_signed_out_state_without_secrets() -> None:
@@ -337,3 +338,4 @@ def test_context_help_explains_the_current_activity() -> None:
 	assert "engine" in context_help_text(Activity.REVIEW_ANALYZE).casefold()
 	assert "Escape" in context_help_text(Activity.MAIN_MENU)
 	assert "tournament" in context_help_text(Activity.WATCH_LIVE).casefold()
+	assert "study:read" in context_help_text(Activity.OFFICIAL_BROADCASTS)

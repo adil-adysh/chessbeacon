@@ -33,7 +33,7 @@ def test_authorization_url_uses_pkce_s256_and_minimum_online_scopes() -> None:
 	assert query["response_type"] == ["code"]
 	assert query["code_challenge_method"] == ["S256"]
 	assert query["code_challenge"]
-	assert query["scope"] == ["board:play challenge:read challenge:write"]
+	assert query["scope"] == ["board:play challenge:read challenge:write study:read"]
 	assert query["state"] == [request.state]
 
 
@@ -62,7 +62,7 @@ def test_successful_callback_checks_scope_and_account_before_persisting() -> Non
 		if url.endswith("/api/token"):
 			return HTTPResponse(200, {}, b'{"access_token":"secret-token","token_type":"bearer","expires_in":3600}')
 		if url.endswith("/api/token/test"):
-			return HTTPResponse(200, {}, b'{"secret-token":{"userId":"chessuser","scopes":"board:play,challenge:read,challenge:write","expires":null}}')
+			return HTTPResponse(200, {}, b'{"secret-token":{"userId":"chessuser","scopes":"board:play,challenge:read,challenge:write,study:read","expires":null}}')
 		if url.endswith("/api/account"):
 			return HTTPResponse(200, {}, b'{"id":"chessuser","username":"ChessUser"}')
 		raise AssertionError(url)
@@ -84,6 +84,23 @@ def test_missing_board_scope_does_not_persist_token() -> None:
 			return HTTPResponse(200, {}, b'{"access_token":"secret-token","token_type":"bearer","expires_in":3600}')
 		if url.endswith("/api/token/test"):
 			return HTTPResponse(200, {}, b'{"secret-token":{"userId":"chessuser","scopes":"challenge:read,challenge:write","expires":null}}')
+		return HTTPResponse(200, {}, b'{"id":"chessuser","username":"ChessUser"}')
+
+	oauth = LichessOAuth("chessbeacon-nvda", credentials, transport=transport)
+	request = oauth.begin("http://127.0.0.1:43121/callback")
+	with pytest.raises(OAuthError, match="scope"):
+		oauth.complete(request, f"http://127.0.0.1:43121/callback?code=auth-code&state={request.state}")
+	assert credentials.load() is None
+
+
+def test_missing_broadcast_read_scope_does_not_persist_token() -> None:
+	credentials = MemoryCredentials()
+
+	def transport(url, timeout, headers, method, body):
+		if url.endswith("/api/token"):
+			return HTTPResponse(200, {}, b'{"access_token":"secret-token","token_type":"bearer","expires_in":3600}')
+		if url.endswith("/api/token/test"):
+			return HTTPResponse(200, {}, b'{"secret-token":{"userId":"chessuser","scopes":"board:play,challenge:read,challenge:write","expires":null}}')
 		return HTTPResponse(200, {}, b'{"id":"chessuser","username":"ChessUser"}')
 
 	oauth = LichessOAuth("chessbeacon-nvda", credentials, transport=transport)
@@ -115,7 +132,7 @@ def test_authorize_uses_loopback_callback_and_system_browser() -> None:
 		if url.endswith("/api/token"):
 			return HTTPResponse(200, {}, b'{"access_token":"secret-token","token_type":"bearer","expires_in":3600}')
 		if url.endswith("/api/token/test"):
-			return HTTPResponse(200, {}, b'{"secret-token":{"userId":"chessuser","scopes":"board:play,challenge:read,challenge:write"}}')
+			return HTTPResponse(200, {}, b'{"secret-token":{"userId":"chessuser","scopes":"board:play,challenge:read,challenge:write,study:read"}}')
 		return HTTPResponse(200, {}, b'{"id":"chessuser","username":"ChessUser"}')
 
 	oauth = LichessOAuth("chessbeacon-nvda", credentials, transport=transport)

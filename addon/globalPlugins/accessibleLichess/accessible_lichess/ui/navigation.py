@@ -15,6 +15,7 @@ class Activity(str, Enum):
 	SETTINGS = "settings"
 	HELP = "help"
 	WATCH_LIVE = "watchLive"
+	OFFICIAL_BROADCASTS = "officialBroadcasts"
 
 
 class MenuKeyAction(str, Enum):
@@ -139,6 +140,11 @@ MAIN_MENU_ENTRIES = (
 		"Watch Live",
 		"Browse active Arena tournament games",
 	),
+	MenuEntry(
+		Activity.OFFICIAL_BROADCASTS,
+		"Official broadcasts",
+		"Find official Lichess events, rounds and live games",
+	),
 	MenuEntry(Activity.REVIEW_ANALYZE, "Review & Analyze", "Review PGN or analyze a position"),
 	MenuEntry(Activity.SETTINGS, "Settings", "Change game and engine preferences"),
 	MenuEntry(Activity.HELP, "Help", "Keyboard and navigation help"),
@@ -190,6 +196,11 @@ def context_help_text(activity: Activity) -> str:
 			"read-only spectator board. Use Shift+A/D to review moves, End for latest confirmed game history, and "
 			"Home to return to the latest available live position. Engine analysis is disabled while your account "
 			"has an active competitive game."
+		),
+		Activity.OFFICIAL_BROADCASTS: (
+			"Official broadcasts: search Lichess official chess events, choose a tournament round and game, and follow "
+			"its read-only live PGN stream. Public event discovery works while signed out; remote search and live game "
+			"updates require a connected account with the study:read scope. Arena tournaments remain under Watch Live."
 		),
 	}
 	return help_text[activity]

@@ -28,6 +28,8 @@ from globalPlugins.accessibleLichess.accessible_lichess.controller.commands impo
 		("a7a8n", BoardCommand("move", "a7a8n")),
 		(" eval ", BoardCommand("analysis_eval", None)),
 		("BEST", BoardCommand("analysis_best", None)),
+		("best 1", BoardCommand("analysis_best", "1")),
+		("BEST 3", BoardCommand("analysis_best", "3")),
 		("prev", BoardCommand("previous_move", None)),
 		("  NEXT ", BoardCommand("next_move", None)),
 		("prev line", BoardCommand("analysis_prev_line", None)),
@@ -45,7 +47,9 @@ def test_parse_board_command(text: str, expected: BoardCommand) -> None:
 	assert parse_board_command(text) == expected
 
 
-@pytest.mark.parametrize("text", ["", "b i4", "p x", "s 9", "s z", "prev extra", "next extra", "c nope"])
+@pytest.mark.parametrize(
+	"text", ["", "b i4", "p x", "s 9", "s z", "prev extra", "next extra", "c nope", "best 0", "best 129", "best two"]
+)
 def test_parse_board_command_rejects_unknown_or_malformed_input(text: str) -> None:
 	with pytest.raises(ValueError):
 		parse_board_command(text)
