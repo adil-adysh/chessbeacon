@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from enum import Enum
 
 from ..chess_core.board import BoardState, MoveRecord, parse_square
@@ -25,6 +26,8 @@ class ChessController:
 		self._white_at_bottom = True
 		self._context = GameContext(context)
 		self._mode = AppMode.OFFLINE_BOARD
+		self._position_revision = 0
+		self._change_listeners: list[Callable[[], None]] = []
 
 	@property
 	def mode(self) -> AppMode:
@@ -63,6 +66,26 @@ class ChessController:
 	@property
 	def board(self) -> BoardState:
 		return self._board
+
+	@property
+	def position_id(self) -> str:
+		return f"{self._position_revision}:{self._board.fen}"
+
+	def subscribe_position_changes(self, listener: Callable[[], None]) -> Callable[[], None]:
+		self._change_listeners.append(listener)
+
+		def unsubscribe() -> None:
+			if listener in self._change_listeners:
+				self._change_listeners.remove(listener)
+
+		return unsubscribe
+
+	def set_context(self, context: GameContext | str) -> None:
+		new_context = GameContext(context)
+		if new_context is self._context:
+			return
+		self._context = new_context
+		self._notify_position_changed()
 
 	@property
 	def last_move(self) -> MoveRecord | None:
@@ -173,6 +196,12 @@ class ChessController:
 		self._mode = AppMode.ANALYSIS
 		self._selected_square = move.to_square
 		self._move_origin = None
+		self._notify_position_changed()
+
+	def _notify_position_changed(self) -> None:
+		self._position_revision += 1
+		for listener in tuple(self._change_listeners):
+			listener()
 
 	def set_orientation(self, white_at_bottom: bool) -> None:
 		self._white_at_bottom = white_at_bottom
@@ -205,6 +234,7 @@ class ChessController:
 		self._mode = AppMode.PGN_REVIEW
 		self._selected_square = "a1"
 		self._move_origin = None
+		self._notify_position_changed()
 
 	def next_move(self) -> MoveRecord | None:
 		if self._pgn is None:
@@ -214,6 +244,7 @@ class ChessController:
 			self._board = self._pgn.board
 			self._selected_square = move.to_square
 			self._move_origin = None
+			self._notify_position_changed()
 		return move
 
 	def previous_move(self) -> MoveRecord | None:
@@ -224,6 +255,7 @@ class ChessController:
 			self._board = self._pgn.board
 			self._selected_square = move.from_square
 			self._move_origin = None
+			self._notify_position_changed()
 		return move
 
 	def get_move_history(self) -> list[MoveRecord]:
@@ -236,6 +268,7 @@ class ChessController:
 		self._board = self._pgn.board
 		self._selected_square = self._pgn.move_history[ply - 1].to_square if ply else "a1"
 		self._move_origin = None
+		self._notify_position_changed()
 		return self._board.fen
 
 	def capability_allowed(self, capability: Capability) -> bool:
