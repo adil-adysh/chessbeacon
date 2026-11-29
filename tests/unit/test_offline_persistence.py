@@ -1,0 +1,175 @@
+import globalPlugins.accessibleLichess  # noqa: F401 - adds the bundled chess package to sys.path
+import pytest
+
+from globalPlugins.accessibleLichess.accessible_lichess.engine.models import EngineOptions
+from globalPlugins.accessibleLichess.accessible_lichess.offline.game_settings import (
+	GameSettings,
+	OpponentKind,
+	PlayerColor,
+)
+from globalPlugins.accessibleLichess.accessible_lichess.offline.persistence import (
+	UnsupportedResumeError,
+	parse_pgn_collection,
+	resume_game,
+	serialize_session,
+)
+from globalPlugins.accessibleLichess.accessible_lichess.sessions.models import SessionStatus
+from globalPlugins.accessibleLichess.accessible_lichess.sessions.offline import OfflineGameSession
+
+
+def test_save_load_round_trip_preserves_moves_players_result_and_clock_metadata():
+	now = [0.0]
+	settings = GameSettings(
+		OpponentKind.HUMAN,
+		PlayerColor.WHITE,
+		initial_seconds=60,
+		increment_seconds=2,
+		white_name="Ada",
+		black_name="Turing",
+	)
+	session = OfflineGameSession(settings, monotonic=lambda: now[0])
+	now[0] = 4
+	session.request_move("e2e4", 0)
+	now[0] = 9
+	session.request_move("e7e5", 1)
+	session.perform_action("pause")
+
+	pgn = serialize_session(session)
+	loaded = parse_pgn_collection(pgn)[0]
+
+	assert loaded.error is None
+	assert loaded.headers["White"] == "Ada"
+	assert loaded.headers["Black"] == "Turing"
+	assert loaded.headers["Result"] == "*"
+	assert loaded.headers["TimeControl"] == "60+2"
+	assert loaded.resumable is True
+	assert loaded.review is not None
+	assert loaded.review.move_count == 2
+	assert loaded.review.move_history[0].san == "e4"
+	assert loaded.review.move_history[1].san == "e5"
+	assert "[%clk " in pgn
+	assert "ChessBeaconWhiteSeconds" in pgn
+	assert "ChessBeaconBlackSeconds" in pgn
+
+
+def test_load_collection_keeps_games_independent_and_reports_malformed_entries():
+	collection = """
+[Event "First"]
+[Result "*"]
+
+1. e4 *
+
+[Event "Broken"]
+[Result "*"]
+
+1. e4 e5 2. e5 *
+
+[Event "Third"]
+[Result "*"]
+
+1. d4 *
+"""
+
+	games = parse_pgn_collection(collection)
+
+	assert len(games) == 3
+	assert games[0].review is not None and games[0].review.move_count == 1
+	assert games[1].error is not None
+	assert games[1].resumable is False
+	assert games[2].review is not None and games[2].review.move_count == 1
+	assert games[0].review.move_history[0].san == "e4"
+	assert games[2].review.move_history[0].san == "d4"
+
+
+def test_resume_unfinished_local_game_restores_paused_clock_and_full_move_stack():
+	settings = GameSettings(
+		OpponentKind.HUMAN,
+		PlayerColor.WHITE,
+		initial_seconds=90,
+		increment_seconds=3,
+		white_name="White",
+		black_name="Black",
+	)
+	session = OfflineGameSession(settings)
+	session.request_move("e2e4", 0)
+	session.request_move("e7e5", 1)
+	session.perform_action("pause")
+	loaded = parse_pgn_collection(serialize_session(session))[0]
+
+	resumed = resume_game(loaded, settings)
+
+	assert resumed.snapshot.status is SessionStatus.PAUSED
+	assert resumed.snapshot.move_uci == ("e2e4", "e7e5")
+	assert resumed.snapshot.fen == session.snapshot.fen
+	assert resumed.snapshot.clock is not None and resumed.snapshot.clock.paused
+	assert resumed.snapshot.clock.white_seconds == pytest.approx(session.snapshot.clock.white_seconds)
+	assert resumed.snapshot.clock.black_seconds == pytest.approx(session.snapshot.clock.black_seconds)
+
+
+def test_completed_or_unsupported_game_cannot_be_resumed():
+	completed = parse_pgn_collection('[Event "Done"]\n[Result "1-0"]\n\n1. f3 e5 2. g4 Qh4# 1-0')[0]
+	assert completed.resumable is False
+	with pytest.raises(UnsupportedResumeError):
+		resume_game(completed, GameSettings(OpponentKind.HUMAN, PlayerColor.WHITE))
+
+	unsupported = parse_pgn_collection(
+		'[Event "Remote"]\n[Result "*"]\n[ChessBeaconSessionType "online"]\n\n1. e4 *'
+	)[0]
+	assert unsupported.resumable is False
+	with pytest.raises(UnsupportedResumeError):
+		resume_game(unsupported, GameSettings(OpponentKind.HUMAN, PlayerColor.WHITE))
+
+
+def test_completed_game_serialization_preserves_result_and_termination():
+	session = OfflineGameSession(GameSettings(OpponentKind.HUMAN, PlayerColor.WHITE))
+	for uci in ("f2f3", "e7e5", "g2g4", "d8h4"):
+		snapshot = session.snapshot
+		role = snapshot.white if snapshot.turn == "white" else snapshot.black
+		session.request_move(uci, snapshot.position_revision, actor=role.kind)
+
+	loaded = parse_pgn_collection(serialize_session(session))[0]
+
+	assert loaded.headers["Result"] == "0-1"
+	assert loaded.headers["Termination"] == "checkmate"
+	assert loaded.resumable is False
+
+
+def test_review_seek_and_return_do_not_mutate_live_session():
+	session = OfflineGameSession(GameSettings(OpponentKind.HUMAN, PlayerColor.WHITE))
+	session.request_move("e2e4", 0)
+	session.request_move("e7e5", 1)
+	before = session.snapshot
+	loaded = parse_pgn_collection(serialize_session(session))[0]
+
+	assert loaded.review is not None
+	loaded.review.seek(0)
+	loaded.review.seek(2)
+	assert session.snapshot == before
+
+
+def test_engine_game_can_resume_only_with_an_engine_configuration():
+	settings = GameSettings(
+		OpponentKind.ENGINE,
+		PlayerColor.WHITE,
+		engine_options=EngineOptions(path="stockfish.exe"),
+	)
+	session = OfflineGameSession(settings)
+	session.request_move("e2e4", 0)
+	session.request_move("e7e5", 1, actor="engine")
+	session.perform_action("pause")
+	loaded = parse_pgn_collection(serialize_session(session))[0]
+
+	assert resume_game(loaded, settings).snapshot.move_uci == ("e2e4", "e7e5")
+	with pytest.raises(ValueError):
+		resume_game(loaded, GameSettings(OpponentKind.HUMAN, PlayerColor.WHITE))
+
+
+def test_failed_parse_leaves_active_session_unchanged():
+	session = OfflineGameSession(GameSettings(OpponentKind.HUMAN, PlayerColor.WHITE))
+	session.request_move("e2e4", 0)
+	before = session.snapshot
+
+	games = parse_pgn_collection('[Event "Bad"]\n[Result "*"]\n\n1. e4 e5 2. e5 *')
+
+	assert games[0].error is not None
+	assert session.snapshot == before

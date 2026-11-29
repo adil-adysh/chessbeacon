@@ -56,6 +56,7 @@ class OfflineGameSession:
 		self._events = SessionEventBus()
 		self._lock = threading.RLock()
 		self._undo_stack: list[tuple[chess.Board, ClockSnapshot | None]] = []
+		self._clock_history: list[ClockSnapshot | None] = []
 		self._clock = (
 			GameClock(settings.initial_seconds, settings.increment_seconds, monotonic=monotonic)
 			if settings.initial_seconds is not None
@@ -76,6 +77,11 @@ class OfflineGameSession:
 	@property
 	def settings(self) -> GameSettings:
 		return self._settings
+
+	@property
+	def clock_history(self) -> tuple[ClockSnapshot | None, ...]:
+		with self._lock:
+			return tuple(self._clock_history)
 
 	@property
 	def events(self) -> SessionEventBus:
@@ -110,6 +116,9 @@ class OfflineGameSession:
 					events.append(MoveAccepted(self._session_id, self._revision + 1, request_id, move))
 					if self._clock is not None:
 						self._clock.switch_turn(self._side(self._board.board.turn))
+						self._clock_history.append(self._clock.snapshot())
+					else:
+						self._clock_history.append(None)
 					self._revision += 1
 					self._finish_on_board_outcome(events)
 					if self._status is SessionStatus.ACTIVE:
@@ -139,6 +148,7 @@ class OfflineGameSession:
 			elif action is SessionAction.RESTART:
 				self._board = BoardState(self._initial_board.board)
 				self._undo_stack.clear()
+				self._clock_history.clear()
 				self._result = None
 				self._status = SessionStatus.ACTIVE
 				self._revision += 1
@@ -181,6 +191,19 @@ class OfflineGameSession:
 			events: list = []
 			self._expire_flagfall(events)
 			self._publish(events)
+
+	def restore_clock_snapshot(self, snapshot: ClockSnapshot) -> None:
+		"""Restore saved time and leave the clock paused, as offline games resume from a save."""
+		if not isinstance(snapshot, ClockSnapshot):
+			raise TypeError("Clock must be restored from a ClockSnapshot")
+		with self._lock:
+			if self._clock is None:
+				raise ValueError("This game has no clock")
+			if self._status in (SessionStatus.CLOSED, SessionStatus.COMPLETED):
+				raise ValueError("Clock cannot be restored for a closed or completed game")
+			self._clock.restore(snapshot)
+			self._status = SessionStatus.PAUSED
+			self._publish([PositionChanged(self._session_id, self._revision, self._snapshot())])
 
 	def close(self) -> None:
 		with self._lock:
@@ -248,6 +271,8 @@ class OfflineGameSession:
 		for _ in range(move_count):
 			board, clock_snapshot = self._undo_stack.pop()
 			self._board = BoardState(board)
+			if self._clock_history:
+				self._clock_history.pop()
 		self._result = None
 		was_active = self._status is SessionStatus.ACTIVE
 		self._status = SessionStatus.ACTIVE if was_active or self._status is SessionStatus.ENGINE_ERROR else SessionStatus.PAUSED

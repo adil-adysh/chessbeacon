@@ -40,7 +40,7 @@ def _validate_movetext(text: str) -> None:
 			i += 1
 	depth = 0
 	for token in re.findall(r"\(|\)|[^\s()]+", "".join(clean)):
-		attached_number = re.match(r"^\d+\.(?:\.\.)?(.+)$", token)
+		attached_number = re.match(r"^\d+\.(?:\.\.)?([^.].*)$", token)
 		if attached_number:
 			token = attached_number.group(1)
 		if token == "(":
