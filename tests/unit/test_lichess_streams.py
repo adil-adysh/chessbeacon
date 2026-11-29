@@ -4,7 +4,10 @@ import threading
 
 import pytest
 from globalPlugins.accessibleLichess.accessible_lichess.controller.controller import ChessController
-from globalPlugins.accessibleLichess.accessible_lichess.lichess.online_session import OnlineGameSession
+from globalPlugins.accessibleLichess.accessible_lichess.lichess.online_session import (
+	AccountRefreshFence,
+	OnlineGameSession,
+)
 from globalPlugins.accessibleLichess.accessible_lichess.lichess.streams import (
 	AccountEventKind,
 	AccountEventService,
@@ -62,6 +65,36 @@ def test_account_event_service_deduplicates_after_reconnect_and_closes() -> None
 	assert [event.entity_id for event in events if event is not None] == ["game-1", "game-1", "challenge-1"]
 	assert len(client.opened) == 2
 	assert all(response.closed for response in client.opened)
+
+
+def test_game_lifecycle_invalidates_refresh_when_stream_publishes_before_ui_dequeue() -> None:
+	published = threading.Event()
+	fence = AccountRefreshFence()
+	old_refresh = fence.begin()
+	event_data = {"type": "gameStart", "game": {"id": "game-1"}}
+
+	class FakeResponse:
+		def iter_events(self, cancel_event=None):
+			yield event_data
+
+		def close(self):
+			pass
+
+	class FakeClient:
+		def open_stream(self, path):
+			return FakeResponse()
+
+	def on_event(event):
+		if event.kind is AccountEventKind.GAME_START:
+			fence.note_activity()
+			published.set()
+
+	service = AccountEventService(FakeClient(), on_publish=on_event, max_reconnects=0)
+	service.start()
+	assert published.wait(1)
+	assert fence.accepts(old_refresh) is False
+	assert service.get_event(timeout=1) is not None
+	service.close()
 
 
 def test_online_game_stream_runs_off_thread_and_publishes_server_snapshots() -> None:
