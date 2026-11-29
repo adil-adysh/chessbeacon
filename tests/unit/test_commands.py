@@ -60,6 +60,44 @@ def test_parse_board_command_rejects_non_text_input() -> None:
 		parse_board_command(None)
 
 
+@pytest.mark.parametrize(
+	("text", "expected"),
+	[
+		("view", BoardCommand("mode_view")),
+		("ANALYZE", BoardCommand("mode_analyze")),
+		("play", BoardCommand("mode_play")),
+		("line 1(4)", BoardCommand("analysis_line", "1|4")),
+		("line 2 > 1 > 2 ( 6 )", BoardCommand("analysis_line", "2>1>2|6")),
+		("line 1(4m)", BoardCommand("analysis_line", "1|8")),
+		("lines 4(8)", BoardCommand("analysis_lines", "4|8")),
+		("nextline 2>1(4)", BoardCommand("analysis_nextline", "2>1|4")),
+		("selectline 3", BoardCommand("analysis_select_line", "3")),
+		("readline", BoardCommand("analysis_read_line")),
+		("branch", BoardCommand("analysis_branch")),
+		("parent", BoardCommand("analysis_parent")),
+		("root", BoardCommand("analysis_root")),
+		("back", BoardCommand("analysis_back")),
+		("undo", BoardCommand("analysis_undo")),
+		("redo", BoardCommand("analysis_redo")),
+	],
+)
+def test_parse_analysis_mode_and_exploration_commands(text, expected):
+	assert parse_board_command(text) == expected
+
+
+@pytest.mark.parametrize(
+	"text",
+	[
+		"line 0(4)", "line 5(4)", "line 2>1(1)", "line 1>2>3>1>2>3>1>2>1(9)",
+		"line 1(11m)", "line 1(0)", "line 1(x)", "lines 0(4)", "lines 5(4)",
+		"lines 2(11m)", "line 1 4", "line 1((4))", "nextline 1(21)", "selectline 0",
+	]
+)
+def test_parse_analysis_mode_commands_rejects_invalid_bounds(text):
+	with pytest.raises(ValueError):
+		parse_board_command(text)
+
+
 def test_command_execution_calls_executor_once_and_allows_successful_input_to_clear() -> None:
 	calls = []
 
