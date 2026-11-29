@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
 from enum import Enum
 from typing import Protocol
 
@@ -13,6 +14,54 @@ class Activity(str, Enum):
 	SETTINGS = "settings"
 	HELP = "help"
 	WATCH_LIVE = "watchLive"
+
+
+class WorkspacePage(str, Enum):
+	OFFLINE = "offline"
+	ONLINE = "online"
+	REVIEW_ANALYZE = "reviewAnalyze"
+	SETTINGS = "settings"
+
+
+@dataclass(frozen=True)
+class MenuEntry:
+	activity: Activity
+	label: str
+	description: str
+
+
+MAIN_MENU_ENTRIES = (
+	MenuEntry(Activity.CONTINUE_GAME, "Continue Game", "Resume an available offline or Lichess game."),
+	MenuEntry(Activity.OFFLINE, "Play Offline", "Start, resume, or manage an offline chess game."),
+	MenuEntry(Activity.ONLINE, "Play Online", "Connect to Lichess, manage challenges, and open games."),
+	MenuEntry(
+		Activity.WATCH_LIVE,
+		"Watch Live — unavailable",
+		"Live broadcasts are not available in this version.",
+	),
+	MenuEntry(Activity.REVIEW_ANALYZE, "Review & Analyze", "Review a PGN or analyze an eligible position."),
+	MenuEntry(Activity.SETTINGS, "Settings", "Configure saved game and engine preferences."),
+	MenuEntry(Activity.HELP, "Help", "Read ChessBeacon navigation and keyboard help."),
+)
+
+
+def account_status_label(username: str | None) -> str:
+	return f"Lichess: Connected as {username}" if username else "Lichess: Not connected"
+
+
+def workspace_page_for(activity: Activity) -> WorkspacePage:
+	if not isinstance(activity, Activity):
+		raise TypeError("activity must be an Activity value")
+	pages = {
+		Activity.OFFLINE: WorkspacePage.OFFLINE,
+		Activity.ONLINE: WorkspacePage.ONLINE,
+		Activity.REVIEW_ANALYZE: WorkspacePage.REVIEW_ANALYZE,
+		Activity.SETTINGS: WorkspacePage.SETTINGS,
+	}
+	try:
+		return pages[activity]
+	except KeyError as error:
+		raise ValueError(f"activity {activity.value} has no workspace page") from error
 
 
 class NavigationModel:

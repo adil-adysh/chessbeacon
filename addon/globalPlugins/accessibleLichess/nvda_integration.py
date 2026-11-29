@@ -81,7 +81,14 @@ from .accessible_lichess.presentation.announcements import (
 from .accessible_lichess.presentation.board_view import BoardViewDriver
 from .accessible_lichess.sessions.models import MoveRejected, SessionStatus
 from .accessible_lichess.sessions.offline import OfflineGameSession
-from .accessible_lichess.ui.navigation import Activity, ApplicationCoordinator, NavigationModel
+from .accessible_lichess.ui.main_menu import MainMenuDialog
+from .accessible_lichess.ui.navigation import (
+	Activity,
+	ApplicationCoordinator,
+	NavigationModel,
+	WorkspacePage,
+	workspace_page_for,
+)
 
 log = logHandler.log
 _ENGINE_CONFIG_SECTION = "chessbeaconEngine"
@@ -120,106 +127,6 @@ class _NamedAccessible(wx.Accessible):
 		if child_id == 0:
 			return wx.ACC_OK, self.name
 		return wx.ACC_NOT_IMPLEMENTED, ""
-
-
-class MainMenuDialog(wx.Dialog):
-	"""Native keyboard-first activity menu shown before opening the chess workspace."""
-
-	_ACTIVITIES = (
-		(Activity.CONTINUE_GAME, "Continue Game", "Resume an available offline or Lichess game."),
-		(Activity.OFFLINE, "Play Offline", "Start, resume, or manage an offline chess game."),
-		(Activity.ONLINE, "Play Online", "Connect to Lichess, manage challenges, and open games."),
-		(Activity.WATCH_LIVE, "Watch Live — unavailable", "Live broadcasts are not available in this version."),
-		(Activity.REVIEW_ANALYZE, "Review & Analyze", "Review a PGN or analyze an eligible position."),
-		(Activity.SETTINGS, "Settings", "Configure saved game and engine preferences."),
-		(Activity.HELP, "Help", "Read ChessBeacon navigation and keyboard help."),
-	)
-
-	def __init__(
-		self,
-		parent: wx.Window,
-		on_activate: Callable[[Activity], None],
-		on_back: Callable[[], None],
-	):
-		super().__init__(parent, title="ChessBeacon — Main Menu", size=(520, 540))
-		self._on_activate = on_activate
-		self._on_back = on_back
-		panel = wx.Panel(self)
-		layout = wx.BoxSizer(wx.VERTICAL)
-		heading = wx.StaticText(panel, label="Choose an activity")
-		heading.SetName("ChessBeacon main menu")
-		layout.Add(heading, 0, wx.ALL | wx.EXPAND, 12)
-		instructions = wx.StaticText(panel, label="Use the arrow keys to choose an activity, then press Enter. Escape returns to the previous screen.")
-		instructions.Wrap(480)
-		layout.Add(instructions, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 12)
-		self.account_status = wx.StaticText(panel, label="Lichess: Not connected")
-		self.account_status.SetName("Lichess account status")
-		layout.Add(self.account_status, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 12)
-		self.activity_list = wx.ListBox(
-			panel,
-			choices=[label for _activity, label, _description in self._ACTIVITIES],
-			style=wx.LB_SINGLE,
-		)
-		self.activity_list.SetName("ChessBeacon activities")
-		self.activity_list.SetSelection(0)
-		self.activity_list.Bind(wx.EVT_LISTBOX, self._on_selection_changed)
-		layout.Add(self.activity_list, 1, wx.LEFT | wx.RIGHT | wx.EXPAND, 12)
-		self.description = wx.StaticText(panel, label=self._ACTIVITIES[0][2])
-		self.description.SetName("Selected activity description")
-		self.description.Wrap(480)
-		layout.Add(self.description, 0, wx.ALL | wx.EXPAND, 12)
-		buttons = wx.BoxSizer(wx.HORIZONTAL)
-		open_button = wx.Button(panel, label="Open")
-		open_button.SetName("Open selected ChessBeacon activity")
-		open_button.Bind(wx.EVT_BUTTON, lambda _event: self._activate_selection())
-		buttons.Add(open_button, 0, wx.RIGHT, 8)
-		close_button = wx.Button(panel, wx.ID_CANCEL, label="Back")
-		close_button.SetName("Return to the previous ChessBeacon screen")
-		close_button.Bind(wx.EVT_BUTTON, lambda _event: self._on_back())
-		buttons.Add(close_button)
-		layout.Add(buttons, 0, wx.ALL | wx.ALIGN_RIGHT, 12)
-		panel.SetSizer(layout)
-		outer = wx.BoxSizer(wx.VERTICAL)
-		outer.Add(panel, 1, wx.EXPAND)
-		self.SetSizer(outer)
-		self.Bind(wx.EVT_CHAR_HOOK, self._on_key)
-		self.Bind(wx.EVT_CLOSE, self._on_close)
-
-	def show(self) -> None:
-		self.Show()
-		self.Raise()
-
-	def hide(self) -> None:
-		self.Hide()
-
-	def focus(self) -> None:
-		self.activity_list.SetFocus()
-
-	def set_account_status(self, username: str | None) -> None:
-		label = f"Lichess: Connected as {username}" if username else "Lichess: Not connected"
-		self.account_status.SetLabel(label)
-
-	def _on_selection_changed(self, _event: wx.CommandEvent) -> None:
-		selection = self.activity_list.GetSelection()
-		if selection != wx.NOT_FOUND:
-			self.description.SetLabel(self._ACTIVITIES[selection][2])
-
-	def _activate_selection(self) -> None:
-		selection = self.activity_list.GetSelection()
-		if selection != wx.NOT_FOUND:
-			self._on_activate(self._ACTIVITIES[selection][0])
-
-	def _on_key(self, event: wx.KeyEvent) -> None:
-		if event.GetKeyCode() in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER):
-			self._activate_selection()
-		elif event.GetKeyCode() == wx.WXK_ESCAPE:
-			self._on_back()
-		else:
-			event.Skip()
-
-	def _on_close(self, event: wx.CloseEvent) -> None:
-		event.Veto()
-		self._on_back()
 
 
 class ChessDialog(wx.Dialog):
@@ -354,16 +261,31 @@ class ChessDialog(wx.Dialog):
 		self.command_input.Bind(wx.EVT_TEXT_ENTER, self._on_command_enter)
 		board_layout.Add(self.command_input, 0, wx.ALL | wx.EXPAND, 8)
 		board_container.SetSizer(board_layout)
-		self.engine_panel = wx.ScrolledWindow(panel, style=wx.VSCROLL)
-		self.engine_panel.SetScrollRate(0, 12)
-		engine_layout = wx.BoxSizer(wx.VERTICAL)
-		self._build_game_controls(self.engine_panel, engine_layout)
-		self._build_engine_controls(self.engine_panel, engine_layout)
-		self._build_online_controls(self.engine_panel, engine_layout)
-		self.engine_panel.SetSizer(engine_layout)
-		self.engine_panel.FitInside()
+		self.activity_notebook = wx.Notebook(panel)
+		self.activity_notebook.SetName("ChessBeacon activity workspace")
+		self.offline_panel = self._new_activity_page("Play Offline")
+		offline_layout = wx.BoxSizer(wx.VERTICAL)
+		self._build_game_controls(self.offline_panel, offline_layout)
+		self.offline_panel.SetSizer(offline_layout)
+		self.offline_panel.FitInside()
+		self.online_panel = self._new_activity_page("Play Online")
+		online_layout = wx.BoxSizer(wx.VERTICAL)
+		self._build_online_controls(self.online_panel, online_layout)
+		self.online_panel.SetSizer(online_layout)
+		self.online_panel.FitInside()
+		self.review_panel = self._new_activity_page("Review & Analyze")
+		review_layout = wx.BoxSizer(wx.VERTICAL)
+		self._build_review_controls(self.review_panel, review_layout)
+		self._build_engine_controls(self.review_panel, review_layout)
+		self.review_panel.SetSizer(review_layout)
+		self.review_panel.FitInside()
+		self.settings_panel = self._new_activity_page("Settings")
+		settings_layout = wx.BoxSizer(wx.VERTICAL)
+		self._build_settings_controls(self.settings_panel, settings_layout)
+		self.settings_panel.SetSizer(settings_layout)
+		self.settings_panel.FitInside()
 		layout.Add(board_container, 3, wx.ALL | wx.EXPAND, 8)
-		layout.Add(self.engine_panel, 2, wx.ALL | wx.EXPAND, 8)
+		layout.Add(self.activity_notebook, 2, wx.ALL | wx.EXPAND, 8)
 		panel.SetSizer(layout)
 		outer = wx.BoxSizer(wx.VERTICAL)
 		outer.Add(panel, 1, wx.EXPAND)
@@ -445,16 +367,20 @@ class ChessDialog(wx.Dialog):
 		self.Hide()
 
 	def focus(self) -> None:
-		self.focus_selected_square()
+		if self._activity is Activity.SETTINGS:
+			self.edit_game_preferences_button.SetFocus()
+		else:
+			self.focus_selected_square()
 
 	def show_activity(self, activity: Activity) -> None:
+		page = workspace_page_for(activity)
+		self.activity_notebook.SetSelection({
+			WorkspacePage.OFFLINE: 0,
+			WorkspacePage.ONLINE: 1,
+			WorkspacePage.REVIEW_ANALYZE: 2,
+			WorkspacePage.SETTINGS: 3,
+		}[page])
 		self._activity = activity
-		self.controller.select_square(self.navigation_square)
-		self._render_all()
-
-	@property
-	def navigation_square(self) -> str:
-		return self.controller.focused_square
 
 	@property
 	def account_username(self) -> str | None:
@@ -877,6 +803,13 @@ class ChessDialog(wx.Dialog):
 		label = "all pieces" if all_pieces else f"{prefix} pieces"
 		self._announce(f"{color.capitalize()} {label}: " + (", ".join(squares) if squares else "none"), force=True)
 
+	def _new_activity_page(self, label: str) -> wx.ScrolledWindow:
+		page = wx.ScrolledWindow(self.activity_notebook, style=wx.VSCROLL)
+		page.SetName(f"{label} controls")
+		page.SetScrollRate(0, 12)
+		self.activity_notebook.AddPage(page, label)
+		return page
+
 	def _announce_rank_or_file(self, value: str) -> None:
 		board = self._display_board
 		value = value.lower()
@@ -905,9 +838,6 @@ class ChessDialog(wx.Dialog):
 			("Restart", "Restart the current game", self._restart_game),
 			("Claim draw", "Claim a valid draw", self._claim_draw),
 			("Save PGN…", "Save the current game as PGN", self._save_game),
-			("Review PGN…", "Open and review a PGN collection", self._review_pgn),
-			("Resume PGN…", "Resume an unfinished saved game", self._resume_pgn),
-			("Return to game", "Return from PGN review to the current game", self._return_to_game),
 			("Read status", "Read game status", self._read_game_status),
 			("Read clock", "Read remaining clock time", self._read_clock),
 			("Read last move", "Read the last game move", self._announce_last_move),
@@ -926,8 +856,6 @@ class ChessDialog(wx.Dialog):
 				self.undo_button = button
 			elif label == "Claim draw":
 				self.claim_button = button
-			elif label == "Return to game":
-				self.return_button = button
 		section.Add(buttons, 0, wx.ALL | wx.EXPAND, 5)
 		self.game_status = wx.StaticText(box, label="White to move. Game active.")
 		self.game_status.SetName("Offline game status")
@@ -1086,9 +1014,9 @@ class ChessDialog(wx.Dialog):
 		if settings is not None:
 			self._confirm_replace(lambda: self._install_session(OfflineGameSession(settings), dirty=True))
 
-	def _collect_game_settings(self) -> GameSettings | None:
+	def _collect_game_settings(self, *, title: str = "New offline game") -> GameSettings | None:
 		defaults = config.conf[_GAME_CONFIG_SECTION]
-		dialog = wx.Dialog(self, title="New offline game", size=(520, 500))
+		dialog = wx.Dialog(self, title=title, size=(520, 500))
 		panel = wx.Panel(dialog)
 		layout = wx.BoxSizer(wx.VERTICAL)
 		fields = wx.FlexGridSizer(rows=0, cols=2, vgap=8, hgap=8)
@@ -1479,6 +1407,74 @@ class ChessDialog(wx.Dialog):
 			variation_row.Add(button, 0, wx.RIGHT, 6)
 		section.Add(variation_row, 0, wx.ALL, 5)
 		layout.Add(section, 0, wx.ALL | wx.EXPAND, 8)
+
+	def _build_review_controls(self, parent: wx.Window, layout: wx.BoxSizer) -> None:
+		section = wx.StaticBoxSizer(wx.VERTICAL, parent, label="Game review")
+		box = section.GetStaticBox()
+		buttons = wx.FlexGridSizer(rows=0, cols=2, vgap=5, hgap=5)
+		for label, name, handler in (
+			("Open PGN collection…", "Open a PGN collection for review", self._review_pgn),
+			("Resume saved game…", "Resume an unfinished saved offline game", self._resume_pgn),
+			("Return to game", "Return from PGN review to the current game", self._return_to_game),
+		):
+			button = wx.Button(box, label=label)
+			button.SetName(name)
+			button.Bind(wx.EVT_BUTTON, lambda _event, callback=handler: callback())
+			buttons.Add(button, 0, wx.EXPAND)
+			if label == "Return to game":
+				self.return_button = button
+		section.Add(buttons, 0, wx.ALL | wx.EXPAND, 5)
+		layout.Add(section, 0, wx.ALL | wx.EXPAND, 8)
+
+	def _build_settings_controls(self, parent: wx.Window, layout: wx.BoxSizer) -> None:
+		game_section = wx.StaticBoxSizer(wx.VERTICAL, parent, label="Offline game defaults")
+		game_box = game_section.GetStaticBox()
+		game_section.Add(
+			wx.StaticText(game_box, label="Choose the default opponent, color, clock, increment, and board orientation."),
+			0,
+			wx.ALL | wx.EXPAND,
+			5,
+		)
+		self.edit_game_preferences_button = wx.Button(game_box, label="Edit offline game defaults…")
+		self.edit_game_preferences_button.SetName("Edit default offline game preferences")
+		self.edit_game_preferences_button.Bind(wx.EVT_BUTTON, lambda _event: self._edit_game_defaults())
+		game_section.Add(self.edit_game_preferences_button, 0, wx.ALL, 5)
+		layout.Add(game_section, 0, wx.ALL | wx.EXPAND, 8)
+
+		engine_section = wx.StaticBoxSizer(wx.VERTICAL, parent, label="Engine preferences")
+		engine_box = engine_section.GetStaticBox()
+		engine_section.Add(
+			wx.StaticText(engine_box, label="Engine options are shared with eligible Review & Analyze work."),
+			0,
+			wx.ALL | wx.EXPAND,
+			5,
+		)
+		save_engine = wx.Button(engine_box, label="Save current engine settings")
+		save_engine.SetName("Save engine analysis preferences")
+		save_engine.Bind(wx.EVT_BUTTON, lambda _event: self._save_engine_preferences())
+		engine_section.Add(save_engine, 0, wx.ALL, 5)
+		edit_engine = wx.Button(engine_box, label="Edit engine analysis options")
+		edit_engine.SetName("Open engine analysis options")
+		edit_engine.Bind(wx.EVT_BUTTON, lambda _event: self._open_engine_settings())
+		engine_section.Add(edit_engine, 0, wx.ALL, 5)
+		layout.Add(engine_section, 0, wx.ALL | wx.EXPAND, 8)
+
+	def _edit_game_defaults(self) -> None:
+		settings = self._collect_game_settings(title="Offline game defaults")
+		if settings is not None:
+			self._announce("Offline game defaults saved.", force=True)
+
+	def _save_engine_preferences(self) -> None:
+		try:
+			self._save_engine_options(self._engine_options())
+		except ValueError:
+			self._announce("Engine settings could not be saved. Check the option values.", force=True)
+		else:
+			self._announce("Engine settings saved.", force=True)
+
+	def _open_engine_settings(self) -> None:
+		self.activity_notebook.SetSelection(2)
+		self.engine_path.SetFocus()
 
 	def _build_online_controls(self, parent: wx.Window, layout: wx.BoxSizer) -> None:
 		section = wx.StaticBoxSizer(wx.VERTICAL, parent, label="Lichess online play")
@@ -2597,14 +2593,26 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 				and snapshot.status.value in ("active", "paused", "engineError")
 			):
 				choices.append(("Continue the current offline game", Activity.OFFLINE, None))
+			known_online_ids: set[str] = set()
 			if (
 				dialog._current_game_id is not None
 				and dialog._game_session is not None
 				and dialog._game_session.snapshot is not None
 			):
 				choices.append(("Continue the current Lichess game", Activity.ONLINE, dialog._current_game_id))
+				known_online_ids.add(dialog._current_game_id)
 			for game in dialog._ongoing_games:
+				if game.game_id in known_online_ids:
+					continue
 				choices.append((f"{game.opponent}, {game.color}, {game.variant}", Activity.ONLINE, game.game_id))
+				known_online_ids.add(game.game_id)
+		if not choices:
+			wx.MessageBox(
+				"No unfinished game is currently open. You can browse for a saved offline PGN or connect to Lichess to find ongoing games.",
+				"No current game",
+				wx.OK | wx.ICON_INFORMATION,
+				self._menu,
+			)
 		choices.append(("Choose an unfinished saved offline game…", Activity.OFFLINE, None))
 		if len(choices) > 1:
 			selection = wx.SingleChoiceDialog(
