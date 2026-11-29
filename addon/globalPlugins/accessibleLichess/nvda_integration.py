@@ -116,6 +116,23 @@ class ChessDialog(wx.Dialog):
 				event.Skip()
 			return
 		key = event.GetKeyCode()
+		if event.ControlDown() and key in (ord("O"), ord("o")):
+			self._open_pgn()
+			return
+		if event.ControlDown() and key in (ord("F"), ord("f")):
+			self._announce(self.controller.fen, force=True)
+			return
+		if self.FindFocus() not in self.square_buttons.values():
+			if key == wx.WXK_ESCAPE:
+				self.Close()
+			else:
+				event.Skip()
+			return
+		if (event.ControlDown() or event.AltDown()) and not (
+			event.AltDown() and not event.ControlDown() and key in (ord("X"), ord("x"))
+		):
+			event.Skip()
+			return
 		try:
 			if key == wx.WXK_ESCAPE:
 				self.Close()
@@ -190,8 +207,23 @@ class ChessDialog(wx.Dialog):
 			self._announce(f"Selected {piece} on {coordinate}. Choose a destination.", force=True)
 			return
 		origin = self._move_origin
+		promotion = None
+		candidates = [
+			move for move in self.controller.legal_moves(origin)
+			if move.to_square == coordinate and len(move.uci) == 5
+		]
+		if candidates:
+			choices = [("Queen", "q"), ("Rook", "r"), ("Bishop", "b"), ("Knight", "n")]
+			dialog = wx.SingleChoiceDialog(self, "Promote pawn to:", "Pawn promotion", [label for label, _ in choices])
+			try:
+				if dialog.ShowModal() != wx.ID_OK:
+					self.focus_selected_square()
+					return
+				promotion = choices[dialog.GetSelection()][1]
+			finally:
+				dialog.Destroy()
 		try:
-			move = self.controller.play_move(origin, coordinate)
+			move = self.controller.play_move(origin, coordinate, promotion=promotion)
 		except ValueError:
 			self._move_origin = None
 			self._announce(f"Illegal move from {origin} to {coordinate}.", force=True)
@@ -388,7 +420,10 @@ class ChessDialog(wx.Dialog):
 		self._reset_ray_cycle()
 		self._refresh()
 		self.focus_selected_square()
-		self._announce_move(move)
+		if forward:
+			self._announce_move(move)
+		else:
+			self._announce(f"Undid {move.san}.", force=True)
 
 	def _on_close(self, event: wx.CloseEvent) -> None:
 		try:
