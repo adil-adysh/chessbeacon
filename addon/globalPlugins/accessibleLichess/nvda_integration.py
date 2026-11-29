@@ -1,8 +1,8 @@
 from __future__ import annotations
 
+import threading
 from collections.abc import Callable
 from itertools import pairwise
-import threading
 
 import chess
 import config
@@ -31,10 +31,10 @@ from .accessible_lichess.engine.variation import (
 )
 from .accessible_lichess.lichess.auth import LichessAccount, LichessOAuth, OAuthError
 from .accessible_lichess.lichess.challenges import ChallengeLists, LichessChallenges
-from .accessible_lichess.lichess.client import AuthenticatedLichessClient
+from .accessible_lichess.lichess.client import AuthenticatedLichessClient, LichessAPIError
 from .accessible_lichess.lichess.credentials import WindowsCredentialStore
-from .accessible_lichess.lichess.games import LichessGames, OngoingGame
 from .accessible_lichess.lichess.game_history import LichessGameHistory
+from .accessible_lichess.lichess.games import LichessGames, OngoingGame
 from .accessible_lichess.lichess.models import MoveSubmissionState, OnlineGameSnapshot, OnlineSessionState
 from .accessible_lichess.lichess.online_session import OnlineGameSession
 from .accessible_lichess.lichess.streams import (
@@ -860,7 +860,7 @@ class ChessDialog(wx.Dialog):
 					oauth.logout()
 					return
 				api = oauth.authenticated_client()
-			except Exception as error:
+			except (LichessAPIError, OAuthError, OSError, ValueError) as error:
 				wx.CallAfter(self._online_connection_failed, str(error))
 				return
 			wx.CallAfter(self._online_connected, oauth, account, api)
@@ -904,7 +904,7 @@ class ChessDialog(wx.Dialog):
 			try:
 				challenge_lists = challenges.list_challenges()
 				ongoing_games = games.list_ongoing()
-			except Exception as error:
+			except (LichessAPIError, ValueError) as error:
 				wx.CallAfter(self._online_list_refresh_failed, str(error))
 				return
 			wx.CallAfter(self._online_lists_refreshed, challenge_lists, ongoing_games)
@@ -989,7 +989,7 @@ class ChessDialog(wx.Dialog):
 					increment_seconds=increment_seconds,
 					color=color,
 				)
-			except Exception as error:
+			except (LichessAPIError, ValueError) as error:
 				wx.CallAfter(self._announce_online_action, f"Could not create challenge. {error}")
 				return
 			if self._online_cancel.is_set() or self._online_closed:
@@ -1087,7 +1087,7 @@ class ChessDialog(wx.Dialog):
 		def fetch() -> None:
 			try:
 				pgn = history.fetch_game(game_id)
-			except Exception as error:
+			except (LichessAPIError, OSError, ValueError) as error:
 				wx.CallAfter(self._announce_online_action, f"Could not import game. {error}")
 				return
 			wx.CallAfter(self._load_history_pgn, pgn)
@@ -1296,7 +1296,7 @@ class ChessDialog(wx.Dialog):
 		def run() -> None:
 			try:
 				action()
-			except Exception as error:
+			except (LichessAPIError, OSError, PolicyError, ValueError) as error:
 				wx.CallAfter(self._announce_online_action, f"Online action failed. {error}")
 			else:
 				wx.CallAfter(self._announce_online_action, success_message)
@@ -1320,7 +1320,7 @@ class ChessDialog(wx.Dialog):
 		def logout() -> None:
 			try:
 				oauth.logout()
-			except Exception as error:
+			except (LichessAPIError, OAuthError, OSError) as error:
 				wx.CallAfter(self._online_connection_failed, str(error))
 			else:
 				wx.CallAfter(self._online_logged_out)

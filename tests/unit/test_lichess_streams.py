@@ -3,14 +3,14 @@ from __future__ import annotations
 import threading
 
 import pytest
+from globalPlugins.accessibleLichess.accessible_lichess.controller.controller import ChessController
+from globalPlugins.accessibleLichess.accessible_lichess.lichess.online_session import OnlineGameSession
 from globalPlugins.accessibleLichess.accessible_lichess.lichess.streams import (
 	AccountEventKind,
 	AccountEventService,
 	OnlineGameStreamService,
 	parse_account_event,
 )
-from globalPlugins.accessibleLichess.accessible_lichess.controller.controller import ChessController
-from globalPlugins.accessibleLichess.accessible_lichess.lichess.online_session import OnlineGameSession
 
 
 def test_account_event_parser_validates_challenge_and_game_ids() -> None:

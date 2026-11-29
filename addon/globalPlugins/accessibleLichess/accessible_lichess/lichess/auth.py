@@ -6,11 +6,11 @@ import http.server
 import json
 import secrets
 import threading
+import webbrowser
 from dataclasses import dataclass
 from time import monotonic
 from typing import Any, Protocol
 from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
-import webbrowser
 
 from .client import AuthenticatedLichessClient, LichessAPIError, LichessClient
 from .credentials import WindowsCredentialStore

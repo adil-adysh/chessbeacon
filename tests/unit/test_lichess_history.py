@@ -3,7 +3,6 @@ from __future__ import annotations
 from globalPlugins.accessibleLichess.accessible_lichess.controller.controller import ChessController
 from globalPlugins.accessibleLichess.accessible_lichess.lichess.game_history import LichessGameHistory
 
-
 PGN = '[Event "Lichess game"]\n[Site "https://lichess.org/abcd1234"]\n\n1. e4 e5 *\n'
 
 

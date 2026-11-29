@@ -7,7 +7,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from time import monotonic
-from typing import Any
+from typing import Any, Self
 from urllib.parse import quote, urlencode
 
 from .transport import HTTPResponse, RequestTransport, Transport, urllib_request_transport, urllib_transport
@@ -189,7 +189,7 @@ class LichessStream:
 			self._closed = True
 			self._response.close()
 
-	def __enter__(self) -> LichessStream:
+	def __enter__(self) -> Self:
 		return self
 
 	def __exit__(self, exc_type, exc_value, traceback) -> None:
@@ -219,7 +219,7 @@ class LichessTextStream:
 			self._closed = True
 			self._response.close()
 
-	def __enter__(self) -> LichessTextStream:
+	def __enter__(self) -> Self:
 		return self
 
 	def __exit__(self, exc_type, exc_value, traceback) -> None:

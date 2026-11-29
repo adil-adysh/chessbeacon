@@ -34,6 +34,11 @@ ignore = ["W191"]
 "addon/globalPlugins/accessibleLichess/**/*.py" = ["N999"]
 # Malformed server payloads are protocol/value errors, not caller type errors.
 "addon/globalPlugins/accessibleLichess/accessible_lichess/lichess/client.py" = ["TRY004"]
+# Malformed data received from Lichess is consistently reported as a protocol/value error.
+"addon/globalPlugins/accessibleLichess/accessible_lichess/lichess/challenges.py" = ["TRY004"]
+"addon/globalPlugins/accessibleLichess/accessible_lichess/lichess/games.py" = ["TRY004"]
+"addon/globalPlugins/accessibleLichess/accessible_lichess/lichess/online_session.py" = ["TRY004"]
+"addon/globalPlugins/accessibleLichess/accessible_lichess/lichess/streams.py" = ["TRY004"]
 # Keep explicit generator forwarding semantics for the optional streaming response body.
 "addon/globalPlugins/accessibleLichess/accessible_lichess/lichess/transport.py" = ["UP028"]
 

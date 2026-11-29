@@ -7,8 +7,8 @@ from typing import Any
 from urllib.parse import quote
 
 import chess
-from ..controller.controller import ChessController
 
+from ..controller.controller import ChessController
 from .client import LichessConnectionError, LichessHTTPError, LichessTimeoutError
 from .models import MoveSubmissionState, OnlineGameSnapshot, OnlineSessionState, PendingMove
 

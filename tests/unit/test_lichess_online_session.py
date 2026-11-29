@@ -1,12 +1,12 @@
 from __future__ import annotations
 
 import pytest
+from globalPlugins.accessibleLichess.accessible_lichess.controller.controller import ChessController
 from globalPlugins.accessibleLichess.accessible_lichess.lichess.models import (
 	MoveSubmissionState,
 	OnlineSessionState,
 )
 from globalPlugins.accessibleLichess.accessible_lichess.lichess.online_session import OnlineGameSession
-from globalPlugins.accessibleLichess.accessible_lichess.controller.controller import ChessController
 from globalPlugins.accessibleLichess.accessible_lichess.policies.capabilities import (
 	Capability,
 	GameContext,

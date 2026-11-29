@@ -45,4 +45,4 @@ class OnlineGameSnapshot:
 	turn: str
 	status: str
 	winner: str | None
-	draw_offered_by: str | None\n
+	draw_offered_by: str | None

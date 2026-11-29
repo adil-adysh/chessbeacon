@@ -4,7 +4,6 @@ from dataclasses import dataclass
 from typing import Any
 from urllib.parse import quote, urlencode
 
-
 _REALTIME_LIMITS = {0, 15, 30, 45, 60, 90}
 _DECLINE_REASONS = {
 	"generic",
