@@ -61,6 +61,8 @@ Installed-package run: 2026-11-29, NVDA 2026.3.1, rebuilt and reinstalled `acces
 | Standard custom start | Watch a game marked `fromPosition` by Lichess | Treat its valid FEN as standard chess | Spectator stream connected and rendered the custom-FEN game after the session variant fix | Pass |
 | Engine analysis control and eligibility | Inspect and activate Analyze current position while account is disconnected | Analysis control is available when own account has no active competitive game | `Analyze current position` was present and enabled. No UCI executable is configured, so an engine search/result and PV exploration could not be verified in this run. Account-active denial is covered by `test_spectator_analysis_checks_account_guard_and_tracks_only_viewed_position`. | Partial |
 
+Known limitation: if the spectator stream reconnects several plies ahead, End may remain at the last position reconciled from the earlier PGN export until history refresh is added. Home still returns to the latest server-confirmed live snapshot, and the viewer does not infer missing moves.
+
 ## Lichess commands and traversal
 
 | Scenario | Action | Expected focus/speech | Observed text and focus name/role | Pass |
