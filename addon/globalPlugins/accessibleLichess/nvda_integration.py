@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import threading
 from collections.abc import Callable
+from itertools import pairwise
 
 import chess
+import config
 import globalPluginHandler
 import gui
 import logHandler
@@ -13,6 +16,20 @@ from scriptHandler import script
 from .accessible_lichess.controller.commands import BoardCommand, parse_board_command
 from .accessible_lichess.controller.controller import AppMode, ChessController
 from .accessible_lichess.controller.keyboard import KeyGesture, map_board_gesture
+from .accessible_lichess.engine.configuration import save_engine_options
+from .accessible_lichess.engine.controller import EngineAnalysisController
+from .accessible_lichess.engine.models import AnalysisResult, AnalysisStatus, EngineOptions
+from .accessible_lichess.engine.presentation import format_variation
+from .accessible_lichess.engine.service import EngineService
+from .accessible_lichess.engine.variation import (
+	StaleVariationError,
+	VariationNavigator,
+	cycle_variation_piece,
+	legal_variation_moves,
+	move_variation_selection,
+	scan_variation_ray,
+)
+from .accessible_lichess.policies.capabilities import PolicyError
 from .accessible_lichess.presentation.announcements import (
 	format_move_announcement,
 	format_pgn_boundary,
@@ -23,6 +40,20 @@ from .accessible_lichess.presentation.announcements import (
 from .accessible_lichess.presentation.board_view import BoardViewDriver
 
 log = logHandler.log
+_ENGINE_CONFIG_SECTION = "chessbeaconEngine"
+
+
+def _register_engine_config() -> None:
+	config.conf.spec[_ENGINE_CONFIG_SECTION] = {
+		"path": 'string(default="")',
+		"threads": "integer(default=1, min=1, max=128)",
+		"hashMb": "integer(default=64, min=1, max=65536)",
+		"multipv": "integer(default=3, min=1, max=128)",
+		"timeLimit": "integer(default=2, min=1, max=600)",
+		"depthLimit": "integer(default=0, min=0, max=256)",
+		"pvLength": "integer(default=12, min=1, max=256)",
+		"verbosity": 'option("minimal", "standard", "detailed", default="standard")',
+	}
 class _SquareAccessible(wx.Accessible):
 	"""Expose changing square contents as the native button's MSAA name."""
 
@@ -40,29 +71,40 @@ class ChessDialog(wx.Dialog):
 	"""A screen-reader-friendly, keyboard-driven offline chess board."""
 
 	def __init__(self, parent: wx.Window, on_destroy: Callable[[ChessDialog], None]):
-		super().__init__(parent, title="ChessBeacon", size=(660, 630), style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER)
+		super().__init__(parent, title="ChessBeacon", size=(1440, 900), style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER)
 		self.controller = ChessController()
 		self.controller.select_square("e4")
+		self.engine_service = EngineService()
+		self.engine_controller = EngineAnalysisController(self.controller, self.engine_service)
+		self._engine_shutdown = False
+		self._analysis_result: AnalysisResult | None = None
+		self._variation_navigator: VariationNavigator | None = None
+		self._variation_square = "e4"
+		self._selection_before_variation = self.controller.focused_square
 		self._on_destroy = on_destroy
 		self._last_announcement = ""
 		self._ray_indexes = {True: 0, False: 0}
 		self._ray_square = self.controller.focused_square
 		panel = wx.Panel(self)
-		layout = wx.BoxSizer(wx.VERTICAL)
+		layout = wx.BoxSizer(wx.HORIZONTAL)
+		board_container = wx.Panel(panel)
+		board_layout = wx.BoxSizer(wx.VERTICAL)
 		instructions = wx.StaticText(
-			panel,
+			board_container,
 			label=(
 				"Arrows: move square. Space or Enter: select/move. O: square and piece. M: legal moves. F: flip. "
-				"Shift+A/D: previous/next PGN move. I: commands. Ctrl+O: open PGN. Escape: close."
+				"Shift+A/D: previous/next PGN move. I: commands. Ctrl+O: open PGN. "
+				"Use Engine analysis controls for local analysis and PV navigation. Escape: close."
 			),
 		)
-		layout.Add(instructions, 0, wx.ALL | wx.EXPAND, 8)
-		layout.Add(wx.StaticText(panel, label="Current position"), 0, wx.LEFT | wx.RIGHT | wx.TOP, 8)
-		self.position = wx.TextCtrl(panel, style=wx.TE_MULTILINE | wx.TE_READONLY | wx.TE_RICH2)
+		instructions.Wrap(720)
+		board_layout.Add(instructions, 0, wx.ALL | wx.EXPAND, 8)
+		board_layout.Add(wx.StaticText(board_container, label="Current position"), 0, wx.LEFT | wx.RIGHT | wx.TOP, 8)
+		self.position = wx.TextCtrl(board_container, style=wx.TE_MULTILINE | wx.TE_READONLY | wx.TE_RICH2)
 		self.position.SetName("Chessboard position and selected square")
-		layout.Add(self.position, 0, wx.ALL | wx.EXPAND, 8)
-		layout.Add(wx.StaticText(panel, label="Board squares"), 0, wx.LEFT | wx.RIGHT | wx.TOP, 8)
-		self.board_panel = wx.Panel(panel)
+		board_layout.Add(self.position, 0, wx.ALL | wx.EXPAND, 8)
+		board_layout.Add(wx.StaticText(board_container, label="Board squares"), 0, wx.LEFT | wx.RIGHT | wx.TOP, 8)
+		self.board_panel = wx.Panel(board_container)
 		self.board_panel.SetName("Chessboard squares")
 		self.board_grid = wx.GridSizer(rows=8, cols=8, vgap=1, hgap=1)
 		self.square_buttons: dict[str, wx.Button] = {}
@@ -81,13 +123,20 @@ class ChessDialog(wx.Dialog):
 			self.square_buttons[coordinate] = button
 			self.board_grid.Add(button, 1, wx.EXPAND)
 		self.board_panel.SetSizer(self.board_grid)
-		layout.Add(self.board_panel, 1, wx.ALL | wx.EXPAND, 8)
-		layout.Add(wx.StaticText(panel, label="Command input"), 0, wx.LEFT | wx.RIGHT | wx.TOP, 8)
-		self.command_input = wx.TextCtrl(panel, style=wx.TE_PROCESS_ENTER)
+		board_layout.Add(self.board_panel, 1, wx.ALL | wx.EXPAND, 8)
+		board_layout.Add(wx.StaticText(board_container, label="Command input"), 0, wx.LEFT | wx.RIGHT | wx.TOP, 8)
+		self.command_input = wx.TextCtrl(board_container, style=wx.TE_PROCESS_ENTER)
 		self.command_input.SetName("Command input")
 		self.command_input.SetHint("For example: b e4, p N, or s 1")
 		self.command_input.Bind(wx.EVT_TEXT_ENTER, self._on_command_enter)
-		layout.Add(self.command_input, 0, wx.ALL | wx.EXPAND, 8)
+		board_layout.Add(self.command_input, 0, wx.ALL | wx.EXPAND, 8)
+		board_container.SetSizer(board_layout)
+		self.engine_panel = wx.Panel(panel)
+		engine_layout = wx.BoxSizer(wx.VERTICAL)
+		self._build_engine_controls(self.engine_panel, engine_layout)
+		self.engine_panel.SetSizer(engine_layout)
+		layout.Add(board_container, 3, wx.ALL | wx.EXPAND, 8)
+		layout.Add(self.engine_panel, 2, wx.ALL | wx.EXPAND, 8)
 		panel.SetSizer(layout)
 		outer = wx.BoxSizer(wx.VERTICAL)
 		outer.Add(panel, 1, wx.EXPAND)
@@ -105,7 +154,23 @@ class ChessDialog(wx.Dialog):
 		self.focus_selected_square()
 
 	def _square_accessible_name(self, coordinate: str) -> str:
-		return square_accessible_name(self.controller.board, coordinate, is_move_origin=coordinate == self.controller.move_origin)
+		return square_accessible_name(
+			self._display_board,
+			coordinate,
+			is_move_origin=(
+				self._variation_navigator is None and coordinate == self.controller.move_origin
+			),
+		)
+
+	@property
+	def _display_board(self):
+		if self._variation_navigator is not None:
+			return type(self.controller.board)(self._variation_navigator.board)
+		return self.controller.board
+
+	@property
+	def _display_square(self) -> str:
+		return self._variation_square if self._variation_navigator is not None else self.controller.focused_square
 
 	def _focused_button_coordinate(self) -> str | None:
 		focused = wx.Window.FindFocus()
@@ -125,14 +190,18 @@ class ChessDialog(wx.Dialog):
 		self.board_grid.Clear(False)
 		for coordinate in coordinates:
 			self.board_grid.Add(self.square_buttons[coordinate], 1, wx.EXPAND)
-		for previous, current in zip(coordinates, coordinates[1:]):
+		for previous, current in pairwise(coordinates):
 			self.square_buttons[current].MoveAfterInTabOrder(self.square_buttons[previous])
 		self.board_grid.Layout()
 
 	def focus_selected_square(self) -> None:
-		self.view.focus_square(self.controller.focused_square)
+		self.view.focus_square(self._display_square)
 
 	def _on_square_button(self, coordinate: str) -> None:
+		if self._variation_navigator is not None:
+			self._variation_square = coordinate
+			self._announce(format_square(self._display_board, coordinate), force=True)
+			return
 		self.controller.select_square(coordinate)
 		self._reset_ray_cycle()
 		self._activate_square()
@@ -170,7 +239,7 @@ class ChessDialog(wx.Dialog):
 			elif action.name == "open_pgn":
 				self._open_pgn()
 			elif action.name == "announce_fen":
-				self._announce(self.controller.fen, force=True)
+				self._announce_fen()
 			elif action.name == "command_input":
 				self.command_input.SetFocus()
 				self.command_input.SetSelection(-1, -1)
@@ -195,7 +264,10 @@ class ChessDialog(wx.Dialog):
 			elif action.name in ("cycle_piece", "cycle_piece_reverse"):
 				self._cycle_piece(action.argument, reverse=action.name == "cycle_piece_reverse")
 			elif action.name == "focus_square" and action.argument:
-				self.controller.select_square(action.argument)
+				if self._variation_navigator is not None:
+					self._variation_square = action.argument
+				else:
+					self.controller.select_square(action.argument)
 				self.focus_selected_square()
 			else:
 				event.Skip()
@@ -222,13 +294,24 @@ class ChessDialog(wx.Dialog):
 		return KeyGesture(key, event.ShiftDown(), event.ControlDown(), event.AltDown())
 
 	def _move_square(self, file_delta: int, rank_delta: int) -> None:
-		previous = self.controller.focused_square
-		self.controller.move_selection(file_delta, rank_delta)
+		previous = self._display_square
+		if self._variation_navigator is not None:
+			self._variation_square = move_variation_selection(
+				self._variation_square,
+				file_delta,
+				rank_delta,
+				white_at_bottom=self.controller.white_at_bottom,
+			)
+		else:
+			self.controller.move_selection(file_delta, rank_delta)
 		self._reset_ray_cycle()
-		if self.controller.focused_square != previous:
+		if self._display_square != previous:
 			self.focus_selected_square()
 
 	def _activate_square(self) -> None:
+		if self._variation_navigator is not None:
+			self._announce("Engine variations are read only.", force=True)
+			return
 		if self.controller.mode is AppMode.PGN_REVIEW:
 			self._announce("PGN review is read only.", force=True)
 			return
@@ -279,12 +362,18 @@ class ChessDialog(wx.Dialog):
 		self._announce_move(move)
 
 	def _render_all(self) -> None:
+		if self._variation_navigator is not None:
+			try:
+				self._variation_navigator.assert_current(self.controller.position_id)
+			except StaleVariationError:
+				self._variation_navigator = None
+		board = self._display_board
 		self.view.update_squares({square: self._square_accessible_name(square) for square in self.square_buttons})
-		self.view.update_summary(summary_announcement(self.controller.board))
+		self.view.update_summary(summary_announcement(board))
 
 	def _render_move(self, move) -> None:
 		self.view.update_squares({square: self._square_accessible_name(square) for square in move.changed_squares})
-		self.view.update_summary(summary_announcement(self.controller.board))
+		self.view.update_summary(summary_announcement(self._display_board))
 
 	def _announce(self, text: str, *, force: bool = False) -> None:
 		if not text or (text == self._last_announcement and not force):
@@ -293,28 +382,40 @@ class ChessDialog(wx.Dialog):
 		ui.message(text)
 
 	def _announce_square(self) -> None:
-		self._announce(format_square(self.controller.board, self.controller.focused_square), force=True)
+		self._announce(format_square(self._display_board, self._display_square), force=True)
+
+	def _announce_fen(self) -> None:
+		self._announce(self._display_board.fen, force=True)
 
 	def _announce_capture(self) -> None:
-		move = self.controller.last_move
+		move = self._display_board.last_move
 		self._announce(f"Captured {move.captured_piece}." if move and move.captured_piece else "No piece was captured on the last move.", force=True)
 
 	def _announce_last_move(self) -> None:
-		move = self.controller.last_move
-		self._announce(format_move_announcement(move, self.controller.board) if move else "No moves have been made.", force=True)
+		move = self._display_board.last_move
+		self._announce(format_move_announcement(move, self._display_board) if move else "No moves have been made.", force=True)
 
 	def _announce_move(self, move) -> None:
 		self._announce(format_move_announcement(move, self.controller.board), force=True)
 
 	def _announce_legal_moves(self, *, captures_only: bool = False) -> None:
-		moves = self.controller.legal_moves()
-		if captures_only:
-			moves = [move for move in moves if move.capture]
+		if self._variation_navigator is not None:
+			moves = legal_variation_moves(
+				self._variation_navigator.board,
+				self._display_square,
+				captures_only=captures_only,
+			)
+			move_names = moves
+		else:
+			moves = self.controller.legal_moves()
+			if captures_only:
+				moves = [move for move in moves if move.capture]
+			move_names = tuple(move.san for move in moves)
 		if not moves:
-			message = "No legal captures." if captures_only else f"No legal moves from {self.controller.focused_square}."
+			message = "No legal captures." if captures_only else f"No legal moves from {self._display_square}."
 		else:
 			label = "Legal captures" if captures_only else "Legal moves"
-			message = f"{label} from {self.controller.focused_square}: " + ", ".join(move.san for move in moves)
+			message = f"{label} from {self._display_square}: " + ", ".join(move_names)
 		self._announce(message, force=True)
 
 	def _flip_board(self) -> None:
@@ -323,7 +424,18 @@ class ChessDialog(wx.Dialog):
 		self._announce("Board flipped. White at bottom." if white_at_bottom else "Board flipped. Black at bottom.", force=True)
 
 	def _cycle_piece(self, piece_symbol: str, *, reverse: bool) -> None:
-		square = self.controller.cycle_piece(piece_symbol, reverse=reverse)
+		if self._variation_navigator is not None:
+			square = cycle_variation_piece(
+				self._variation_navigator.board,
+				self._variation_square,
+				piece_symbol,
+				reverse=reverse,
+				white_at_bottom=self.controller.white_at_bottom,
+			)
+			if square is not None:
+				self._variation_square = square
+		else:
+			square = self.controller.cycle_piece(piece_symbol, reverse=reverse)
 		if square is None:
 			self._announce(f"No {piece_symbol} pieces on the board.", force=True)
 			return
@@ -331,19 +443,31 @@ class ChessDialog(wx.Dialog):
 
 	def _navigate_rank_or_file(self, value: str, shift: bool) -> None:
 		value = chr(ord("a") + int(value) - 1) if shift else value
+		current_square = self._display_square
 		if shift:
-			coordinate = f"{value}{self.controller.focused_square[1]}"
+			coordinate = f"{value}{current_square[1]}"
 		else:
-			coordinate = f"{self.controller.focused_square[0]}{int(value)}"
-		self.controller.select_square(coordinate)
+			coordinate = f"{current_square[0]}{int(value)}"
+		if self._variation_navigator is not None:
+			self._variation_square = coordinate
+		else:
+			self.controller.select_square(coordinate)
 		self._reset_ray_cycle()
 		self.focus_selected_square()
 
 	def _announce_ray(self, *, diagonal: bool, reverse: bool) -> None:
-		if self._ray_square != self.controller.focused_square:
+		if self._ray_square != self._display_square:
 			self._reset_ray_cycle()
-		self._ray_square = self.controller.focused_square
-		rays = self.controller.scan_ray(diagonal=diagonal, reverse=reverse)
+		self._ray_square = self._display_square
+		if self._variation_navigator is not None:
+			rays = scan_variation_ray(
+				self._variation_square,
+				diagonal=diagonal,
+				reverse=reverse,
+				white_at_bottom=self.controller.white_at_bottom,
+			)
+		else:
+			rays = self.controller.scan_ray(diagonal=diagonal, reverse=reverse)
 		index = self._ray_indexes[diagonal]
 		self._ray_indexes[diagonal] = (index + 1) % len(rays)
 		ray = rays[index]
@@ -352,14 +476,14 @@ class ChessDialog(wx.Dialog):
 			self._announce(f"No squares along this {kind} ray.", force=True)
 			return
 		items = [
-			f"{square}, {self.controller.board.describe_square(square).piece or 'empty'}"
+			f"{square}, {self._display_board.describe_square(square).piece or 'empty'}"
 			for square in ray
 		]
 		self._announce(f"{kind.capitalize()} ray: " + "; ".join(items), force=True)
 
 	def _reset_ray_cycle(self) -> None:
 		self._ray_indexes = {True: 0, False: 0}
-		self._ray_square = self.controller.focused_square
+		self._ray_square = self._display_square
 
 	def _on_command_enter(self, _event: wx.CommandEvent) -> None:
 		command_text = self.command_input.GetValue()
@@ -374,12 +498,18 @@ class ChessDialog(wx.Dialog):
 
 	def _execute_command(self, command: BoardCommand) -> None:
 		if command.name == "move":
+			if self._variation_navigator is not None:
+				self._announce("Engine variations are read only.", force=True)
+				return
 			move = self.controller.play_notation(command.argument)
 			self._reset_ray_cycle()
 			self._render_move(move)
 			self._announce_move(move)
 		elif command.name == "board":
-			self.controller.select_square(command.argument)
+			if self._variation_navigator is not None:
+				self._variation_square = command.argument
+			else:
+				self.controller.select_square(command.argument)
 			self._reset_ray_cycle()
 			self.focus_selected_square()
 		elif command.name == "pieces":
@@ -393,9 +523,10 @@ class ChessDialog(wx.Dialog):
 		color = "white" if prefix.isupper() else "black"
 		all_pieces = prefix.lower() == "a"
 		piece_symbol = None if all_pieces else prefix.lower()
+		board = self._display_board
 		squares = []
-		for coordinate in self.controller.ordered_squares():
-			piece = self.controller.board.board.piece_at(chess.parse_square(coordinate))
+		for coordinate in board.ordered_squares(self.controller.white_at_bottom):
+			piece = board.board.piece_at(chess.parse_square(coordinate))
 			if piece is None or piece.color != (color == "white"):
 				continue
 			if piece_symbol and piece.symbol().lower() != piece_symbol:
@@ -405,14 +536,16 @@ class ChessDialog(wx.Dialog):
 		self._announce(f"{color.capitalize()} {label}: " + (", ".join(squares) if squares else "none"), force=True)
 
 	def _announce_rank_or_file(self, value: str) -> None:
+		board = self._display_board
+		value = value.lower()
 		if value.isdigit():
-			squares = self.controller.squares_on_rank(int(value))
+			squares = [s for s in board.ordered_squares(self.controller.white_at_bottom) if s[1] == value]
 			label = f"Rank {value}"
 		else:
-			squares = self.controller.squares_on_file(value)
+			squares = [s for s in board.ordered_squares(self.controller.white_at_bottom) if s[0] == value]
 			label = f"File {value}"
 		items = [
-			f"{square}, {self.controller.board.describe_square(square).piece or 'empty'}"
+			f"{square}, {board.describe_square(square).piece or 'empty'}"
 			for square in squares
 		]
 		self._announce(f"{label}: " + "; ".join(items), force=True)
@@ -447,6 +580,9 @@ class ChessDialog(wx.Dialog):
 		self.focus_selected_square()
 
 	def _navigate_pgn(self, *, forward: bool) -> None:
+		if self._variation_navigator is not None:
+			self._announce("Leave engine variation mode before navigating the game.", force=True)
+			return
 		move = self.controller.next_move() if forward else self.controller.previous_move()
 		if move is None:
 			self._announce(format_pgn_boundary(forward=forward, has_pgn=self.controller.mode is AppMode.PGN_REVIEW), force=True)
@@ -459,8 +595,230 @@ class ChessDialog(wx.Dialog):
 		else:
 			self._announce(format_move_announcement(move, self.controller.board, action="undone"), force=True)
 
+	def _build_engine_controls(self, parent: wx.Window, layout: wx.BoxSizer) -> None:
+		section = wx.StaticBoxSizer(wx.VERTICAL, parent, label="Engine analysis")
+		box = section.GetStaticBox()
+		settings = config.conf[_ENGINE_CONFIG_SECTION]
+		path_row = wx.BoxSizer(wx.HORIZONTAL)
+		path_row.Add(wx.StaticText(box, label="UCI executable"), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
+		self.engine_path = wx.TextCtrl(box, value=settings["path"])
+		self.engine_path.SetName("UCI engine executable path")
+		path_row.Add(self.engine_path, 1, wx.RIGHT, 6)
+		self.engine_browse = wx.Button(box, label="Browse…")
+		self.engine_browse.SetName("Browse for UCI engine executable")
+		self.engine_browse.Bind(wx.EVT_BUTTON, self._browse_engine)
+		path_row.Add(self.engine_browse, 0)
+		section.Add(path_row, 0, wx.ALL | wx.EXPAND, 5)
+		self.engine_threads = self._add_spin(box, "Engine threads", settings["threads"], 1, 128)
+		self.engine_hash = self._add_spin(box, "Engine hash memory in MB", settings["hashMb"], 1, 65536)
+		self.engine_multipv = self._add_spin(box, "Number of candidate moves", settings["multipv"], 1, 128)
+		self.engine_time = self._add_spin(box, "Analysis time in seconds", int(settings["timeLimit"]), 1, 600)
+		self.engine_depth = self._add_spin(box, "Analysis depth; zero uses time only", settings["depthLimit"], 0, 256)
+		self.engine_pv_length = self._add_spin(box, "Principal variation move limit", settings["pvLength"], 1, 256)
+		settings_row = wx.FlexGridSizer(rows=3, cols=5, vgap=3, hgap=8)
+		for label, control in (
+			("Threads", self.engine_threads),
+			("Hash MB", self.engine_hash),
+			("Candidate lines", self.engine_multipv),
+			("Time seconds", self.engine_time),
+			("Depth, 0 = time", self.engine_depth),
+			("PV moves", self.engine_pv_length),
+		):
+			settings_row.Add(wx.StaticText(box, label=label), 0, wx.ALIGN_CENTER_VERTICAL)
+			settings_row.Add(control, 0)
+		self.engine_verbosity = wx.Choice(box, choices=["Minimal", "Standard", "Detailed"])
+		self.engine_verbosity.SetName("Analysis speech verbosity")
+		self.engine_verbosity.SetSelection({"minimal": 0, "standard": 1, "detailed": 2}.get(settings["verbosity"], 1))
+		settings_row.Add(wx.StaticText(box, label="Speech verbosity"), 0, wx.ALIGN_CENTER_VERTICAL)
+		settings_row.Add(self.engine_verbosity, 0)
+		section.Add(settings_row, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 5)
+		buttons = wx.BoxSizer(wx.HORIZONTAL)
+		for label, name, handler in (
+			("Analyze current position", "Start engine analysis", self._start_engine_analysis),
+			("Stop analysis", "Stop engine analysis", self._stop_engine_analysis),
+			("Read status", "Read engine analysis status", self._read_engine_status),
+		):
+			button = wx.Button(box, label=label)
+			button.SetName(name)
+			button.Bind(wx.EVT_BUTTON, handler)
+			buttons.Add(button, 0, wx.RIGHT, 6)
+		section.Add(buttons, 0, wx.ALL, 5)
+		self.engine_status = wx.StaticText(box, label="Engine not configured")
+		self.engine_status.SetName("Engine analysis status")
+		section.Add(self.engine_status, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 5)
+		self.engine_results = wx.ListBox(box, name="Engine candidate moves")
+		self.engine_results.SetName("Engine candidate moves")
+		self.engine_results.Bind(wx.EVT_LISTBOX, self._select_engine_variation)
+		section.Add(self.engine_results, 0, wx.ALL | wx.EXPAND, 5)
+		variation_row = wx.BoxSizer(wx.HORIZONTAL)
+		for label, name, handler in (
+			("Previous PV move", "Previous principal variation move", self._step_variation_backward),
+			("Next PV move", "Next principal variation move", self._step_variation_forward),
+			("Return to game position", "Return from temporary variation board", self._leave_variation),
+		):
+			button = wx.Button(box, label=label)
+			button.SetName(name)
+			button.Bind(wx.EVT_BUTTON, lambda _event, action=handler: action())
+			variation_row.Add(button, 0, wx.RIGHT, 6)
+		section.Add(variation_row, 0, wx.ALL, 5)
+		layout.Add(section, 0, wx.ALL | wx.EXPAND, 8)
+
+	@staticmethod
+	def _add_spin(parent: wx.Window, name: str, value: int, minimum: int, maximum: int) -> wx.SpinCtrl:
+		control = wx.SpinCtrl(parent, min=minimum, max=maximum, initial=value)
+		control.SetName(name)
+		return control
+
+	def _browse_engine(self, _event: wx.CommandEvent) -> None:
+		dialog = wx.FileDialog(
+			self,
+			message="Choose an installed UCI chess engine",
+			wildcard="Executable files (*.exe)|*.exe|All files (*.*)|*.*",
+			style=wx.FD_OPEN | wx.FD_FILE_MUST_EXIST,
+		)
+		try:
+			if dialog.ShowModal() == wx.ID_OK:
+				self.engine_path.SetValue(dialog.GetPath())
+		finally:
+			dialog.Destroy()
+
+	def _engine_options(self) -> EngineOptions:
+		depth_limit = self.engine_depth.GetValue() or None
+		verbosity = ("minimal", "standard", "detailed")[self.engine_verbosity.GetSelection()]
+		return EngineOptions(
+			path=self.engine_path.GetValue().strip() or None,
+			threads=self.engine_threads.GetValue(),
+			hash_mb=self.engine_hash.GetValue(),
+			multipv=self.engine_multipv.GetValue(),
+			time_limit=self.engine_time.GetValue(),
+			depth_limit=depth_limit,
+			pv_length=self.engine_pv_length.GetValue(),
+			verbosity=verbosity,
+		)
+
+	@staticmethod
+	def _save_engine_options(options: EngineOptions) -> None:
+		save_engine_options(config.conf[_ENGINE_CONFIG_SECTION], options)
+
+	def _start_engine_analysis(self, _event: wx.CommandEvent) -> None:
+		try:
+			options = self._engine_options()
+			if options.path is None:
+				self._announce("Choose an installed UCI engine executable first.", force=True)
+				return
+			self._save_engine_options(options)
+			self.engine_results.Clear()
+			self._analysis_result = None
+			if self._variation_navigator is not None:
+				self._leave_variation()
+			self.engine_status.SetLabel("Starting engine analysis")
+			self.engine_controller.start_analysis(
+				options,
+				callback=lambda result: wx.CallAfter(self._on_engine_result, result, options.verbosity),
+			)
+		except (OSError, PolicyError, RuntimeError, ValueError) as error:
+			self._announce(str(error), force=True)
+
+	def _stop_engine_analysis(self, _event: wx.CommandEvent) -> None:
+		stopped = self.engine_controller.stop_analysis()
+		self.engine_status.SetLabel("Stopping analysis" if stopped else "No analysis is running")
+		self._announce("Stopping engine analysis." if stopped else "No engine analysis is running.", force=True)
+
+	def _read_engine_status(self, _event: wx.CommandEvent) -> None:
+		status = self.engine_service.get_analysis_status().value.replace("_", " ")
+		self._announce(f"Engine analysis status: {status}.", force=True)
+
+	def _on_engine_result(self, result: AnalysisResult, verbosity: str) -> None:
+		if self._engine_shutdown or not self.engine_controller.is_result_current(result):
+			return
+		self.engine_status.SetLabel(result.status.value.replace("_", " ").capitalize())
+		if result.status is AnalysisStatus.ERROR:
+			self._announce(result.error.message if result.error else "Engine analysis failed.", force=True)
+			return
+		if result.status is AnalysisStatus.CANCELLED:
+			self._announce("Engine analysis cancelled.", force=True)
+			return
+		self._analysis_result = result
+		self.engine_results.Set([format_variation(variation, "standard") for variation in result.variations])
+		if not result.variations:
+			self._announce("Analysis complete, but the engine returned no candidate line.", force=True)
+			return
+		depth = result.depth if result.depth is not None else "unavailable"
+		self._announce(
+			f"Analysis complete. Depth {depth}. {len(result.variations)} candidate moves. "
+			f"{format_variation(result.variations[0], verbosity)}",
+			force=True,
+		)
+
+	def _select_engine_variation(self, _event: wx.CommandEvent) -> None:
+		result = self._analysis_result
+		if result is None or not self.engine_controller.is_result_current(result):
+			return
+		selection = self.engine_results.GetSelection()
+		if selection == wx.NOT_FOUND:
+			return
+		try:
+			self._variation_navigator = VariationNavigator(result.fen, result.variations, result.position_id)
+			variation = self._variation_navigator.select_variation(result.variations[selection].rank)
+			self._selection_before_variation = self.controller.focused_square
+			self._variation_square = self._selection_before_variation
+			self._render_all()
+			self._announce(format_variation(variation, "detailed"), force=True)
+		except (ValueError, StaleVariationError) as error:
+			self._announce(str(error), force=True)
+
+	def _step_variation_forward(self) -> None:
+		if self._variation_navigator is None:
+			self._announce("Select an engine candidate first.", force=True)
+			return
+		try:
+			self._variation_navigator.assert_current(self.controller.position_id)
+			move = self._variation_navigator.move_forward()
+			if move is None:
+				self._announce("End of this principal variation.", force=True)
+				return
+			self._render_all()
+			self._announce(f"Variation move: {move}.", force=True)
+		except StaleVariationError:
+			self._variation_navigator = None
+			self._render_all()
+			self._announce("The board changed. This variation is no longer available.", force=True)
+
+	def _step_variation_backward(self) -> None:
+		if self._variation_navigator is None:
+			self._announce("Select an engine candidate first.", force=True)
+			return
+		try:
+			self._variation_navigator.assert_current(self.controller.position_id)
+			move = self._variation_navigator.move_backward()
+			if move is None:
+				self._announce("At the start of this principal variation.", force=True)
+				return
+			self._render_all()
+			self._announce(f"Back one move: {move}.", force=True)
+		except StaleVariationError:
+			self._variation_navigator = None
+			self._render_all()
+			self._announce("The board changed. This variation is no longer available.", force=True)
+
+	def _leave_variation(self) -> None:
+		if self._variation_navigator is None:
+			return
+		self._variation_navigator = None
+		self.controller.select_square(self._selection_before_variation)
+		self._render_all()
+		self._announce("Returned to the game position.", force=True)
+
+	def _shutdown_engine(self) -> None:
+		if self._engine_shutdown:
+			return
+		self._engine_shutdown = True
+		self.engine_controller.stop_analysis()
+		threading.Thread(target=self.engine_controller.shutdown, name="ChessBeaconEngineShutdown", daemon=True).start()
+
 	def _on_close(self, event: wx.CloseEvent) -> None:
 		try:
+			self._shutdown_engine()
 			self._on_destroy(self)
 			self.Destroy()
 		except Exception:
@@ -473,6 +831,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 
 	def __init__(self):
 		super().__init__()
+		_register_engine_config()
 		self._dialog: ChessDialog | None = None
 		self._terminated = False
 
@@ -517,6 +876,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 	@staticmethod
 	def _destroy_dialog(dialog: ChessDialog) -> None:
 		try:
+			dialog._shutdown_engine()
 			dialog.Destroy()
 		except Exception:
 			log.exception("Could not close the chess dialog during plugin termination")

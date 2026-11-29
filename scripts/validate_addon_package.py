@@ -9,11 +9,19 @@ REQUIRED_ENTRIES = {
 	"globalPlugins/accessibleLichess/__init__.py",
 	"globalPlugins/accessibleLichess/accessible_lichess/chess_core/board.py",
 	"globalPlugins/accessibleLichess/accessible_lichess/controller/controller.py",
+	"globalPlugins/accessibleLichess/accessible_lichess/engine/__init__.py",
+	"globalPlugins/accessibleLichess/accessible_lichess/engine/models.py",
+	"globalPlugins/accessibleLichess/accessible_lichess/engine/configuration.py",
+	"globalPlugins/accessibleLichess/accessible_lichess/engine/service.py",
+	"globalPlugins/accessibleLichess/accessible_lichess/engine/controller.py",
+	"globalPlugins/accessibleLichess/accessible_lichess/engine/variation.py",
+	"globalPlugins/accessibleLichess/accessible_lichess/engine/presentation.py",
 	"globalPlugins/accessibleLichess/accessible_lichess/lichess/client.py",
 	"globalPlugins/accessibleLichess/vendor/chess/__init__.py",
 	"globalPlugins/accessibleLichess/vendor/chess/LICENSE.txt",
 	"doc/python-chess-LICENSE.txt",
 	"doc/en/readme.html",
+	"doc/en/engine_integration.html",
 }
 
 
