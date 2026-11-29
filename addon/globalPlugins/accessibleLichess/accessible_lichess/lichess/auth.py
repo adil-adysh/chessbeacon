@@ -18,7 +18,7 @@ from .transport import RequestTransport, urllib_request_transport
 
 OAUTH_URL = "https://lichess.org/oauth"
 TOKEN_URL = "https://lichess.org/api/token"
-AUTHORIZATION_SCOPES = ("board:play", "challenge:read", "challenge:write")
+AUTHORIZATION_SCOPES = ("board:play", "challenge:read", "challenge:write", "study:read")
 
 
 class Credentials(Protocol):

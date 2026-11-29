@@ -14,7 +14,7 @@ Not implemented in this phase: matchmaking, broad completed-game browsing UI, ab
 
 ## M2 — live broadcast reader
 
-Implement read-only official broadcast tournament and round discovery plus a PGN stream workflow. The official-broadcast index is public, while round details/export and streaming use the Broadcasts API contract. Keep this distinct from the Arena tournament game browser in Watch Live. Parse streaming PGN updates without blocking NVDA's main thread, and support cancellation/reconnect without duplicate move announcements. Add stream lifecycle integration tests before exposing broadcast mode in the dialog.
+Official broadcasts now have a separate browser with public index/local filtering, paged authenticated search, round selection, a cancellable live PGN stream and read-only move history. Live positions update from complete validated PGNs off the UI thread. Remaining acceptance is to validate the installed browser/game experience under NVDA and exercise an available live broadcast; see the manual checklist.
 
 ## M3 — local engine analysis
 

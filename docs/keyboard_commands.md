@@ -2,7 +2,7 @@
 
 ## Open and navigate the board
 
-Press **NVDA+Alt+C** in any application to open the ChessBeacon main menu. Use Up/Down to choose an activity, Enter or Open to activate it, Tab/Shift+Tab to move among controls, Escape/Back to return, and F1 for contextual help. The menu reports whether Lichess is connected and points to Play Online for sign-in or sign-out. Play Offline opens the workspace with focus on e4. Play Online focuses Connect account when signed out and Refresh games when connected. The workspace exposes the chessboard as an 8×8 grid of labeled square buttons. Board commands are captured only while a board square has focus; text controls retain their normal typing behavior.
+Press **NVDA+Alt+C** in any application to open the ChessBeacon main menu. Use Up/Down to choose an activity; Enter on the activity list or the Open button activates it. Tab/Shift+Tab uses native control traversal. Escape on the activity list or Open, or activate Back, to return to the previous ChessBeacon screen. F1 opens contextual help. The menu reports whether Lichess is connected and points to Play Online for sign-in or sign-out. Play Offline opens the workspace with focus on the remembered logical control. Play Online focuses Connect account when signed out and Refresh games when connected. **Watch Live** browses current Arena tournaments. **Official broadcasts** browses Lichess broadcast events, including the World Chess Championship when listed. Public events can be refreshed and locally filtered while signed out; remote search and round PGN streams require a connected Lichess account with `study:read`. The workspace exposes the chessboard as an 8×8 grid of labeled square buttons. Board commands are captured only while a board square has focus; text controls retain their normal typing behavior.
 
 | Key | Action |
 | --- | --- |
@@ -11,6 +11,7 @@ Press **NVDA+Alt+C** in any application to open the ChessBeacon main menu. Use U
 | O | Announce the focused square and its piece, or that it is empty. |
 | C | Announce the piece captured on the last move. |
 | L | Announce the last move. |
+| L (focus on an engine control) | Toggle local engine analysis. The command input and other text controls keep normal typing behavior. |
 | T | Announce both clocks when an online game has clock data. |
 | M / Shift+M | Announce legal moves / legal captures from the focused square. |
 | F | Flip board orientation. Focus stays on the same logical square; visual and Tab order follow the new orientation. |
@@ -19,12 +20,14 @@ Press **NVDA+Alt+C** in any application to open the ChessBeacon main menu. Use U
 | Shift+1–Shift+8 | Move focus to files a–h, keeping the current rank. |
 | Shift+A / Shift+D | Go to the previous / next PGN or online-game history move. Online history uses a separate review cursor; return to the latest position before submitting a move. |
 | Page Up / Page Down | Aliases for previous / next PGN or online-game history move. |
-| Home / End (Watch Live board only) | Home returns to the latest available live position. End returns to the latest position confirmed by the game's PGN export. |
+| Home / End (Watch Live or Official Broadcasts board) | Home returns to the latest available live position. End returns to the latest position confirmed by available PGN history. |
 | X / Alt+X | Read diagonal / rank-and-file rays from the focused square. Add Shift to scan in reverse order; repeat to continue around the board. |
 | I | Focus the command input. |
 | Ctrl+O | Open a PGN collection for review. |
 | Ctrl+F | Announce the current FEN. |
-| V / G / Shift+G | In eligible offline analysis, announce evaluation / best move / play the best move. In Watch Live, V/G announce the current spectator-position evaluation / best move. Shift+G does not alter an archived PGN. |
+| V / G / Shift+G | In eligible modes with local engine analysis enabled, announce the current evaluation / best move / play the best move. Shift+G cannot alter an archived PGN or watched game. If analysis is still running, the request is spoken when that search finishes. |
+| L (engine controls focused) | Toggle local engine analysis. On a board square, L keeps its Lichess meaning and announces the last move. In text controls, L is ordinary text. |
+| Z | Toggle ChessBeacon's local engine analysis while the board or an engine control has focus. ChessBeacon maps this key to local analysis because it does not provide Lichess server analysis. |
 | Alt+Shift+A / Alt+Shift+D | In eligible analysis, select previous / next engine variation, including Watch Live. |
 | Escape | Return to the main menu from the workspace, or return from command input to the board. |
 
@@ -61,7 +64,7 @@ Press **I**, type one command, then press Enter. Escape returns to the selected 
 | `o` | Announce the online opponent name; its rating is unavailable in ChessBeacon's current data. |
 | `e4`, `Nf3`, `nf3`, `bc4` | Play a legal SAN move on the current board. Piece letters are accepted in either case; the board resolves lowercase input against legal moves. This includes captures, disambiguation, check/checkmate suffixes, promotions, and `o-o` / `o-o-o` castling. If lowercase text could name more than one legal move, ChessBeacon asks for standard SAN capitalization. |
 | `e2e4`, `a7a8n` | Play a legal UCI move; promotion suffixes `q`, `r`, `b`, or `n` are supported. |
-| `eval`, `best` | In eligible analysis, announce the current engine evaluation / best move. |
+| `eval`, `best`, `best N` | In eligible analysis, announce the current engine evaluation / best move. `best 2` reads the second candidate returned for the current position; N can be 1–128 and is limited by configured MultiPV. |
 | `prev`, `next` | Navigate one move backward / forward in PGN or online-game history. |
 | `prev line`, `next line` | In eligible analysis, select the previous / next engine variation. |
 | `help` | Read the supported command forms. |
@@ -70,9 +73,9 @@ After a command succeeds, the input is cleared and focus returns to the board. I
 
 ## Engine analysis controls
 
-Use the labeled controls in the **Engine analysis** section or the shortcuts and typed commands above. Choose an installed UCI executable with Browse or enter its path, set Threads, Hash, candidate count, time or depth, PV length and speech verbosity, then activate **Analyze current position**. **Stop analysis** sends a stop request to the running engine. **Read status** announces the current service state. Evaluation and best-move commands require a current result and pass the controller's fair-play capability checks. Analysis is allowed on the freeform analysis board, completed-game review, and a paused engine-opponent practice game; it is denied during local human-vs-human games even when paused.
+Use the labeled controls in the **Engine analysis** section or the shortcuts and typed commands above. Choose an installed UCI executable with Browse or enter its path, set Threads, Hash, candidate count, time or depth, PV length and speech verbosity, then activate **Analyze current position** or focus an engine control and press **L**. This enables automatic analysis of each current eligible position. **Stop analysis** or **L** in engine controls disables it. **Read status** announces the current service state. V/G requests made during a search are spoken when its result arrives. Evaluation and best-move commands require a current result and pass the controller's fair-play capability checks. Analysis is allowed on the freeform analysis board, completed-game review, and a paused engine-opponent practice game; it is denied during local human-vs-human games even when paused.
 
-When analysis completes, the dialog announces the depth, candidate count and first move. The candidate list contains only lines returned by the engine. Select a candidate to view its temporary position. Use **Previous PV move** and **Next PV move** to step through the line, and focus a square button or press O to inspect the temporary board. **Return to game position** restores the original review position. If the underlying position changes, the old candidates and PV are rejected.
+When analysis completes, the dialog announces the depth, candidate count and first move. While automatic analysis is enabled, a move or history-position change cancels the old search and starts a new search for the new position. The candidate list contains only lines returned by the engine. Select a candidate to view its temporary position. Use **Previous PV move** and **Next PV move** to step through the line, and focus a square button or press O to inspect the temporary board. **Return to game position** restores the original review position. If the underlying position changes, the old candidates and PV are rejected.
 
 Engine settings are saved in NVDA's user configuration. The engine executable is external; ChessBeacon does not bundle, download or install it. See [the engine integration guide](engine_integration.md) for setup, score, fair-play and manual-test details.
 
@@ -85,6 +88,10 @@ Choose **Watch Live** from the main menu, select one of the currently running Ar
 The watcher offers First position, Previous move, Next move, Latest history and Return to Live controls. It requests the game's PGN in the background for history. History is enabled only after the PGN parses and contains the latest server-confirmed position; navigation stops at that confirmed position. If history is unavailable or cannot be reconciled, only confirmed stream positions are shown, and no missing moves are inferred. `Shift+A` / `Shift+D` and `prev` / `next` navigate loaded history. **Home** or `live` returns to the latest available spectator position; **End** returns to the latest confirmed PGN position. `C` reports whether the last confirmed move captured a piece even if PGN history is unavailable. `V`, `G`, `Alt+Shift+A/D`, and `eval` / `best` analyze the currently viewed position when the user's account has no active competitive game; `stop` cancels analysis. Engine variations use a temporary board and never change the watched position. Incoming live updates continue separately from history and analysis navigation, and never move keyboard focus.
 
 Watch Game supports standard chess. The public stream and PGN export can be delayed; “live” means the latest position Lichess has made available, not necessarily the current board on the playing site. Network access is optional; offline boards and PGN review remain available without it.
+
+### Official Lichess broadcasts
+
+Choose **Official broadcasts** from the main menu. Refresh loads Lichess's public official-event index; typing filters those events locally, so discovery does not require sign-in. For older or non-featured events such as a World Chess Championship edition, type its name and activate **Search all broadcasts** while connected. Search results are paged; select a tournament to inspect its rounds. Connect account starts browser authorization when needed. The additional `study:read` scope is used only for broadcast search and read-only round PGN updates. After selecting a round, activate **Load selected round games**; the game list updates in the background. Select a game and activate **Watch selected game** (or press Enter on a game list item) to review its read-only board. `Shift+A/D`, `Home`, and `End` navigate its available history and latest update. No moves can be submitted. Arena games remain in **Watch Live**.
 
 Online play currently supports standard chess and direct challenges. Broadcast round browsing, puzzles and network matchmaking are not implemented. Watch Live covers Arena tournaments. See [the Lichess Blind Mode tutorial](https://lichess.org/page/blind-mode-tutorial) for the reference interaction model.
 

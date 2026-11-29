@@ -1,6 +1,8 @@
 from dataclasses import dataclass
 from enum import Enum
 
+import chess
+
 from ..chess_core.board import BoardState, MoveRecord, SquareInfo
 
 
@@ -132,6 +134,41 @@ def format_game_status(*, side_to_move: str, status: str, result: str | None = N
 	if result:
 		text += f" Result: {result}."
 	return text
+
+
+def format_online_result(status: str, winner: str | None) -> str:
+	"""Present a terminal Lichess status without exposing API status identifiers."""
+	if winner not in (None, "white", "black"):
+		winner = None
+	if status == "mate":
+		return f"Checkmate. {winner.capitalize()} wins." if winner else "Checkmate."
+	if status == "resign":
+		return f"{winner.capitalize()} wins by resignation." if winner else "Game ended by resignation."
+	if status in {"outoftime", "timeout"}:
+		return f"{winner.capitalize()} wins on time." if winner else "Game drawn on time."
+	if status == "stalemate":
+		return "Game drawn by stalemate."
+	if status in {"draw", "variantEnd"} and winner is None:
+		return "Game drawn."
+	if status == "aborted" or status == "noStart":
+		return "Game aborted."
+	if status == "cheat":
+		return f"{winner.capitalize()} wins by forfeit." if winner else "Game ended by forfeit."
+	if status == "unknownFinish":
+		return f"{winner.capitalize()} wins. Game ended." if winner else "Game ended."
+	return f"{winner.capitalize()} wins. Game ended." if winner else "Game ended."
+
+
+def format_coordinate_move(uci: str) -> str:
+	"""Provide a readable square fallback when full move history is unavailable."""
+	try:
+		move = chess.Move.from_uci(uci)
+	except ValueError:
+		return "Last move details are unavailable."
+	text = f"{chess.square_name(move.from_square)} to {chess.square_name(move.to_square)}"
+	if move.promotion:
+		text += f", promotes to {chess.piece_name(move.promotion)}"
+	return f"Last move: {text}."
 
 
 def format_clock_announcement(side: str, seconds: float) -> str:

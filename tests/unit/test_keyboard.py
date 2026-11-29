@@ -43,6 +43,30 @@ def test_lichess_clock_analysis_and_variation_gestures_map_to_semantic_actions()
 	assert map_board_gesture(KeyGesture("V"), board_focused=False, command_focused=False) is None
 
 
+def test_local_engine_toggle_uses_l_only_when_an_engine_control_has_focus() -> None:
+	assert map_board_gesture(
+		KeyGesture("L"), board_focused=False, command_focused=False, engine_controls_focused=True
+	).name == "toggle_engine_analysis"
+	assert map_board_gesture(
+		KeyGesture("L"), board_focused=True, command_focused=False, engine_controls_focused=True
+	).name == "announce_last_move"
+	assert map_board_gesture(
+		KeyGesture("L"), board_focused=False, command_focused=True, engine_controls_focused=True
+	) is None
+	assert map_board_gesture(
+		KeyGesture("L"), board_focused=False, command_focused=False, engine_controls_focused=False
+	) is None
+
+
+def test_z_toggles_local_engine_without_stealing_command_text() -> None:
+	assert map_board_gesture(KeyGesture("Z"), board_focused=True, command_focused=False).name == "toggle_engine_analysis"
+	assert map_board_gesture(
+		KeyGesture("Z"), board_focused=False, command_focused=False, engine_controls_focused=True
+	).name == "toggle_engine_analysis"
+	assert map_board_gesture(KeyGesture("Z"), board_focused=True, command_focused=True) is None
+	assert map_board_gesture(KeyGesture("Z"), board_focused=False, command_focused=False) is None
+
+
 def test_spectator_home_and_end_return_to_live_and_latest_pgn_positions() -> None:
 	assert map_board_gesture(
 		KeyGesture("HOME"), board_focused=True, command_focused=False, spectator_mode=True

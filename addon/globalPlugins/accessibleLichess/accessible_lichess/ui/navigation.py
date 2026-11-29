@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from enum import Enum
 from typing import Protocol
@@ -15,6 +15,45 @@ class Activity(str, Enum):
 	SETTINGS = "settings"
 	HELP = "help"
 	WATCH_LIVE = "watchLive"
+	OFFICIAL_BROADCASTS = "officialBroadcasts"
+
+
+class MenuKeyAction(str, Enum):
+	"""The menu action owned by the key hook; PASS preserves native wx behavior."""
+
+	ACTIVATE = "activate"
+	BACK = "back"
+	HELP = "help"
+	PASS = "pass"
+
+
+class MenuCloseAction(str, Enum):
+	VETO_AND_BACK = "vetoAndBack"
+	DESTROY = "destroy"
+
+
+def menu_close_action(*, can_veto: bool) -> MenuCloseAction:
+	return MenuCloseAction.VETO_AND_BACK if can_veto else MenuCloseAction.DESTROY
+
+
+class NavigationAction(str, Enum):
+	OPEN_ACTIVITY = "openActivity"
+	RETURN_TO_MAIN_MENU = "returnToMainMenu"
+	BACK = "back"
+	CLOSE_CURRENT_DIALOG = "closeCurrentDialog"
+	RETURN_TO_PREVIOUS_ACTIVITY = "returnToPreviousActivity"
+	CLOSE_CHESSBEACON = "closeChessBeacon"
+
+
+def menu_key_action(key: str, focus: str) -> MenuKeyAction:
+	"""Map menu-level keys without stealing native button or unrelated control behavior."""
+	if key == "f1":
+		return MenuKeyAction.HELP
+	if key == "enter" and focus == "activities":
+		return MenuKeyAction.ACTIVATE
+	if key == "escape" and focus in ("activities", "open"):
+		return MenuKeyAction.BACK
+	return MenuKeyAction.PASS
 
 
 class WorkspacePage(str, Enum):
@@ -35,6 +74,7 @@ class ContinueSource(str, Enum):
 	OFFLINE_SESSION = "offlineSession"
 	ONLINE_GAME = "onlineGame"
 	SAVED_PGN = "savedPgn"
+	CONNECT_ACCOUNT = "connectAccount"
 
 
 @dataclass(frozen=True)
@@ -59,6 +99,7 @@ def continue_game_choices(
 	offline_session_available: bool,
 	active_online_game_id: str | None,
 	ongoing_games: Iterable[OngoingGameSummary],
+	account_connected: bool = False,
 ) -> tuple[ContinueGameChoice, ...]:
 	choices: list[ContinueGameChoice] = []
 	games = tuple(ongoing_games)
@@ -79,6 +120,8 @@ def continue_game_choices(
 		seen_game_ids.add(game.game_id)
 		choices.append(ContinueGameChoice(format_ongoing_game_label(game), ContinueSource.ONLINE_GAME, game.game_id))
 	choices.append(ContinueGameChoice("Choose an unfinished saved offline game…", ContinueSource.SAVED_PGN))
+	if not account_connected and active_online_game_id is None and not games:
+		choices.append(ContinueGameChoice("Connect to Lichess to find online games", ContinueSource.CONNECT_ACCOUNT))
 	return tuple(choices)
 
 
@@ -89,18 +132,28 @@ def format_ongoing_game_label(game: OngoingGameSummary) -> str:
 
 
 MAIN_MENU_ENTRIES = (
-	MenuEntry(Activity.CONTINUE_GAME, "Continue Game", "Resume an available offline or Lichess game."),
-	MenuEntry(Activity.OFFLINE, "Play Offline", "Start, resume, or manage an offline chess game."),
-	MenuEntry(Activity.ONLINE, "Play Online", "Connect to Lichess, manage challenges, and open games."),
+	MenuEntry(Activity.CONTINUE_GAME, "Continue Game", "Resume unfinished play"),
+	MenuEntry(Activity.OFFLINE, "Play Offline", "Start or resume local chess"),
+	MenuEntry(Activity.ONLINE, "Play Online", "Lichess games and challenges"),
 	MenuEntry(
 		Activity.WATCH_LIVE,
 		"Watch Live",
-		"Find a live Lichess Arena tournament, list its ongoing games, and choose one to watch.",
+		"Browse active Arena tournament games",
 	),
-	MenuEntry(Activity.REVIEW_ANALYZE, "Review & Analyze", "Review a PGN or analyze an eligible position."),
-	MenuEntry(Activity.SETTINGS, "Settings", "Configure saved game and engine preferences."),
-	MenuEntry(Activity.HELP, "Help", "Read ChessBeacon navigation and keyboard help."),
+	MenuEntry(
+		Activity.OFFICIAL_BROADCASTS,
+		"Official broadcasts",
+		"Find official Lichess events, rounds and live games",
+	),
+	MenuEntry(Activity.REVIEW_ANALYZE, "Review & Analyze", "Review PGN or analyze a position"),
+	MenuEntry(Activity.SETTINGS, "Settings", "Change game and engine preferences"),
+	MenuEntry(Activity.HELP, "Help", "Keyboard and navigation help"),
 )
+
+
+def menu_accessible_labels() -> tuple[str, ...]:
+	"""Include each short purpose in its list item so NVDA need not infer a static-text relation."""
+	return tuple(f"{entry.label} — {entry.description}" for entry in MAIN_MENU_ENTRIES)
 
 
 def account_status_label(username: str | None) -> str:
@@ -144,6 +197,11 @@ def context_help_text(activity: Activity) -> str:
 			"Home to return to the latest available live position. Engine analysis is disabled while your account "
 			"has an active competitive game."
 		),
+		Activity.OFFICIAL_BROADCASTS: (
+			"Official broadcasts: search Lichess official chess events, choose a tournament round and game, and follow "
+			"its read-only live PGN stream. Public event discovery works while signed out; remote search and live game "
+			"updates require a connected account with the study:read scope. Arena tournaments remain under Watch Live."
+		),
 	}
 	return help_text[activity]
 
@@ -169,6 +227,7 @@ class NavigationModel:
 	def __init__(self):
 		self._current = Activity.MAIN_MENU
 		self._history: list[Activity] = []
+		self._menu_return_activity: Activity | None = None
 		self._remembered_square = "e4"
 
 	@property
@@ -179,17 +238,63 @@ class NavigationModel:
 	def remembered_square(self) -> str:
 		return self._remembered_square
 
+	@property
+	def history(self) -> tuple[Activity, ...]:
+		return tuple(self._history)
+
+	@property
+	def can_return_to_previous_activity(self) -> bool:
+		return self._menu_return_activity is not None
+
 	def open(self, activity: Activity) -> Activity:
 		if not isinstance(activity, Activity):
 			raise TypeError("activity must be an Activity value")
+		if activity is Activity.MAIN_MENU:
+			return self.return_to_main_menu()
 		if activity is self._current:
 			return self._current
-		self._history.append(self._current)
+		if (
+			self._current is not Activity.MAIN_MENU
+			and (not self._history or self._history[-1] is not self._current)
+		):
+			self._history.append(self._current)
 		self._current = activity
 		return self._current
 
+	def return_to_main_menu(self) -> Activity:
+		if self._current is not Activity.MAIN_MENU:
+			self._menu_return_activity = self._current
+			self._current = Activity.MAIN_MENU
+		return self._current
+
+	def return_to_previous_activity(self) -> Activity:
+		if self._current is Activity.MAIN_MENU and self._menu_return_activity is not None:
+			self._current = self._menu_return_activity
+			self._menu_return_activity = None
+		elif self._history:
+			self._current = self._history.pop()
+		return self._current
+
+	def close_current_dialog(self) -> Activity:
+		"""Close a transient modal activity without reopening an older workspace."""
+		self._current = Activity.MAIN_MENU
+		self._menu_return_activity = None
+		self._history.clear()
+		return self._current
+
+	def close_chessbeacon(self) -> None:
+		"""Clear transient navigation state during final add-on termination."""
+		self._current = Activity.MAIN_MENU
+		self._menu_return_activity = None
+		self._history.clear()
+
 	def back(self) -> Activity:
-		self._current = self._history.pop() if self._history else Activity.MAIN_MENU
+		if self._current is Activity.MAIN_MENU:
+			return self.return_to_previous_activity()
+		if self._history:
+			self._current = self._history.pop()
+		else:
+			self._current = Activity.MAIN_MENU
 		return self._current
 
 	def remember_square(self, coordinate: str) -> None:
@@ -201,6 +306,24 @@ class NavigationModel:
 		):
 			raise ValueError("square must be a coordinate from a1 through h8")
 		self._remembered_square = coordinate
+
+
+class FocusPolicy:
+	"""Remember logical focus targets by activity and use a valid fallback on restore."""
+
+	def __init__(self):
+		self._targets: dict[Activity, str] = {}
+
+	def remember(self, activity: Activity, target: str) -> None:
+		if not isinstance(activity, Activity):
+			raise TypeError("activity must be an Activity value")
+		if not isinstance(target, str) or not target:
+			raise ValueError("focus target must be a non-empty string")
+		self._targets[activity] = target
+
+	def target(self, activity: Activity, is_valid: Callable[[str], bool], fallback: str | None) -> str | None:
+		remembered = self._targets.get(activity)
+		return remembered if remembered is not None and is_valid(remembered) else fallback
 
 
 class MenuSurface(Protocol):
@@ -233,7 +356,7 @@ class ApplicationCoordinator:
 		self.workspace = workspace
 
 	def show_menu(self) -> None:
-		self.navigation.open(Activity.MAIN_MENU)
+		self.navigation.return_to_main_menu()
 		if self.workspace is not None:
 			self.workspace.hide()
 		self.menu.show()
@@ -252,7 +375,23 @@ class ApplicationCoordinator:
 		self.workspace.focus()
 
 	def back(self) -> Activity:
+		if self.navigation.current_activity is Activity.MAIN_MENU:
+			return self.return_to_previous_activity()
 		activity = self.navigation.back()
+		if activity is Activity.MAIN_MENU or self.workspace is None:
+			if self.workspace is not None:
+				self.workspace.hide()
+			self.menu.show()
+			self.menu.focus()
+		else:
+			self.menu.hide()
+			self.workspace.show_activity(activity)
+			self.workspace.show()
+			self.workspace.focus()
+		return activity
+
+	def return_to_previous_activity(self) -> Activity:
+		activity = self.navigation.return_to_previous_activity()
 		if activity is Activity.MAIN_MENU or self.workspace is None:
 			if self.workspace is not None:
 				self.workspace.hide()

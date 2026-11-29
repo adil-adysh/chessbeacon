@@ -6,7 +6,7 @@ ChessBeacon is a keyboard-first NVDA add-on for offline chess, PGN review, local
 
 Build `accessibleLichess-0.1.0.nvda-addon` as described below, then open the file in Windows and approve NVDA's add-on installer. Restart NVDA when prompted.
 
-Press **NVDA+Alt+C** to open the ChessBeacon main menu. Choose **Continue Game**, **Play Offline**, **Play Online**, **Watch Live**, **Review & Analyze**, **Settings**, or **Help**. Watch Live lists current Lichess Arena tournaments and the games in progress in a selected tournament; choose a game to open the read-only spectator board. Previous/next move review, engine analysis, and Home/End shortcuts are available there. Analysis is disabled while your Lichess account has any active competitive game. Play Online starts at the account controls: connect with browser sign-in, refresh games, or disconnect and revoke access. No Lichess password is entered into ChessBeacon. Returning to the menu hides the workspace without closing its game session.
+Press **NVDA+Alt+C** to open the ChessBeacon main menu. Choose **Continue Game**, **Play Offline**, **Play Online**, **Watch Live**, **Official broadcasts**, **Review & Analyze**, **Settings**, or **Help**. Watch Live lists current Lichess Arena tournaments. Official broadcasts is a separate browser for Lichess broadcasts, including the World Chess Championship when Lichess publishes it: filter the public event list while signed out, or connect and use paged search, choose a round, load its live games and open a read-only game board. Remote search and live round updates require Lichess OAuth `study:read`; older connections are asked to authorize the additional scope. No Lichess password is entered into ChessBeacon. Returning to the menu hides the workspace without closing its game session.
 
 ## Board interaction
 
@@ -35,4 +35,4 @@ The NVDA dialog itself requires a running NVDA instance and is not verified by t
 
 ## Scope
 
-Broadcast round browsing, matchmaking, puzzles and MCP are not implemented. Online play currently supports standard chess and direct challenges. Watch Live covers current Arena tournament games and uses the public spectator feed. See [docs/roadmap.md](docs/roadmap.md) and the [engine integration guide](docs/engine_integration.md).
+Broadcast round browsing is available for Lichess official events; live game positions follow whole-game PGN updates from Lichess and may lag behind the playing site. Round browsing does not include Arena tournaments, which remain in Watch Live. Matchmaking, puzzles and MCP are not implemented. Online play currently supports standard chess and direct challenges. See [docs/roadmap.md](docs/roadmap.md) and the [engine integration guide](docs/engine_integration.md).

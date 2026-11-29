@@ -1,4 +1,5 @@
 import re
+from collections.abc import Sequence
 
 from .models import Variation
 
@@ -36,6 +37,11 @@ def format_evaluation(variation: Variation) -> str:
 	if variation.score_cp == 0:
 		return "Equal."
 	return f"{'White' if variation.score_cp > 0 else 'Black'} advantage, {abs(variation.score_cp) / 100:.1f} pawns."
+
+
+def variation_by_rank(variations: Sequence[Variation], rank: int) -> Variation | None:
+	"""Find the candidate with its engine-reported rank without inventing missing lines."""
+	return next((variation for variation in variations if variation.rank == rank), None)
 
 
 def format_engine_error(code: str) -> str:

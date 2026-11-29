@@ -8,11 +8,12 @@ Press **NVDA+Alt+C** from any application to open ChessBeacon's native wx main m
 2. Play Offline
 3. Play Online
 4. Watch Live
-5. Review & Analyze
-6. Settings
-7. Help
+5. Official broadcasts
+6. Review & Analyze
+7. Settings
+8. Help
 
-Use Up/Down and Enter, or Tab/Shift+Tab to move among the list, Open, and Back. Escape returns to the previous ChessBeacon screen. F1 opens contextual help. The selected entry's description is displayed beside the list. Watch Live opens a separate browser for current Arena tournaments and their ongoing games. It does not add tournament controls or a second activity list to the board. The main menu shows the Lichess account state and points to Play Online for account actions.
+Use Up/Down to choose an activity. Enter on the activity list opens it; Tab/Shift+Tab moves through the list, Open, and Back with native wx behavior. Escape on the activity list or Open returns to the previous ChessBeacon screen. The Back button also returns there. F1 opens contextual help. Each list item includes its short purpose in its accessible name. Watch Live opens a separate browser for current Arena tournaments and their ongoing games. Official broadcasts opens a separate public-event browser with local filtering and refresh; authenticated paged search and live round PGN streaming require `study:read`. It can be used to find and follow an official World Chess Championship broadcast when Lichess has published one. The main menu shows Lichess account state and points to Play Online for account actions.
 
 Continue Game offers the current unfinished offline game, active/ongoing Lichess games, and a saved offline PGN picker. If multiple sessions are available, choose one from the accessible list. An online selection first connects and synchronizes with Lichess; its cached position is not treated as authoritative. With no open session, the menu explains how to locate a saved game or connect to Lichess.
 
@@ -30,9 +31,17 @@ Watch Live loads the public current Arena tournament list in a background worker
 
 ## Shared board workspace
 
-Offline, Online, Review & Analyze, and Settings use the same persistent workspace window. Watch Live and its selected-game viewer are separate menu flows. Board navigation follows the existing Lichess Blind Mode-inspired commands documented in [keyboard_commands.md](keyboard_commands.md). Opening an offline, online, or review activity focuses the remembered board square. Settings focuses its first settings control. Opening Play Online focuses its account entry control. Focus stays on its current square when asynchronous game snapshots update the board.
+Offline, Online, Review & Analyze, and Settings use the same persistent modeless workspace window. Watch Live and its selected-game viewer are separate modal flows. Board navigation follows the existing Lichess Blind Mode-inspired commands documented in [keyboard_commands.md](keyboard_commands.md). Opening an activity restores its last valid logical control; if it was removed or disabled, the workspace chooses that activity's default control. Focus stays on its current square when asynchronous game snapshots update the board.
 
-Board keys are scoped to a board square. Command text controls and other native controls retain normal typing and navigation. Escape from a board returns to the menu; Escape in the command field clears/leaves the field according to its existing command-input behavior. F1 opens contextual help. Tab/Shift+Tab continue to use native wx control traversal.
+Board keys are scoped to a board square. Command text controls and other native controls retain normal typing and navigation. Escape from a board returns to the menu; Escape in the command field clears/leaves the field according to its existing command-input behavior. F1 opens contextual help. Tab/Shift+Tab use native wx control traversal.
+
+## Window lifecycle and speech
+
+The main menu and workspace are modeless top-level dialogs owned by the global plugin. Navigation uses `Show()` and `Hide()`; hiding does not tear down sessions or workers. A user close request runs the dialog's `EVT_CLOSE` cleanup and destroys the window with `Destroy()`. If a vetoable close is prevented by a save or policy guard, the handler calls `Veto()` and leaves the window alive. Forced closes are never vetoed. Add-on termination is final cleanup, not Back: it stops workspace timers and services, invalidates speech sessions, then destroys the owned modeless windows.
+
+Watch Live and its selected-game viewer are modal. Their owner calls `ShowModal()` and destroys each dialog in `finally`, including after a title-bar close. Closing the browser closes its nested viewer so the nested modal loop returns and the owner can complete destruction. Short-lived pickers and confirmation dialogs use the same `ShowModal()`/`Destroy()` pairing. After a modal dialog returns, focus is restored to the initiating control only when that control still exists, is enabled, and is shown.
+
+These patterns follow [wx.Dialog](https://docs.wxpython.org/wx.Dialog.html), the [wxPython window deletion overview](https://docs.wxpython.org/window_deletion_overview.html), and [wx.CloseEvent](https://docs.wxpython.org/wx.CloseEvent.html). Speech events carry category, priority, source, session, and revision; identical semantic events are deduplicated, explicit user reads can repeat, background progress stays quiet for two seconds after a user read, noncritical events from hidden sessions are suppressed, and critical game results can interrupt. The NVDA adapter uses `ui.message()` so announcements remain available to speech and braille.
 
 ## Session and fair-play rules
 

@@ -64,6 +64,24 @@ Installed-package run: 2026-11-29, NVDA 2026.3.1, rebuilt and reinstalled `acces
 
 Known limitation: if the spectator stream reconnects several plies ahead, End may remain at the last position reconciled from the earlier PGN export until history refresh is added. Home still returns to the latest server-confirmed live snapshot, and the viewer does not infer missing moves.
 
+## Official broadcast browser and live game acceptance — installed final build
+
+Installed-package run: 2026-11-29, NVDA 2026.3.1, ChessBeacon 0.1.0 from `accessibleLichess-0.1.0.nvda-addon`. The connected Lichess account authorized the existing OAuth flow with `study:read`. No competitive game was created. Speech Viewer text was not captured; focus/control names came from NVDA UI Automation, and stream state was checked in the running add-on.
+
+| Scenario | Action | Observed result | Pass |
+| --- | --- | --- | --- |
+| Public discovery | Open Official broadcasts and wait for the public index | 100 official broadcasts loaded asynchronously. Search edit was named `Tournament name for official broadcast search` and remained 395 px wide. The lists were independently named `Official tournaments`, `Rounds`, and `Live games`. | Pass |
+| Local championship filter | Enter `World Chess Championship` | Public index filtered to `FIDE World Chess Championship 2026` without requiring sign-in. | Pass |
+| Remote championship search | Connect and activate Search all broadcasts | Page 1 returned 20 official events, including the 2026, 2023 and 2021 World Chess Championships. Paging controls were enabled. | Pass |
+| Round and live stream | Select the 2026 event, `Game 5, live`, then Load selected round games | Authenticated PGN worker listed Sindarov, Javokhir versus Gukesh D and continued receiving updates in the background. | Pass |
+| Read-only board | Open the listed game | Watch Official Broadcast Game showed the players, connected state, latest move and validated PGN history. Board focus was `E4, white pawn`. | Pass |
+| History and focus | Press Shift+A, then Home | Shift+A moved the review cursor back one ply while focus stayed on E4. Home returned to the latest received ply (`following_live=True`) without moving focus. | Pass |
+| Nested modal close | Escape from game viewer | Viewer closed; browser focus returned to Watch selected game. | Pass |
+| Browser close paths | Activate Main menu, reopen, then Alt+F4 the browser | Main menu returned each time; modal loops ended without a stuck dialog. | Pass |
+| Diagnostics | Query recent add-on errors after final package install | NVDA 2026.3.1 health check was clear; recent ChessBeacon error query returned zero records. | Pass |
+
+The browser reports only positions Lichess has published in received PGNs. It does not submit moves to broadcast games.
+
 ## Lichess commands and traversal
 
 | Scenario | Action | Expected focus/speech | Observed text and focus name/role | Pass |
@@ -89,13 +107,25 @@ Known limitation: if the spectator stream reconnects several plies ahead, End ma
 
 ## Lifecycle and focus ownership
 
+The isolated menu-modeless run below is historical evidence from before package installation. Installed-package modal coverage for Watch Live and Official broadcasts is recorded above; this run did not repeat every workspace, offline-game and Watch Live lifecycle scenario.
+
 | Scenario | Action | Expected focus/speech | Observed text and focus name/role | Pass |
 | --- | --- | --- | --- | --- |
 | Reopen | Close and reopen board | Initial board focus is announced once | | |
 | Close | Escape | Dialog closes and focus returns to parent | | |
+| Modeless hide/show | Open menu, return to workspace, reopen menu | Workspace and game remain alive; each surface restores its last valid focus target | | |
+| Menu close key scope | Press Enter on list, Open, and Back; press Escape on list and Open | One action per activation; unrelated/native controls keep wx behavior; forced close never vetoes | | |
+| Modal close/destroy | Close Watch Live and Official broadcasts with Escape, Main menu and Alt+F4 | Both browser dialogs returned to the main menu; Watch Live reopened with tournament-list focus. Official game-view Escape returned to its browser at Watch selected game. | Pass |
+| Repeated open/close | Open and close menu/workspace repeatedly, then reopen with NVDA+Alt+C | No stale plugin references, duplicate callbacks, or redundant activity history | | |
 | Outside navigation | Navigate in another application | ChessBeacon shortcuts do not intercept keys | | |
 | Add-on reload/disable | Reload or disable ChessBeacon | Dialog closes safely; no add-on errors | | |
+| Forced shutdown | Disable/reload with a dialog open and no veto available | Dialogs are destroyed; cleanup runs without a save prompt or ordinary Back navigation | | |
+| Speech ownership | Switch activities while background online/spectator/save events arrive | Hidden background speech is suppressed; stale session events are discarded; critical outcomes remain announced | | |
 | External board update | Apply a test update without a board action | Names/summary update with no focus theft | | |
+
+### Isolated branch menu run
+
+On 2026-11-29, the branch's `main_menu.py` and `ui/navigation.py` were imported from the workspace into the running NVDA process as a temporary test dialog. The installed ChessBeacon add-on was left untouched. NVDA UI Automation observed the dialog role, the focused list item name `Continue Game — Resume unfinished play`, and the concise labels for all seven activities. Enter on the list called its test activation callback once; Tab then Enter on **Open** called it once; Tab then Enter on **Back** called only the back callback. F1 called the help callback once, and Escape called the back callback once. A forced `Close(True)` destroyed the temporary dialog and NVDA focus returned to the existing ChessBeacon board at `E1, white king`. No NVDA errors were reported in the health snapshot. Speech Viewer text was not captured, and this did not verify the installed package, actual application navigation callbacks, or modal dialogs.
 
 ## Offline gameplay acceptance — pending for this implementation
 

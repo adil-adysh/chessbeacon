@@ -35,7 +35,41 @@ class EngineAnalysisController:
 		self._lock = threading.RLock()
 		self._generation = 0
 		self._active_search_id: str | None = None
+		self._auto_options: EngineOptions | None = None
+		self._auto_callback: Callable[[AnalysisResult], None] | None = None
+		self._auto_generation = 0
 		self._unsubscribe = position_source.subscribe_position_changes(self._on_position_change)
+
+	@property
+	def auto_analysis_enabled(self) -> bool:
+		with self._lock:
+			return self._auto_options is not None
+
+	def enable_auto_analysis(
+		self,
+		options: EngineOptions,
+		*,
+		callback: Callable[[AnalysisResult], None] | None = None,
+	) -> str:
+		with self._lock:
+			self._auto_generation += 1
+			self._auto_options = options
+			self._auto_callback = callback
+			auto_generation = self._auto_generation
+		try:
+			search_id = self.start_analysis(options, callback=callback)
+		except Exception:
+			with self._lock:
+				if self._auto_generation == auto_generation:
+					self._auto_options = None
+					self._auto_callback = None
+					self._auto_generation += 1
+			raise
+		with self._lock:
+			auto_is_current = self._auto_generation == auto_generation and self._auto_options is not None
+		if not auto_is_current:
+			self._service.stop_analysis(search_id)
+		return search_id
 
 	def start_analysis(
 		self,
@@ -87,6 +121,9 @@ class EngineAnalysisController:
 			search_id = self._active_search_id
 			self._active_search_id = None
 			self._generation += 1
+			self._auto_options = None
+			self._auto_callback = None
+			self._auto_generation += 1
 		return self._service.stop_analysis(search_id) if search_id is not None else False
 
 	def is_result_current(self, result: AnalysisResult) -> bool:
@@ -103,6 +140,9 @@ class EngineAnalysisController:
 		with self._lock:
 			self._generation += 1
 			self._active_search_id = None
+			self._auto_options = None
+			self._auto_callback = None
+			self._auto_generation += 1
 		self._service.shutdown()
 
 	def release(self) -> None:
@@ -115,8 +155,36 @@ class EngineAnalysisController:
 			self._generation += 1
 			search_id = self._active_search_id
 			self._active_search_id = None
+			auto_options = self._auto_options
+			auto_callback = self._auto_callback
+			auto_generation = self._auto_generation
 		if search_id is not None:
 			self._service.stop_analysis(search_id)
+		if auto_options is None:
+			return
+		if not self._capability_allowed():
+			with self._lock:
+				if self._auto_generation == auto_generation:
+					self._auto_options = None
+					self._auto_callback = None
+					self._auto_generation += 1
+			return
+		with self._lock:
+			if self._auto_generation != auto_generation or self._auto_options is None:
+				return
+		try:
+			new_search_id = self.start_analysis(auto_options, callback=auto_callback)
+		except (OSError, RuntimeError, ValueError, PolicyError):
+			with self._lock:
+				if self._auto_generation == auto_generation:
+					self._auto_options = None
+					self._auto_callback = None
+					self._auto_generation += 1
+			return
+		with self._lock:
+			auto_is_current = self._auto_generation == auto_generation and self._auto_options is not None
+		if not auto_is_current:
+			self._service.stop_analysis(new_search_id)
 
 	def _capability_allowed(self) -> bool:
 		try:
