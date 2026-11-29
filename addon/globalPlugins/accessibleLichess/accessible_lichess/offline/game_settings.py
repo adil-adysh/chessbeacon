@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Callable
 
-from ..engine.models import EngineOptions
+from ..engine.models import EngineDifficulty, EngineOptions
 
 
 class OpponentKind(str, Enum):
@@ -25,6 +25,7 @@ class GameSettings:
 	opponent: OpponentKind
 	player_color: PlayerColor
 	engine_options: EngineOptions | None = None
+	engine_difficulty: EngineDifficulty = EngineDifficulty.MEDIUM
 	initial_seconds: float | None = None
 	increment_seconds: float = 0.0
 	auto_flip: bool = False
@@ -34,6 +35,7 @@ class GameSettings:
 	def __post_init__(self) -> None:
 		object.__setattr__(self, "opponent", OpponentKind(self.opponent))
 		object.__setattr__(self, "player_color", PlayerColor(self.player_color))
+		object.__setattr__(self, "engine_difficulty", EngineDifficulty(self.engine_difficulty))
 		if self.opponent is OpponentKind.ENGINE and (
 			self.engine_options is None or not self.engine_options.path or not self.engine_options.path.strip()
 		):

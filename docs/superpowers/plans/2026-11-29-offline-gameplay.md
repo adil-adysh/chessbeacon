@@ -64,7 +64,7 @@
 - Test: `tests/unit/test_offline_clock.py`
 
 **Interfaces:**
-- `OpponentKind` (`HUMAN`, `ENGINE`), `PlayerColor` (`WHITE`, `BLACK`, `RANDOM`), and frozen `GameSettings(opponent, player_color, engine_options, initial_seconds, increment_seconds, auto_flip, white_name, black_name)`.
+- `OpponentKind` (`HUMAN`, `ENGINE`), `PlayerColor` (`WHITE`, `BLACK`, `RANDOM`), and frozen `GameSettings(opponent, player_color, engine_options, engine_difficulty, initial_seconds, increment_seconds, auto_flip, white_name, black_name)`.
 - `GameClock(initial_seconds: float, increment_seconds: float = 0, *, monotonic: Callable[[], float] = time.monotonic)` exposes `start(side)`, `switch_turn(next_side)`, `pause()`, `resume()`, `remaining(side)`, `snapshot()`, `restore(snapshot)`, and `flag_fallen() -> str | None`.
 
 - [ ] **Step 1: Write failing settings validation and fake-clock tests**
@@ -122,9 +122,9 @@
 - Test: `tests/unit/test_engine_service.py`
 
 **Interfaces:**
-- `EngineService.start_opponent_move(fen, options, *, session_id, position_revision, callback) -> request_id` is separate from `start_analysis`; it uses python-chess `engine.play` on a worker and returns a typed `OpponentMoveResult`.
-- `EngineOpponentController(session, service, options)` exposes `request_move()`, `cancel()`, `retry()`, and `close()`; it validates session ID, request ID, revision, game status, engine's turn and move legality before requesting session application.
-- `EngineStrength` supports a requested level and resolves only advertised `UCI_LimitStrength`, `UCI_Elo`, and `Skill Level`; otherwise the search uses a bounded time/depth limit and returns an effective-setting message.
+- `EngineService.start_opponent_move(fen, options, difficulty, *, session_id, position_revision, callback) -> request_id` is separate from `start_analysis`; it uses python-chess `engine.play` on a worker and returns a typed `OpponentMoveResult`.
+- `EngineOpponentController(session: OfflineGameSession, service: EngineService)` exposes `start_if_engine_turn()`, `cancel()`, `retry()`, and `close()`; it validates session ID, request ID, revision, game status, engine's turn and move legality before requesting session application.
+- `EngineDifficulty` (`BEGINNER`, `EASY`, `MEDIUM`, `HARD`, `MAXIMUM`) resolves only advertised `UCI_LimitStrength`, `UCI_Elo`, and `Skill Level`; otherwise the search uses a bounded time limit and result reports the effective fallback.
 - Analysis and opponent operations share one serialized UCI owner and cannot overlap. A paused computer game can be analyzed; an active local-human game cannot.
 
 - [ ] **Step 1: Write failing fake-UCI tests**
@@ -133,7 +133,9 @@
   - `test_engine_failure_pauses_game_and_retry_uses_a_new_request_id`
   - `test_cancelled_restart_and_stale_engine_responses_do_not_apply_moves`
   - `test_illegal_engine_response_is_rejected_without_state_mutation`
-  - `test_analysis_and_opponent_search_are_serialized_and_fair_play_is_preserved`
+  - `test_stopping_opponent_search_cancels_uci_play`
+  - `test_opponent_search_finishes_before_later_analysis_uses_engine`
+  - `test_opponent_controller_is_inert_for_local_human_games`
 - [ ] **Step 2: Run** `python -m pytest tests/unit/test_engine_opponent.py -q`; expect absent API failures.
 - [ ] **Step 3: Implement the distinct engine-opponent search/callback path.** Cancellation, startup/search errors and result delivery stay bounded and off the UI thread; a failed search pauses without assigning a game result.
 - [ ] **Step 4: Run** `python -m pytest tests/unit/test_engine_opponent.py tests/unit/test_engine_service.py tests/unit/test_engine_controller.py -q`; expect all targeted engine tests to pass.

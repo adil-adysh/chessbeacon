@@ -14,6 +14,55 @@ class AnalysisStatus(str, Enum):
 	SHUTDOWN = "shutdown"
 
 
+class EngineDifficulty(str, Enum):
+	BEGINNER = "beginner"
+	EASY = "easy"
+	MEDIUM = "medium"
+	HARD = "hard"
+	MAXIMUM = "maximum"
+
+	@property
+	def target_elo(self) -> int:
+		return {
+			EngineDifficulty.BEGINNER: 800,
+			EngineDifficulty.EASY: 1200,
+			EngineDifficulty.MEDIUM: 1600,
+			EngineDifficulty.HARD: 2000,
+			EngineDifficulty.MAXIMUM: 2400,
+		}[self]
+
+	@property
+	def skill_level(self) -> int:
+		return {
+			EngineDifficulty.BEGINNER: 0,
+			EngineDifficulty.EASY: 5,
+			EngineDifficulty.MEDIUM: 10,
+			EngineDifficulty.HARD: 15,
+			EngineDifficulty.MAXIMUM: 20,
+		}[self]
+
+	@property
+	def fallback_seconds(self) -> float:
+		return {
+			EngineDifficulty.BEGINNER: 0.25,
+			EngineDifficulty.EASY: 0.5,
+			EngineDifficulty.MEDIUM: 1.0,
+			EngineDifficulty.HARD: 2.0,
+			EngineDifficulty.MAXIMUM: 3.0,
+		}[self]
+
+
+@dataclass(frozen=True)
+class OpponentMoveResult:
+	session_id: str
+	request_id: str
+	position_revision: int
+	uci: str | None
+	effective_strength: str
+	error: str | None = None
+	cancelled: bool = False
+
+
 @dataclass(frozen=True)
 class EngineOptions:
 	path: str | None = None

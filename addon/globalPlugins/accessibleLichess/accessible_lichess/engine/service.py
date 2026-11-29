@@ -13,7 +13,15 @@ import chess.engine
 
 from ..policies.capabilities import PolicyError
 from .configuration import EngineConfigurationError, validate_engine_options
-from .models import AnalysisResult, AnalysisStatus, EngineErrorInfo, EngineOptions, Variation
+from .models import (
+	AnalysisResult,
+	AnalysisStatus,
+	EngineDifficulty,
+	EngineErrorInfo,
+	EngineOptions,
+	OpponentMoveResult,
+	Variation,
+)
 
 log = logging.getLogger(__name__)
 _ENGINE_OPTIONS = {"Threads": "threads", "Hash": "hash_mb"}
@@ -42,6 +50,7 @@ class EngineService:
 		self._closing_engine: Any | None = None
 		self._engine_path: str | None = None
 		self._analysis: Any | None = None
+		self._opponent_stop: Callable[[], None] | None = None
 		self._active_search_id: str | None = None
 		self._cancelled_searches: set[str] = set()
 		self._status = AnalysisStatus.NOT_CONFIGURED
@@ -118,6 +127,7 @@ class EngineService:
 	def stop_analysis(self, search_id: str | None = None) -> bool:
 		with self._lock:
 			analysis = self._analysis
+			opponent_stop = self._opponent_stop
 			active_search_id = self._active_search_id
 			if active_search_id is None or (search_id is not None and active_search_id != search_id):
 				return False
@@ -128,7 +138,59 @@ class EngineService:
 				analysis.stop()
 			except Exception:
 				log.exception("Could not stop UCI analysis")
+		elif opponent_stop is not None:
+			try:
+				opponent_stop()
+			except Exception:
+				log.exception("Could not stop UCI opponent move search")
 		return True
+
+	def start_opponent_move(
+		self,
+		fen: str,
+		options: EngineOptions,
+		difficulty: EngineDifficulty,
+		*,
+		session_id: str,
+		position_revision: int,
+		callback: Callable[[OpponentMoveResult], None] | None = None,
+	) -> str:
+		request_id = uuid.uuid4().hex
+		self.stop_analysis()
+		try:
+			board = chess.Board(fen)
+			if not board.is_valid():
+				raise ValueError("Position is not a valid chess position")
+			if board.is_game_over(claim_draw=False):
+				raise ValueError("Game is already over")
+			difficulty = EngineDifficulty(difficulty)
+			validated = validate_engine_options(options)
+			if validated.path is None:
+				raise EngineConfigurationError("Choose a UCI engine executable first")
+		except (TypeError, ValueError) as error:
+			self._deliver_opponent(callback, OpponentMoveResult(
+				session_id, request_id, position_revision, None, "Unavailable", str(error)
+			))
+			return request_id
+		with self._lock:
+			if self._shutdown:
+				self._deliver_opponent(callback, OpponentMoveResult(
+					session_id, request_id, position_revision, None, "Unavailable", "Engine service is shut down"
+				))
+				return request_id
+			self._active_search_id = request_id
+			self._status = AnalysisStatus.STARTING
+		self._executor.submit(
+			self._run_opponent_move,
+			board,
+			validated,
+			difficulty,
+			session_id,
+			request_id,
+			position_revision,
+			callback,
+		)
+		return request_id
 
 	def get_analysis_status(self) -> AnalysisStatus:
 		with self._lock:
@@ -355,6 +417,148 @@ class EngineService:
 				else "engine_error"
 			)
 			self._deliver(callback, self._error_result(fen, search_id, position_id, code, str(error), started))
+
+	def _run_opponent_move(
+		self,
+		board: chess.Board,
+		options: EngineOptions,
+		difficulty: EngineDifficulty,
+		session_id: str,
+		request_id: str,
+		position_revision: int,
+		callback: Callable[[OpponentMoveResult], None] | None,
+	) -> None:
+		with self._lock:
+			if request_id != self._active_search_id:
+				return
+			cancelled = request_id in self._cancelled_searches
+		if cancelled:
+			self._finish_opponent_move(
+				OpponentMoveResult(session_id, request_id, position_revision, None, "Cancelled", cancelled=True),
+				callback,
+			)
+			return
+		try:
+			self._ensure_engine(options)
+			with self._lock:
+				engine = self._engine
+				if engine is None:
+					raise RuntimeError("UCI engine failed to start")
+			_configured_strength, strength_label = self._configure_difficulty(engine, difficulty)
+			limit_seconds = min(difficulty.fallback_seconds, options.time_limit, self._max_search_seconds)
+			limit = chess.engine.Limit(time=limit_seconds)
+			with self._lock:
+				cancelled_before_play = request_id in self._cancelled_searches
+				if not cancelled_before_play:
+					self._opponent_stop = lambda: self._request_engine_stop(engine)
+					self._status = AnalysisStatus.ANALYZING
+			if cancelled_before_play:
+				self._finish_opponent_move(
+					OpponentMoveResult(session_id, request_id, position_revision, None, strength_label, cancelled=True),
+					callback,
+				)
+				return
+			play_result = engine.play(board.copy(stack=True), limit)
+			move = getattr(play_result, "move", None)
+			with self._lock:
+				cancelled = request_id in self._cancelled_searches
+			if cancelled:
+				move_uci = None
+				error = None
+			elif move is None or move not in board.legal_moves:
+				move_uci = None
+				error = "Engine did not return a legal move"
+			else:
+				move_uci = move.uci()
+				error = None
+			result = OpponentMoveResult(
+				session_id,
+				request_id,
+				position_revision,
+				move_uci,
+				strength_label,
+				error,
+				cancelled,
+			)
+			self._finish_opponent_move(result, callback)
+		except Exception as error:
+			log.exception("UCI engine opponent search failed")
+			self._close_engine()
+			with self._lock:
+				cancelled = request_id in self._cancelled_searches
+			self._finish_opponent_move(OpponentMoveResult(
+				session_id,
+				request_id,
+				position_revision,
+				None,
+				"Cancelled" if cancelled else difficulty.value.title(),
+				None if cancelled else str(error),
+				cancelled,
+			), callback)
+
+	def _finish_opponent_move(
+		self,
+		result: OpponentMoveResult,
+		callback: Callable[[OpponentMoveResult], None] | None,
+	) -> None:
+		with self._lock:
+			self._cancelled_searches.discard(result.request_id)
+			if self._active_search_id == result.request_id:
+				self._active_search_id = None
+				self._opponent_stop = None
+				self._status = AnalysisStatus.CANCELLED if result.cancelled else AnalysisStatus.ERROR if result.error else AnalysisStatus.COMPLETE
+		self._deliver_opponent(callback, result)
+
+	@staticmethod
+	def _configure_difficulty(engine: Any, difficulty: EngineDifficulty) -> tuple[dict[str, object], str]:
+		advertised = engine.options
+		elo_option = advertised.get("UCI_Elo")
+		limit_option = advertised.get("UCI_LimitStrength")
+		if elo_option is not None and limit_option is not None:
+			minimum = getattr(elo_option, "min", None)
+			maximum = getattr(elo_option, "max", None)
+			elo = difficulty.target_elo
+			if isinstance(minimum, int):
+				elo = max(minimum, elo)
+			if isinstance(maximum, int):
+				elo = min(maximum, elo)
+			engine.configure({"UCI_LimitStrength": True, "UCI_Elo": elo})
+			return {"UCI_LimitStrength": True, "UCI_Elo": elo}, f"{difficulty.value.title()} ({elo} Elo)"
+		skill_option = advertised.get("Skill Level")
+		if skill_option is not None:
+			minimum = getattr(skill_option, "min", None)
+			maximum = getattr(skill_option, "max", None)
+			skill = difficulty.skill_level
+			if isinstance(minimum, int):
+				skill = max(minimum, skill)
+			if isinstance(maximum, int):
+				skill = min(maximum, skill)
+			engine.configure({"Skill Level": skill})
+			return {"Skill Level": skill}, f"{difficulty.value.title()} (Skill Level {skill})"
+		return {}, f"{difficulty.value.title()} (bounded {difficulty.fallback_seconds:.2f}s search; engine-specific strength unavailable)"
+
+	@staticmethod
+	def _request_engine_stop(engine: Any) -> None:
+		stop = getattr(engine, "stop", None)
+		if callable(stop):
+			stop()
+			return
+		protocol = getattr(engine, "protocol", None)
+		loop = getattr(protocol, "loop", None)
+		send_line = getattr(protocol, "send_line", None)
+		if loop is not None and callable(send_line):
+			loop.call_soon_threadsafe(send_line, "stop")
+
+	@staticmethod
+	def _deliver_opponent(
+		callback: Callable[[OpponentMoveResult], None] | None,
+		result: OpponentMoveResult,
+	) -> None:
+		if callback is not None:
+			try:
+				callback(result)
+			except Exception:
+				log.exception("UCI opponent move callback failed")
 
 	def _finish_cancelled(
 		self,
