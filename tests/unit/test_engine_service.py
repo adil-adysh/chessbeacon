@@ -1,0 +1,400 @@
+import threading
+import time
+from concurrent.futures import Future
+from dataclasses import dataclass
+
+from globalPlugins.accessibleLichess.accessible_lichess.engine.service import EngineService
+from globalPlugins.accessibleLichess.accessible_lichess.engine.models import AnalysisStatus, EngineOptions
+
+import chess
+import chess.engine
+
+
+@dataclass
+class Option:
+	max: int
+
+
+class FakeAnalysis:
+	def __init__(self, infos: list[dict], *, block: bool = False):
+		self.multipv = infos
+		self.stopped = threading.Event()
+		self.release = threading.Event()
+		self.block = block
+
+	def wait(self) -> None:
+		if self.block:
+			self.release.wait(2)
+
+	def stop(self) -> None:
+		self.stopped.set()
+		self.release.set()
+
+
+class FakeEngine:
+	def __init__(self, *, multipv_max: int = 3, block: bool = False, multipv_supported: bool = True):
+		self.options = {"Threads": Option(8), "Hash": Option(2048), "MultiPV": Option(multipv_max)}
+		if not multipv_supported:
+			self.options.pop("MultiPV")
+		self.configured: dict[str, object] = {}
+		self.closed = False
+		self.quit_called = False
+		self.block = block
+		self.analysis_handle: FakeAnalysis | None = None
+		self.analysis_multipv: int | None = None
+
+	def ping(self) -> None:
+		return None
+
+	def configure(self, options: dict[str, object]) -> None:
+		self.configured.update(options)
+
+	def analysis(self, board, limit, *, multipv=None):
+		self.analysis_multipv = multipv
+		infos = []
+		for rank, move in enumerate(("e2e4", "d2d4", "g1f3"), start=1):
+			if multipv is None and rank > 1:
+				break
+			if multipv is not None and rank > multipv:
+				break
+			infos.append(
+				{
+					"score": chess.engine.PovScore(chess.engine.Cp(40 - (rank - 1) * 20), chess.WHITE),
+					"pv": [chess.Move.from_uci(move)],
+					"depth": 18,
+					"time": 0.1,
+					"nodes": 500,
+				}
+			)
+		block_this_search = self.block
+		self.block = False
+		self.analysis_handle = FakeAnalysis(infos, block=block_this_search)
+		return self.analysis_handle
+
+	def quit(self) -> None:
+		self.quit_called = True
+
+	def close(self) -> None:
+		self.closed = True
+
+
+def _options(tmp_path, **kwargs) -> EngineOptions:
+	path = tmp_path / "stockfish.exe"
+	path.write_text("mock executable")
+	return EngineOptions(path=str(path), **kwargs)
+
+
+def _wait(future: Future, timeout: float = 2):
+	return future.result(timeout=timeout)
+
+
+def test_service_returns_genuine_multipv_with_san_and_white_perspective(tmp_path) -> None:
+	engine = FakeEngine()
+	service = EngineService(engine_factory=lambda *_args, **_kwargs: engine)
+	completed = threading.Event()
+	results = []
+	search_id = service.start_analysis(
+		chess.STARTING_FEN,
+		_options(tmp_path),
+		position_id="position-1",
+		callback=lambda result: (results.append(result), completed.set()),
+	)
+	assert completed.wait(2)
+	result = results[0]
+	assert result.search_id == search_id
+	assert result.position_id == "position-1"
+	assert result.status is AnalysisStatus.COMPLETE
+	assert [variation.san_moves for variation in result.variations] == [("e4",), ("d4",), ("Nf3",)]
+	assert [variation.score_cp for variation in result.variations] == [40, 20, 0]
+	assert result.depth == 18
+	assert result.nodes == 500
+	assert engine.analysis_multipv == 3
+	service.shutdown()
+
+
+def test_service_keeps_mate_score_separate_and_handles_missing_info(tmp_path) -> None:
+	class MateEngine(FakeEngine):
+		def analysis(self, board, limit, *, multipv=None):
+			self.analysis_handle = FakeAnalysis([{"score": chess.engine.PovScore(chess.engine.Mate(3), chess.WHITE)}])
+			return self.analysis_handle
+
+	engine = MateEngine()
+	service = EngineService(engine_factory=lambda *_args, **_kwargs: engine)
+	completed = threading.Event()
+	results = []
+	service.start_analysis(
+		chess.STARTING_FEN,
+		_options(tmp_path, multipv=1),
+		position_id="position-1",
+		callback=lambda result: (results.append(result), completed.set()),
+	)
+	assert completed.wait(2)
+	variation = results[0].variations[0]
+	assert variation.mate == 3
+	assert variation.score_cp is None
+	assert variation.san_moves == ()
+	assert results[0].depth is None
+	assert results[0].nodes is None
+	service.shutdown()
+
+
+def test_black_perspective_score_is_stored_from_white_perspective_and_pv_length_is_limited(tmp_path) -> None:
+	class BlackScoreEngine(FakeEngine):
+		def analysis(self, board, limit, *, multipv=None):
+			self.analysis_handle = FakeAnalysis(
+				[
+					{
+						"score": chess.engine.PovScore(chess.engine.Cp(35), chess.BLACK),
+						"pv": [chess.Move.from_uci("e2e4"), chess.Move.from_uci("e7e5")],
+						"depth": 14,
+					}
+				]
+			)
+			return self.analysis_handle
+
+	engine = BlackScoreEngine()
+	service = EngineService(engine_factory=lambda *_args, **_kwargs: engine)
+	completed = threading.Event()
+	results = []
+	service.start_analysis(
+		chess.STARTING_FEN,
+		_options(tmp_path, multipv=1, pv_length=1),
+		position_id="position-1",
+		callback=lambda result: (results.append(result), completed.set()),
+	)
+	assert completed.wait(2)
+	variation = results[0].variations[0]
+	assert variation.score_cp == -35
+	assert variation.san_moves == ("e4",)
+	assert variation.uci_moves == ("e2e4",)
+	service.shutdown()
+
+
+def test_engine_without_multipv_option_returns_one_line_without_inventing_candidates(tmp_path) -> None:
+	engine = FakeEngine(multipv_supported=False)
+	service = EngineService(engine_factory=lambda *_args, **_kwargs: engine)
+	completed = threading.Event()
+	results = []
+	service.start_analysis(
+		chess.STARTING_FEN,
+		_options(tmp_path, multipv=3),
+		position_id="position-1",
+		callback=lambda result: (results.append(result), completed.set()),
+	)
+	assert completed.wait(2)
+	assert len(results[0].variations) == 1
+	assert engine.analysis_multipv is None
+	service.shutdown()
+
+
+def test_stop_analysis_stops_the_active_uci_search_and_reports_cancelled(tmp_path) -> None:
+	engine = FakeEngine(block=True)
+	service = EngineService(engine_factory=lambda *_args, **_kwargs: engine)
+	completed = threading.Event()
+	results = []
+	service.start_analysis(
+		chess.STARTING_FEN,
+		_options(tmp_path, multipv=1),
+		position_id="position-1",
+		callback=lambda result: (results.append(result), completed.set()),
+	)
+	deadline = time.monotonic() + 2
+	while engine.analysis_handle is None and time.monotonic() < deadline:
+		time.sleep(0.005)
+	assert engine.analysis_handle is not None
+	assert service.stop_analysis() is True
+	assert engine.analysis_handle.stopped.wait(1)
+	assert completed.wait(2)
+	assert results[0].status is AnalysisStatus.CANCELLED
+	service.shutdown()
+
+
+def test_reconfiguration_restarts_one_owned_engine_and_shutdown_quits_it(tmp_path) -> None:
+	engines: list[FakeEngine] = []
+
+	def factory(*_args, **_kwargs):
+		engine = FakeEngine()
+		engines.append(engine)
+		return engine
+
+	service = EngineService(engine_factory=factory)
+	_wait(service.configure_engine(_options(tmp_path)))
+	other_path = tmp_path / "stockfish-2.exe"
+	other_path.write_text("mock executable")
+	_wait(service.configure_engine(EngineOptions(path=str(other_path))))
+	assert len(engines) == 2
+	assert engines[0].closed
+	service.shutdown()
+	assert engines[1].quit_called
+	assert engines[1].closed
+
+
+def test_missing_engine_path_reports_structured_error_without_starting_process(tmp_path) -> None:
+	created = False
+
+	def factory(*_args, **_kwargs):
+		nonlocal created
+		created = True
+		raise AssertionError("engine must not start")
+
+	service = EngineService(engine_factory=factory)
+	completed = threading.Event()
+	results = []
+	service.start_analysis(
+		chess.STARTING_FEN,
+		EngineOptions(path=str(tmp_path / "missing.exe")),
+		position_id="position-1",
+		callback=lambda result: (results.append(result), completed.set()),
+	)
+	assert completed.wait(2)
+	assert created is False
+	assert results[0].status is AnalysisStatus.ERROR
+	assert results[0].error.code == "invalid_configuration"
+	service.shutdown()
+
+
+def test_engine_startup_timeout_is_returned_as_a_structured_error(tmp_path) -> None:
+	service = EngineService(engine_factory=lambda *_args, **_kwargs: (_ for _ in ()).throw(TimeoutError("UCI startup timeout")))
+	completed = threading.Event()
+	results = []
+	service.start_analysis(
+		chess.STARTING_FEN,
+		_options(tmp_path),
+		position_id="position-1",
+		callback=lambda result: (results.append(result), completed.set()),
+	)
+	assert completed.wait(2)
+	assert results[0].status is AnalysisStatus.ERROR
+	assert results[0].error.code == "engine_error"
+	assert "timeout" in results[0].error.message
+	service.shutdown()
+
+
+def test_engine_advertised_option_bounds_are_enforced(tmp_path) -> None:
+	engine = FakeEngine()
+	service = EngineService(engine_factory=lambda *_args, **_kwargs: engine)
+	completed = threading.Event()
+	results = []
+	service.start_analysis(
+		chess.STARTING_FEN,
+		_options(tmp_path, threads=9),
+		position_id="position-1",
+		callback=lambda result: (results.append(result), completed.set()),
+	)
+	assert completed.wait(2)
+	assert results[0].status is AnalysisStatus.ERROR
+	assert results[0].error.code == "invalid_configuration"
+	assert engine.closed
+	service.shutdown()
+
+
+def test_engine_option_configuration_failure_closes_the_unusable_process(tmp_path) -> None:
+	class ConfigurationFailureEngine(FakeEngine):
+		def configure(self, options: dict[str, object]) -> None:
+			raise RuntimeError("engine rejected option")
+
+	engine = ConfigurationFailureEngine()
+	service = EngineService(engine_factory=lambda *_args, **_kwargs: engine)
+	completed = threading.Event()
+	results = []
+	service.start_analysis(
+		chess.STARTING_FEN,
+		_options(tmp_path),
+		position_id="position-1",
+		callback=lambda result: (results.append(result), completed.set()),
+	)
+	assert completed.wait(2)
+	assert results[0].status is AnalysisStatus.ERROR
+	assert engine.closed
+	service.shutdown()
+
+
+def test_engine_crash_is_cleaned_up_and_the_next_search_restarts_it(tmp_path) -> None:
+	engines: list[FakeEngine] = []
+
+	class CrashingEngine(FakeEngine):
+		def analysis(self, board, limit, *, multipv=None):
+			raise RuntimeError("engine process exited")
+
+	def factory(*_args, **_kwargs):
+		engine = CrashingEngine() if not engines else FakeEngine()
+		engines.append(engine)
+		return engine
+
+	service = EngineService(engine_factory=factory)
+	first_done = threading.Event()
+	first_results = []
+	options = _options(tmp_path)
+	service.start_analysis(
+		chess.STARTING_FEN,
+		options,
+		position_id="position-1",
+		callback=lambda result: (first_results.append(result), first_done.set()),
+	)
+	assert first_done.wait(2)
+	assert first_results[0].status is AnalysisStatus.ERROR
+	assert engines[0].closed
+	second_done = threading.Event()
+	second_results = []
+	service.start_analysis(
+		chess.STARTING_FEN,
+		options,
+		position_id="position-1",
+		callback=lambda result: (second_results.append(result), second_done.set()),
+	)
+	assert second_done.wait(2)
+	assert second_results[0].status is AnalysisStatus.COMPLETE
+	assert len(engines) == 2
+	service.shutdown()
+
+
+def test_rapid_new_search_stops_the_old_search_and_only_new_search_finishes_last(tmp_path) -> None:
+	engine = FakeEngine(block=True)
+	service = EngineService(engine_factory=lambda *_args, **_kwargs: engine)
+	first_done = threading.Event()
+	second_done = threading.Event()
+	results = []
+	options = _options(tmp_path, multipv=1)
+	first_id = service.start_analysis(
+		chess.STARTING_FEN,
+		options,
+		position_id="position-1",
+		callback=lambda result: (results.append(result), first_done.set()),
+	)
+	deadline = time.monotonic() + 2
+	while engine.analysis_handle is None and time.monotonic() < deadline:
+		time.sleep(0.005)
+	second_id = service.start_analysis(
+		chess.STARTING_FEN,
+		options,
+		position_id="position-2",
+		callback=lambda result: (results.append(result), second_done.set()),
+	)
+	assert second_id != first_id
+	assert first_done.wait(2)
+	assert second_done.wait(2)
+	assert {result.search_id: result.status for result in results} == {
+		first_id: AnalysisStatus.CANCELLED,
+		second_id: AnalysisStatus.COMPLETE,
+	}
+	service.shutdown()
+
+
+def test_shutdown_timeout_force_closes_the_engine_transport(tmp_path) -> None:
+	class SlowQuitEngine(FakeEngine):
+		def __init__(self):
+			super().__init__()
+			self.release_quit = threading.Event()
+
+		def quit(self) -> None:
+			self.release_quit.wait(2)
+
+		def close(self) -> None:
+			super().close()
+			self.release_quit.set()
+
+	engine = SlowQuitEngine()
+	service = EngineService(engine_factory=lambda *_args, **_kwargs: engine)
+	service.configure_engine(_options(tmp_path)).result(timeout=2)
+	service.shutdown(timeout=0.01)
+	assert engine.closed
