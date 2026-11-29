@@ -969,7 +969,7 @@ class ChessDialog(wx.Dialog):
 		self._challenges = LichessChallenges(api)
 		self._games = LichessGames(api)
 		self._history = LichessGameHistory(api, self.controller)
-		self._account_events = AccountEventService(api)
+		self._account_events = AccountEventService(api, on_publish=self._note_account_activity)
 		self._account_events.start()
 		self.online_status.SetLabel(f"Connected as {account.username}")
 		self._announce(f"Connected to Lichess as {account.username}.", force=True)
@@ -999,6 +999,10 @@ class ChessDialog(wx.Dialog):
 			wx.CallAfter(self._online_lists_refreshed, refresh_token, challenge_lists, ongoing_games)
 
 		self._start_online_worker(refresh, "ChessBeaconLichessRefresh")
+
+	def _note_account_activity(self, event: AccountEvent) -> None:
+		if event.kind in {AccountEventKind.GAME_START, AccountEventKind.GAME_FINISH}:
+			self._account_refresh_fence.note_activity()
 
 	def _online_list_refresh_failed(self, message: str) -> None:
 		if not self._online_closed:
@@ -1328,7 +1332,6 @@ class ChessDialog(wx.Dialog):
 			self._announce("A Lichess challenge was canceled or declined.", force=True)
 			self._refresh_lichess_lists()
 		elif event.kind is AccountEventKind.GAME_START:
-			self._account_refresh_fence.note_activity()
 			self.controller.register_active_competitive_game(event.entity_id)
 			self._persist_active_game_marker()
 			game = event.payload.get("game", {})
@@ -1336,7 +1339,6 @@ class ChessDialog(wx.Dialog):
 			self._start_online_game(event.entity_id, announce=f"Game started against {opponent}.")
 			self._refresh_lichess_lists()
 		elif event.kind is AccountEventKind.GAME_FINISH:
-			self._account_refresh_fence.note_activity()
 			self._announce("A Lichess game has finished; synchronizing its final position.", force=True)
 			self._refresh_lichess_lists()
 

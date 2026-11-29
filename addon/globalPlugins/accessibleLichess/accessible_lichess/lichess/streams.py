@@ -4,7 +4,7 @@ import json
 import queue
 import threading
 from collections import deque
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from enum import Enum
 from types import MappingProxyType
@@ -78,6 +78,7 @@ class AccountEventService:
 		max_reconnects: int | None = None,
 		join_timeout: float = 2.0,
 		dedupe_limit: int = 512,
+		on_publish: Callable[[AccountEvent], None] | None = None,
 	):
 		if queue_limit < 1 or reconnect_delay < 0 or join_timeout <= 0 or dedupe_limit < 1:
 			raise ValueError("invalid account stream limits")
@@ -88,6 +89,7 @@ class AccountEventService:
 		self._reconnect_delay = reconnect_delay
 		self._max_reconnects = max_reconnects
 		self._join_timeout = join_timeout
+		self._on_publish = on_publish
 		self._seen: deque[tuple[AccountEventKind, str, str]] = deque(maxlen=dedupe_limit)
 		self._seen_set: set[tuple[AccountEventKind, str, str]] = set()
 		self._cancel = threading.Event()
@@ -179,6 +181,8 @@ class AccountEventService:
 		key = (event.kind, event.entity_id, event.fingerprint)
 		if key in self._seen_set:
 			return
+		if self._on_publish is not None:
+			self._on_publish(event)
 		while not self._cancel.is_set():
 			try:
 				self._events.put(event, timeout=0.05)
