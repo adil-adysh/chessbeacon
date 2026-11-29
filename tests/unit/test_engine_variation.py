@@ -1,7 +1,7 @@
+import chess
 import pytest
-
-from globalPlugins.accessibleLichess.accessible_lichess.engine.models import Variation
 from globalPlugins.accessibleLichess.accessible_lichess.controller.controller import ChessController
+from globalPlugins.accessibleLichess.accessible_lichess.engine.models import Variation
 from globalPlugins.accessibleLichess.accessible_lichess.engine.variation import (
 	StaleVariationError,
 	VariationNavigator,
@@ -10,8 +10,6 @@ from globalPlugins.accessibleLichess.accessible_lichess.engine.variation import 
 	move_variation_selection,
 	scan_variation_ray,
 )
-
-import chess
 
 
 def _variation(rank: int, moves: tuple[str, ...]) -> Variation:

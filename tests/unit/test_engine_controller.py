@@ -1,8 +1,11 @@
 import pytest
-
 from globalPlugins.accessibleLichess.accessible_lichess.controller.controller import ChessController
 from globalPlugins.accessibleLichess.accessible_lichess.engine.controller import EngineAnalysisController
-from globalPlugins.accessibleLichess.accessible_lichess.engine.models import AnalysisResult, AnalysisStatus, EngineOptions
+from globalPlugins.accessibleLichess.accessible_lichess.engine.models import (
+	AnalysisResult,
+	AnalysisStatus,
+	EngineOptions,
+)
 from globalPlugins.accessibleLichess.accessible_lichess.policies.capabilities import GameContext, PolicyError
 
 

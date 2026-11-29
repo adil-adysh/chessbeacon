@@ -3,11 +3,10 @@ import time
 from concurrent.futures import Future
 from dataclasses import dataclass
 
-from globalPlugins.accessibleLichess.accessible_lichess.engine.service import EngineService
-from globalPlugins.accessibleLichess.accessible_lichess.engine.models import AnalysisStatus, EngineOptions
-
 import chess
 import chess.engine
+from globalPlugins.accessibleLichess.accessible_lichess.engine.models import AnalysisStatus, EngineOptions
+from globalPlugins.accessibleLichess.accessible_lichess.engine.service import EngineService
 
 
 @dataclass

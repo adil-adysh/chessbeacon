@@ -1,5 +1,8 @@
 from globalPlugins.accessibleLichess.accessible_lichess.engine.models import Variation
-from globalPlugins.accessibleLichess.accessible_lichess.engine.presentation import format_variation, speak_san_move
+from globalPlugins.accessibleLichess.accessible_lichess.engine.presentation import (
+	format_variation,
+	speak_san_move,
+)
 
 
 def test_minimal_and_standard_speech_report_real_white_perspective_score() -> None:

@@ -1,7 +1,8 @@
 from __future__ import annotations
 
-from collections.abc import Callable
 import threading
+from collections.abc import Callable
+from itertools import pairwise
 
 import chess
 import config
@@ -28,6 +29,7 @@ from .accessible_lichess.engine.variation import (
 	move_variation_selection,
 	scan_variation_ray,
 )
+from .accessible_lichess.policies.capabilities import PolicyError
 from .accessible_lichess.presentation.announcements import (
 	format_move_announcement,
 	format_pgn_boundary,
@@ -188,7 +190,7 @@ class ChessDialog(wx.Dialog):
 		self.board_grid.Clear(False)
 		for coordinate in coordinates:
 			self.board_grid.Add(self.square_buttons[coordinate], 1, wx.EXPAND)
-		for previous, current in zip(coordinates, coordinates[1:]):
+		for previous, current in pairwise(coordinates):
 			self.square_buttons[current].MoveAfterInTabOrder(self.square_buttons[previous])
 		self.board_grid.Layout()
 
@@ -714,7 +716,7 @@ class ChessDialog(wx.Dialog):
 				options,
 				callback=lambda result: wx.CallAfter(self._on_engine_result, result, options.verbosity),
 			)
-		except Exception as error:
+		except (OSError, PolicyError, RuntimeError, ValueError) as error:
 			self._announce(str(error), force=True)
 
 	def _stop_engine_analysis(self, _event: wx.CommandEvent) -> None:

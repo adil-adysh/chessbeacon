@@ -1,7 +1,6 @@
 from pathlib import Path
 
 import pytest
-
 from globalPlugins.accessibleLichess.accessible_lichess.engine.configuration import (
 	EngineConfigurationError,
 	save_engine_options,

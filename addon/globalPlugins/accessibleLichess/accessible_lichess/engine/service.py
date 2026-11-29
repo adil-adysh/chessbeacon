@@ -4,8 +4,9 @@ import logging
 import threading
 import time
 import uuid
+from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError
-from typing import Any, Callable
+from typing import Any
 
 import chess
 import chess.engine
@@ -362,7 +363,7 @@ class EngineService:
 			return
 		try:
 			engine.quit()
-		except Exception:
+		except Exception:  # noqa: BLE001 - cleanup must continue to closing the engine transport.
 			log.warning("UCI engine did not quit cleanly; closing its transport")
 		finally:
 			try:

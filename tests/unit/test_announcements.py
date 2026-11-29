@@ -5,9 +5,9 @@ from globalPlugins.accessibleLichess.accessible_lichess.presentation.announcemen
 	format_pgn_boundary,
 	format_position,
 	format_square,
+	position_announcement,
 	square_accessible_name,
 	summary_announcement,
-	position_announcement,
 )
 
 

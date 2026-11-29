@@ -1,7 +1,6 @@
 from dataclasses import FrozenInstanceError
 
 import pytest
-
 from globalPlugins.accessibleLichess.accessible_lichess.engine.models import (
 	AnalysisResult,
 	AnalysisStatus,
