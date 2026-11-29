@@ -56,6 +56,57 @@ def format_square(board: BoardState, coordinate: str) -> str:
 	return format_position(position_announcement(board, coordinate), Verbosity.MINIMAL)
 
 
+def square_accessible_name(board: BoardState, coordinate: str, *, is_move_origin: bool = False) -> str:
+	info = board.describe_square(coordinate)
+	piece = info.piece or "empty"
+	name = f"{coordinate.upper()}, {piece}"
+	return f"{name}, move origin" if is_move_origin else name
+
+
+def summary_announcement(board: BoardState) -> str:
+	text = f"{board.side_to_move.capitalize()} to move."
+	if board.last_move is not None:
+		text += f" Last move: {board.last_move.san}."
+	if board.is_checkmate:
+		text += f" {board.side_to_move.capitalize()} is checkmated. End of game."
+	elif board.is_check:
+		text += f" {board.side_to_move.capitalize()} king in check."
+	elif board.game_over_reason:
+		text += f" End of game: {board.game_over_reason}."
+	return text
+
+
+def format_pgn_boundary(*, forward: bool, has_pgn: bool) -> str:
+	if not has_pgn:
+		return "No PGN move to review."
+	return "End of game." if forward else "Beginning of game."
+
+
+def format_move_announcement(move: MoveRecord, board: BoardState, *, action: str = "played") -> str:
+	if action not in ("played", "undone"):
+		raise ValueError("Action must be 'played' or 'undone'")
+	if action == "undone" and move.capture:
+		move_text = f"white capture of the {move.captured_piece} on {move.to_square}" if move.color == "white" else f"black capture of the {move.captured_piece} on {move.to_square}"
+	elif action == "undone":
+		move_text = f"{move.color} {move.moving_piece.removeprefix(move.color + ' ')} move from {move.to_square} to {move.from_square}"
+	elif move.capture:
+		move_text = f"{move.color.capitalize()} captures the {move.captured_piece} on {move.to_square}"
+	else:
+		piece = move.moving_piece.removeprefix(move.color + " ")
+		move_text = f"{move.color.capitalize()} {piece} moves from {move.from_square} to {move.to_square}"
+	if len(move.uci) == 5:
+		promotion = {"q": "queen", "r": "rook", "b": "bishop", "n": "knight"}[move.uci[-1]]
+		move_text += f", promotes to {promotion}"
+	text = f"Undid {move_text}: {move.san}." if action == "undone" else f"{move_text}: {move.san}."
+	if board.is_checkmate:
+		text += f" Checkmate. {board.side_to_move.capitalize()} loses. End of game."
+	elif board.is_check:
+		text += f" {board.side_to_move.capitalize()} king in check."
+	elif board.game_over_reason:
+		text += f" End of game: {board.game_over_reason}."
+	return text
+
+
 def format_move(move: MoveRecord, verbosity: Verbosity = Verbosity.STANDARD) -> str:
 	if verbosity is Verbosity.MINIMAL:
 		return move.san

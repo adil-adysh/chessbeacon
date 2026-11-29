@@ -147,3 +147,22 @@ def test_pgn_accepts_move_numbers_attached_to_san() -> None:
 def test_pgn_reader_does_not_mutate_input_stream() -> None:
 	stream = StringIO('[Event "Test"]\n\n1. d4 *')
 	assert PGNReview.from_stream(stream).next_move().san == "d4"
+
+
+@pytest.mark.parametrize(
+	("fen", "uci", "moving_piece", "changed_squares"),
+	[
+		("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1", "e2e4", "white pawn", ("e2", "e4")),
+		("4k3/8/8/8/8/8/4r3/4K3 w - - 0 1", "e1e2", "white king", ("e1", "e2")),
+		("4k3/8/8/8/8/8/8/4K2R w K - 0 1", "e1g1", "white king", ("e1", "f1", "g1", "h1")),
+		("4k3/8/8/3pP3/8/8/8/4K3 w - d6 0 1", "e5d6", "white pawn", ("d5", "d6", "e5")),
+		("4k3/P7/8/8/8/8/8/4K3 w - - 0 1", "a7a8q", "white pawn", ("a7", "a8")),
+		("4k3/P7/8/8/8/8/8/4K3 w - - 0 1", "a7a8r", "white pawn", ("a7", "a8")),
+		("4k3/P7/8/8/8/8/8/4K3 w - - 0 1", "a7a8b", "white pawn", ("a7", "a8")),
+		("4k3/P7/8/8/8/8/8/4K3 w - - 0 1", "a7a8n", "white pawn", ("a7", "a8")),
+	],
+)
+def test_move_record_contains_moving_piece_and_changed_squares(fen, uci, moving_piece, changed_squares) -> None:
+	move = BoardState(fen).push_uci(uci)
+	assert move.moving_piece == moving_piece
+	assert set(move.changed_squares) == set(changed_squares)

@@ -98,6 +98,54 @@ def test_controller_rejects_invalid_or_pgn_typed_moves_without_mutation() -> Non
 		controller.play_notation("Qh9")
 	assert controller.fen == fen
 
+
+def test_navigation_cursor_is_independent_from_move_origin() -> None:
+	controller = ChessController()
+	assert controller.focused_square == "a1"
+	assert controller.move_origin is None
+	controller.select_move_origin("e2")
+	controller.move_selection(1, 0)
+	assert controller.focused_square == "f2"
+	assert controller.move_origin == "e2"
+	assert controller.legal_destinations == ("e3", "e4")
+
+
+def test_invalid_destination_keeps_board_and_move_origin() -> None:
+	controller = ChessController()
+	controller.select_move_origin("e2")
+	fen = controller.fen
+	with pytest.raises(ValueError, match="illegal"):
+		controller.play_selected_destination("e5")
+	assert controller.fen == fen
+	assert controller.move_origin == "e2"
+
+
+def test_move_origin_can_be_replaced_or_cancelled() -> None:
+	controller = ChessController()
+	controller.select_move_origin("e2")
+	controller.select_move_origin("d2")
+	assert controller.move_origin == "d2"
+	controller.cancel_move_selection()
+	assert controller.move_origin is None
+
+
+def test_promotion_destinations_are_listed_once() -> None:
+	controller = ChessController()
+	controller.load_pgn('[SetUp "1"]\n[FEN "4k3/P7/8/8/8/8/8/4K3 w - - 0 1"]\n\n*')
+	assert controller.select_move_origin("a7") == ("a8",)
+	assert controller.legal_destinations == ("a8",)
+
+
+def test_play_selected_destination_moves_focus_and_clears_origin() -> None:
+	controller = ChessController()
+	controller.select_move_origin("e2")
+	move = controller.play_selected_destination("e4")
+	assert move.uci == "e2e4"
+	assert controller.focused_square == "e4"
+	assert controller.move_origin is None
+
+
+
 	controller.load_pgn('[Event "Test"]\n\n1. e4 *')
 	fen = controller.fen
 	with pytest.raises(ValueError, match="PGN review"):

@@ -1,0 +1,63 @@
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class KeyGesture:
+	key: str
+	shift: bool = False
+	control: bool = False
+	alt: bool = False
+
+
+@dataclass(frozen=True)
+class BoardKeyAction:
+	name: str
+	argument: str | None = None
+
+
+def map_board_gesture(
+	gesture: KeyGesture,
+	*,
+	board_focused: bool,
+	command_focused: bool,
+) -> BoardKeyAction | None:
+	if command_focused or (not board_focused and not gesture.control):
+		return None
+	key = gesture.key.upper()
+	if gesture.shift and key in "!@#$%^&*":
+		key = "12345678"["!@#$%^&*".index(key)]
+	if gesture.control:
+		if gesture.shift or gesture.alt:
+			return None
+		return {"O": BoardKeyAction("open_pgn"), "F": BoardKeyAction("announce_fen")}.get(key)
+	if gesture.alt:
+		if key == "X":
+			return BoardKeyAction("reverse_ray" if gesture.shift else "rank_file_ray")
+		return None
+	if key in ("SPACE", "ENTER") and not gesture.shift:
+		return BoardKeyAction("activate")
+	if key == "ESCAPE" and not gesture.shift:
+		return BoardKeyAction("escape")
+	if key in ("UP", "DOWN", "LEFT", "RIGHT") and not gesture.shift:
+		return BoardKeyAction("move_focus", key.lower())
+	if key == "F" and not gesture.shift:
+		return BoardKeyAction("flip")
+	if key == "O" and not gesture.shift:
+		return BoardKeyAction("announce_square")
+	if key in ("I", "C", "L") and not gesture.shift:
+		return BoardKeyAction({"I": "command_input", "C": "announce_capture", "L": "announce_last_move"}[key])
+	if key == "M":
+		return BoardKeyAction("announce_legal_captures" if gesture.shift else "announce_legal_moves")
+	if key == "A" and gesture.shift:
+		return BoardKeyAction("previous_pgn")
+	if key == "D" and gesture.shift:
+		return BoardKeyAction("next_pgn")
+	if key in ("PAGEUP", "PAGEDOWN") and not gesture.shift:
+		return BoardKeyAction("previous_pgn" if key == "PAGEUP" else "next_pgn")
+	if len(key) == 1 and key in "12345678":
+		return BoardKeyAction("navigate_file" if gesture.shift else "navigate_rank", key)
+	if key == "X":
+		return BoardKeyAction("reverse_diagonal_ray" if gesture.shift else "diagonal_ray")
+	if len(key) == 1 and key in "KQRBNP":
+		return BoardKeyAction("cycle_piece_reverse" if gesture.shift else "cycle_piece", key.lower())
+	return None

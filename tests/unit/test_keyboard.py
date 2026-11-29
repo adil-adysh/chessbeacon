@@ -1,0 +1,27 @@
+from globalPlugins.accessibleLichess.accessible_lichess.controller.keyboard import (
+	KeyGesture,
+	map_board_gesture,
+)
+
+
+def test_space_and_enter_share_one_activation_action() -> None:
+	assert map_board_gesture(KeyGesture("SPACE"), board_focused=True, command_focused=False).name == "activate"
+	assert map_board_gesture(KeyGesture("ENTER"), board_focused=True, command_focused=False).name == "activate"
+
+
+def test_command_text_and_unknown_modified_keys_pass_through() -> None:
+	assert map_board_gesture(KeyGesture("A"), board_focused=True, command_focused=True) is None
+	assert map_board_gesture(KeyGesture("Q", control=True), board_focused=True, command_focused=False) is None
+	assert map_board_gesture(KeyGesture("LEFT", alt=True), board_focused=True, command_focused=False) is None
+
+
+def test_lichess_board_commands_and_supported_shortcuts_map_once() -> None:
+	assert map_board_gesture(KeyGesture("F"), board_focused=True, command_focused=False).name == "flip"
+	assert map_board_gesture(KeyGesture("O"), board_focused=True, command_focused=False).name == "announce_square"
+	assert map_board_gesture(KeyGesture("A", shift=True), board_focused=True, command_focused=False).name == "previous_pgn"
+	assert map_board_gesture(KeyGesture("X", alt=True, shift=True), board_focused=True, command_focused=False).name == "reverse_ray"
+	assert map_board_gesture(KeyGesture("!", shift=True), board_focused=True, command_focused=False).argument == "1"
+
+
+def test_non_board_focus_is_not_intercepted() -> None:
+	assert map_board_gesture(KeyGesture("SPACE"), board_focused=False, command_focused=False) is None

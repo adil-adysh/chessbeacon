@@ -1,8 +1,12 @@
 from globalPlugins.accessibleLichess.accessible_lichess.chess_core.board import BoardState
 from globalPlugins.accessibleLichess.accessible_lichess.presentation.announcements import (
 	Verbosity,
+	format_move_announcement,
+	format_pgn_boundary,
 	format_position,
 	format_square,
+	square_accessible_name,
+	summary_announcement,
 	position_announcement,
 )
 
@@ -27,3 +31,46 @@ def test_detailed_announcement_reports_checkmate_and_end_of_game() -> None:
 	text = format_position(position_announcement(board, "h8"), Verbosity.DETAILED)
 	assert "Black king in check" not in text
 	assert "Black is checkmated. End of game." in text
+
+
+def test_accessible_name_marks_only_actual_move_origin() -> None:
+	board = BoardState()
+	assert square_accessible_name(board, "e2") == "E2, white pawn"
+	assert square_accessible_name(board, "e2", is_move_origin=True) == "E2, white pawn, move origin"
+	assert square_accessible_name(board, "e4") == "E4, empty"
+
+
+def test_move_announcement_distinguishes_played_and_undone_capture() -> None:
+	board = BoardState()
+	for uci in ("e2e4", "d7d5"):
+		board.push_uci(uci)
+	move = board.push_uci("e4d5")
+	assert "White captures the black pawn on d5" in format_move_announcement(move, board)
+	assert "Undid white capture" in format_move_announcement(move, board, action="undone")
+
+
+def test_non_capture_announcement_does_not_repeat_piece_color() -> None:
+	board = BoardState()
+	move = board.push_uci("e2e4")
+	assert format_move_announcement(move, board).startswith("White pawn moves from e2 to e4:")
+
+
+def test_pgn_boundary_announcement_is_directional_and_handles_no_loaded_game() -> None:
+	assert format_pgn_boundary(forward=False, has_pgn=True) == "Beginning of game."
+	assert format_pgn_boundary(forward=True, has_pgn=True) == "End of game."
+	assert format_pgn_boundary(forward=False, has_pgn=False) == "No PGN move to review."
+
+
+def test_move_announcement_includes_promotion_and_checkmate() -> None:
+	board = BoardState("7k/P7/6K1/8/8/8/8/8 w - - 0 1")
+	move = board.push_uci("a7a8q")
+	text = format_move_announcement(move, board)
+	assert "promotes to queen" in text
+	assert "checkmate" in text.lower()
+
+
+def test_summary_describes_position_without_repeating_focus_square() -> None:
+	board = BoardState()
+	text = summary_announcement(board)
+	assert "White to move" in text
+	assert "e4" not in text

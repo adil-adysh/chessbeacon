@@ -21,6 +21,7 @@ class ChessController:
 		self._board = BoardState()
 		self._pgn: PGNReview | None = None
 		self._selected_square = "a1"
+		self._move_origin: str | None = None
 		self._white_at_bottom = True
 		self._context = GameContext(context)
 		self._mode = AppMode.OFFLINE_BOARD
@@ -36,6 +37,20 @@ class ChessController:
 	@property
 	def selected_square(self) -> str:
 		return self._selected_square
+
+	@property
+	def focused_square(self) -> str:
+		return self._selected_square
+
+	@property
+	def move_origin(self) -> str | None:
+		return self._move_origin
+
+	@property
+	def legal_destinations(self) -> tuple[str, ...]:
+		if self._move_origin is None:
+			return ()
+		return tuple(dict.fromkeys(move.to_square for move in self._board.legal_moves(self._move_origin)))
 
 	@property
 	def white_at_bottom(self) -> bool:
@@ -57,6 +72,23 @@ class ChessController:
 		parse_square(coordinate)
 		self._selected_square = coordinate
 		return coordinate
+
+	def select_move_origin(self, coordinate: str) -> tuple[str, ...]:
+		parse_square(coordinate)
+		moves = self._board.legal_moves(coordinate)
+		if not moves:
+			raise ValueError(f"No legal moves from {coordinate}.")
+		self._selected_square = coordinate
+		self._move_origin = coordinate
+		return tuple(dict.fromkeys(move.to_square for move in moves))
+
+	def cancel_move_selection(self) -> None:
+		self._move_origin = None
+
+	def play_selected_destination(self, coordinate: str, promotion: str | None = None) -> MoveRecord:
+		if self._move_origin is None:
+			raise ValueError("Select a piece before choosing a destination.")
+		return self.play_move(self._move_origin, coordinate, promotion)
 
 	def move_selection(self, file_delta: int, rank_delta: int) -> str:
 		file_index = ord(self._selected_square[0]) - ord("a")
@@ -140,6 +172,7 @@ class ChessController:
 	def _finish_local_move(self, move: MoveRecord) -> None:
 		self._mode = AppMode.ANALYSIS
 		self._selected_square = move.to_square
+		self._move_origin = None
 
 	def set_orientation(self, white_at_bottom: bool) -> None:
 		self._white_at_bottom = white_at_bottom
@@ -171,6 +204,7 @@ class ChessController:
 			self._context = GameContext.COMPLETED_GAME_REVIEW
 		self._mode = AppMode.PGN_REVIEW
 		self._selected_square = "a1"
+		self._move_origin = None
 
 	def next_move(self) -> MoveRecord | None:
 		if self._pgn is None:
@@ -179,6 +213,7 @@ class ChessController:
 		if move is not None:
 			self._board = self._pgn.board
 			self._selected_square = move.to_square
+			self._move_origin = None
 		return move
 
 	def previous_move(self) -> MoveRecord | None:
@@ -188,6 +223,7 @@ class ChessController:
 		if move is not None:
 			self._board = self._pgn.board
 			self._selected_square = move.from_square
+			self._move_origin = None
 		return move
 
 	def get_move_history(self) -> list[MoveRecord]:
@@ -199,6 +235,7 @@ class ChessController:
 		self._pgn.seek(ply)
 		self._board = self._pgn.board
 		self._selected_square = self._pgn.move_history[ply - 1].to_square if ply else "a1"
+		self._move_origin = None
 		return self._board.fen
 
 	def capability_allowed(self, capability: Capability) -> bool:

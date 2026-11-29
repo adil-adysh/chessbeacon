@@ -7,12 +7,12 @@ Press **NVDA+Alt+C** in any application. The dialog opens with focus on e4. It e
 | Key | Action |
 | --- | --- |
 | Arrow keys | Move focus to the adjacent square in the displayed board direction. Movement stops at board edges. |
-| Space | Select a piece, then select a legal destination to make a local move. Select another movable piece to change the origin. Choose a promotion piece when prompted. |
-| O | Announce the focused square and its piece, or that it is empty. |
+| Space / Enter | Select a piece, then select a legal destination to make a local move. Select another movable piece to change the origin; activate the origin again to cancel. Choose a promotion piece when prompted. |
+| O | Announce the focused square and its piece, or that it is empty. This repeats on every press. |
 | C | Announce the piece captured on the last move. |
 | L | Announce the last move. |
 | M / Shift+M | Announce legal moves / legal captures from the focused square. |
-| F | Flip board orientation. |
+| F | Flip board orientation. Focus stays on the same logical square; visual and Tab order follow the new orientation. |
 | K, Q, R, B, N, P | Move focus to the next matching piece; repeat to cycle. Uppercase with Shift searches backward. |
 | 1–8 | Move focus to that rank, keeping the current file. |
 | Shift+1–Shift+8 | Move focus to files a–h, keeping the current rank. |
@@ -24,7 +24,7 @@ Press **NVDA+Alt+C** in any application. The dialog opens with focus on e4. It e
 | Ctrl+F | Announce the current FEN. |
 | Escape | Close the dialog, or return from command input to the board. |
 
-Local moves are enabled on the offline board. A loaded PGN is read-only; move-history navigation does not alter it. The current square's name includes its coordinate and piece (or “empty”), and its selection is marked for screen readers.
+Local moves are enabled on the offline board. A loaded PGN is read-only; move-history navigation does not alter it. The focused square's accessible name includes its coordinate and piece (or “empty”). Focus does not mark a chess piece as selected. Only the active move origin is identified as “move origin.”
 
 ## Command input
 

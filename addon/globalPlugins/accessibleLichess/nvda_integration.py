@@ -12,16 +12,17 @@ from scriptHandler import script
 
 from .accessible_lichess.controller.commands import BoardCommand, parse_board_command
 from .accessible_lichess.controller.controller import AppMode, ChessController
+from .accessible_lichess.controller.keyboard import KeyGesture, map_board_gesture
 from .accessible_lichess.presentation.announcements import (
-	format_position,
+	format_move_announcement,
+	format_pgn_boundary,
 	format_square,
-	position_announcement,
+	square_accessible_name,
+	summary_announcement,
 )
+from .accessible_lichess.presentation.board_view import BoardViewDriver
 
 log = logHandler.log
-_PIECE_KEYS = "kqrbnp"
-
-
 class _SquareAccessible(wx.Accessible):
 	"""Expose changing square contents as the native button's MSAA name."""
 
@@ -44,15 +45,14 @@ class ChessDialog(wx.Dialog):
 		self.controller.select_square("e4")
 		self._on_destroy = on_destroy
 		self._last_announcement = ""
-		self._move_origin: str | None = None
 		self._ray_indexes = {True: 0, False: 0}
-		self._ray_square = self.controller.selected_square
+		self._ray_square = self.controller.focused_square
 		panel = wx.Panel(self)
 		layout = wx.BoxSizer(wx.VERTICAL)
 		instructions = wx.StaticText(
 			panel,
 			label=(
-				"Arrows: move square. Space: select/move. O: square and piece. M: legal moves. F: flip. "
+				"Arrows: move square. Space or Enter: select/move. O: square and piece. M: legal moves. F: flip. "
 				"Shift+A/D: previous/next PGN move. I: commands. Ctrl+O: open PGN. Escape: close."
 			),
 		)
@@ -94,21 +94,48 @@ class ChessDialog(wx.Dialog):
 		self.SetSizer(outer)
 		self.Bind(wx.EVT_CHAR_HOOK, self._on_key)
 		self.Bind(wx.EVT_CLOSE, self._on_close)
-		self._refresh()
+		self.view = BoardViewDriver(
+			self._focused_button_coordinate,
+			self._focus_square_button,
+			self._set_square_accessible_name,
+			self.position.SetValue,
+			self._reorder_square_buttons,
+		)
+		self._render_all()
 		self.focus_selected_square()
 
 	def _square_accessible_name(self, coordinate: str) -> str:
-		piece = self.controller.board.describe_square(coordinate).piece
-		selected = " selected" if coordinate == self.controller.selected_square else ""
-		return f"{coordinate[0].upper()}{coordinate[1]} {piece or 'empty'}{selected}"
+		return square_accessible_name(self.controller.board, coordinate, is_move_origin=coordinate == self.controller.move_origin)
+
+	def _focused_button_coordinate(self) -> str | None:
+		focused = wx.Window.FindFocus()
+		return next((square for square, button in self.square_buttons.items() if button is focused), None)
+
+	def _focus_square_button(self, coordinate: str) -> None:
+		self.square_buttons[coordinate].SetFocus()
+
+	def _set_square_accessible_name(self, coordinate: str, name: str) -> None:
+		button = self.square_buttons[coordinate]
+		if hasattr(button, "SetAccessibleName"):
+			button.SetAccessibleName(name)
+		elif coordinate in self._square_accessibility:
+			self._square_accessibility[coordinate].name = name
+
+	def _reorder_square_buttons(self, coordinates) -> None:
+		self.board_grid.Clear(False)
+		for coordinate in coordinates:
+			self.board_grid.Add(self.square_buttons[coordinate], 1, wx.EXPAND)
+		for previous, current in zip(coordinates, coordinates[1:]):
+			self.square_buttons[current].MoveAfterInTabOrder(self.square_buttons[previous])
+		self.board_grid.Layout()
 
 	def focus_selected_square(self) -> None:
-		self.square_buttons[self.controller.selected_square].SetFocus()
+		self.view.focus_square(self.controller.focused_square)
 
 	def _on_square_button(self, coordinate: str) -> None:
 		self.controller.select_square(coordinate)
 		self._reset_ray_cycle()
-		self._refresh()
+		self._activate_square()
 
 	def _on_key(self, event: wx.KeyEvent) -> None:
 		if self.FindFocus() is self.command_input:
@@ -118,98 +145,116 @@ class ChessDialog(wx.Dialog):
 			else:
 				event.Skip()
 			return
-		key = event.GetKeyCode()
-		if event.ControlDown() and key in (ord("O"), ord("o")):
-			self._open_pgn()
+		if event.GetKeyCode() == wx.WXK_ESCAPE and self.FindFocus() not in self.square_buttons.values():
+			self.Close()
 			return
-		if event.ControlDown() and key in (ord("F"), ord("f")):
-			self._announce(self.controller.fen, force=True)
-			return
-		if self.FindFocus() not in self.square_buttons.values():
-			if key == wx.WXK_ESCAPE:
-				self.Close()
-			else:
-				event.Skip()
-			return
-		if (event.ControlDown() or event.AltDown()) and not (
-			event.AltDown() and not event.ControlDown() and key in (ord("X"), ord("x"))
-		):
+		gesture = self._gesture_from_event(event)
+		board_focused = self.FindFocus() in self.square_buttons.values()
+		action = map_board_gesture(gesture, board_focused=board_focused, command_focused=False)
+		if action is None:
 			event.Skip()
 			return
 		try:
-			if key == wx.WXK_ESCAPE:
+			if action.name == "escape":
 				self.Close()
-			elif key == wx.WXK_UP:
+			elif action.name == "move_focus" and action.argument == "up":
 				self._move_square(0, 1)
-			elif key == wx.WXK_DOWN:
+			elif action.name == "move_focus" and action.argument == "down":
 				self._move_square(0, -1)
-			elif key == wx.WXK_LEFT:
+			elif action.name == "move_focus" and action.argument == "left":
 				self._move_square(-1, 0)
-			elif key == wx.WXK_RIGHT:
+			elif action.name == "move_focus" and action.argument == "right":
 				self._move_square(1, 0)
-			elif key == wx.WXK_SPACE:
+			elif action.name == "activate":
 				self._activate_square()
-			elif event.ControlDown() and key in (ord("O"), ord("o")):
+			elif action.name == "open_pgn":
 				self._open_pgn()
-			elif event.ControlDown() and key in (ord("F"), ord("f")):
+			elif action.name == "announce_fen":
 				self._announce(self.controller.fen, force=True)
-			elif key in (ord("I"), ord("i")):
+			elif action.name == "command_input":
 				self.command_input.SetFocus()
 				self.command_input.SetSelection(-1, -1)
-			elif key in (ord("O"), ord("o")):
+			elif action.name == "announce_square":
 				self._announce_square()
-			elif key in (ord("C"), ord("c")):
+			elif action.name == "announce_capture":
 				self._announce_capture()
-			elif key in (ord("L"), ord("l")):
+			elif action.name == "announce_last_move":
 				self._announce_last_move()
-			elif key in (ord("M"), ord("m")):
-				self._announce_legal_moves(captures_only=event.ShiftDown())
-			elif key in (ord("F"), ord("f")):
+			elif action.name in ("announce_legal_moves", "announce_legal_captures"):
+				self._announce_legal_moves(captures_only=action.name == "announce_legal_captures")
+			elif action.name == "flip":
 				self._flip_board()
-			elif event.ShiftDown() and key in (ord("A"), ord("a")):
+			elif action.name == "previous_pgn":
 				self._navigate_pgn(forward=False)
-			elif event.ShiftDown() and key in (ord("D"), ord("d")):
+			elif action.name == "next_pgn":
 				self._navigate_pgn(forward=True)
-			elif key == wx.WXK_PAGEUP:
-				self._navigate_pgn(forward=False)
-			elif key == wx.WXK_PAGEDOWN:
-				self._navigate_pgn(forward=True)
-			elif ord("1") <= key <= ord("8"):
-				self._navigate_rank_or_file(key, event.ShiftDown())
-			elif key in (ord("X"), ord("x")):
-				self._announce_ray(diagonal=not event.AltDown(), reverse=event.ShiftDown())
-			elif key < 128 and chr(key).lower() in _PIECE_KEYS:
-				self._cycle_piece(chr(key).lower(), reverse=event.ShiftDown())
+			elif action.name in ("navigate_rank", "navigate_file"):
+				self._navigate_rank_or_file(action.argument, action.name == "navigate_file")
+			elif action.name in ("diagonal_ray", "reverse_diagonal_ray", "rank_file_ray", "reverse_ray"):
+				self._announce_ray(diagonal=action.name in ("diagonal_ray", "reverse_diagonal_ray"), reverse=action.name in ("reverse_diagonal_ray", "reverse_ray"))
+			elif action.name in ("cycle_piece", "cycle_piece_reverse"):
+				self._cycle_piece(action.argument, reverse=action.name == "cycle_piece_reverse")
+			elif action.name == "focus_square" and action.argument:
+				self.controller.select_square(action.argument)
+				self.focus_selected_square()
 			else:
 				event.Skip()
 		except Exception:
 			log.exception("Chess dialog command failed")
 			self._announce("The chess command could not be completed.", force=True)
 
+	@staticmethod
+	def _gesture_from_event(event: wx.KeyEvent) -> KeyGesture:
+		key_code = event.GetKeyCode()
+		special = {
+			wx.WXK_UP: "UP",
+			wx.WXK_DOWN: "DOWN",
+			wx.WXK_LEFT: "LEFT",
+			wx.WXK_RIGHT: "RIGHT",
+			wx.WXK_SPACE: "SPACE",
+			wx.WXK_RETURN: "ENTER",
+			wx.WXK_NUMPAD_ENTER: "ENTER",
+			wx.WXK_ESCAPE: "ESCAPE",
+			wx.WXK_PAGEUP: "PAGEUP",
+			wx.WXK_PAGEDOWN: "PAGEDOWN",
+		}
+		key = special.get(key_code, chr(key_code).upper() if 0 <= key_code < 128 else "")
+		return KeyGesture(key, event.ShiftDown(), event.ControlDown(), event.AltDown())
+
 	def _move_square(self, file_delta: int, rank_delta: int) -> None:
+		previous = self.controller.focused_square
 		self.controller.move_selection(file_delta, rank_delta)
 		self._reset_ray_cycle()
-		self._refresh()
+		if self.controller.focused_square != previous:
+			self.focus_selected_square()
 
 	def _activate_square(self) -> None:
 		if self.controller.mode is AppMode.PGN_REVIEW:
 			self._announce("PGN review is read only.", force=True)
 			return
-		coordinate = self.controller.selected_square
+		coordinate = self.controller.focused_square
 		piece = self.controller.board.describe_square(coordinate).piece
-		if self._move_origin is None:
-			moves = self.controller.legal_moves(coordinate)
-			if not moves:
+		if self.controller.move_origin is None:
+			try:
+				self.controller.select_move_origin(coordinate)
+			except ValueError:
 				self._announce(f"No legal moves from {coordinate}.", force=True)
 				return
-			self._move_origin = coordinate
+			self.view.update_squares({coordinate: self._square_accessible_name(coordinate)})
 			self._announce(f"Selected {piece} on {coordinate}. Choose a destination.", force=True)
+			return
+		if coordinate == self.controller.move_origin:
+			self.controller.cancel_move_selection()
+			self.view.update_squares({coordinate: self._square_accessible_name(coordinate)})
+			self._announce("Move selection cancelled.", force=True)
 			return
 		if piece and self.controller.legal_moves(coordinate):
-			self._move_origin = coordinate
+			previous_origin = self.controller.move_origin
+			self.controller.select_move_origin(coordinate)
+			self.view.update_squares({square: self._square_accessible_name(square) for square in {coordinate, previous_origin}})
 			self._announce(f"Selected {piece} on {coordinate}. Choose a destination.", force=True)
 			return
-		origin = self._move_origin
+		origin = self.controller.move_origin
 		promotion = None
 		candidates = [
 			move for move in self.controller.legal_moves(origin)
@@ -220,36 +265,26 @@ class ChessDialog(wx.Dialog):
 			dialog = wx.SingleChoiceDialog(self, "Promote pawn to:", "Pawn promotion", [label for label, _ in choices])
 			try:
 				if dialog.ShowModal() != wx.ID_OK:
-					self.focus_selected_square()
 					return
 				promotion = choices[dialog.GetSelection()][1]
 			finally:
 				dialog.Destroy()
 		try:
-			move = self.controller.play_move(origin, coordinate, promotion=promotion)
+			move = self.controller.play_selected_destination(coordinate, promotion=promotion)
 		except ValueError:
-			self._move_origin = None
-			self._announce(f"Illegal move from {origin} to {coordinate}.", force=True)
+			self._announce(f"Illegal move from {origin} to {coordinate}. Choose a legal destination or cancel selection.", force=True)
 			return
-		self._move_origin = None
 		self._reset_ray_cycle()
-		self._refresh()
+		self._render_move(move)
 		self._announce_move(move)
 
-	def _refresh(self) -> None:
-		text = format_position(position_announcement(self.controller.board, self.controller.selected_square))
-		self.position.SetValue(text)
-		for coordinate, button in self.square_buttons.items():
-			accessible_name = self._square_accessible_name(coordinate)
-			if hasattr(button, "SetAccessibleName"):
-				button.SetAccessibleName(accessible_name)
-			elif coordinate in self._square_accessibility:
-				self._square_accessibility[coordinate].name = accessible_name
-			else:
-				button.SetLabel(accessible_name)
-			button.SetLabel(coordinate.upper())
-		self.board_grid.Layout()
-		self.focus_selected_square()
+	def _render_all(self) -> None:
+		self.view.update_squares({square: self._square_accessible_name(square) for square in self.square_buttons})
+		self.view.update_summary(summary_announcement(self.controller.board))
+
+	def _render_move(self, move) -> None:
+		self.view.update_squares({square: self._square_accessible_name(square) for square in move.changed_squares})
+		self.view.update_summary(summary_announcement(self.controller.board))
 
 	def _announce(self, text: str, *, force: bool = False) -> None:
 		if not text or (text == self._last_announcement and not force):
@@ -258,7 +293,7 @@ class ChessDialog(wx.Dialog):
 		ui.message(text)
 
 	def _announce_square(self) -> None:
-		self._announce(format_square(self.controller.board, self.controller.selected_square), force=True)
+		self._announce(format_square(self.controller.board, self.controller.focused_square), force=True)
 
 	def _announce_capture(self) -> None:
 		move = self.controller.last_move
@@ -266,32 +301,25 @@ class ChessDialog(wx.Dialog):
 
 	def _announce_last_move(self) -> None:
 		move = self.controller.last_move
-		self._announce(self._move_text(move) if move else "No moves have been made.", force=True)
-
-	@staticmethod
-	def _move_text(move) -> str:
-		if move.capture:
-			return f"{move.color.capitalize()} captures on {move.to_square}: {move.san}."
-		return f"{move.color.capitalize()} played {move.san}."
+		self._announce(format_move_announcement(move, self.controller.board) if move else "No moves have been made.", force=True)
 
 	def _announce_move(self, move) -> None:
-		self._announce(self._move_text(move), force=True)
+		self._announce(format_move_announcement(move, self.controller.board), force=True)
 
 	def _announce_legal_moves(self, *, captures_only: bool = False) -> None:
 		moves = self.controller.legal_moves()
 		if captures_only:
 			moves = [move for move in moves if move.capture]
 		if not moves:
-			message = "No legal captures." if captures_only else f"No legal moves from {self.controller.selected_square}."
+			message = "No legal captures." if captures_only else f"No legal moves from {self.controller.focused_square}."
 		else:
 			label = "Legal captures" if captures_only else "Legal moves"
-			message = f"{label} from {self.controller.selected_square}: " + ", ".join(move.san for move in moves)
+			message = f"{label} from {self.controller.focused_square}: " + ", ".join(move.san for move in moves)
 		self._announce(message, force=True)
 
 	def _flip_board(self) -> None:
 		white_at_bottom = self.controller.toggle_orientation()
-		self._refresh()
-		self.focus_selected_square()
+		self.view.reorder_squares(self.controller.ordered_squares())
 		self._announce("Board flipped. White at bottom." if white_at_bottom else "Board flipped. Black at bottom.", force=True)
 
 	def _cycle_piece(self, piece_symbol: str, *, reverse: bool) -> None:
@@ -299,22 +327,22 @@ class ChessDialog(wx.Dialog):
 		if square is None:
 			self._announce(f"No {piece_symbol} pieces on the board.", force=True)
 			return
-		self._refresh()
+		self.focus_selected_square()
 
-	def _navigate_rank_or_file(self, key: int, shift: bool) -> None:
-		value = chr(ord("a") + key - ord("1")) if shift else chr(key)
+	def _navigate_rank_or_file(self, value: str, shift: bool) -> None:
+		value = chr(ord("a") + int(value) - 1) if shift else value
 		if shift:
-			coordinate = f"{value}{self.controller.selected_square[1]}"
+			coordinate = f"{value}{self.controller.focused_square[1]}"
 		else:
-			coordinate = f"{self.controller.selected_square[0]}{value}"
+			coordinate = f"{self.controller.focused_square[0]}{int(value)}"
 		self.controller.select_square(coordinate)
 		self._reset_ray_cycle()
-		self._refresh()
+		self.focus_selected_square()
 
 	def _announce_ray(self, *, diagonal: bool, reverse: bool) -> None:
-		if self._ray_square != self.controller.selected_square:
+		if self._ray_square != self.controller.focused_square:
 			self._reset_ray_cycle()
-		self._ray_square = self.controller.selected_square
+		self._ray_square = self.controller.focused_square
 		rays = self.controller.scan_ray(diagonal=diagonal, reverse=reverse)
 		index = self._ray_indexes[diagonal]
 		self._ray_indexes[diagonal] = (index + 1) % len(rays)
@@ -331,7 +359,7 @@ class ChessDialog(wx.Dialog):
 
 	def _reset_ray_cycle(self) -> None:
 		self._ray_indexes = {True: 0, False: 0}
-		self._ray_square = self.controller.selected_square
+		self._ray_square = self.controller.focused_square
 
 	def _on_command_enter(self, _event: wx.CommandEvent) -> None:
 		command_text = self.command_input.GetValue()
@@ -347,14 +375,13 @@ class ChessDialog(wx.Dialog):
 	def _execute_command(self, command: BoardCommand) -> None:
 		if command.name == "move":
 			move = self.controller.play_notation(command.argument)
-			self._move_origin = None
 			self._reset_ray_cycle()
-			self._refresh()
+			self._render_move(move)
 			self._announce_move(move)
 		elif command.name == "board":
 			self.controller.select_square(command.argument)
 			self._reset_ray_cycle()
-			self._refresh()
+			self.focus_selected_square()
 		elif command.name == "pieces":
 			self._announce_pieces(command.argument)
 		elif command.name == "scan":
@@ -404,8 +431,7 @@ class ChessDialog(wx.Dialog):
 				return
 			with open(dialog.GetPath(), encoding="utf-8-sig") as pgn_file:
 				self.controller.load_pgn(pgn_file.read())
-			self._move_origin = None
-			self._refresh()
+			self._render_all()
 			announcement = "PGN loaded. Use Shift+D for the next move."
 		except (OSError, UnicodeError, ValueError):
 			log.warning("Unable to load PGN file")
@@ -423,16 +449,15 @@ class ChessDialog(wx.Dialog):
 	def _navigate_pgn(self, *, forward: bool) -> None:
 		move = self.controller.next_move() if forward else self.controller.previous_move()
 		if move is None:
-			self._announce("End of game." if forward and self.controller.mode is AppMode.PGN_REVIEW else "No PGN move to review.", force=True)
+			self._announce(format_pgn_boundary(forward=forward, has_pgn=self.controller.mode is AppMode.PGN_REVIEW), force=True)
 			return
-		self._move_origin = None
 		self._reset_ray_cycle()
-		self._refresh()
+		self._render_move(move)
 		self.focus_selected_square()
 		if forward:
 			self._announce_move(move)
 		else:
-			self._announce(f"Undid {move.san}.", force=True)
+			self._announce(format_move_announcement(move, self.controller.board, action="undone"), force=True)
 
 	def _on_close(self, event: wx.CloseEvent) -> None:
 		try:

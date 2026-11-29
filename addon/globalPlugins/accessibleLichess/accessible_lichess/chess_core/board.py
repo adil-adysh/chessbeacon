@@ -30,6 +30,8 @@ class MoveRecord:
 	color: str
 	capture: bool
 	captured_piece: str | None
+	moving_piece: str
+	changed_squares: tuple[str, ...]
 
 
 class BoardState:
@@ -149,6 +151,14 @@ def _record_move(board: chess.Board, move: chess.Move) -> MoveRecord:
 	if board.is_en_passant(move):
 		captured_square = chess.square(chess.square_file(move.to_square), chess.square_rank(move.from_square))
 	captured = board.piece_at(captured_square) if board.is_capture(move) else None
+	moving = board.piece_at(move.from_square)
+	changed = {move.from_square, move.to_square}
+	if board.is_en_passant(move):
+		changed.add(captured_square)
+	if board.is_castling(move):
+		rook_from = chess.square(7 if move.to_square > move.from_square else 0, chess.square_rank(move.from_square))
+		rook_to = chess.square(chess.square_file(move.from_square) + (1 if move.to_square > move.from_square else -1), chess.square_rank(move.from_square))
+		changed.update((rook_from, rook_to))
 	return MoveRecord(
 		uci=move.uci(),
 		san=board.san(move),
@@ -157,4 +167,6 @@ def _record_move(board: chess.Board, move: chess.Move) -> MoveRecord:
 		color="white" if board.turn else "black",
 		capture=board.is_capture(move),
 		captured_piece=(f"{'white' if captured.color else 'black'} {chess.piece_name(captured.piece_type)}" if captured else None),
+		moving_piece=f"{'white' if moving.color else 'black'} {chess.piece_name(moving.piece_type)}",
+		changed_squares=tuple(sorted(chess.square_name(square) for square in changed)),
 	)
