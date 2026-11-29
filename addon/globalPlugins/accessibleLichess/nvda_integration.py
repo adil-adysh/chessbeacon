@@ -69,7 +69,7 @@ class ChessDialog(wx.Dialog):
 	"""A screen-reader-friendly, keyboard-driven offline chess board."""
 
 	def __init__(self, parent: wx.Window, on_destroy: Callable[[ChessDialog], None]):
-		super().__init__(parent, title="ChessBeacon", size=(660, 630), style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER)
+		super().__init__(parent, title="ChessBeacon", size=(1440, 900), style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER)
 		self.controller = ChessController()
 		self.controller.select_square("e4")
 		self.engine_service = EngineService()
@@ -84,22 +84,25 @@ class ChessDialog(wx.Dialog):
 		self._ray_indexes = {True: 0, False: 0}
 		self._ray_square = self.controller.focused_square
 		panel = wx.Panel(self)
-		layout = wx.BoxSizer(wx.VERTICAL)
+		layout = wx.BoxSizer(wx.HORIZONTAL)
+		board_container = wx.Panel(panel)
+		board_layout = wx.BoxSizer(wx.VERTICAL)
 		instructions = wx.StaticText(
-			panel,
+			board_container,
 			label=(
 				"Arrows: move square. Space or Enter: select/move. O: square and piece. M: legal moves. F: flip. "
 				"Shift+A/D: previous/next PGN move. I: commands. Ctrl+O: open PGN. "
 				"Use Engine analysis controls for local analysis and PV navigation. Escape: close."
 			),
 		)
-		layout.Add(instructions, 0, wx.ALL | wx.EXPAND, 8)
-		layout.Add(wx.StaticText(panel, label="Current position"), 0, wx.LEFT | wx.RIGHT | wx.TOP, 8)
-		self.position = wx.TextCtrl(panel, style=wx.TE_MULTILINE | wx.TE_READONLY | wx.TE_RICH2)
+		instructions.Wrap(720)
+		board_layout.Add(instructions, 0, wx.ALL | wx.EXPAND, 8)
+		board_layout.Add(wx.StaticText(board_container, label="Current position"), 0, wx.LEFT | wx.RIGHT | wx.TOP, 8)
+		self.position = wx.TextCtrl(board_container, style=wx.TE_MULTILINE | wx.TE_READONLY | wx.TE_RICH2)
 		self.position.SetName("Chessboard position and selected square")
-		layout.Add(self.position, 0, wx.ALL | wx.EXPAND, 8)
-		layout.Add(wx.StaticText(panel, label="Board squares"), 0, wx.LEFT | wx.RIGHT | wx.TOP, 8)
-		self.board_panel = wx.Panel(panel)
+		board_layout.Add(self.position, 0, wx.ALL | wx.EXPAND, 8)
+		board_layout.Add(wx.StaticText(board_container, label="Board squares"), 0, wx.LEFT | wx.RIGHT | wx.TOP, 8)
+		self.board_panel = wx.Panel(board_container)
 		self.board_panel.SetName("Chessboard squares")
 		self.board_grid = wx.GridSizer(rows=8, cols=8, vgap=1, hgap=1)
 		self.square_buttons: dict[str, wx.Button] = {}
@@ -118,14 +121,20 @@ class ChessDialog(wx.Dialog):
 			self.square_buttons[coordinate] = button
 			self.board_grid.Add(button, 1, wx.EXPAND)
 		self.board_panel.SetSizer(self.board_grid)
-		layout.Add(self.board_panel, 1, wx.ALL | wx.EXPAND, 8)
-		layout.Add(wx.StaticText(panel, label="Command input"), 0, wx.LEFT | wx.RIGHT | wx.TOP, 8)
-		self.command_input = wx.TextCtrl(panel, style=wx.TE_PROCESS_ENTER)
+		board_layout.Add(self.board_panel, 1, wx.ALL | wx.EXPAND, 8)
+		board_layout.Add(wx.StaticText(board_container, label="Command input"), 0, wx.LEFT | wx.RIGHT | wx.TOP, 8)
+		self.command_input = wx.TextCtrl(board_container, style=wx.TE_PROCESS_ENTER)
 		self.command_input.SetName("Command input")
 		self.command_input.SetHint("For example: b e4, p N, or s 1")
 		self.command_input.Bind(wx.EVT_TEXT_ENTER, self._on_command_enter)
-		layout.Add(self.command_input, 0, wx.ALL | wx.EXPAND, 8)
-		self._build_engine_controls(panel, layout)
+		board_layout.Add(self.command_input, 0, wx.ALL | wx.EXPAND, 8)
+		board_container.SetSizer(board_layout)
+		self.engine_panel = wx.Panel(panel)
+		engine_layout = wx.BoxSizer(wx.VERTICAL)
+		self._build_engine_controls(self.engine_panel, engine_layout)
+		self.engine_panel.SetSizer(engine_layout)
+		layout.Add(board_container, 3, wx.ALL | wx.EXPAND, 8)
+		layout.Add(self.engine_panel, 2, wx.ALL | wx.EXPAND, 8)
 		panel.SetSizer(layout)
 		outer = wx.BoxSizer(wx.VERTICAL)
 		outer.Add(panel, 1, wx.EXPAND)
