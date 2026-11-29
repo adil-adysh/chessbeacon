@@ -82,6 +82,7 @@ env.Append(**env["addon_info"])
 
 addonFile = env.File("${addon_name}-${addon_version}.nvda-addon")
 addon = env.NVDAAddon(addonFile, env.Dir(addonDir), excludePatterns=buildVars.excludedFiles)
+generatedDocumentation: list[FS.Entry] = []
 
 langDirs: list[FS.Dir] = [env.Dir(d) for d in env.Glob(localeDir/"*/") if d.isdir()]
 
@@ -108,11 +109,13 @@ for file in pythonFiles:
 if (cssFile := Path("style.css")).is_file():
 	cssPath = docsDir / cssFile
 	cssTarget = env.Command(str(cssPath), str(cssFile), Copy("$TARGET", "$SOURCE"))
+	generatedDocumentation.extend(cssTarget)
 	env.Depends(addon, cssTarget)
 
 readmeFile = docsDir / buildVars.baseLanguage / "readme.md"
 if not readmeFile.is_file() and (rootReadme := Path("README.md")).is_file():
 	readmeTarget = env.Command(str(readmeFile), str(rootReadme), Copy("$TARGET", "$SOURCE"))
+	generatedDocumentation.extend(readmeTarget)
 	env.Depends(addon, readmeTarget)
 
 for mdFile in env.Glob(docsDir/"*/*.md"):
@@ -121,6 +124,7 @@ for mdFile in env.Glob(docsDir/"*/*.md"):
 	lang = mdFile.dir.name
 	moFile = moByLang.get(lang)
 	htmlFile = env.md2html(mdFile, moFile=moFile, mdExtensions=buildVars.markdownExtensions)
+	generatedDocumentation.extend(htmlFile)
 	env.Depends(htmlFile, mdFile)
 	if moFile:
 		env.Depends(htmlFile, moFile)
@@ -148,4 +152,4 @@ env.Depends(manifest, "buildVars.py")
 
 env.Depends(addon, manifest)
 env.Default(addon)
-env.Clean(addon, [".sconsign.dblite", "addon/doc/" + buildVars.baseLanguage + "/"])
+env.Clean(addon, [".sconsign.dblite", *generatedDocumentation])
