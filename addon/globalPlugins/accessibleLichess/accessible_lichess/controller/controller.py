@@ -7,6 +7,7 @@ import chess
 
 from ..chess_core.board import BoardState, MoveRecord, parse_square
 from ..chess_core.pgn import PGNReview
+from ..controller.interaction_mode import InteractionMode, InteractionModeState
 from ..policies.capabilities import Capability, GameContext, PolicyError, capability_allowed
 from ..sessions.models import SessionSnapshot
 
@@ -39,6 +40,14 @@ class ChessController:
 		self._move_origin: str | None = None
 		self._white_at_bottom = True
 		self._context = GameContext(context)
+		initial_interaction_mode = (
+			InteractionMode.ANALYZE
+			if self._context is GameContext.OFFLINE_ANALYSIS
+			else InteractionMode.PLAY
+			if self._context is GameContext.ACTIVE_COMPETITIVE_GAME
+			else InteractionMode.VIEW
+		)
+		self._interaction_mode = InteractionModeState(initial_interaction_mode)
 		self._mode = AppMode.OFFLINE_BOARD
 		self._position_revision = 0
 		self._session_snapshot_key: tuple[object, ...] | None = None
@@ -54,6 +63,33 @@ class ChessController:
 	@_controller_locked
 	def mode(self) -> AppMode:
 		return self._mode
+
+	@property
+	@_controller_locked
+	def interaction_mode(self) -> InteractionMode:
+		return self._interaction_mode.mode
+
+	@_controller_locked
+	def set_interaction_mode(
+		self,
+		mode: InteractionMode | str,
+		*,
+		can_analyze: Callable[[], bool],
+		can_play: Callable[[], bool],
+	) -> InteractionMode:
+		mode = InteractionMode(mode)
+		if mode is InteractionMode.ANALYZE and (
+			self._active_competitive_game_ids
+			or not capability_allowed(self._context, Capability.ENGINE_RECOMMENDATIONS)
+		):
+			raise PolicyError("Analyze mode is not available while competitive engine assistance is prohibited")
+		if mode is InteractionMode.VIEW:
+			self._move_origin = None
+		return self._interaction_mode.set_mode(
+			mode,
+			can_analyze=can_analyze,
+			can_play=can_play,
+		)
 
 	@property
 	@_controller_locked
@@ -133,6 +169,12 @@ class ChessController:
 		if new_context is self._context:
 			return
 		self._context = new_context
+		if new_context in {GameContext.ACTIVE_COMPETITIVE_GAME, GameContext.CORRESPONDENCE_GAME}:
+			self._interaction_mode.set_mode(
+				InteractionMode.VIEW,
+				can_analyze=lambda: False,
+				can_play=lambda: False,
+			)
 		self._notify_position_changed()
 
 	@_controller_locked
@@ -147,6 +189,11 @@ class ChessController:
 		self._online_game_id = game_id
 		self._online_revision = -1
 		self._context = GameContext.ACTIVE_COMPETITIVE_GAME
+		self._interaction_mode.set_mode(
+			InteractionMode.PLAY,
+			can_analyze=lambda: False,
+			can_play=lambda: True,
+		)
 		self._mode = AppMode.ONLINE_GAME
 		self._pgn = None
 		self._move_origin = None
@@ -160,6 +207,11 @@ class ChessController:
 			return
 		self._active_competitive_game_ids.add(game_id)
 		self._context = GameContext.ACTIVE_COMPETITIVE_GAME
+		self._interaction_mode.set_mode(
+			InteractionMode.VIEW,
+			can_analyze=lambda: False,
+			can_play=lambda: False,
+		)
 		self._notify_position_changed()
 
 	@property
@@ -186,6 +238,12 @@ class ChessController:
 		previous = self._active_competitive_game_ids
 		removed = tuple(sorted(previous - current))
 		self._active_competitive_game_ids = current
+		if current and self._online_game_id not in current:
+			self._interaction_mode.set_mode(
+				InteractionMode.VIEW,
+				can_analyze=lambda: False,
+				can_play=lambda: False,
+			)
 		if self._online_game_id not in current:
 			self._online_game_id = None
 			if self._mode is AppMode.ONLINE_GAME:
@@ -248,6 +306,11 @@ class ChessController:
 			self._mode = AppMode.OFFLINE_BOARD
 			self._move_origin = None
 			self._session_snapshot_key = None
+			self._interaction_mode.set_mode(
+				InteractionMode.VIEW,
+				can_analyze=lambda: False,
+				can_play=lambda: False,
+			)
 		self._context = (
 			GameContext.ACTIVE_COMPETITIVE_GAME
 			if self._active_competitive_game_ids
@@ -408,6 +471,10 @@ class ChessController:
 	def _require_offline_move_context(self) -> None:
 		if self._mode is AppMode.PGN_REVIEW:
 			raise ValueError("Moves are disabled during PGN review")
+		if self._interaction_mode.mode is InteractionMode.VIEW:
+			raise ValueError("Moves are disabled in View mode")
+		if self._interaction_mode.mode is InteractionMode.PLAY:
+			raise ValueError("Play moves must be submitted through the owning game session")
 		if self._mode not in (AppMode.OFFLINE_BOARD, AppMode.ANALYSIS) or self._context is not GameContext.OFFLINE_ANALYSIS:
 			raise ValueError("Local moves are only available on the offline analysis board")
 
@@ -468,6 +535,11 @@ class ChessController:
 		self._session_snapshot_key = None
 		self._context = GameContext.COMPLETED_GAME_REVIEW
 		self._mode = AppMode.PGN_REVIEW
+		self._interaction_mode.set_mode(
+			InteractionMode.VIEW,
+			can_analyze=lambda: False,
+			can_play=lambda: False,
+		)
 		self._selected_square = "a1"
 		self._move_origin = None
 		self._notify_position_changed()
