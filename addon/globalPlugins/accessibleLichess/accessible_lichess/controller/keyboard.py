@@ -21,7 +21,7 @@ def map_board_gesture(
 	board_focused: bool,
 	command_focused: bool,
 ) -> BoardKeyAction | None:
-	if command_focused or (not board_focused and not gesture.control):
+	if command_focused or not board_focused:
 		return None
 	key = gesture.key.upper()
 	if gesture.shift and key in "!@#$%^&*":
@@ -31,6 +31,8 @@ def map_board_gesture(
 			return None
 		return {"O": BoardKeyAction("open_pgn"), "F": BoardKeyAction("announce_fen")}.get(key)
 	if gesture.alt:
+		if gesture.shift and key in ("A", "D"):
+			return BoardKeyAction("analysis_prev_line" if key == "A" else "analysis_next_line")
 		if key == "X":
 			return BoardKeyAction("reverse_ray" if gesture.shift else "rank_file_ray")
 		return None
@@ -44,14 +46,25 @@ def map_board_gesture(
 		return BoardKeyAction("flip")
 	if key == "O" and not gesture.shift:
 		return BoardKeyAction("announce_square")
-	if key in ("I", "C", "L") and not gesture.shift:
-		return BoardKeyAction({"I": "command_input", "C": "announce_capture", "L": "announce_last_move"}[key])
+	if key in ("I", "C", "L", "T", "V", "G"):
+		if gesture.shift and key == "G":
+			return BoardKeyAction("analysis_play_best")
+		if gesture.shift:
+			return None
+		return BoardKeyAction({
+			"I": "command_input",
+			"C": "announce_capture",
+			"L": "announce_last_move",
+			"T": "announce_clock",
+			"V": "analysis_eval",
+			"G": "analysis_best",
+		}[key])
 	if key == "M":
 		return BoardKeyAction("announce_legal_captures" if gesture.shift else "announce_legal_moves")
 	if key == "A" and gesture.shift:
-		return BoardKeyAction("previous_pgn")
+		return BoardKeyAction("previous_move")
 	if key == "D" and gesture.shift:
-		return BoardKeyAction("next_pgn")
+		return BoardKeyAction("next_move")
 	if key in ("PAGEUP", "PAGEDOWN") and not gesture.shift:
 		return BoardKeyAction("previous_pgn" if key == "PAGEUP" else "next_pgn")
 	if len(key) == 1 and key in "12345678":

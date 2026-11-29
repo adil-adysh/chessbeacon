@@ -24,6 +24,7 @@ def test_account_event_parser_validates_challenge_and_game_ids() -> None:
 def test_account_event_service_deduplicates_after_reconnect_and_closes() -> None:
 	started = threading.Event()
 	first = {"type": "gameStart", "game": {"id": "game-1"}}
+	updated = {"type": "gameStart", "game": {"id": "game-1", "opponent": {"username": "Other"}}}
 	second = {"type": "challengeCanceled", "challenge": {"id": "challenge-1"}}
 
 	class FakeResponse:
@@ -43,7 +44,7 @@ def test_account_event_service_deduplicates_after_reconnect_and_closes() -> None
 
 	class FakeClient:
 		def __init__(self):
-			self.responses = [FakeResponse([first], True), FakeResponse([first, second])]
+			self.responses = [FakeResponse([first], True), FakeResponse([first, updated, second])]
 			self.opened = []
 
 		def open_stream(self, path):
@@ -56,9 +57,9 @@ def test_account_event_service_deduplicates_after_reconnect_and_closes() -> None
 	service = AccountEventService(client, reconnect_delay=0, max_reconnects=1)
 	service.start()
 	assert started.wait(1)
-	events = [service.get_event(timeout=1), service.get_event(timeout=1)]
+	events = [service.get_event(timeout=1), service.get_event(timeout=1), service.get_event(timeout=1)]
 	service.close()
-	assert [event.entity_id for event in events if event is not None] == ["game-1", "challenge-1"]
+	assert [event.entity_id for event in events if event is not None] == ["game-1", "game-1", "challenge-1"]
 	assert len(client.opened) == 2
 	assert all(response.closed for response in client.opened)
 

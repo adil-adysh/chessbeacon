@@ -21,6 +21,10 @@ class PositionSource(Protocol):
 
 	def require_capability(self, capability: Capability) -> None: ...
 
+	def engine_position_snapshot(self) -> tuple[str, str]: ...
+
+	def engine_position_is_current(self, position_id: str) -> bool: ...
+
 
 class EngineAnalysisController:
 	"""Applies ChessBeacon fair-play policy before any local engine search."""
@@ -40,8 +44,7 @@ class EngineAnalysisController:
 		callback: Callable[[AnalysisResult], None] | None = None,
 	) -> str:
 		self._position_source.require_capability(Capability.ENGINE_RECOMMENDATIONS)
-		fen = self._position_source.fen
-		position_id = self._position_source.position_id
+		fen, position_id = self._position_source.engine_position_snapshot()
 		with self._lock:
 			self._generation += 1
 			generation = self._generation
@@ -63,12 +66,10 @@ class EngineAnalysisController:
 				callback(result)
 
 		search_id = self._service.start_analysis(fen, options, position_id=position_id, callback=deliver)
+		position_is_current = self._position_source.engine_position_is_current(position_id)
+		analysis_allowed = self._capability_allowed()
 		with self._lock:
-			search_is_current = (
-				generation == self._generation
-				and position_id == self._position_source.position_id
-				and self._capability_allowed()
-			)
+			search_is_current = generation == self._generation and position_is_current and analysis_allowed
 			if search_is_current:
 				self._active_search_id = search_id
 				ready_results = tuple(pending_results)
@@ -90,11 +91,12 @@ class EngineAnalysisController:
 
 	def is_result_current(self, result: AnalysisResult) -> bool:
 		with self._lock:
-			return (
-				result.search_id == self._active_search_id
-				and result.position_id == self._position_source.position_id
-				and self._capability_allowed()
-			)
+			search_is_current = result.search_id == self._active_search_id
+		return (
+			search_is_current
+			and self._position_source.engine_position_is_current(result.position_id)
+			and self._capability_allowed()
+		)
 
 	def shutdown(self) -> None:
 		self._unsubscribe()

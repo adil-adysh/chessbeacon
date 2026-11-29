@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import queue
 import threading
 from collections import deque
@@ -42,6 +43,7 @@ class AccountEvent:
 	kind: AccountEventKind
 	entity_id: str
 	payload: Mapping[str, Any]
+	fingerprint: str
 
 
 def parse_account_event(data: Mapping[str, Any]) -> AccountEvent | None:
@@ -60,7 +62,8 @@ def parse_account_event(data: Mapping[str, Any]) -> AccountEvent | None:
 	entity = data.get(entity_key)
 	if not isinstance(entity, Mapping) or not isinstance(entity.get("id"), str) or not entity["id"]:
 		raise ValueError(f"{kind.value} event is missing a valid {entity_key} id")
-	return AccountEvent(kind, entity["id"], MappingProxyType(dict(data)))
+	fingerprint = json.dumps(data, sort_keys=True, separators=(",", ":"), default=str)
+	return AccountEvent(kind, entity["id"], MappingProxyType(dict(data)), fingerprint)
 
 
 class AccountEventService:
@@ -85,8 +88,8 @@ class AccountEventService:
 		self._reconnect_delay = reconnect_delay
 		self._max_reconnects = max_reconnects
 		self._join_timeout = join_timeout
-		self._seen: deque[tuple[AccountEventKind, str]] = deque(maxlen=dedupe_limit)
-		self._seen_set: set[tuple[AccountEventKind, str]] = set()
+		self._seen: deque[tuple[AccountEventKind, str, str]] = deque(maxlen=dedupe_limit)
+		self._seen_set: set[tuple[AccountEventKind, str, str]] = set()
 		self._cancel = threading.Event()
 		self._lock = threading.Lock()
 		self._active_stream: EventStream | None = None
@@ -173,7 +176,7 @@ class AccountEventService:
 				return
 
 	def _publish(self, event: AccountEvent) -> None:
-		key = (event.kind, event.entity_id)
+		key = (event.kind, event.entity_id, event.fingerprint)
 		if key in self._seen_set:
 			return
 		while not self._cancel.is_set():
