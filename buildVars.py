@@ -3,13 +3,13 @@ from site_scons.site_tools.NVDATool.utils import _
 
 addon_info = AddonInfo(
 	addon_name="accessibleLichess",
-	addon_summary=_("Accessible Lichess"),
-	addon_description=_("Keyboard-first offline chess board and PGN review for NVDA, with a public Lichess API foundation."),
+	addon_summary=_("ChessBeacon"),
+	addon_description=_("Accessible chess for NVDA: offline board navigation and PGN review with a foundation for Lichess integration."),
 	addon_version="0.1.0",
 	addon_changelog=_("M0: Offline board navigation, PGN review, and public API client foundation."),
 	addon_author="Adilh",
-	addon_url=None,
-	addon_sourceURL=None,
+	addon_url="https://github.com/adil-adysh/chessbeacon",
+	addon_sourceURL="https://github.com/adil-adysh/chessbeacon",
 	addon_docFileName="readme.html",
 	addon_minimumNVDAVersion="2024.1",
 	addon_lastTestedNVDAVersion="2026.3.1",
