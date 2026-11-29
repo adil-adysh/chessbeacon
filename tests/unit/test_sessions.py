@@ -54,6 +54,17 @@ def test_event_unsubscribe_stops_future_delivery() -> None:
 	assert [(event.session_id, event.position_revision) for event in received] == [("game-1", 1)]
 
 
+def test_failing_event_listener_does_not_block_other_subscribers(caplog) -> None:
+	bus = SessionEventBus()
+	received = []
+	bus.subscribe(lambda _event: (_ for _ in ()).throw(RuntimeError("broken listener")))
+	bus.subscribe(received.append)
+	event = PositionChanged("game-1", 1)
+	bus.publish(event)
+	assert received == [event]
+	assert "Session event listener failed" in caplog.text
+
+
 def test_snapshot_rebuilds_an_independent_board_with_move_stack() -> None:
 	move = MoveRecord("e2e4", "e4", "e2", "e4", "white", False, None, "white pawn", ("e2", "e4"))
 	snapshot = SessionSnapshot(

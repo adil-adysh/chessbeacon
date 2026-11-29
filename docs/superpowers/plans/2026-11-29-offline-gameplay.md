@@ -42,7 +42,7 @@
 **Interfaces:**
 - Produces `SessionType`, `SessionStatus`, `PlayerKind`, `SessionAction`, immutable `PlayerRole`, `SessionResult`, `ClockSnapshot`, and `SessionSnapshot` values.
 - `SessionSnapshot` fields: `session_id: str`, `session_type: SessionType`, `position_revision: int`, `initial_fen: str`, `fen: str`, `move_uci: tuple[str, ...]`, `move_history: tuple[MoveRecord, ...]`, `white: PlayerRole`, `black: PlayerRole`, `turn: str`, `status: SessionStatus`, `result: SessionResult | None`, `actions: frozenset[SessionAction]`, `clock: ClockSnapshot | None`.
-- `GameSession` exposes `snapshot`, `subscribe(listener) -> unsubscribe`, `request_move(uci: str, expected_revision: int) -> str`, `perform_action(action: SessionAction) -> None`, and `close() -> None`.
+- `GameSession` exposes `snapshot`, `subscribe(listener) -> unsubscribe`, `request_move(uci: str, expected_revision: int, actor: PlayerKind = PlayerKind.HUMAN) -> str`, `perform_action(action: SessionAction) -> None`, and `close() -> None`.
 - Every `SessionEvent` has `session_id` and `position_revision`; typed events cover move accepted/rejected, snapshot changed, game ended, clock warning/expiration, engine error, and session closed.
 
 - [ ] **Step 1: Write failing immutable-model and event-subscription tests**
@@ -82,12 +82,14 @@
 
 **Files:**
 - Create: `addon/globalPlugins/accessibleLichess/accessible_lichess/sessions/offline.py`
+- Modify: `addon/globalPlugins/accessibleLichess/accessible_lichess/chess_core/board.py`
 - Test: `tests/unit/test_offline_session.py`
+- Test: `tests/unit/test_chess_core.py`
 - Modify: `addon/globalPlugins/accessibleLichess/accessible_lichess/sessions/__init__.py`
 
 **Interfaces:**
-- `OfflineGameSession(settings: GameSettings, *, session_id: str | None = None, random_color: Callable[[], bool] = secrets.choice, monotonic: Callable[[], float] = time.monotonic)` implements `GameSession`.
-- `request_move` validates `expected_revision`, status, turn ownership, UCI legality and promotion; it returns a request ID and emits an accepted/rejected event. Accepted moves update revision and snapshot exactly once.
+- `OfflineGameSession(settings: GameSettings, *, session_id: str | None = None, random_color: Callable[[], bool] | None = None, monotonic: Callable[[], float] = time.monotonic, initial_fen: str | None = None)` implements `GameSession`.
+- `request_move(uci, expected_revision, actor: PlayerKind = PlayerKind.HUMAN)` validates `expected_revision`, status, actor/turn ownership, UCI legality and promotion; it returns a request ID and emits an accepted/rejected event. Accepted moves update revision and snapshot exactly once. The constructor accepts `initial_fen` for validated PGN restoration and deterministic special-rule tests; the New Game UI always uses standard chess.
 - `perform_action` handles `PAUSE`, `RESUME`, `RESTART`, `UNDO`, `RESIGN`, `CLAIM_DRAW`, and `CLOSE` where valid. Actions are exposed by the snapshot only when legal for the current session status/roles.
 - `restore(snapshot, settings, ...)` is available to persistence and creates a paused session.
 
@@ -95,14 +97,19 @@
   - `test_session_starts_with_selected_color_and_engine_turn_when_human_is_black`
   - `test_random_color_chooser_is_deterministic_and_starts_engine_when_needed`
   - `test_local_human_session_accepts_both_turns_and_rejects_stale_revision`
+  - `test_engine_role_cannot_move_as_human_and_engine_actor_can_move`
   - `test_session_accepts_castling_en_passant_and_each_promotion_choice`
   - `test_session_ends_on_checkmate_stalemate_and_insufficient_material`
   - `test_claimable_draw_stays_active_until_explicit_claim`
+  - `test_claimable_draws_are_not_reported_as_automatic_game_over`
   - `test_resignation_pause_resume_restart_and_terminal_move_rejection`
   - `test_undo_removes_one_local_ply_and_restores_previous_snapshot`
+  - `test_engine_game_undo_removes_human_and_engine_plies_together`
+  - `test_clock_expiration_ends_once_and_rejects_later_moves`
+  - `test_session_close_is_idempotent_and_rejects_later_moves` covers shutdown.
 - [ ] **Step 2: Run** `python -m pytest tests/unit/test_offline_session.py -q`; expect failures for missing implementation.
 - [ ] **Step 3: Implement authoritative state and transitions.** Use `BoardState`/bundled python-chess. Automatic results use `outcome(claim_draw=False)`; valid draw claims require `can_claim_draw()`.
-- [ ] **Step 4: Run** `python -m pytest tests/unit/test_sessions.py tests/unit/test_offline_clock.py tests/unit/test_offline_session.py -q`; expect all session tests to pass.
+- [ ] **Step 4: Run** `python -m pytest tests/unit/test_sessions.py tests/unit/test_offline_clock.py tests/unit/test_offline_session.py tests/unit/test_chess_core.py -q`; expect all session and automatic-draw tests to pass.
 - [ ] **Step 5: Commit** `feat: implement offline game sessions`.
 
 ### Task 4: Add asynchronous engine-opponent requests

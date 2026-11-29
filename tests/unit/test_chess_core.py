@@ -166,3 +166,10 @@ def test_move_record_contains_moving_piece_and_changed_squares(fen, uci, moving_
 	move = BoardState(fen).push_uci(uci)
 	assert move.moving_piece == moving_piece
 	assert set(move.changed_squares) == set(changed_squares)
+
+
+def test_claimable_draws_are_not_reported_as_automatic_game_over() -> None:
+	fifty_move_claim = BoardState("r3k3/8/8/8/8/8/8/R3K3 w - - 100 50")
+	assert fifty_move_claim.board.can_claim_fifty_moves()
+	assert fifty_move_claim.is_game_over is False
+	assert fifty_move_claim.game_over_reason is None

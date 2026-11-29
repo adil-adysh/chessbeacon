@@ -1,0 +1,333 @@
+from __future__ import annotations
+
+import threading
+import time
+import uuid
+from collections.abc import Callable
+
+import chess
+
+from ..chess_core.board import BoardState, MoveRecord, _record_move
+from ..offline.clock import GameClock
+from ..offline.game_settings import GameSettings, OpponentKind
+from .base import SessionEventBus
+from .models import (
+	ClockExpired,
+	ClockSnapshot,
+	EngineError,
+	GameEnded,
+	GameResult,
+	MoveAccepted,
+	MoveRejected,
+	PlayerKind,
+	PlayerRole,
+	PositionChanged,
+	SessionAction,
+	SessionClosed,
+	SessionSnapshot,
+	SessionStatus,
+	SessionType,
+)
+
+
+class OfflineGameSession:
+	"""Owns authoritative state and lifecycle for one local offline chess game."""
+
+	def __init__(
+		self,
+		settings: GameSettings,
+		*,
+		session_id: str | None = None,
+		random_color: Callable[[], bool] | None = None,
+		monotonic: Callable[[], float] = time.monotonic,
+		initial_fen: str | None = None,
+	):
+		self._settings = settings
+		self._session_id = session_id or uuid.uuid4().hex
+		self._monotonic = monotonic
+		self._initial_board = BoardState(initial_fen)
+		self._board = BoardState(self._initial_board.board)
+		self._human_color = settings.resolve_human_color(random_color)
+		self._white = self._player_role("white")
+		self._black = self._player_role("black")
+		self._revision = 0
+		self._status = SessionStatus.ACTIVE
+		self._result: GameResult | None = None
+		self._events = SessionEventBus()
+		self._lock = threading.RLock()
+		self._undo_stack: list[tuple[chess.Board, ClockSnapshot | None]] = []
+		self._clock = (
+			GameClock(settings.initial_seconds, settings.increment_seconds, monotonic=monotonic)
+			if settings.initial_seconds is not None
+			else None
+		)
+		if self._clock is not None:
+			self._clock.start(self._side(self._board.board.turn))
+		with self._lock:
+			events: list = []
+			self._finish_on_board_outcome(events)
+			self._publish(events)
+
+	@property
+	def snapshot(self) -> SessionSnapshot:
+		with self._lock:
+			return self._snapshot()
+
+	@property
+	def settings(self) -> GameSettings:
+		return self._settings
+
+	@property
+	def events(self) -> SessionEventBus:
+		return self._events
+
+	def subscribe(self, listener: Callable) -> Callable[[], None]:
+		return self._events.subscribe(listener)
+
+	def request_move(
+		self,
+		uci: str,
+		expected_revision: int,
+		actor: PlayerKind = PlayerKind.HUMAN,
+	) -> str:
+		request_id = uuid.uuid4().hex
+		with self._lock:
+			events: list = []
+			if self._expire_flagfall(events):
+				events.append(MoveRejected(self._session_id, self._revision, request_id, "The game ended on time."))
+			elif expected_revision != self._revision:
+				events.append(MoveRejected(self._session_id, self._revision, request_id, "The position changed before this move was applied."))
+			elif self._status is not SessionStatus.ACTIVE:
+				events.append(MoveRejected(self._session_id, self._revision, request_id, "The game is not active."))
+			else:
+				try:
+					actor = PlayerKind(actor)
+					expected_actor = self._role_for_color(self._side(self._board.board.turn)).kind
+					if actor is not expected_actor:
+						raise ValueError("It is not this player's turn.")
+					self._undo_stack.append((self._board.board.copy(stack=True), self._clock.snapshot() if self._clock else None))
+					move = self._board.push_uci(uci)
+					events.append(MoveAccepted(self._session_id, self._revision + 1, request_id, move))
+					if self._clock is not None:
+						self._clock.switch_turn(self._side(self._board.board.turn))
+					self._revision += 1
+					self._finish_on_board_outcome(events)
+					if self._status is SessionStatus.ACTIVE:
+						self._expire_flagfall(events)
+					events.append(PositionChanged(self._session_id, self._revision, self._snapshot()))
+				except (TypeError, ValueError) as error:
+					if self._undo_stack and self._undo_stack[-1][0].fen() == self._board.fen:
+						self._undo_stack.pop()
+					events.append(MoveRejected(self._session_id, self._revision, request_id, str(error)))
+			self._publish(events)
+		return request_id
+
+	def perform_action(self, action: SessionAction) -> None:
+		action = SessionAction(action)
+		with self._lock:
+			if action not in self._snapshot().actions:
+				raise ValueError(f"Action {action.value} is not available in this game state")
+			events: list = []
+			if action is SessionAction.PAUSE:
+				self._status = SessionStatus.PAUSED
+				if self._clock is not None:
+					self._clock.pause()
+			elif action is SessionAction.RESUME:
+				self._status = SessionStatus.ACTIVE
+				if self._clock is not None:
+					self._clock.resume()
+			elif action is SessionAction.RESTART:
+				self._board = BoardState(self._initial_board.board)
+				self._undo_stack.clear()
+				self._result = None
+				self._status = SessionStatus.ACTIVE
+				self._revision += 1
+				self._reset_clock()
+				self._finish_on_board_outcome(events)
+			elif action is SessionAction.UNDO:
+				self._undo()
+			elif action is SessionAction.RESIGN:
+				self._resign(events)
+			elif action is SessionAction.CLAIM_DRAW:
+				self._claim_draw(events)
+			elif action is SessionAction.RETRY_ENGINE:
+				self._status = SessionStatus.ACTIVE
+				if self._clock is not None:
+					self._clock.resume()
+			elif action is SessionAction.CLOSE:
+				self._status = SessionStatus.CLOSED
+				if self._clock is not None:
+					self._clock.pause()
+				events.append(SessionClosed(self._session_id, self._revision))
+			if action is not SessionAction.CLOSE:
+				events.append(PositionChanged(self._session_id, self._revision, self._snapshot()))
+			self._publish(events)
+
+	def engine_failed(self, request_id: str, message: str) -> None:
+		with self._lock:
+			if self._status is not SessionStatus.ACTIVE:
+				return
+			self._status = SessionStatus.ENGINE_ERROR
+			if self._clock is not None:
+				self._clock.pause()
+			events = [
+				EngineError(self._session_id, self._revision, request_id, message),
+				PositionChanged(self._session_id, self._revision, self._snapshot()),
+			]
+			self._publish(events)
+
+	def poll_clock(self) -> None:
+		with self._lock:
+			events: list = []
+			self._expire_flagfall(events)
+			self._publish(events)
+
+	def close(self) -> None:
+		with self._lock:
+			if self._status is SessionStatus.CLOSED:
+				return
+			self._status = SessionStatus.CLOSED
+			if self._clock is not None:
+				self._clock.pause()
+			self._publish([SessionClosed(self._session_id, self._revision)])
+
+	def _snapshot(self) -> SessionSnapshot:
+		moves, history = self._move_history()
+		return SessionSnapshot(
+			session_id=self._session_id,
+			session_type=SessionType.OFFLINE,
+			position_revision=self._revision,
+			initial_fen=self._initial_board.fen,
+			fen=self._board.fen,
+			move_uci=moves,
+			move_history=history,
+			white=self._white,
+			black=self._black,
+			turn=self._board.side_to_move,
+			status=self._status,
+			result=self._result,
+			actions=frozenset(self._available_actions()),
+			clock=self._clock.snapshot() if self._clock is not None else None,
+		)
+
+	def _available_actions(self) -> set[SessionAction]:
+		if self._status is SessionStatus.CLOSED:
+			return set()
+		actions = {SessionAction.CLOSE}
+		if self._status is SessionStatus.ACTIVE:
+			actions.update((SessionAction.PAUSE, SessionAction.RESIGN, SessionAction.RESTART))
+			if self._undo_stack:
+				actions.add(SessionAction.UNDO)
+			if self._board.board.can_claim_draw():
+				actions.add(SessionAction.CLAIM_DRAW)
+		elif self._status is SessionStatus.PAUSED:
+			actions.update((SessionAction.RESUME, SessionAction.RESIGN, SessionAction.RESTART))
+			if self._undo_stack:
+				actions.add(SessionAction.UNDO)
+			if self._board.board.can_claim_draw():
+				actions.add(SessionAction.CLAIM_DRAW)
+		elif self._status is SessionStatus.ENGINE_ERROR:
+			actions.update((SessionAction.RETRY_ENGINE, SessionAction.RESIGN, SessionAction.RESTART))
+		elif self._status is SessionStatus.COMPLETED:
+			actions.add(SessionAction.RESTART)
+		return actions
+
+	def _move_history(self) -> tuple[tuple[str, ...], tuple[MoveRecord, ...]]:
+		board = self._initial_board.board.copy(stack=False)
+		moves = tuple(move.uci() for move in self._board.board.move_stack)
+		history: list[MoveRecord] = []
+		for move in self._board.board.move_stack:
+			history.append(_record_move(board, move))
+			board.push(move)
+		return moves, tuple(history)
+
+	def _undo(self) -> None:
+		move_count = 2 if self._settings.opponent is OpponentKind.ENGINE else 1
+		if len(self._undo_stack) < move_count:
+			move_count = len(self._undo_stack)
+		for _ in range(move_count):
+			board, clock_snapshot = self._undo_stack.pop()
+			self._board = BoardState(board)
+		self._result = None
+		was_active = self._status is SessionStatus.ACTIVE
+		self._status = SessionStatus.ACTIVE if was_active or self._status is SessionStatus.ENGINE_ERROR else SessionStatus.PAUSED
+		self._revision += 1
+		if self._clock is not None and clock_snapshot is not None:
+			self._clock.restore(clock_snapshot)
+			if self._status is SessionStatus.ACTIVE:
+				self._clock.resume()
+
+	def _resign(self, events: list) -> None:
+		resigning_side = self._human_color if self._settings.opponent is OpponentKind.ENGINE else self._board.side_to_move
+		winner = "black" if resigning_side == "white" else "white"
+		self._finish(GameResult("0-1" if winner == "black" else "1-0", "resignation", winner), events)
+
+	def _claim_draw(self, events: list) -> None:
+		if self._board.board.can_claim_fifty_moves():
+			termination = "fifty-move rule"
+		else:
+			termination = "threefold repetition"
+		self._finish(GameResult("1/2-1/2", termination), events)
+
+	def _finish_on_board_outcome(self, events: list) -> None:
+		outcome = self._board.board.outcome(claim_draw=False)
+		if outcome is None:
+			return
+		winner = self._side(outcome.winner) if outcome.winner is not None else None
+		result = outcome.result()
+		termination = outcome.termination.name.lower().replace("_", " ")
+		self._finish(GameResult(result, termination, winner), events)
+
+	def _expire_flagfall(self, events: list) -> bool:
+		if self._clock is None or self._status is not SessionStatus.ACTIVE:
+			return False
+		flagged_side = self._clock.flag_fallen()
+		if flagged_side is None:
+			return False
+		opponent = "black" if flagged_side == "white" else "white"
+		can_mate = not self._board.board.has_insufficient_material(opponent == "white")
+		if can_mate:
+			result = GameResult("0-1" if opponent == "black" else "1-0", "time forfeit", opponent)
+		else:
+			result = GameResult("1/2-1/2", "time forfeit")
+		events.append(ClockExpired(self._session_id, self._revision, flagged_side, result))
+		self._finish(result, events)
+		events.append(PositionChanged(self._session_id, self._revision, self._snapshot()))
+		return True
+
+	def _finish(self, result: GameResult, events: list | None = None) -> None:
+		self._result = result
+		self._status = SessionStatus.COMPLETED
+		if self._clock is not None:
+			self._clock.pause()
+		if events is not None:
+			events.append(GameEnded(self._session_id, self._revision, result))
+
+	def _reset_clock(self) -> None:
+		if self._settings.initial_seconds is None:
+			self._clock = None
+			return
+		self._clock = GameClock(
+			self._settings.initial_seconds,
+			self._settings.increment_seconds,
+			monotonic=self._monotonic,
+		)
+		self._clock.start(self._board.side_to_move)
+
+	def _player_role(self, side: str) -> PlayerRole:
+		if self._settings.opponent is OpponentKind.HUMAN:
+			return PlayerRole(side, PlayerKind.HUMAN, self._settings.white_name if side == "white" else self._settings.black_name)
+		is_human = side == self._human_color
+		name = (self._settings.white_name if side == "white" else self._settings.black_name) if is_human else "Stockfish"
+		return PlayerRole(side, PlayerKind.HUMAN if is_human else PlayerKind.ENGINE, name)
+
+	def _role_for_color(self, side: str) -> PlayerRole:
+		return self._white if side == "white" else self._black
+
+	@staticmethod
+	def _side(color: chess.Color) -> str:
+		return "white" if color else "black"
+
+	def _publish(self, events: list) -> None:
+		for event in events:
+			self._events.publish(event)

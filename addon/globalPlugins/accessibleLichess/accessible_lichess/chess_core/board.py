@@ -67,21 +67,15 @@ class BoardState:
 
 	@property
 	def is_game_over(self) -> bool:
-		return self.board.is_game_over(claim_draw=True)
+		return self.board.outcome(claim_draw=False) is not None
 
 	@property
 	def game_over_reason(self) -> str | None:
-		if self.board.is_checkmate():
-			return "checkmate"
-		if self.board.is_stalemate():
-			return "stalemate"
-		if self.board.is_insufficient_material():
-			return "draw by insufficient material"
-		if self.board.is_fifty_moves():
-			return "draw by fifty-move rule"
-		if self.board.is_repetition(3):
-			return "draw by repetition"
-		return None
+		outcome = self.board.outcome(claim_draw=False)
+		if outcome is None:
+			return None
+		termination = outcome.termination.name.lower().replace("_", " ")
+		return "checkmate" if termination == "checkmate" else f"draw by {termination}"
 
 	@property
 	def last_move(self) -> MoveRecord | None:
