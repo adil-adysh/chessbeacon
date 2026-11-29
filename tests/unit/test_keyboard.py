@@ -41,3 +41,16 @@ def test_lichess_clock_analysis_and_variation_gestures_map_to_semantic_actions()
 	assert map_board_gesture(KeyGesture("A", shift=True, alt=True), board_focused=True, command_focused=False).name == "analysis_prev_line"
 	assert map_board_gesture(KeyGesture("D", shift=True, alt=True), board_focused=True, command_focused=False).name == "analysis_next_line"
 	assert map_board_gesture(KeyGesture("V"), board_focused=False, command_focused=False) is None
+
+
+def test_spectator_home_and_end_return_to_live_and_latest_pgn_positions() -> None:
+	assert map_board_gesture(
+		KeyGesture("HOME"), board_focused=True, command_focused=False, spectator_mode=True
+	).name == "return_live"
+	assert map_board_gesture(
+		KeyGesture("END"), board_focused=True, command_focused=False, spectator_mode=True
+	).name == "latest_position"
+	assert map_board_gesture(
+		KeyGesture("HOME"), board_focused=True, command_focused=True, spectator_mode=True
+	) is None
+	assert map_board_gesture(KeyGesture("HOME"), board_focused=True, command_focused=False) is None

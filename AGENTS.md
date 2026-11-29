@@ -2,7 +2,7 @@
 
 ## Purpose and current scope
 
-ChessBeacon is a keyboard-first chess add-on for the NVDA screen reader. The repository is [adil-adysh/chessbeacon](https://github.com/adil-adysh/chessbeacon). Its current implementation includes offline chess, PGN review, local UCI engine analysis, and authenticated standard Lichess gameplay. Preserve offline functionality as broadcast and other online features evolve; live broadcast viewing is not implemented.
+ChessBeacon is a keyboard-first chess add-on for the NVDA screen reader. The repository is [adil-adysh/chessbeacon](https://github.com/adil-adysh/chessbeacon). Its current implementation includes offline chess, PGN review, local UCI engine analysis, authenticated standard Lichess gameplay, and read-only spectating of active Arena tournament games. Preserve offline functionality as other online features evolve; broadcast round browsing remains separate and is not implemented.
 
 **Names in the code are not fully rebranded:** the NVDA global-plugin package and installed add-on ID are currently `accessibleLichess`, its pure-Python package is `accessible_lichess`, and the artifact is `accessibleLichess-*.nvda-addon`. ChessBeacon is the product/repository name. Do not rename import paths or the manifest ID incidentally; coordinate changes across imports, SCons, packaging checks, docs, and upgrade compatibility.
 
@@ -71,7 +71,7 @@ Some documentation may lag the code (for example the architecture prose refers t
 ## Engine and fair-play boundary
 
 - The local UCI integration uses `chess.engine` from python-chess, an external user-configured executable, worker execution, bounded engine lifecycle, cancellation, stale-result protection, and temporary boards for MultiPV exploration. Preserve these boundaries. Do not ship or silently download Stockfish by default.
-- **Never make engine evaluation, candidate moves, AI coaching, tablebase evaluation or external assistance available in an active competitive game against a human**, including correspondence play. Enforce capabilities at the controller/service boundary, not only by hiding UI controls; all future MCP routes obey the same policy.
+- **Never make engine evaluation, candidate moves, AI coaching, tablebase evaluation or external assistance available to the user's own active competitive game against a human**, including correspondence play. Read-only analysis of someone else's public spectator game is allowed only while the user's account has no active competitive game; the account-wide guard must disable it whenever the user is playing or participating in any competitive game. Enforce capabilities at the controller/service boundary, not only by hiding UI controls; all future MCP routes obey the same policy.
 - Recheck the game context at search start and on every transition that might invalidate a running search; cancel and discard disallowed results.
 - Do not treat present policy stubs as evidence that future online gameplay already enforces fair play.
 

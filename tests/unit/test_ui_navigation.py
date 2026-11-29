@@ -168,7 +168,7 @@ def test_non_workspace_destinations_do_not_map_to_a_workspace_page(activity: Act
 		workspace_page_for(activity)
 
 
-def test_main_menu_entries_have_the_requested_order_and_unavailable_broadcast_label() -> None:
+def test_main_menu_exposes_a_tournament_watching_destination() -> None:
 	assert [entry.activity for entry in MAIN_MENU_ENTRIES] == [
 		Activity.CONTINUE_GAME,
 		Activity.OFFLINE,
@@ -179,8 +179,9 @@ def test_main_menu_entries_have_the_requested_order_and_unavailable_broadcast_la
 		Activity.HELP,
 	]
 	watch_live = next(entry for entry in MAIN_MENU_ENTRIES if entry.activity is Activity.WATCH_LIVE)
-	assert "unavailable" in watch_live.label.casefold()
-	assert watch_live.description == "Live broadcasts are not available in this version."
+	assert watch_live.label == "Watch Live"
+	assert "tournament" in watch_live.description.casefold()
+	assert "games" in watch_live.description.casefold()
 
 
 def test_account_status_shows_username_or_signed_out_state_without_secrets() -> None:
@@ -238,3 +239,4 @@ def test_context_help_explains_the_current_activity() -> None:
 	assert "Lichess" in context_help_text(Activity.ONLINE)
 	assert "engine" in context_help_text(Activity.REVIEW_ANALYZE).casefold()
 	assert "Escape" in context_help_text(Activity.MAIN_MENU)
+	assert "tournament" in context_help_text(Activity.WATCH_LIVE).casefold()

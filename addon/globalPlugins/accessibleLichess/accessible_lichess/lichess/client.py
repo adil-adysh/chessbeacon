@@ -78,6 +78,41 @@ class LichessClient:
 			raise ValueError("Lichess user response contains an invalid title")
 		return PublicUser(data["id"], data["username"], title)
 
+	def get_text(self, path: str, *, accept: str = "text/plain") -> str:
+		"""Read a public text export from Lichess on a worker thread."""
+		with self._open_request(path, accept=accept) as response:
+			try:
+				return response.read().decode("utf-8")
+			except TimeoutError as error:
+				raise LichessTimeoutError("Lichess response timed out") from error
+			except OSError as error:
+				raise LichessConnectionError("Could not read Lichess response") from error
+			except UnicodeDecodeError as error:
+				raise ValueError("Lichess response contains invalid UTF-8") from error
+
+	def open_stream(self, path: str, *, accept: str = "application/x-ndjson") -> LichessStream:
+		"""Open an independent public stream; the returned handle owns its response."""
+		if not path.startswith("/") or path.startswith("//"):
+			raise ValueError("path must be an absolute Lichess API path")
+		if not self._request_lock.acquire(timeout=self._timeout):
+			raise LichessTimeoutError("Timed out waiting to open a Lichess stream")
+		response: HTTPResponse | None = None
+		try:
+			response = self._transport(
+				BASE_URL + path,
+				self._timeout,
+				{"Accept": accept, "User-Agent": USER_AGENT},
+			)
+			if response.status_code >= 400:
+				self._raise_http_error(response)
+			return LichessStream(response)
+		except BaseException:
+			if response is not None:
+				response.close()
+			raise
+		finally:
+			self._request_lock.release()
+
 	def iter_ndjson(
 		self,
 		path: str,

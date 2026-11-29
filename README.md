@@ -6,7 +6,7 @@ ChessBeacon is a keyboard-first NVDA add-on for offline chess, PGN review, local
 
 Build `accessibleLichess-0.1.0.nvda-addon` as described below, then open the file in Windows and approve NVDA's add-on installer. Restart NVDA when prompted.
 
-Press **NVDA+Alt+C** to open the ChessBeacon main menu. Choose **Continue Game**, **Play Offline**, **Play Online**, **Watch Live**, **Review & Analyze**, **Settings**, or **Help**. Watch Live is explicitly unavailable in this version. Play Online starts at the Lichess account controls: connect with browser sign-in, see the connected username, refresh games, or disconnect and revoke access. No Lichess password is entered into ChessBeacon. Returning to the menu hides the workspace without closing its game session.
+Press **NVDA+Alt+C** to open the ChessBeacon main menu. Choose **Continue Game**, **Play Offline**, **Play Online**, **Watch Live**, **Review & Analyze**, **Settings**, or **Help**. Watch Live lists current Lichess Arena tournaments and the games in progress in a selected tournament; choose a game to open the read-only spectator board. Previous/next move review, engine analysis, and Home/End shortcuts are available there. Analysis is disabled while your Lichess account has any active competitive game. Play Online starts at the account controls: connect with browser sign-in, refresh games, or disconnect and revoke access. No Lichess password is entered into ChessBeacon. Returning to the menu hides the workspace without closing its game session.
 
 ## Board interaction
 
@@ -18,7 +18,7 @@ Engine-opponent moves use the UCI `play` operation and are validated against the
 
 PGN review remains read-only and supports previous/next move navigation. Local engine analysis is also available for completed-game review. Connect from the **Lichess online play** panel to authenticate in your browser, challenge players, resume standard games, submit moves, read clocks, and use game actions. Online state follows Lichess server streams; an active game disables engine recommendations through controller and service policy. Completed games can be imported by game ID for offline review or saved as PGN. PGN parsing errors leave the current position unchanged.
 
-The persistent workspace has separate Offline, Online, Review & Analyze, and Settings pages. Online pages begin with account controls; when connected, focus starts at **Refresh games**, otherwise at **Connect account**. Disconnect is blocked during an active game. See [docs/ui_navigation.md](docs/ui_navigation.md) for navigation, focus, account, and session details.
+The persistent board workspace has separate Offline, Online, Review & Analyze, and Settings pages. Watch Live is a separate main-menu flow, so tournament browsing does not duplicate controls on the ordinary board. Online pages begin with account controls; when connected, focus starts at **Refresh games**, otherwise at **Connect account**. Disconnect is blocked during an active game. See [docs/ui_navigation.md](docs/ui_navigation.md) for navigation, focus, account, and session details.
 
 ## Development
 
@@ -35,4 +35,4 @@ The NVDA dialog itself requires a running NVDA instance and is not verified by t
 
 ## Scope
 
-Broadcast discovery/spectating, matchmaking, puzzles and MCP are not implemented. Online play currently supports standard chess and direct challenges. See [docs/roadmap.md](docs/roadmap.md) and the [engine integration guide](docs/engine_integration.md).
+Broadcast round browsing, matchmaking, puzzles and MCP are not implemented. Online play currently supports standard chess and direct challenges. Watch Live covers current Arena tournament games and uses the public spectator feed. See [docs/roadmap.md](docs/roadmap.md) and the [engine integration guide](docs/engine_integration.md).

@@ -47,6 +47,20 @@ Installed-package run: 2026-11-29, NVDA 2026.3.1, built from this branch as `acc
 | Context help | F1 from menu and workspace | Relevant help opens without changing game/session state | | Not run |
 | Live online move journey | Open active game, submit move, observe server confirmation/opponent reply | Server-authoritative position and clocks update without focus theft | No ongoing game was available; no challenge/game was created | Not run |
 
+## Watch Live tournament and spectator acceptance — current branch
+
+Installed-package run: 2026-11-29, NVDA 2026.3.1, rebuilt and reinstalled `accessibleLichess-0.1.0.nvda-addon`. The installed `spectator_stream.py` and `nvda_integration.py` SHA-256 hashes matched the workspace build. The Lichess account was disconnected and had no active games. Speech Viewer text was not captured; control names and status labels below came from NVDA UI Automation.
+
+| Scenario | Action | Expected focus/speech | Observed text and focus name/role | Pass |
+| --- | --- | --- | --- | --- |
+| Open tournament browser | NVDA+Alt+C, choose Watch Live | Separate dialog; no tournament list on the normal board | `ChessBeacon — Watch Live`; 14 active Arena tournaments; tournament list received focus | Pass |
+| Load tournament games | Select a standard Arena and activate Load games | Network scan runs off the UI thread; only started games appear | Selected Arena returned 32 in-progress entries while its stream was scanning; list items exposed players, time control, variant and game ID | Pass |
+| Open public game | Open a listed standard game using a custom starting FEN | Read-only spectator dialog connects and renders confirmed position | `Spectator connection: connected`; board square `E4, white pawn`; history label: `Validated PGN history is available through the latest confirmed position.` | Pass |
+| Review previous move | Shift+A on the board | Board shows earlier PGN position; live snapshot continues | `Reviewing move 1, black to move. 9 plies behind latest available.` | Pass |
+| Return to live | Home on the board | Return to latest available spectator position | Status changed to `Following latest available position`; subsequent stream updates continued changing the board while focus stayed on a square button | Pass |
+| Standard custom start | Watch a game marked `fromPosition` by Lichess | Treat its valid FEN as standard chess | Spectator stream connected and rendered the custom-FEN game after the session variant fix | Pass |
+| Engine analysis control and eligibility | Inspect and activate Analyze current position while account is disconnected | Analysis control is available when own account has no active competitive game | `Analyze current position` was present and enabled. No UCI executable is configured, so an engine search/result and PV exploration could not be verified in this run. Account-active denial is covered by `test_spectator_analysis_checks_account_guard_and_tracks_only_viewed_position`. | Partial |
+
 ## Lichess commands and traversal
 
 | Scenario | Action | Expected focus/speech | Observed text and focus name/role | Pass |

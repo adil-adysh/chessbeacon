@@ -1,5 +1,7 @@
 # Main Menu and Shared Workspace Implementation Plan
 
+> **Superseded note:** The initial plan treated Watch Live as unavailable. It now opens the Arena tournament browser described in `2026-11-29-tournament-watch.md`.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Replace the single-screen entry experience with an accessible ChessBeacon main menu and activity-focused workspace navigation that preserves offline, online, review, and engine sessions across menu transitions.
@@ -18,7 +20,7 @@
 - Engine recommendations remain denied during any active competitive Lichess game, including through menu navigation.
 - Returning to the menu must not close/resign/abort games, discard offline progress, clear pending moves, or start duplicate workers/streams.
 - Network and UCI operations remain off the NVDA UI thread.
-- Watch Live only reports “Live broadcasts are not available in this version.”
+- Watch Live opens current Arena tournaments and their started games through the separate spectator browser.
 - Do not claim NVDA runtime or live-rated-play verification from unit tests.
 
 ## Review Focus
@@ -81,7 +83,7 @@
 - [ ] **Step 3: Implement** activity page organization and route actions into existing methods; do not create second OAuth, engine, session, or stream instances.
 - [ ] **Step 4: Run** `python -m pytest tests/unit/test_ui_navigation.py tests/unit/test_keyboard.py tests/unit/test_controller.py -q` and Ruff.
 
-### Task 4: Continue Game, account actions, unavailable Watch Live, Settings, and Help
+### Task 4: Continue Game, account actions, Watch Live, Settings, and Help
 
 **Files:**
 - Modify: `addon/globalPlugins/accessibleLichess/nvda_integration.py`
@@ -91,9 +93,9 @@
 **Interfaces:**
 - Continue Game routes to an in-memory offline game, an existing Lichess game after authoritative reconnect, or an accessible choice/empty-state dialog. Saved offline games remain selectable through the existing PGN resume flow.
 - The menu account summary displays “Not connected” or the username. The Play Online page uses existing connect/logout methods and never displays tokens.
-- Watch Live shows the exact unavailable message; Settings and Help open accessible activity views.
+- Watch Live opens tournament discovery; Settings and Help open accessible activity views.
 
-- [x] **Step 1: Add failing tests** for no-game choices, offline/online session selection, account summary formatting, and Watch Live unavailable wording.
+- [x] **Step 1: Add failing tests** for no-game choices, offline/online session selection, account summary formatting, and Watch Live routing.
 - [x] **Step 2: Run** `python -m pytest tests/unit/test_ui_navigation.py -q`; confirm the new behavior failed before implementation.
 - [x] **Step 3: Implement** menu routing by calling existing PGN/OAuth/game/session methods; do not mutate online board state before stream synchronization.
 - [x] **Step 4: Run** targeted tests, full pytest, and Ruff.

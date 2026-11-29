@@ -105,6 +105,11 @@ class EngineAnalysisController:
 			self._active_search_id = None
 		self._service.shutdown()
 
+	def release(self) -> None:
+		"""Detach this controller without shutting down a shared engine service."""
+		self.stop_analysis()
+		self._unsubscribe()
+
 	def _on_position_change(self) -> None:
 		with self._lock:
 			self._generation += 1

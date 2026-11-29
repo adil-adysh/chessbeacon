@@ -1,5 +1,7 @@
 # ChessBeacon Main Menu and Shared Workspace Design
 
+> **Superseded note:** Watch Live was initially scoped as unavailable. The implemented flow now browses active Arena tournaments and opens public spectator games; see `2026-11-29-tournament-watch-design.md`.
+
 Date: 2026-11-29
 
 ## Intent
@@ -14,12 +16,12 @@ Replace the single multipurpose ChessBeacon dialog with a keyboard-first applica
 - Reuse existing controller, session, OAuth, challenge, game, PGN, and engine services; online resumes must reconnect and synchronize before enabling moves.
 - Extract a reusable workspace that presents board state and only the actions allowed by the active session.
 - Preserve server-authoritative online state, account-wide engine restrictions, offline unsaved-progress protections, and asynchronous worker ownership.
-- Mark Watch Live unavailable with the requested message; do not fabricate broadcast functionality.
+- Route Watch Live to current Arena tournament/game discovery and the public read-only spectator viewer. Official broadcast round discovery remains a separate future workflow.
 - Update architecture, keyboard, roadmap, README, and NVDA checklist documentation as behaviors migrate.
 
 ## Non-goals
 
-- Implementing broadcast discovery, spectating, or a BroadcastSession.
+- Implementing official broadcast round discovery or a BroadcastSession.
 - Rewriting chess rules, creating a second Lichess client, or changing OAuth/token storage.
 - Claiming rated-game readiness or NVDA runtime accessibility based on mocked tests.
 - Renaming `accessibleLichess`, `accessible_lichess`, or the add-on ID.
@@ -52,7 +54,7 @@ PR #5 remains open on GitHub and diverges from `origin/main`. Current `main` inc
 - Main-menu arrow keys change the selected entry; Enter activates it; Tab and Shift+Tab traverse controls; Escape returns to the previous surface or dismisses the menu according to the navigation stack.
 - F1 opens contextual help. Ctrl+Shift+M is not added unless its interaction with current NVDA/app shortcuts is verified; it is not required for this design.
 - Board shortcuts remain scoped to board focus; command input keeps native text behavior. No global interception is added beyond the existing opening gesture.
-- Watch Live opens a short accessible status view stating: “Live broadcasts are not available in this version.”
+- Watch Live opens the current Arena tournament browser; selecting a started standard chess game opens its separate public spectator workspace.
 - Focus moves into the workspace at the remembered square and that square is announced once. Async opponent updates refresh the board and speech without changing focus or selecting a piece.
 
 ## Delivery phases

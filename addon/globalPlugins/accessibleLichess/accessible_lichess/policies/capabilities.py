@@ -36,5 +36,6 @@ def capability_allowed(context: GameContext, capability: Capability) -> bool:
 			GameContext.LOCAL_ENGINE_GAME,
 			GameContext.COMPLETED_GAME_REVIEW,
 			GameContext.TRAINING,
+			GameContext.LIVE_SPECTATOR,
 		}
 	return True

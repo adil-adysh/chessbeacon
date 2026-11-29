@@ -37,6 +37,8 @@ from globalPlugins.accessibleLichess.accessible_lichess.controller.commands impo
 		("l last", BoardCommand("announce_last_move", None)),
 		("last", BoardCommand("announce_last_move", None)),
 		("o", BoardCommand("announce_opponent", None)),
+		("live", BoardCommand("return_live", None)),
+		("stop", BoardCommand("analysis_stop", None)),
 	],
 )
 def test_parse_board_command(text: str, expected: BoardCommand) -> None:

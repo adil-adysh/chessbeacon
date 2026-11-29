@@ -7,12 +7,12 @@ Press **NVDA+Alt+C** from any application to open ChessBeacon's native wx main m
 1. Continue Game
 2. Play Offline
 3. Play Online
-4. Watch Live — unavailable
+4. Watch Live
 5. Review & Analyze
 6. Settings
 7. Help
 
-Use Up/Down and Enter, or Tab/Shift+Tab to move among the list, Open, and Back. Escape returns to the previous ChessBeacon screen. F1 opens contextual help. The selected entry's description is displayed beside the list. Watch Live reports “Live broadcasts are not available in this version.” The main menu shows the Lichess account state and points to Play Online for account actions.
+Use Up/Down and Enter, or Tab/Shift+Tab to move among the list, Open, and Back. Escape returns to the previous ChessBeacon screen. F1 opens contextual help. The selected entry's description is displayed beside the list. Watch Live opens a separate browser for current Arena tournaments and their ongoing games. It does not add tournament controls or a second activity list to the board. The main menu shows the Lichess account state and points to Play Online for account actions.
 
 Continue Game offers the current unfinished offline game, active/ongoing Lichess games, and a saved offline PGN picker. If multiple sessions are available, choose one from the accessible list. An online selection first connects and synchronizes with Lichess; its cached position is not treated as authoritative. With no open session, the menu explains how to locate a saved game or connect to Lichess.
 
@@ -24,9 +24,13 @@ Play Online opens at the account controls. When signed out, focus begins at **Co
 
 The Online page also provides incoming/outgoing challenge lists, direct challenge creation, ongoing-game selection, active-game controls, and completed-game import/save. Current online gameplay supports standard chess. Unsupported variants are identified and continue to hold the account-wide engine restriction until authoritative account state confirms all competitive games have ended.
 
+## Watch Live
+
+Watch Live loads the public current Arena tournament list in a background worker. Choose a tournament and activate **Load games** to read its game stream; only entries with status `started` appear. Choose a game and activate **Watch selected game**. The watcher remains read-only, uses the delayed public spectator feed, and supports PGN history navigation and engine analysis. Engine analysis is disabled whenever the user's account has any active competitive game. The selected game's board has **Home** to return to the latest available live position and **End** to return to the latest confirmed PGN history position. `Shift+A` / `Shift+D` move through history; incoming updates never steal focus.
+
 ## Shared board workspace
 
-Offline, Online, Review & Analyze, and Settings use the same persistent workspace window. Board navigation follows the existing Lichess Blind Mode-inspired commands documented in [keyboard_commands.md](keyboard_commands.md). Opening an offline, online, or review activity focuses the remembered board square. Settings focuses its first settings control. Opening Play Online focuses its account entry control. Focus stays on its current square when asynchronous game snapshots update the board.
+Offline, Online, Review & Analyze, and Settings use the same persistent workspace window. Watch Live and its selected-game viewer are separate menu flows. Board navigation follows the existing Lichess Blind Mode-inspired commands documented in [keyboard_commands.md](keyboard_commands.md). Opening an offline, online, or review activity focuses the remembered board square. Settings focuses its first settings control. Opening Play Online focuses its account entry control. Focus stays on its current square when asynchronous game snapshots update the board.
 
 Board keys are scoped to a board square. Command text controls and other native controls retain normal typing and navigation. Escape from a board returns to the menu; Escape in the command field clears/leaves the field according to its existing command-input behavior. F1 opens contextual help. Tab/Shift+Tab continue to use native wx control traversal.
 

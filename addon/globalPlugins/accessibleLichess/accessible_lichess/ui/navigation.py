@@ -94,8 +94,8 @@ MAIN_MENU_ENTRIES = (
 	MenuEntry(Activity.ONLINE, "Play Online", "Connect to Lichess, manage challenges, and open games."),
 	MenuEntry(
 		Activity.WATCH_LIVE,
-		"Watch Live — unavailable",
-		"Live broadcasts are not available in this version.",
+		"Watch Live",
+		"Find a live Lichess Arena tournament, list its ongoing games, and choose one to watch.",
 	),
 	MenuEntry(Activity.REVIEW_ANALYZE, "Review & Analyze", "Review a PGN or analyze an eligible position."),
 	MenuEntry(Activity.SETTINGS, "Settings", "Configure saved game and engine preferences."),
@@ -138,7 +138,12 @@ def context_help_text(activity: Activity) -> str:
 			"are shared with eligible analysis."
 		),
 		Activity.HELP: "Choose an activity from the main menu or press NVDA+Alt+C to reopen it.",
-		Activity.WATCH_LIVE: "Live broadcasts are not available in this version.",
+		Activity.WATCH_LIVE: (
+			"Watch Live: choose a currently running Arena tournament, load its ongoing games, and open one in the "
+			"read-only spectator board. Use Shift+A/D to review moves, End for latest confirmed game history, and "
+			"Home to return to the latest available live position. Engine analysis is disabled while your account "
+			"has an active competitive game."
+		),
 	}
 	return help_text[activity]
 
