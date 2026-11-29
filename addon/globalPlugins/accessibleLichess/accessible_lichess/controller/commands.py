@@ -51,6 +51,8 @@ def parse_board_command(text: str) -> BoardCommand:
 			"prev": "previous_move",
 			"previous": "previous_move",
 			"next": "next_move",
+			"live": "return_live",
+			"stop": "analysis_stop",
 		}
 		if name in analysis_actions:
 			return BoardCommand(analysis_actions[name])
@@ -60,5 +62,5 @@ def parse_board_command(text: str) -> BoardCommand:
 		return BoardCommand("move", parts[0])
 	raise ValueError(
 		"Use b <square>, p <piece>, s <rank or file>, a SAN/UCI move, "
-		"c/clock, l/last, o, eval, best, prev, next, prev line, next line, or help"
+		"c/clock, l/last, o, eval, best, prev, next, live, stop, prev line, next line, or help"
 	)

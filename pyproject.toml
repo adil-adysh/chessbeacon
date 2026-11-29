@@ -39,6 +39,8 @@ ignore = ["W191"]
 "addon/globalPlugins/accessibleLichess/accessible_lichess/lichess/games.py" = ["TRY004"]
 "addon/globalPlugins/accessibleLichess/accessible_lichess/lichess/online_session.py" = ["TRY004"]
 "addon/globalPlugins/accessibleLichess/accessible_lichess/lichess/streams.py" = ["TRY004"]
+"addon/globalPlugins/accessibleLichess/accessible_lichess/lichess/spectator.py" = ["TRY004"]
+"addon/globalPlugins/accessibleLichess/accessible_lichess/lichess/spectator_stream.py" = ["TRY004"]
 # Keep explicit generator forwarding semantics for the optional streaming response body.
 "addon/globalPlugins/accessibleLichess/accessible_lichess/lichess/transport.py" = ["UP028"]
 

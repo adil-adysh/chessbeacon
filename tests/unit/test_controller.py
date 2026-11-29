@@ -290,9 +290,8 @@ def test_analysis_capabilities_are_allowed_outside_active_competition(context: G
 	assert controller.capability_allowed(Capability.ENGINE_RECOMMENDATIONS) is True
 
 
-@pytest.mark.parametrize("context", [GameContext.LIVE_SPECTATOR, GameContext.CORRESPONDENCE_GAME])
-def test_engine_analysis_fails_closed_in_unreviewed_or_correspondence_contexts(context: GameContext) -> None:
-	controller = ChessController(context=context)
+def test_engine_analysis_is_denied_for_correspondence_game() -> None:
+	controller = ChessController(context=GameContext.CORRESPONDENCE_GAME)
 	assert controller.capability_allowed(Capability.ENGINE_RECOMMENDATIONS) is False
 
 

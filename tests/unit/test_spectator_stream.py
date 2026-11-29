@@ -1,0 +1,191 @@
+from __future__ import annotations
+
+import threading
+
+from globalPlugins.accessibleLichess.accessible_lichess.lichess.client import LichessRateLimitError
+from globalPlugins.accessibleLichess.accessible_lichess.lichess.spectator_stream import (
+	SpectatorConnectionState,
+	SpectatorSession,
+	SpectatorStreamService,
+)
+
+START = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
+AFTER_E4 = "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1"
+
+
+def event(fen=START, **values):
+	return {"id": "abcd1234", "fen": fen, "turns": 0, "status": "started", **values}
+
+
+def test_spectator_session_rejects_duplicate_events_and_increments_revision() -> None:
+	session = SpectatorSession("abcd1234")
+	assert session.apply_event(event()) is True
+	assert session.apply_event(event()) is False
+	assert session.apply_event({"fen": AFTER_E4, "lm": "e2e4", "wc": 29000, "bc": 30000}) is True
+	assert session.snapshot.revision == 2
+	assert session.snapshot.fen == AFTER_E4
+	assert session.snapshot.turns == 1
+	assert session.snapshot.white_centiseconds == 29000
+	assert session.snapshot.last_move_capture is False
+
+
+def test_spectator_session_deduplicates_replayed_events_after_reconnect() -> None:
+	session = SpectatorSession("abcd1234")
+	assert session.apply_event(event()) is True
+	assert session.apply_event({"fen": AFTER_E4, "lm": "e2e4"}) is True
+	assert session.apply_event(event()) is False
+	assert session.snapshot.fen == AFTER_E4
+	assert session.snapshot.revision == 2
+
+
+def test_spectator_snapshot_identifies_capture_from_server_confirmed_move() -> None:
+	import chess
+
+	board = chess.Board()
+	board.push_uci("e2e4")
+	e4 = board.fen()
+	board.push_uci("d7d5")
+	d5 = board.fen()
+	board.push_uci("e4d5")
+	_capture = board.fen()
+	session = SpectatorSession("abcd1234")
+	session.apply_event(event())
+	session.apply_event({"fen": e4, "lm": "e2e4"})
+	session.apply_event({"fen": d5, "lm": "d7d5"})
+	session.apply_event({"fen": _capture, "lm": "e4d5"})
+	assert session.snapshot.last_move_capture is True
+
+
+def test_metadata_only_description_waits_for_position_event_without_fabricating_one() -> None:
+	session = SpectatorSession("abcd1234")
+	assert session.apply_event({"id": "abcd1234", "players": {"white": {"user": {"name": "Alice"}}}}) is True
+	assert session.snapshot is None
+	assert session.apply_event({"fen": START, "wc": 30000, "bc": 30000}) is True
+	assert session.snapshot.fen == START
+	assert session.snapshot.white.name == "Alice"
+
+
+def test_terminal_description_without_fen_preserves_last_confirmed_position() -> None:
+	session = SpectatorSession("abcd1234")
+	session.apply_event(event(AFTER_E4, turns=1))
+	assert session.apply_event({"id": "abcd1234", "status": "mate", "turns": 1}) is True
+	assert session.snapshot.fen == AFTER_E4
+	assert session.snapshot.status == "mate"
+	assert session.snapshot.revision == 2
+
+
+def test_stream_marks_completed_game_ended_without_reconnecting() -> None:
+	class API:
+		def __init__(self):
+			self.calls = 0
+
+		def stream(self, game_id, cancel):
+			self.calls += 1
+			return (item for item in [event(status="mate")])
+
+	api = API()
+	session = SpectatorSession("abcd1234")
+	service = SpectatorStreamService(api, session, "abcd1234", reconnect_delay=0)
+	service.start()
+	assert service.wait(1)
+	assert api.calls == 1
+	assert session.connection_state is SpectatorConnectionState.ENDED
+	service.close()
+
+
+def test_spectator_stream_reconnects_and_preserves_monotonic_state() -> None:
+	class Stream:
+		def __init__(self, events, fails=False):
+			self.events = events
+			self.fails = fails
+			self.closed = False
+
+		def __iter__(self):
+			yield from self.events
+			if self.fails:
+				raise OSError("connection dropped")
+
+		def close(self):
+			self.closed = True
+
+	class API:
+		def __init__(self):
+			self.streams = [Stream([event()], True), Stream([event(AFTER_E4, turns=1, lastMove="e2e4")])]
+			self.opened = []
+
+		def stream(self, game_id, cancel):
+			assert game_id == "abcd1234"
+			stream = self.streams[len(self.opened)]
+			self.opened.append(stream)
+			return stream
+
+	api = API()
+	session = SpectatorSession("abcd1234")
+	service = SpectatorStreamService(api, session, "abcd1234", reconnect_delay=0, max_reconnects=1)
+	service.start()
+	assert service.wait(1)
+	service.close()
+	assert session.snapshot.fen == AFTER_E4
+	assert session.snapshot.revision == 2
+	assert session.connection_state is SpectatorConnectionState.CLOSED
+	assert all(stream.closed for stream in api.opened)
+
+
+def test_spectator_stream_waits_for_retry_after_rate_limit() -> None:
+	waits = []
+
+	class API:
+		def __init__(self):
+			self.calls = 0
+
+		def stream(self, game_id, cancel):
+			self.calls += 1
+			if self.calls == 1:
+				raise LichessRateLimitError("60")
+			cancel.set()
+			yield event()
+
+	class TestService(SpectatorStreamService):
+		def _wait_for_retry(self, delay):
+			waits.append(delay)
+			self._cancel.set()
+			return True
+
+	service = TestService(API(), SpectatorSession("abcd1234"), "abcd1234", reconnect_delay=0)
+	service.start()
+	assert service.wait(1)
+	service.close()
+	assert waits == [60]
+
+
+def test_spectator_stream_uses_at_least_one_minute_after_any_429() -> None:
+	from globalPlugins.accessibleLichess.accessible_lichess.lichess.spectator_stream import _rate_limit_delay
+
+	assert _rate_limit_delay(LichessRateLimitError("10"), 0) == 60
+
+
+def test_spectator_stream_close_cancels_and_closes_blocked_response() -> None:
+	entered = threading.Event()
+	closed = threading.Event()
+	cancelled = threading.Event()
+
+	class BlockingStream:
+		def __iter__(self):
+			entered.set()
+			cancelled.wait(1)
+			yield event()
+
+		def close(self):
+			closed.set()
+			cancelled.set()
+
+	class API:
+		def stream(self, game_id, cancel):
+			return BlockingStream()
+
+	service = SpectatorStreamService(API(), SpectatorSession("abcd1234"), "abcd1234")
+	service.start()
+	assert entered.wait(1)
+	service.close()
+	assert closed.wait(1)
+	assert service.session.connection_state is SpectatorConnectionState.CLOSED
