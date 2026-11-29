@@ -58,12 +58,14 @@ Press **I**, type one command, then press Enter. Escape returns to the selected 
 | `c` / `clock` | Read online clocks, when available. |
 | `l` / `last` | Announce the last move. |
 | `o` | Announce the online opponent name; its rating is unavailable in ChessBeacon's current data. |
-| `e4`, `Nf3` | Play a legal SAN move on the offline board. |
+| `e4`, `Nf3`, `nf3`, `bc4` | Play a legal SAN move on the current board. Piece letters are accepted in either case; the board resolves lowercase input against legal moves. This includes captures, disambiguation, check/checkmate suffixes, promotions, and `o-o` / `o-o-o` castling. If lowercase text could name more than one legal move, ChessBeacon asks for standard SAN capitalization. |
 | `e2e4`, `a7a8n` | Play a legal UCI move; promotion suffixes `q`, `r`, `b`, or `n` are supported. |
 | `eval`, `best` | In eligible analysis, announce the current engine evaluation / best move. |
 | `prev`, `next` | Navigate one move backward / forward in PGN or online-game history. |
 | `prev line`, `next line` | In eligible analysis, select the previous / next engine variation. |
 | `help` | Read the supported command forms. |
+
+After a command succeeds, the input is cleared and focus returns to the board. If the command is malformed, ambiguous, illegal, or rejected by the current game state, the text remains in the input so it can be corrected and resubmitted. Commands are submitted once when Enter is pressed.
 
 ## Engine analysis controls
 

@@ -15,8 +15,8 @@ import ui
 import wx
 from scriptHandler import script
 
-from .accessible_lichess.chess_core.board import BoardState
-from .accessible_lichess.controller.commands import BoardCommand, parse_board_command
+from .accessible_lichess.chess_core.board import BoardState, resolve_move_notation
+from .accessible_lichess.controller.commands import BoardCommand, execute_board_command
 from .accessible_lichess.controller.controller import AppMode, ChessController
 from .accessible_lichess.controller.game_controller import OfflineGameController
 from .accessible_lichess.controller.keyboard import KeyGesture, map_board_gesture
@@ -197,6 +197,7 @@ class ChessDialog(wx.Dialog):
 		self._last_account_connection: AccountConnectionState | None = None
 		self._last_game_connection: OnlineSessionState | None = None
 		self._announced_move_states: dict[str, MoveSubmissionState] = {}
+		self._pending_command_move: tuple[str | None, str] | None = None
 		self._challenge_ids: list[str] = []
 		self._outgoing_challenge_ids: set[str] = set()
 		self._ongoing_games: list[OngoingGame] = []
@@ -263,10 +264,9 @@ class ChessDialog(wx.Dialog):
 		self.board_panel.SetSizer(self.board_grid)
 		board_layout.Add(self.board_panel, 1, wx.ALL | wx.EXPAND, 8)
 		board_layout.Add(wx.StaticText(board_container, label="Command input"), 0, wx.LEFT | wx.RIGHT | wx.TOP, 8)
-		self.command_input = wx.TextCtrl(board_container, style=wx.TE_PROCESS_ENTER)
+		self.command_input = wx.TextCtrl(board_container)
 		self.command_input.SetName("Command input")
 		self.command_input.SetHint("For example: b e4, p N, or s 1")
-		self.command_input.Bind(wx.EVT_TEXT_ENTER, self._on_command_enter)
 		board_layout.Add(self.command_input, 0, wx.ALL | wx.EXPAND, 8)
 		board_container.SetSizer(board_layout)
 		self.activity_notebook = wx.Notebook(panel)
@@ -412,7 +412,9 @@ class ChessDialog(wx.Dialog):
 
 	def _on_key(self, event: wx.KeyEvent) -> None:
 		if self.FindFocus() is self.command_input:
-			if event.GetKeyCode() == wx.WXK_ESCAPE:
+			if event.GetKeyCode() in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER):
+				self._on_command_enter(event)
+			elif event.GetKeyCode() == wx.WXK_ESCAPE:
 				self.command_input.SetValue("")
 				self.focus_selected_square()
 			else:
@@ -716,48 +718,46 @@ class ChessDialog(wx.Dialog):
 		self._ray_square = self._display_square
 
 	def _on_command_enter(self, _event: wx.CommandEvent) -> None:
+		_event.StopPropagation()
+		_event.Skip(False)
 		command_text = self.command_input.GetValue()
-		try:
-			command = parse_board_command(command_text)
-			self._execute_command(command)
-		except ValueError as error:
-			self._announce(str(error), force=True)
-		finally:
+		result = execute_board_command(command_text, self._execute_command)
+		if result.error:
+			self._announce(result.error, force=True)
+		if result.succeeded:
 			self.command_input.SetValue("")
 			self.focus_selected_square()
 
-	def _execute_command(self, command: BoardCommand) -> None:
+	def _execute_command(self, command: BoardCommand) -> bool:
 		if command.name in {
 			"previous_move", "next_move", "analysis_eval", "analysis_best",
 			"analysis_prev_line", "analysis_next_line", "announce_clock", "announce_last_move",
 			"announce_opponent",
 		}:
 			self._execute_semantic_action(command.name, command.argument)
-			return
+			return True
 		if command.name == "move":
 			if self._variation_navigator is not None or self.controller.mode is AppMode.PGN_REVIEW:
 				self._announce("Engine variations are read only.", force=True)
-				return
+				return False
+			move = resolve_move_notation(self.controller.board.board, command.argument)
 			if self.controller.mode is AppMode.ONLINE_GAME:
-				try:
-					move = self.controller.board.board.parse_san(command.argument)
-				except ValueError:
-					try:
-						move = self.controller.board.board.parse_uci(command.argument.lower())
-					except ValueError as error:
-						raise ValueError("Enter a legal SAN or UCI move for the current server position") from error
-				self._submit_online_move(move.uci())
-				return
-			try:
-				board = self.controller.board.board.copy(stack=True)
-				is_uci = len(command.argument) in (4, 5) and all(
-					character in "abcdefgh12345678" for character in command.argument[:4].lower()
-				)
-				move = board.parse_uci(command.argument.lower()) if is_uci else board.parse_san(command.argument)
-				self.game_controller.request_move(move.uci())
+				self._submit_online_move(move.uci(), command.argument)
+				return False
+			snapshot = self.game_controller.session.snapshot
+			if snapshot.status.value != "active":
+				self._announce("The offline game is not active.", force=True)
+				return False
+			current_player = snapshot.white if snapshot.turn == "white" else snapshot.black
+			if current_player.kind.value != "human":
+				self._announce("It is the engine's turn.", force=True)
+				return False
+			revision = snapshot.position_revision
+			self.game_controller.request_move(move.uci())
+			accepted = self.game_controller.session.snapshot.position_revision > revision
+			if accepted:
 				self._reset_ray_cycle()
-			except ValueError as error:
-				self._announce(str(error), force=True)
+			return accepted
 		elif command.name == "board":
 			if command.argument is not None:
 				if self._variation_navigator is not None:
@@ -766,15 +766,20 @@ class ChessDialog(wx.Dialog):
 					self.controller.select_square(command.argument)
 			self._reset_ray_cycle()
 			self.focus_selected_square()
+			return True
 		elif command.name == "pieces":
 			self._announce_pieces(command.argument)
+			return True
 		elif command.name == "scan":
 			self._announce_rank_or_file(command.argument)
+			return True
 		elif command.name == "help":
 			self._announce(
 				"Commands: SAN or UCI moves, b <square>, p <piece>, s <rank or file>, "
 				"c/clock, l/last, o, eval, best, prev, next, prev line, next line, or help.", force=True
 			)
+			return True
+		return False
 
 	def _execute_semantic_action(self, name: str, argument: str | None = None) -> None:
 		if name == "previous_move":
@@ -1805,15 +1810,34 @@ class ChessDialog(wx.Dialog):
 
 		self._start_online_worker(keep_alive, "ChessBeaconChallengeKeepAlive")
 
-	def _submit_online_move(self, uci: str) -> None:
+	def _submit_online_move(self, uci: str, command_text: str | None = None) -> bool:
 		if not self.controller.is_live_online_position:
 			self._announce("Moves cannot be submitted from a historical online position.", force=True)
-			return
+			return False
 		session = self._game_session
 		if session is None:
 			self._announce("There is no active online game.", force=True)
-			return
-		self._run_online_action(lambda: session.submit_move(uci), None)
+			return False
+		if session.state.value != "playing":
+			self._announce("The online game is not accepting moves.", force=True)
+			return False
+		snapshot = session.snapshot
+		board = BoardState(snapshot.fen).board
+		turn = "white" if board.turn else "black"
+		if turn != snapshot.player_color:
+			self._announce("It is not your turn.", force=True)
+			return False
+		if session.pending_move is not None and session.pending_move.state in {
+			MoveSubmissionState.SUBMITTING, MoveSubmissionState.PENDING_CONFIRMATION
+		}:
+			self._announce("A move is already awaiting server confirmation.", force=True)
+			return False
+		if command_text is not None:
+			self._pending_command_move = (None, command_text)
+		started = self._run_online_action(lambda: session.submit_move(uci), None)
+		if not started and command_text is not None:
+			self._pending_command_move = None
+		return started
 
 	def _persist_active_game_marker(self) -> None:
 		game_ids = set(self.controller.active_competitive_game_ids)
@@ -2110,23 +2134,26 @@ class ChessDialog(wx.Dialog):
 			dialog.Destroy()
 		self._run_online_action(lambda: self._game_session.resign(confirm=True), "Resignation sent to Lichess.")
 
-	def _run_online_action(self, action: Callable[[], object], success_message: str | None) -> None:
+	def _run_online_action(self, action: Callable[[], object], success_message: str | None) -> bool:
 		if not self._online_action_lock.acquire(blocking=False):
 			self._announce("An online action is still in progress. Wait for it to finish.", force=True)
-			return
+			return False
 		if self._online_closed:
 			self._online_action_lock.release()
-			return
+			return False
 
 		def run() -> None:
 			try:
 				result = action()
 			except (LichessAPIError, OSError, PolicyError, ValueError) as error:
 				pending = self._game_session.pending_move if self._game_session is not None else None
-				if pending is not None and pending.state is MoveSubmissionState.REJECTED:
+				if pending is not None and pending.state in {
+					MoveSubmissionState.PENDING_CONFIRMATION, MoveSubmissionState.REJECTED
+				}:
 					wx.CallAfter(self._announce_pending_move, pending)
 				else:
 					wx.CallAfter(self._announce_online_action, f"Online action failed. {error}")
+					wx.CallAfter(self._clear_pending_command_move)
 			else:
 				if isinstance(result, PendingMove):
 					wx.CallAfter(self._announce_pending_move, result)
@@ -2135,8 +2162,10 @@ class ChessDialog(wx.Dialog):
 			finally:
 				self._online_action_lock.release()
 
-		if not self._start_online_worker(run, "ChessBeaconOnlineAction"):
+		started = self._start_online_worker(run, "ChessBeaconOnlineAction")
+		if not started:
 			self._online_action_lock.release()
+		return started
 
 	def _announce_pending_move(self, pending: PendingMove) -> None:
 		if self._online_closed or not pending.request_id:
@@ -2155,10 +2184,26 @@ class ChessDialog(wx.Dialog):
 			self._announced_move_states.pop(next(iter(self._announced_move_states)))
 		if pending.state is MoveSubmissionState.CONFIRMED:
 			self._announce(f"Lichess confirmed move {pending.uci}.", force=True)
+			if self._pending_command_move is not None:
+				request_id, command_text = self._pending_command_move
+				if request_id in (None, pending.request_id):
+					self._pending_command_move = None
+					if self.command_input.GetValue() == command_text:
+						self.command_input.SetValue("")
+						self.focus_selected_square()
 		elif pending.state is MoveSubmissionState.REJECTED:
 			self._announce(f"Lichess did not accept move {pending.uci}.", force=True)
+			if self._pending_command_move is not None:
+				request_id, _command_text = self._pending_command_move
+				if request_id in (None, pending.request_id):
+					self._pending_command_move = None
 		elif pending.state is MoveSubmissionState.PENDING_CONFIRMATION:
+			if self._pending_command_move is not None and self._pending_command_move[0] is None:
+				self._pending_command_move = (pending.request_id, self._pending_command_move[1])
 			self._announce(f"Move {pending.uci} submitted; waiting for Lichess to confirm it.", force=True)
+
+	def _clear_pending_command_move(self) -> None:
+		self._pending_command_move = None
 
 	def _start_online_worker(self, target: Callable[[], None], name: str) -> bool:
 		if self._online_closed:

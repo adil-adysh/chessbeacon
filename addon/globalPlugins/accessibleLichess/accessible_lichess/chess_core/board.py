@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 
 import chess
@@ -138,6 +139,47 @@ class BoardState:
 		if not isinstance(rank, int) or isinstance(rank, bool) or rank not in range(1, 9):
 			raise ValueError("Rank must be an integer from 1 to 8")
 		return [self.describe_square(f"{file}{rank}") for file in "abcdefgh"]
+
+
+_UCI_NOTATION = re.compile(r"^[a-h][1-8][a-h][1-8][qrbn]?$")
+
+
+def resolve_move_notation(board: chess.Board, notation: str) -> chess.Move:
+	"""Resolve SAN or UCI notation to one legal move without changing ``board``."""
+	if not isinstance(notation, str) or not notation:
+		raise ValueError(f"Enter a legal SAN or UCI move: {notation!r}")
+
+	if _UCI_NOTATION.fullmatch(notation.lower()):
+		try:
+			return board.parse_uci(notation.lower())
+		except ValueError as error:
+			raise ValueError(f"Illegal UCI move: {notation}") from error
+
+	candidates = [notation]
+	if notation.lower() in {"o-o", "o-o-o"}:
+		candidates.append(notation.upper())
+	if notation[0] in "kqrbn":
+		candidates.append(notation[0].upper() + notation[1:])
+	if "=" in notation:
+		prefix, suffix = notation.split("=", 1)
+		if suffix and suffix[0] in "qrbn":
+			candidates.append(f"{prefix}={suffix[0].upper()}{suffix[1:]}")
+			if prefix[0] in "kqrbn":
+				candidates.append(f"{prefix[0].upper()}{prefix[1:]}={suffix[0].upper()}{suffix[1:]}")
+
+	moves: dict[str, chess.Move] = {}
+	for candidate in candidates:
+		try:
+			move = board.parse_san(candidate)
+		except ValueError:
+			continue
+		if move in board.legal_moves:
+			moves[move.uci()] = move
+	if len(moves) > 1:
+		raise ValueError(f"Ambiguous move '{notation}'. Enter standard SAN with the piece letter capitalized.")
+	if moves:
+		return next(iter(moves.values()))
+	raise ValueError(f"Invalid or illegal SAN or UCI move: {notation}")
 
 
 def _record_move(board: chess.Board, move: chess.Move) -> MoveRecord:
