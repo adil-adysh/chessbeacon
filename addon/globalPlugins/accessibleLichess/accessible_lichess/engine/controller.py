@@ -1,22 +1,37 @@
 import threading
 from collections.abc import Callable
+from typing import Protocol
 
-from ..controller.controller import ChessController
-from ..policies.capabilities import Capability
+from ..policies.capabilities import Capability, GameContext, PolicyError
 from .models import AnalysisResult, EngineOptions
 from .service import EngineService
+
+
+class PositionSource(Protocol):
+	@property
+	def fen(self) -> str: ...
+
+	@property
+	def position_id(self) -> str: ...
+
+	@property
+	def context(self) -> GameContext: ...
+
+	def subscribe_position_changes(self, listener: Callable[[], None]) -> Callable[[], None]: ...
+
+	def require_capability(self, capability: Capability) -> None: ...
 
 
 class EngineAnalysisController:
 	"""Applies ChessBeacon fair-play policy before any local engine search."""
 
-	def __init__(self, chess_controller: ChessController, service: EngineService):
-		self._chess_controller = chess_controller
+	def __init__(self, position_source: PositionSource, service: EngineService):
+		self._position_source = position_source
 		self._service = service
 		self._lock = threading.RLock()
 		self._generation = 0
 		self._active_search_id: str | None = None
-		self._unsubscribe = chess_controller.subscribe_position_changes(self._on_position_change)
+		self._unsubscribe = position_source.subscribe_position_changes(self._on_position_change)
 
 	def start_analysis(
 		self,
@@ -24,9 +39,9 @@ class EngineAnalysisController:
 		*,
 		callback: Callable[[AnalysisResult], None] | None = None,
 	) -> str:
-		self._chess_controller.require_capability(Capability.ENGINE_RECOMMENDATIONS)
-		fen = self._chess_controller.fen
-		position_id = self._chess_controller.position_id
+		self._position_source.require_capability(Capability.ENGINE_RECOMMENDATIONS)
+		fen = self._position_source.fen
+		position_id = self._position_source.position_id
 		with self._lock:
 			self._generation += 1
 			generation = self._generation
@@ -51,8 +66,8 @@ class EngineAnalysisController:
 		with self._lock:
 			search_is_current = (
 				generation == self._generation
-				and position_id == self._chess_controller.position_id
-				and self._chess_controller.capability_allowed(Capability.ENGINE_RECOMMENDATIONS)
+				and position_id == self._position_source.position_id
+				and self._capability_allowed()
 			)
 			if search_is_current:
 				self._active_search_id = search_id
@@ -77,8 +92,8 @@ class EngineAnalysisController:
 		with self._lock:
 			return (
 				result.search_id == self._active_search_id
-				and result.position_id == self._chess_controller.position_id
-				and self._chess_controller.capability_allowed(Capability.ENGINE_RECOMMENDATIONS)
+				and result.position_id == self._position_source.position_id
+				and self._capability_allowed()
 			)
 
 	def shutdown(self) -> None:
@@ -95,3 +110,10 @@ class EngineAnalysisController:
 			self._active_search_id = None
 		if search_id is not None:
 			self._service.stop_analysis(search_id)
+
+	def _capability_allowed(self) -> bool:
+		try:
+			self._position_source.require_capability(Capability.ENGINE_RECOMMENDATIONS)
+		except PolicyError:
+			return False
+		return True

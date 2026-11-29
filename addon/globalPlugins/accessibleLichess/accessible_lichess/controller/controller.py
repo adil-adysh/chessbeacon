@@ -4,6 +4,7 @@ from enum import Enum
 from ..chess_core.board import BoardState, MoveRecord, parse_square
 from ..chess_core.pgn import PGNReview
 from ..policies.capabilities import Capability, GameContext, PolicyError, capability_allowed
+from ..sessions.models import SessionSnapshot
 
 
 class AppMode(str, Enum):
@@ -27,6 +28,7 @@ class ChessController:
 		self._context = GameContext(context)
 		self._mode = AppMode.OFFLINE_BOARD
 		self._position_revision = 0
+		self._session_snapshot_key: tuple[object, ...] | None = None
 		self._change_listeners: list[Callable[[], None]] = []
 		self._online_game_id: str | None = None
 
@@ -118,6 +120,42 @@ class ChessController:
 		self._context = GameContext.COMPLETED_GAME_REVIEW
 		self._mode = AppMode.OFFLINE_BOARD
 		self._move_origin = None
+		self._session_snapshot_key = None
+		self._notify_position_changed()
+
+	def set_position_snapshot(
+		self,
+		snapshot: SessionSnapshot,
+		*,
+		context: GameContext | str | None = None,
+	) -> None:
+		"""Render one authoritative session snapshot while retaining board navigation state."""
+		new_context = self._context if context is None else GameContext(context)
+		key = (
+			snapshot.session_id,
+			snapshot.position_revision,
+			snapshot.fen,
+			snapshot.status,
+			snapshot.result,
+			new_context,
+		)
+		if key == self._session_snapshot_key:
+			return
+		session_changed = (
+			self._session_snapshot_key is not None
+			and self._session_snapshot_key[0] != snapshot.session_id
+		)
+		old_fen = self._board.fen
+		self._pgn = None
+		self._board = snapshot.to_board_state()
+		self._context = new_context
+		if old_fen != snapshot.fen and snapshot.move_history:
+			self._selected_square = snapshot.move_history[-1].to_square
+			self._move_origin = None
+		elif session_changed:
+			self._move_origin = None
+		self._mode = AppMode.OFFLINE_BOARD
+		self._session_snapshot_key = key
 		self._notify_position_changed()
 
 	@property
