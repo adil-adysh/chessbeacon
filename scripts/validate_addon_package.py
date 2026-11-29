@@ -4,7 +4,6 @@ import sys
 import zipfile
 from pathlib import Path
 
-
 REQUIRED_ENTRIES = {
 	"manifest.ini",
 	"globalPlugins/accessibleLichess/__init__.py",

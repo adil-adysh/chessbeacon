@@ -1,6 +1,13 @@
+import re
 from dataclasses import dataclass
 
 from ..chess_core.board import parse_square
+
+_UCI_MOVE = re.compile(r"^[a-h][1-8][a-h][1-8][qrbn]?$", re.IGNORECASE)
+_SAN_MOVE = re.compile(
+	r"^(?:O-O(?:-O)?|0-0(?:-0)?|(?:[KQRBN](?:[a-h][1-8]|[a-h]|[1-8])?x?|[a-h]?x?)[a-h][1-8](?:=[QRBN])?[+#]?)$",
+	re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True)
@@ -11,7 +18,7 @@ class BoardCommand:
 
 def parse_board_command(text: str) -> BoardCommand:
 	if not isinstance(text, str):
-		raise ValueError("Enter a board command")
+		raise TypeError("Board command must be text")
 	parts = text.strip().split()
 	if not parts:
 		raise ValueError("Enter a board command")
@@ -28,4 +35,6 @@ def parse_board_command(text: str) -> BoardCommand:
 			return BoardCommand("scan", value)
 	if name == "help" and len(parts) == 1:
 		return BoardCommand("help")
-	raise ValueError("Use b <square>, p <piece>, s <rank or file>, or help")
+	if len(parts) == 1 and (_UCI_MOVE.fullmatch(parts[0]) or _SAN_MOVE.fullmatch(parts[0])):
+		return BoardCommand("move", parts[0])
+	raise ValueError("Use b <square>, p <piece>, s <rank or file>, a SAN/UCI move, or help")

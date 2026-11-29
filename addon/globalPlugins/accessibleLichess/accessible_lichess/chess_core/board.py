@@ -122,6 +122,17 @@ class BoardState:
 			raise ValueError(f"Illegal SAN move: {notation}")
 		return _record_move(self.board, move)
 
+	def push_san(self, notation: str) -> MoveRecord:
+		try:
+			move = self.board.parse_san(notation)
+		except ValueError as error:
+			raise ValueError(f"Invalid or illegal SAN move: {notation}") from error
+		if move not in self.board.legal_moves:
+			raise ValueError(f"Illegal SAN move: {notation}")
+		record = _record_move(self.board, move)
+		self.board.push(move)
+		return record
+
 	def ordered_squares(self, white_at_bottom: bool = True) -> list[str]:
 		files = "abcdefgh" if white_at_bottom else "hgfedcba"
 		ranks = "87654321" if white_at_bottom else "12345678"

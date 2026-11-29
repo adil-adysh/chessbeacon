@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 import socket
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from typing import Callable, Mapping
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
@@ -44,7 +44,7 @@ def urllib_transport(url: str, timeout: float, headers: dict[str, str]) -> HTTPR
 			return HTTPResponse(error.code, error.headers, b"")
 		finally:
 			error.close()
-	except (TimeoutError, socket.timeout, URLError) as error:
+	except (TimeoutError, URLError) as error:
 		if isinstance(error, URLError) and not isinstance(error.reason, (TimeoutError, socket.timeout)):
 			raise
 		raise TimeoutError(str(error)) from error

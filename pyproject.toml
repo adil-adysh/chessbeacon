@@ -29,6 +29,14 @@ indent-style = "tab"
 [tool.ruff.lint]
 ignore = ["W191"]
 
+[tool.ruff.lint.per-file-ignores]
+# NVDA imports the plugin from this directory, so the package name must keep its casing.
+"addon/globalPlugins/accessibleLichess/**/*.py" = ["N999"]
+# Malformed server payloads are protocol/value errors, not caller type errors.
+"addon/globalPlugins/accessibleLichess/accessible_lichess/lichess/client.py" = ["TRY004"]
+# Keep explicit generator forwarding semantics for the optional streaming response body.
+"addon/globalPlugins/accessibleLichess/accessible_lichess/lichess/transport.py" = ["UP028"]
+
 [tool.pyright]
 pythonPlatform = "Windows"
 typeCheckingMode = "basic"
