@@ -4,6 +4,7 @@ from globalPlugins.accessibleLichess.accessible_lichess.presentation.announcemen
 	Verbosity,
 	format_clock_announcement,
 	format_game_status,
+	format_history_move,
 	format_move_announcement,
 	format_pgn_boundary,
 	format_position,
@@ -50,6 +51,12 @@ def test_move_announcement_distinguishes_played_and_undone_capture() -> None:
 	move = board.push_uci("e4d5")
 	assert "White captures the black pawn on d5" in format_move_announcement(move, board)
 	assert "Undid white capture" in format_move_announcement(move, board, action="undone")
+
+
+def test_history_move_announcement_names_move_number_color_and_san() -> None:
+	board = BoardState("7k/8/8/8/8/5n2/8/K7 b - - 0 18")
+	move = board.push_uci("f3d4")
+	assert format_history_move(18, move) == "18, black, Nd4."
 
 
 def test_non_capture_announcement_does_not_repeat_piece_color() -> None:

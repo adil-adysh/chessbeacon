@@ -85,6 +85,7 @@ from .accessible_lichess.presentation.announcements import (
 	ClockWarningTracker,
 	format_clock_announcement,
 	format_game_status,
+	format_history_move,
 	format_move_announcement,
 	format_pgn_boundary,
 	format_square,
@@ -1385,10 +1386,8 @@ class ChessDialog(wx.Dialog):
 		self._reset_ray_cycle()
 		self._render_move(move)
 		self.focus_selected_square()
-		if forward:
-			self._announce_move(move)
-		else:
-			self._announce(format_move_announcement(move, self.controller.board, action="undone"), force=True)
+		move_number = self.controller.board.board.fullmove_number - (1 if forward and move.color == "black" else 0)
+		self._announce(format_history_move(move_number, move), force=True)
 
 	def _build_engine_controls(self, parent: wx.Window, layout: wx.BoxSizer) -> None:
 		section = wx.StaticBoxSizer(wx.VERTICAL, parent, label="Engine analysis")
@@ -3057,11 +3056,15 @@ class WatchGameDialog(wx.Dialog):
 			view_text = f"Engine analysis position, move {board.fullmove_number}, {'white' if board.turn else 'black'} to move."
 		else:
 			self._display_board = BoardState(view.fen)
-			view_text = (
-				f"Following latest available position, move {view.full_move_number}, {view.side_to_move} to move."
-				if view.following_live
-				else f"Reviewing move {view.full_move_number}, {view.side_to_move} to move. "
-				f"{view.plies_behind_live} plies behind latest available."
+			move = self.cursor.last_move_record
+			if move is not None:
+				move_number = self._position_move_number(view.fen)
+				view_text = format_history_move(move_number, move)
+			elif view.history_available:
+				view_text = "Starting position."
+			else:
+				view_text = (
+					f"Following latest available position, move {view.full_move_number}, {view.side_to_move} to move."
 			)
 		snapshot = self._last_snapshot
 		if snapshot is not None:
@@ -3268,13 +3271,20 @@ class WatchGameDialog(wx.Dialog):
 
 	def _announce_view(self) -> None:
 		view = self.cursor.view
-		if view.following_live:
+		move = self.cursor.last_move_record
+		if move is not None:
+			self._announce(format_history_move(self._position_move_number(view.fen), move), force=True)
+		elif view.history_available:
+			self._announce("Starting position.", force=True)
+		elif view.following_live:
 			self._announce(f"Latest available position: move {view.full_move_number}, {view.side_to_move} to move.", force=True)
 		else:
-			self._announce(
-				f"Reviewing move {view.full_move_number}. {view.plies_behind_live} plies behind latest available.",
-				force=True,
-			)
+			self._announce("Move details are unavailable for this position.", force=True)
+
+	@staticmethod
+	def _position_move_number(fen: str) -> int:
+		board = BoardState(fen).board
+		return board.fullmove_number - (1 if board.turn == chess.WHITE else 0)
 
 	def _announce_last_move(self) -> None:
 		move = self.cursor.last_move_record

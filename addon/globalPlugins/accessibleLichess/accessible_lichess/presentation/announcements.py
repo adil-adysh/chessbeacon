@@ -107,6 +107,11 @@ def format_move_announcement(move: MoveRecord, board: BoardState, *, action: str
 	return text
 
 
+def format_history_move(move_number: int, move: MoveRecord) -> str:
+	"""Name a reviewed move by move number, color, and SAN."""
+	return f"{move_number}, {move.color}, {move.san}."
+
+
 def format_move(move: MoveRecord, verbosity: Verbosity = Verbosity.STANDARD) -> str:
 	if verbosity is Verbosity.MINIMAL:
 		return move.san
