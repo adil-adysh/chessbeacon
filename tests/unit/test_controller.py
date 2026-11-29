@@ -1,0 +1,137 @@
+import pytest
+
+from globalPlugins.accessibleLichess.accessible_lichess.controller.controller import AppMode, ChessController
+from globalPlugins.accessibleLichess.accessible_lichess.policies.capabilities import Capability, GameContext, PolicyError
+
+
+def test_controller_moves_selected_square_and_clamps_at_board_edges() -> None:
+	controller = ChessController()
+	controller.select_square("a1")
+	assert controller.move_selection(-1, 0) == "a1"
+	assert controller.move_selection(0, 1) == "a2"
+	controller.set_orientation(white_at_bottom=False)
+	controller.select_square("h8")
+	assert controller.move_selection(1, 0) == "g8"
+
+
+def test_controller_lists_legal_moves_for_selected_piece() -> None:
+	controller = ChessController()
+	controller.select_square("e2")
+	assert [move.san for move in controller.legal_moves()] == ["e3", "e4"]
+	controller.select_square("e4")
+	assert controller.legal_moves() == []
+
+
+def test_controller_reads_position_rank_in_file_order() -> None:
+	controller = ChessController()
+	assert controller.read_rank(1) == ["a1: white rook", "b1: white knight", "c1: white bishop", "d1: white queen", "e1: white king", "f1: white bishop", "g1: white knight", "h1: white rook"]
+
+
+def test_controller_lists_rank_and_file_in_display_order() -> None:
+	controller = ChessController()
+	assert controller.squares_on_rank(1) == list("a1 b1 c1 d1 e1 f1 g1 h1".split())
+	assert controller.squares_on_file("a") == list("a8 a7 a6 a5 a4 a3 a2 a1".split())
+	controller.set_orientation(white_at_bottom=False)
+	assert controller.squares_on_rank(1) == list("h1 g1 f1 e1 d1 c1 b1 a1".split())
+	assert controller.squares_on_file("a") == list("a1 a2 a3 a4 a5 a6 a7 a8".split())
+
+
+def test_controller_scans_diagonal_and_orthogonal_rays_from_selected_square() -> None:
+	controller = ChessController()
+	controller.select_square("e4")
+	assert controller.scan_ray(diagonal=True) == [
+		["f5", "g6", "h7"],
+		["f3", "g2", "h1"],
+		["d3", "c2", "b1"],
+		["d5", "c6", "b7", "a8"],
+	]
+	assert controller.scan_ray(diagonal=True, reverse=True)[0] == ["d5", "c6", "b7", "a8"]
+	assert controller.scan_ray(diagonal=False) == [
+		["e5", "e6", "e7", "e8"],
+		["f4", "g4", "h4"],
+		["e3", "e2", "e1"],
+		["d4", "c4", "b4", "a4"],
+	]
+
+
+def test_controller_cycles_piece_squares_in_both_directions() -> None:
+	controller = ChessController()
+	controller.select_square("b1")
+	assert controller.cycle_piece("n") == "g1"
+	assert controller.cycle_piece("n") == "b8"
+	assert controller.cycle_piece("n") == "g8"
+	assert controller.cycle_piece("n", reverse=True) == "b8"
+	controller.load_pgn('[SetUp "1"]\n[FEN "4k3/8/8/8/8/8/8/4K3 w - - 0 1"]\n\n*')
+	controller.select_square("e4")
+	assert controller.cycle_piece("q") is None
+
+
+def test_controller_plays_moves_offline_and_rejects_them_in_pgn_review() -> None:
+	controller = ChessController()
+	assert controller.play_move("e2", "e4").san == "e4"
+	assert controller.mode is AppMode.ANALYSIS
+	assert controller.play_move("e7", "e5").san == "e5"
+
+	controller.load_pgn('[Event "Test"]\n\n1. e4 e5 *')
+	fen = controller.fen
+	with pytest.raises(ValueError, match="PGN review"):
+		controller.play_move("g1", "f3")
+	assert controller.fen == fen
+
+
+def test_controller_loads_pgn_without_losing_old_state_on_error() -> None:
+	controller = ChessController()
+	controller.load_pgn('[Event "Test"]\n\n1. e4 *')
+	fen = controller.fen
+	with pytest.raises(ValueError):
+		controller.load_pgn("not a game")
+	assert controller.fen == fen
+	assert controller.mode is AppMode.PGN_REVIEW
+
+
+def test_controller_exposes_history_and_can_seek_to_a_ply() -> None:
+	controller = ChessController()
+	controller.load_pgn('[Event "Test"]\n\n1. e4 e5 2. Nf3 *')
+	assert [move.san for move in controller.get_move_history()] == ["e4", "e5", "Nf3"]
+	controller.navigate_move_history(2)
+	assert controller.board.last_move.san == "e5"
+	assert controller.navigate_move_history(0) == "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
+
+
+def test_pgn_navigation_tracks_move_square_and_completed_review_context() -> None:
+	controller = ChessController()
+	controller.load_pgn('[Event "Test"]\n\n1. e4 e5 *')
+	assert controller.context is GameContext.COMPLETED_GAME_REVIEW
+	controller.next_move()
+	assert controller.selected_square == "e4"
+	controller.previous_move()
+	assert controller.selected_square == "e2"
+
+
+def test_controller_normalizes_serialized_competitive_context() -> None:
+	controller = ChessController(context="activeCompetitiveGame")
+	assert controller.capability_allowed(Capability.ENGINE_RECOMMENDATIONS) is False
+	with pytest.raises(PolicyError):
+		controller.require_capability(Capability.ENGINE_RECOMMENDATIONS)
+
+
+def test_board_items_include_all_squares_in_current_orientation() -> None:
+	controller = ChessController()
+	assert len(controller.board_items()) == 64
+	assert controller.board_items()[0] == "a8: black rook"
+	controller.set_orientation(white_at_bottom=False)
+	assert controller.board_items()[0] == "h1: white rook"
+
+
+def test_controller_context_blocks_engine_and_ai_capabilities_during_competition() -> None:
+	controller = ChessController(context=GameContext.ACTIVE_COMPETITIVE_GAME)
+	for capability in (Capability.ENGINE_RECOMMENDATIONS, Capability.AI_MOVE_SUGGESTIONS, Capability.EXTERNAL_EVALUATIONS):
+		assert controller.capability_allowed(capability) is False
+		with pytest.raises(PolicyError):
+			controller.require_capability(capability)
+
+
+@pytest.mark.parametrize("context", [GameContext.OFFLINE_ANALYSIS, GameContext.COMPLETED_GAME_REVIEW, GameContext.TRAINING])
+def test_analysis_capabilities_are_allowed_outside_active_competition(context: GameContext) -> None:
+	controller = ChessController(context=context)
+	assert controller.capability_allowed(Capability.ENGINE_RECOMMENDATIONS) is True

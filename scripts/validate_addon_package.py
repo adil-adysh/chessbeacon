@@ -1,0 +1,50 @@
+from __future__ import annotations
+
+import sys
+import zipfile
+from pathlib import Path
+
+
+REQUIRED_ENTRIES = {
+	"manifest.ini",
+	"globalPlugins/accessibleLichess/__init__.py",
+	"globalPlugins/accessibleLichess/accessible_lichess/chess_core/board.py",
+	"globalPlugins/accessibleLichess/accessible_lichess/controller/controller.py",
+	"globalPlugins/accessibleLichess/accessible_lichess/lichess/client.py",
+	"globalPlugins/accessibleLichess/vendor/chess/__init__.py",
+	"globalPlugins/accessibleLichess/vendor/chess/LICENSE.txt",
+	"doc/python-chess-LICENSE.txt",
+	"doc/en/readme.html",
+}
+
+
+def validate_package(package: Path) -> None:
+	with zipfile.ZipFile(package) as archive:
+		entries = set(archive.namelist())
+		missing = REQUIRED_ENTRIES - entries
+		if missing:
+			raise ValueError("Package is missing required files: " + ", ".join(sorted(missing)))
+		bad_bytecode = [entry for entry in entries if "__pycache__" in entry or entry.endswith(".pyc")]
+		if bad_bytecode:
+			raise ValueError("Package contains Python bytecode: " + ", ".join(sorted(bad_bytecode)))
+		manifest = archive.read("manifest.ini").decode("utf-8")
+		if "name = accessibleLichess" not in manifest:
+			raise ValueError("Package manifest does not identify Accessible Lichess")
+
+
+def main() -> int:
+	packages = sorted(Path.cwd().glob("*.nvda-addon"))
+	if len(packages) != 1:
+		print(f"Expected exactly one .nvda-addon file in {Path.cwd()}, found {len(packages)}", file=sys.stderr)
+		return 1
+	try:
+		validate_package(packages[0])
+	except (OSError, ValueError, zipfile.BadZipFile) as error:
+		print(f"Package validation failed: {error}", file=sys.stderr)
+		return 1
+	print(f"Validated {packages[0].name}")
+	return 0
+
+
+if __name__ == "__main__":
+	raise SystemExit(main())

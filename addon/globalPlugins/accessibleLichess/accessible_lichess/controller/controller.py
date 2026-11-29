@@ -1,0 +1,191 @@
+from enum import Enum
+
+from ..chess_core.board import BoardState, MoveRecord, parse_square
+from ..chess_core.pgn import PGNReview
+from ..policies.capabilities import Capability, GameContext, PolicyError, capability_allowed
+
+
+class AppMode(str, Enum):
+	OFFLINE_BOARD = "offlineBoard"
+	PGN_REVIEW = "pgnReview"
+	LIVE_BROADCAST = "liveBroadcast"
+	ONLINE_GAME = "onlineGame"
+	ANALYSIS = "analysis"
+	PUZZLE = "puzzle"
+
+
+class ChessController:
+	"""Coordinates chess state and navigation without importing NVDA or HTTP code."""
+
+	def __init__(self, context: GameContext | str = GameContext.OFFLINE_ANALYSIS):
+		self._board = BoardState()
+		self._pgn: PGNReview | None = None
+		self._selected_square = "a1"
+		self._white_at_bottom = True
+		self._context = GameContext(context)
+		self._mode = AppMode.OFFLINE_BOARD
+
+	@property
+	def mode(self) -> AppMode:
+		return self._mode
+
+	@property
+	def context(self) -> GameContext:
+		return self._context
+
+	@property
+	def selected_square(self) -> str:
+		return self._selected_square
+
+	@property
+	def white_at_bottom(self) -> bool:
+		return self._white_at_bottom
+
+	@property
+	def fen(self) -> str:
+		return self._board.fen
+
+	@property
+	def board(self) -> BoardState:
+		return self._board
+
+	@property
+	def last_move(self) -> MoveRecord | None:
+		return self._board.last_move
+
+	def select_square(self, coordinate: str) -> str:
+		parse_square(coordinate)
+		self._selected_square = coordinate
+		return coordinate
+
+	def move_selection(self, file_delta: int, rank_delta: int) -> str:
+		file_index = ord(self._selected_square[0]) - ord("a")
+		rank_index = int(self._selected_square[1]) - 1
+		if not self._white_at_bottom:
+			file_delta *= -1
+			rank_delta *= -1
+		file_index = min(7, max(0, file_index + file_delta))
+		rank_index = min(7, max(0, rank_index + rank_delta))
+		self._selected_square = f"{chr(ord('a') + file_index)}{rank_index + 1}"
+		return self._selected_square
+
+	def cycle_piece(self, piece_symbol: str, reverse: bool = False) -> str | None:
+		if not isinstance(piece_symbol, str) or len(piece_symbol) != 1 or piece_symbol.lower() not in "kqrbnp":
+			raise ValueError("Piece symbol must be one of k, q, r, b, n, or p")
+		squares = self.ordered_squares()
+		start = squares.index(self._selected_square)
+		step = -1 if reverse else 1
+		for offset in range(1, len(squares) + 1):
+			coordinate = squares[(start + step * offset) % len(squares)]
+			piece = self._board.board.piece_at(parse_square(coordinate))
+			if piece is not None and piece.symbol().lower() == piece_symbol.lower():
+				self._selected_square = coordinate
+				return coordinate
+		return None
+
+	def squares_on_rank(self, rank: int) -> list[str]:
+		if not isinstance(rank, int) or isinstance(rank, bool) or rank not in range(1, 9):
+			raise ValueError("Rank must be an integer from 1 to 8")
+		return [square for square in self.ordered_squares() if int(square[1]) == rank]
+
+	def squares_on_file(self, file_letter: str) -> list[str]:
+		if not isinstance(file_letter, str) or len(file_letter) != 1 or file_letter.lower() not in "abcdefgh":
+			raise ValueError("File must be a letter from a to h")
+		file_letter = file_letter.lower()
+		return [square for square in self.ordered_squares() if square[0] == file_letter]
+
+	def scan_ray(self, diagonal: bool, reverse: bool = False) -> list[list[str]]:
+		file_index = ord(self._selected_square[0]) - ord("a")
+		rank_index = int(self._selected_square[1]) - 1
+		directions = [(1, 1), (1, -1), (-1, -1), (-1, 1)] if diagonal else [(0, 1), (1, 0), (0, -1), (-1, 0)]
+		if not self._white_at_bottom:
+			directions = [(-file_delta, -rank_delta) for file_delta, rank_delta in directions]
+		if reverse:
+			directions.reverse()
+		rays: list[list[str]] = []
+		for file_delta, rank_delta in directions:
+			ray: list[str] = []
+			file_pos, rank_pos = file_index + file_delta, rank_index + rank_delta
+			while 0 <= file_pos < 8 and 0 <= rank_pos < 8:
+				ray.append(f"{chr(ord('a') + file_pos)}{rank_pos + 1}")
+				file_pos += file_delta
+				rank_pos += rank_delta
+			rays.append(ray)
+		return rays
+
+	def play_move(self, from_square: str, to_square: str) -> MoveRecord:
+		if self._mode is AppMode.PGN_REVIEW:
+			raise ValueError("Moves are disabled during PGN review")
+		if self._mode not in (AppMode.OFFLINE_BOARD, AppMode.ANALYSIS) or self._context is not GameContext.OFFLINE_ANALYSIS:
+			raise ValueError("Local moves are only available on the offline analysis board")
+		move = self._board.push_uci(from_square + to_square)
+		self._mode = AppMode.ANALYSIS
+		self._selected_square = to_square
+		return move
+
+	def set_orientation(self, white_at_bottom: bool) -> None:
+		self._white_at_bottom = white_at_bottom
+
+	def toggle_orientation(self) -> bool:
+		self._white_at_bottom = not self._white_at_bottom
+		return self._white_at_bottom
+
+	def ordered_squares(self) -> list[str]:
+		return self._board.ordered_squares(self._white_at_bottom)
+
+	def board_items(self) -> list[str]:
+		return [f"{square}: {self._board.describe_square(square).piece or 'empty'}" for square in self.ordered_squares()]
+
+	def legal_moves(self, coordinate: str | None = None) -> list[MoveRecord]:
+		return self._board.legal_moves(coordinate or self._selected_square)
+
+	def read_rank(self, rank: int) -> list[str]:
+		return [
+			f"{square.coordinate}: {square.piece or 'empty'}"
+			for square in self._board.read_rank(rank)
+		]
+
+	def load_pgn(self, text: str) -> None:
+		review = PGNReview.from_text(text)
+		self._pgn = review
+		self._board = review.board
+		if self._mode is AppMode.OFFLINE_BOARD and self._context is GameContext.OFFLINE_ANALYSIS:
+			self._context = GameContext.COMPLETED_GAME_REVIEW
+		self._mode = AppMode.PGN_REVIEW
+		self._selected_square = "a1"
+
+	def next_move(self) -> MoveRecord | None:
+		if self._pgn is None:
+			return None
+		move = self._pgn.next_move()
+		if move is not None:
+			self._board = self._pgn.board
+			self._selected_square = move.to_square
+		return move
+
+	def previous_move(self) -> MoveRecord | None:
+		if self._pgn is None:
+			return None
+		move = self._pgn.previous_move()
+		if move is not None:
+			self._board = self._pgn.board
+			self._selected_square = move.from_square
+		return move
+
+	def get_move_history(self) -> list[MoveRecord]:
+		return self._pgn.move_history if self._pgn is not None else []
+
+	def navigate_move_history(self, ply: int) -> str:
+		if self._pgn is None:
+			raise ValueError("Move history navigation requires a loaded PGN")
+		self._pgn.seek(ply)
+		self._board = self._pgn.board
+		self._selected_square = self._pgn.move_history[ply - 1].to_square if ply else "a1"
+		return self._board.fen
+
+	def capability_allowed(self, capability: Capability) -> bool:
+		return capability_allowed(self._context, capability)
+
+	def require_capability(self, capability: Capability) -> None:
+		if not self.capability_allowed(capability):
+			raise PolicyError(f"{capability.value} is disabled during an active competitive game")
