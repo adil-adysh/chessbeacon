@@ -1,4 +1,5 @@
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from ..chess_core.board import parse_square
@@ -14,6 +15,24 @@ _SAN_MOVE = re.compile(
 class BoardCommand:
 	name: str
 	argument: str | None = None
+
+
+@dataclass(frozen=True)
+class CommandExecution:
+	succeeded: bool
+	error: str | None = None
+
+
+def execute_board_command(text: str, execute: Callable[[BoardCommand], bool]) -> CommandExecution:
+	"""Parse and execute one command, returning whether the input may be cleared."""
+	try:
+		command = parse_board_command(text)
+	except ValueError as error:
+		return CommandExecution(False, str(error))
+	try:
+		return CommandExecution(bool(execute(command)))
+	except ValueError as error:
+		return CommandExecution(False, str(error))
 
 
 def parse_board_command(text: str) -> BoardCommand:

@@ -1,6 +1,11 @@
 import pytest
+from globalPlugins.accessibleLichess.accessible_lichess.chess_core.board import (
+	BoardState,
+	resolve_move_notation,
+)
 from globalPlugins.accessibleLichess.accessible_lichess.controller.commands import (
 	BoardCommand,
+	execute_board_command,
 	parse_board_command,
 )
 
@@ -47,3 +52,97 @@ def test_parse_board_command_rejects_unknown_or_malformed_input(text: str) -> No
 def test_parse_board_command_rejects_non_text_input() -> None:
 	with pytest.raises(TypeError, match="must be text"):
 		parse_board_command(None)
+
+
+def test_command_execution_calls_executor_once_and_allows_successful_input_to_clear() -> None:
+	calls = []
+
+	result = execute_board_command("nf3", lambda command: calls.append(command) or True)
+
+	assert result.succeeded is True
+	assert result.error is None
+	assert calls == [BoardCommand("move", "nf3")]
+
+
+@pytest.mark.parametrize(
+	("text", "accepted", "error"),
+	[
+		("nf9", True, "Use b <square>"),
+		("nf3", False, None),
+	],
+)
+def test_command_execution_preserves_input_after_parse_or_state_rejection(text, accepted, error) -> None:
+	calls = []
+
+	result = execute_board_command(text, lambda command: calls.append(command) or accepted)
+
+	assert result.succeeded is False
+	assert result.error is None if error is None else result.error.startswith(error)
+	assert len(calls) == (0 if error else 1)
+
+
+def test_command_execution_announces_ambiguous_move_error_without_retrying_executor() -> None:
+	calls = []
+
+	def execute(command):
+		calls.append(command)
+		raise ValueError("Ambiguous move 'bxa3'.")
+
+	result = execute_board_command("bxa3", execute)
+
+	assert result.succeeded is False
+	assert result.error == "Ambiguous move 'bxa3'."
+	assert calls == [BoardCommand("move", "bxa3")]
+
+
+@pytest.mark.parametrize(
+	("fen", "notation", "uci"),
+	[
+		(None, "nf3", "g1f3"),
+		(None, "Nf3", "g1f3"),
+		("4k3/8/8/8/8/8/8/K4B2 w - - 0 1", "bc4", "f1c4"),
+		("4k3/8/8/8/8/8/8/K2Q4 w - - 0 1", "qe2", "d1e2"),
+		("4k3/8/8/8/8/8/8/4K3 w - - 0 1", "kd2", "e1d2"),
+		("4k3/8/8/8/8/8/8/R3K3 w - - 0 1", "ra3", "a1a3"),
+		(None, "e4", "e2e4"),
+		(None, "b3", "b2b3"),
+		(None, "b4", "b2b4"),
+		("4k3/8/8/8/8/r7/1P6/4K3 w - - 0 1", "bxa3", "b2a3"),
+		("4k3/8/8/3p4/4P3/8/8/4K3 w - - 0 1", "exd5", "e4d5"),
+		("4k3/5p2/8/4N3/8/8/8/4K3 w - - 0 1", "nxf7+", "e5f7"),
+		("4k3/8/8/8/8/8/8/4K2R w K - 0 1", "o-o", "e1g1"),
+		("4k3/8/8/8/8/8/8/R3K3 w Q - 0 1", "o-o-o", "e1c1"),
+		("4k3/8/8/8/8/8/8/R3K3 w Q - 0 1", "O-O-O", "e1c1"),
+		("k7/4P3/8/8/8/8/8/4K3 w - - 0 1", "e8=q", "e7e8q"),
+		(None, "e2e4", "e2e4"),
+		("4k3/P7/8/8/8/8/8/4K3 w - - 0 1", "a7a8q", "a7a8q"),
+		("4k3/8/8/8/8/8/8/1N2KN2 w - - 0 1", "nbd2", "b1d2"),
+		("7k/6pp/8/8/8/8/6PP/5QK1 w - - 0 1", "qf8#", "f1f8"),
+	],
+)
+def test_resolve_move_notation_accepts_san_and_uci(fen: str | None, notation: str, uci: str) -> None:
+	board = BoardState(fen).board
+	before = board.fen()
+
+	move = resolve_move_notation(board, notation)
+
+	assert move.uci() == uci
+	assert board.fen() == before
+
+
+def test_resolve_move_notation_reports_ambiguous_bishop_or_b_pawn_capture() -> None:
+	board = BoardState("4k3/8/3B4/8/8/r7/1P6/4K3 w - - 0 1").board
+
+	with pytest.raises(ValueError, match="Ambiguous move.*bxa3"):
+		resolve_move_notation(board, "bxa3")
+
+
+@pytest.mark.parametrize("notation", ["nf9", "e2e5", "Qh9"])
+def test_resolve_move_notation_rejects_illegal_input_without_mutation(notation: str) -> None:
+	board = BoardState().board
+	before = board.fen()
+
+	with pytest.raises(ValueError, match=notation):
+		resolve_move_notation(board, notation)
+
+	assert board.fen() == before

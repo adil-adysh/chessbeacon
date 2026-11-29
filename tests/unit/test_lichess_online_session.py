@@ -4,6 +4,10 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
+from globalPlugins.accessibleLichess.accessible_lichess.chess_core.board import (
+	BoardState,
+	resolve_move_notation,
+)
 from globalPlugins.accessibleLichess.accessible_lichess.controller.controller import ChessController
 from globalPlugins.accessibleLichess.accessible_lichess.lichess.client import LichessHTTPError
 from globalPlugins.accessibleLichess.accessible_lichess.lichess.models import (
@@ -90,6 +94,19 @@ def test_server_game_events_rebuild_authoritative_position_and_confirm_pending_m
 	clock[0] += 3
 	assert session.clock.remaining_black == pytest.approx(297.0)
 	assert session.state is OnlineSessionState.PLAYING
+
+
+def test_lowercase_san_command_move_is_submitted_to_online_session_once() -> None:
+	api = FakeAPI()
+	session = OnlineGameSession(api, "me", ChessController())
+	session.apply_event(game_full())
+	move = resolve_move_notation(BoardState(session.snapshot.fen).board, "nf3")
+
+	pending = session.submit_move(move.uci())
+
+	assert pending.uci == "g1f3"
+	assert len(api.calls) == 1
+	assert api.calls == ["/api/board/game/game-1/move/g1f3"]
 
 
 def test_timeout_keeps_move_pending_and_does_not_retry_blindly() -> None:
