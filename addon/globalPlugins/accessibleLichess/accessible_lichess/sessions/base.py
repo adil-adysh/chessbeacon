@@ -7,7 +7,6 @@ from typing import Protocol
 
 from .models import PlayerKind, SessionAction, SessionEvent, SessionSnapshot
 
-
 SessionListener = Callable[[SessionEvent], None]
 log = logging.getLogger(__name__)
 

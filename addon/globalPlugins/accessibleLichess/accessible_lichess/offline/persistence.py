@@ -30,8 +30,7 @@ class LoadedGame:
 
 
 def serialize_session(session: OfflineGameSession, *, site: str = "ChessBeacon") -> str:
-	snapshot = session.snapshot
-	settings = session.settings
+	snapshot, settings, clock_history = session.persistence_state()
 	game = chess.pgn.Game()
 	initial_board = chess.Board(snapshot.initial_fen)
 	if initial_board.fen() != chess.STARTING_FEN:
@@ -46,6 +45,7 @@ def serialize_session(session: OfflineGameSession, *, site: str = "ChessBeacon")
 	game.headers["ChessBeaconOpponent"] = settings.opponent.value
 	human_color = "white" if snapshot.white.kind is PlayerKind.HUMAN else "black"
 	game.headers["ChessBeaconPlayerColor"] = human_color
+	game.headers["ChessBeaconAnalysisOnly"] = str(settings.analysis_only).lower()
 	game.headers["ChessBeaconEngineDifficulty"] = settings.engine_difficulty.value
 	if settings.initial_seconds is not None:
 		game.headers["TimeControl"] = f"{settings.initial_seconds:g}+{settings.increment_seconds:g}"
@@ -58,7 +58,6 @@ def serialize_session(session: OfflineGameSession, *, site: str = "ChessBeacon")
 
 	board = initial_board.copy(stack=False)
 	node = game
-	clock_history = session.clock_history
 	for index, move in enumerate(snapshot.to_board_state().board.move_stack):
 		node = node.add_variation(move)
 		if index < len(clock_history) and clock_history[index] is not None:
@@ -157,6 +156,8 @@ def resume_game(loaded_game: LoadedGame, settings: GameSettings) -> OfflineGameS
 		difficulty = loaded_game.headers.get("ChessBeaconEngineDifficulty")
 		if difficulty:
 			settings = replace(settings, engine_difficulty=EngineDifficulty(difficulty))
+	if loaded_game.headers.get("ChessBeaconAnalysisOnly", "false").lower() == "true":
+		settings = replace(settings, analysis_only=True)
 
 	session = OfflineGameSession(settings, initial_fen=loaded_game.review.initial_fen)
 	for uci in loaded_game.review.move_history:

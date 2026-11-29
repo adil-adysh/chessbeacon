@@ -2,9 +2,9 @@ from __future__ import annotations
 
 import math
 import secrets
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
-from typing import Callable
 
 from ..engine.models import EngineDifficulty, EngineOptions
 
@@ -31,11 +31,16 @@ class GameSettings:
 	auto_flip: bool = False
 	white_name: str = "White"
 	black_name: str = "Black"
+	analysis_only: bool = False
 
 	def __post_init__(self) -> None:
 		object.__setattr__(self, "opponent", OpponentKind(self.opponent))
 		object.__setattr__(self, "player_color", PlayerColor(self.player_color))
 		object.__setattr__(self, "engine_difficulty", EngineDifficulty(self.engine_difficulty))
+		if not isinstance(self.analysis_only, bool):
+			raise TypeError("Analysis-only mode must be true or false")
+		if self.analysis_only and self.opponent is OpponentKind.ENGINE:
+			raise ValueError("Analysis-only mode does not use an engine opponent")
 		if self.opponent is OpponentKind.ENGINE and (
 			self.engine_options is None or not self.engine_options.path or not self.engine_options.path.strip()
 		):

@@ -83,6 +83,11 @@ class OfflineGameSession:
 		with self._lock:
 			return tuple(self._clock_history)
 
+	def persistence_state(self) -> tuple[SessionSnapshot, GameSettings, tuple[ClockSnapshot | None, ...]]:
+		"""Return one consistent immutable view for background save work."""
+		with self._lock:
+			return self._snapshot(), self._settings, tuple(self._clock_history)
+
 	@property
 	def events(self) -> SessionEventBus:
 		return self._events
@@ -266,8 +271,7 @@ class OfflineGameSession:
 
 	def _undo(self) -> None:
 		move_count = 2 if self._settings.opponent is OpponentKind.ENGINE else 1
-		if len(self._undo_stack) < move_count:
-			move_count = len(self._undo_stack)
+		move_count = min(move_count, len(self._undo_stack))
 		for _ in range(move_count):
 			board, clock_snapshot = self._undo_stack.pop()
 			self._board = BoardState(board)

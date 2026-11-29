@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import threading
 from collections.abc import Callable
+from dataclasses import replace
 from itertools import pairwise
+from typing import Literal
 
 import chess
 import config
@@ -13,12 +15,15 @@ import ui
 import wx
 from scriptHandler import script
 
+from .accessible_lichess.chess_core.board import BoardState
 from .accessible_lichess.controller.commands import BoardCommand, parse_board_command
 from .accessible_lichess.controller.controller import AppMode, ChessController
+from .accessible_lichess.controller.game_controller import OfflineGameController
 from .accessible_lichess.controller.keyboard import KeyGesture, map_board_gesture
 from .accessible_lichess.engine.configuration import save_engine_options
 from .accessible_lichess.engine.controller import EngineAnalysisController
 from .accessible_lichess.engine.models import AnalysisResult, AnalysisStatus, EngineOptions
+from .accessible_lichess.engine.opponent import EngineOpponentController
 from .accessible_lichess.engine.presentation import format_engine_error, format_variation
 from .accessible_lichess.engine.service import EngineService
 from .accessible_lichess.engine.variation import (
@@ -44,8 +49,18 @@ from .accessible_lichess.lichess.streams import (
 	AccountEventService,
 	OnlineGameStreamService,
 )
+from .accessible_lichess.offline.game_settings import GameSettings, OpponentKind, PlayerColor
+from .accessible_lichess.offline.persistence import (
+	LoadedGame,
+	parse_pgn_collection,
+	resume_game,
+	serialize_session,
+)
 from .accessible_lichess.policies.capabilities import Capability, PolicyError
 from .accessible_lichess.presentation.announcements import (
+	ClockWarningTracker,
+	format_clock_announcement,
+	format_game_status,
 	format_move_announcement,
 	format_pgn_boundary,
 	format_square,
@@ -53,9 +68,11 @@ from .accessible_lichess.presentation.announcements import (
 	summary_announcement,
 )
 from .accessible_lichess.presentation.board_view import BoardViewDriver
+from .accessible_lichess.sessions.offline import OfflineGameSession
 
 log = logHandler.log
 _ENGINE_CONFIG_SECTION = "chessbeaconEngine"
+_GAME_CONFIG_SECTION = "chessbeaconOfflineGame"
 
 
 def _register_engine_config() -> None:
@@ -68,6 +85,16 @@ def _register_engine_config() -> None:
 		"depthLimit": "integer(default=0, min=0, max=256)",
 		"pvLength": "integer(default=12, min=1, max=256)",
 		"verbosity": 'option("minimal", "standard", "detailed", default="standard")',
+	}
+	config.conf.spec[_GAME_CONFIG_SECTION] = {
+		"opponent": 'option("human", "engine", default="human")',
+		"playerColor": 'option("white", "black", "random", default="white")',
+		"engineDifficulty": 'option("beginner", "easy", "medium", "hard", "maximum", default="medium")',
+		"clockMinutes": "integer(default=0, min=0, max=240)",
+		"incrementSeconds": "integer(default=0, min=0, max=120)",
+		"autoFlip": "boolean(default=False)",
+		"whiteName": 'string(default="White")',
+		"blackName": 'string(default="Black")',
 	}
 class _SquareAccessible(wx.Accessible):
 	"""Expose changing square contents as the native button's MSAA name."""
@@ -93,11 +120,23 @@ class ChessDialog(wx.Dialog):
 		self.Centre()
 		self.controller = ChessController()
 		self.controller.select_square("e4")
+		self.session = OfflineGameSession(GameSettings(OpponentKind.HUMAN, PlayerColor.WHITE, analysis_only=True))
+		self.engine_opponent_controller = None
+		self.game_controller = OfflineGameController(
+			self.session,
+			self.controller,
+			dispatch=lambda callback: wx.CallAfter(callback),
+		)
 		self.engine_service = EngineService(
 			authorize=lambda: self.controller.require_capability(Capability.ENGINE_RECOMMENDATIONS),
 		)
 		self.engine_controller = EngineAnalysisController(self.controller, self.engine_service)
 		self._engine_shutdown = False
+		self._dirty = False
+		self._clock_warnings = ClockWarningTracker()
+		self._last_announced_moves: tuple[str, ...] = ()
+		self._last_announced_result = None
+		self._last_announced_status = self.session.snapshot.status
 		self._analysis_result: AnalysisResult | None = None
 		self._variation_navigator: VariationNavigator | None = None
 		self._variation_square = "e4"
@@ -181,6 +220,7 @@ class ChessDialog(wx.Dialog):
 		self.engine_panel = wx.ScrolledWindow(panel, style=wx.VSCROLL)
 		self.engine_panel.SetScrollRate(0, 12)
 		engine_layout = wx.BoxSizer(wx.VERTICAL)
+		self._build_game_controls(self.engine_panel, engine_layout)
 		self._build_engine_controls(self.engine_panel, engine_layout)
 		self._build_online_controls(self.engine_panel, engine_layout)
 		self.engine_panel.SetSizer(engine_layout)
@@ -201,7 +241,14 @@ class ChessDialog(wx.Dialog):
 			self.position.SetValue,
 			self._reorder_square_buttons,
 		)
+		self._game_unsubscribe = self.game_controller.subscribe_position_changes(
+			lambda: wx.CallAfter(self._on_game_position_change)
+		)
+		self._clock_timer = wx.Timer(self)
+		self.Bind(wx.EVT_TIMER, self._on_clock_timer, self._clock_timer)
+		self._clock_timer.Start(1000)
 		self._render_all()
+		self._update_game_controls()
 		self.focus_selected_square()
 		self._online_timer.Start(250)
 		if active_game_id:
@@ -416,13 +463,11 @@ class ChessDialog(wx.Dialog):
 			self._submit_online_move(uci)
 			return
 		try:
-			move = self.controller.play_selected_destination(coordinate, promotion=promotion)
+			self.game_controller.request_move(origin + coordinate + (promotion or ""))
 		except ValueError:
 			self._announce(f"Illegal move from {origin} to {coordinate}. Choose a legal destination or cancel selection.", force=True)
 			return
 		self._reset_ray_cycle()
-		self._render_move(move)
-		self._announce_move(move)
 
 	def _render_all(self) -> None:
 		if self._variation_navigator is not None:
@@ -443,6 +488,10 @@ class ChessDialog(wx.Dialog):
 			return
 		self._last_announcement = text
 		ui.message(text)
+
+	def _announce_if_open(self, text: str) -> None:
+		if not self._engine_shutdown:
+			self._announce(text, force=True)
 
 	def _announce_square(self) -> None:
 		self._announce(format_square(self._display_board, self._display_square), force=True)
@@ -561,7 +610,7 @@ class ChessDialog(wx.Dialog):
 
 	def _execute_command(self, command: BoardCommand) -> None:
 		if command.name == "move":
-			if self._variation_navigator is not None:
+			if self._variation_navigator is not None or self.controller.mode is AppMode.PGN_REVIEW:
 				self._announce("Engine variations are read only.", force=True)
 				return
 			if self.controller.mode is AppMode.ONLINE_GAME:
@@ -574,10 +623,16 @@ class ChessDialog(wx.Dialog):
 						raise ValueError("Enter a legal SAN or UCI move for the current server position") from error
 				self._submit_online_move(move.uci())
 				return
-			move = self.controller.play_notation(command.argument)
-			self._reset_ray_cycle()
-			self._render_move(move)
-			self._announce_move(move)
+			try:
+				board = self.controller.board.board.copy(stack=True)
+				is_uci = len(command.argument) in (4, 5) and all(
+					character in "abcdefgh12345678" for character in command.argument[:4].lower()
+				)
+				move = board.parse_uci(command.argument.lower()) if is_uci else board.parse_san(command.argument)
+				self.game_controller.request_move(move.uci())
+				self._reset_ray_cycle()
+			except ValueError as error:
+				self._announce(str(error), force=True)
 		elif command.name == "board":
 			if self._variation_navigator is not None:
 				self._variation_square = command.argument
@@ -623,34 +678,451 @@ class ChessDialog(wx.Dialog):
 		]
 		self._announce(f"{label}: " + "; ".join(items), force=True)
 
-	def _open_pgn(self) -> None:
+	def _build_game_controls(self, parent: wx.Window, layout: wx.BoxSizer) -> None:
+		section = wx.StaticBoxSizer(wx.VERTICAL, parent, label="Offline game")
+		box = section.GetStaticBox()
+		buttons = wx.FlexGridSizer(rows=0, cols=3, vgap=4, hgap=4)
+		for label, name, handler in (
+			("New game…", "Start a new offline game", self._new_game),
+			("Pause / resume", "Pause or resume the game", self._toggle_pause),
+			("Undo turn", "Undo the last move or turn", self._undo_game),
+			("Resign", "Resign the current game", self._resign_game),
+			("Restart", "Restart the current game", self._restart_game),
+			("Claim draw", "Claim a valid draw", self._claim_draw),
+			("Save PGN…", "Save the current game as PGN", self._save_game),
+			("Review PGN…", "Open and review a PGN collection", self._review_pgn),
+			("Resume PGN…", "Resume an unfinished saved game", self._resume_pgn),
+			("Return to game", "Return from PGN review to the current game", self._return_to_game),
+			("Read status", "Read game status", self._read_game_status),
+			("Read clock", "Read remaining clock time", self._read_clock),
+			("Read last move", "Read the last game move", self._announce_last_move),
+		):
+			button = wx.Button(box, label=label)
+			button.SetName(name)
+			button.Bind(wx.EVT_BUTTON, lambda _event, callback=handler: callback())
+			buttons.Add(button, 0, wx.EXPAND)
+			if label == "Pause / resume":
+				self.pause_button = button
+			elif label == "Resign":
+				self.resign_button = button
+			elif label == "Undo turn":
+				self.undo_button = button
+			elif label == "Claim draw":
+				self.claim_button = button
+			elif label == "Return to game":
+				self.return_button = button
+		section.Add(buttons, 0, wx.ALL | wx.EXPAND, 5)
+		self.game_status = wx.StaticText(box, label="White to move. Game active.")
+		self.game_status.SetName("Offline game status")
+		section.Add(self.game_status, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 5)
+		self.clock_status = wx.StaticText(box, label="Clock off")
+		self.clock_status.SetName("Remaining game clock")
+		section.Add(self.clock_status, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 5)
+		layout.Add(section, 0, wx.ALL | wx.EXPAND, 8)
+
+	def _update_game_controls(self) -> None:
+		snapshot = self.session.snapshot
+		analysis_only = self.session.settings.analysis_only
+		self.pause_button.SetLabel("Resume" if snapshot.status.value == "paused" else "Pause")
+		self.pause_button.Enable(not analysis_only and snapshot.status.value in ("active", "paused"))
+		self.resign_button.Enable(not analysis_only)
+		self.undo_button.Enable("undo" in {action.value for action in snapshot.actions})
+		self.claim_button.Enable(not analysis_only and "claimDraw" in {action.value for action in snapshot.actions})
+		self.return_button.Enable(self.controller.mode is AppMode.PGN_REVIEW)
+		result = snapshot.result.result if snapshot.result is not None else None
+		self.game_status.SetLabel(format_game_status(
+			side_to_move=snapshot.turn,
+			status="analysis board" if analysis_only else snapshot.status.value,
+			result=result,
+		))
+		if snapshot.clock is None:
+			self.clock_status.SetLabel("Clock off")
+		else:
+			side = snapshot.clock.active_side or snapshot.turn
+			remaining = snapshot.clock.white_seconds if side == "white" else snapshot.clock.black_seconds
+			self.clock_status.SetLabel(format_clock_announcement(side, remaining))
+
+	def _on_game_position_change(self) -> None:
+		if self._engine_shutdown:
+			return
+		snapshot = self.session.snapshot
+		moves = snapshot.move_uci
+		if moves != self._last_announced_moves:
+			common = 0
+			while (
+				common < min(len(moves), len(self._last_announced_moves))
+				and moves[common] == self._last_announced_moves[common]
+			):
+				common += 1
+			if len(moves) > common:
+				announcement_board = BoardState(snapshot.initial_fen)
+				for index, uci in enumerate(moves):
+					move = announcement_board.push_uci(uci)
+					if index >= common:
+						self._announce(format_move_announcement(move, announcement_board), force=True)
+			self._last_announced_moves = moves
+			self._dirty = True
+		if snapshot.result != self._last_announced_result and snapshot.result is not None:
+			self._dirty = True
+			self._announce(format_game_status(
+				side_to_move=snapshot.turn,
+				status=snapshot.status.value,
+				result=snapshot.result.result,
+			), force=True)
+		self._last_announced_result = snapshot.result
+		if snapshot.status != self._last_announced_status:
+			self._dirty = True
+			self._last_announced_status = snapshot.status
+		self._apply_auto_orientation(snapshot)
+		self._render_all()
+		self._update_game_controls()
+
+	def _apply_auto_orientation(self, snapshot) -> None:
+		if not self.session.settings.auto_flip:
+			return
+		white_at_bottom = snapshot.turn == "white"
+		if self.controller.white_at_bottom != white_at_bottom:
+			self.controller.set_orientation(white_at_bottom)
+			self.view.reorder_squares(self.controller.ordered_squares())
+
+	def _on_clock_timer(self, _event: wx.TimerEvent) -> None:
+		if self._engine_shutdown:
+			return
+		self.session.poll_clock()
+		snapshot = self.session.snapshot
+		if snapshot.clock is not None and not snapshot.clock.paused:
+			side = snapshot.clock.active_side or snapshot.turn
+			seconds = snapshot.clock.white_seconds if side == "white" else snapshot.clock.black_seconds
+			warning = self._clock_warnings.warning(side, seconds)
+			if warning:
+				self._announce(warning, force=True)
+		self._update_game_controls()
+
+	def _toggle_pause(self) -> None:
+		if self.session.settings.analysis_only:
+			return
+		snapshot = self.session.snapshot
+		if snapshot.status.value == "active":
+			self.game_controller.perform_action("pause")
+		elif snapshot.status.value == "paused":
+			self.game_controller.perform_action("resume")
+
+	def _undo_game(self) -> None:
+		snapshot = self.session.snapshot
+		if "undo" not in {action.value for action in snapshot.actions}:
+			return
+		move = snapshot.move_history[-1] if snapshot.move_history else None
+		self.game_controller.perform_action("undo")
+		if move is not None:
+			self._announce(format_move_announcement(move, self.session.snapshot.to_board_state(), action="undone"), force=True)
+
+	def _resign_game(self) -> None:
+		if self.session.settings.analysis_only:
+			return
+		if wx.MessageBox("Resign this game?", "ChessBeacon", wx.YES_NO | wx.ICON_QUESTION, self) != wx.YES:
+			return
+		self.game_controller.perform_action("resign")
+
+	def _restart_game(self) -> None:
+		if wx.MessageBox("Restart this game?", "ChessBeacon", wx.YES_NO | wx.ICON_QUESTION, self) == wx.YES:
+			self.game_controller.perform_action("restart")
+			self._dirty = True
+			self._last_announced_moves = ()
+			self._clock_warnings.reset()
+
+	def _claim_draw(self) -> None:
+		if self.session.settings.analysis_only:
+			return
+		if "claimDraw" not in {action.value for action in self.session.snapshot.actions}:
+			self._announce("A draw cannot be claimed in this position.", force=True)
+			return
+		self.game_controller.perform_action("claimDraw")
+
+	def _read_game_status(self) -> None:
+		snapshot = self.session.snapshot
+		self._announce(format_game_status(
+			side_to_move=snapshot.turn,
+			status="analysis board" if self.session.settings.analysis_only else snapshot.status.value,
+			result=snapshot.result.result if snapshot.result else None,
+		), force=True)
+
+	def _read_clock(self) -> None:
+		clock = self.session.snapshot.clock
+		if clock is None:
+			self._announce("No game clock is set.", force=True)
+			return
+		side = clock.active_side or self.session.snapshot.turn
+		seconds = clock.white_seconds if side == "white" else clock.black_seconds
+		self._announce(format_clock_announcement(side, seconds), force=True)
+
+	def _new_game(self) -> None:
+		settings = self._collect_game_settings()
+		if settings is not None:
+			self._confirm_replace(lambda: self._install_session(OfflineGameSession(settings), dirty=True))
+
+	def _collect_game_settings(self) -> GameSettings | None:
+		defaults = config.conf[_GAME_CONFIG_SECTION]
+		dialog = wx.Dialog(self, title="New offline game", size=(520, 500))
+		panel = wx.Panel(dialog)
+		layout = wx.BoxSizer(wx.VERTICAL)
+		fields = wx.FlexGridSizer(rows=0, cols=2, vgap=8, hgap=8)
+		opponent = wx.Choice(panel, choices=["Two local players", "Play against engine"])
+		opponent.SetSelection(1 if defaults["opponent"] == "engine" else 0)
+		color = wx.Choice(panel, choices=["White", "Black", "Random"])
+		color.SetSelection({"white": 0, "black": 1, "random": 2}.get(defaults["playerColor"], 0))
+		difficulty = wx.Choice(panel, choices=["Beginner", "Easy", "Medium", "Hard", "Maximum"])
+		difficulty.SetSelection({"beginner": 0, "easy": 1, "medium": 2, "hard": 3, "maximum": 4}.get(defaults["engineDifficulty"], 2))
+		engine_path = wx.TextCtrl(panel, value=self.engine_path.GetValue())
+		white_name = wx.TextCtrl(panel, value=defaults["whiteName"])
+		black_name = wx.TextCtrl(panel, value=defaults["blackName"])
+		clock_minutes = wx.SpinCtrl(panel, min=0, max=240, initial=defaults["clockMinutes"])
+		increment = wx.SpinCtrl(panel, min=0, max=120, initial=defaults["incrementSeconds"])
+		auto_flip = wx.CheckBox(panel, label="Flip board automatically after each turn")
+		auto_flip.SetValue(defaults["autoFlip"])
+		for label, control in (
+			("Opponent", opponent),
+			("Your color", color),
+			("Engine strength", difficulty),
+			("Engine executable", engine_path),
+			("White name", white_name),
+			("Black name", black_name),
+			("Clock minutes (0 = off)", clock_minutes),
+			("Increment seconds", increment),
+		):
+			fields.Add(wx.StaticText(panel, label=label), 0, wx.ALIGN_CENTER_VERTICAL)
+			fields.Add(control, 1, wx.EXPAND)
+		fields.AddGrowableCol(1, 1)
+		layout.Add(fields, 1, wx.ALL | wx.EXPAND, 12)
+		layout.Add(auto_flip, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 12)
+		browse = wx.Button(panel, label="Browse for engine…")
+		browse.SetName("Browse for game engine executable")
+		browse.Bind(wx.EVT_BUTTON, lambda _event: self._browse_game_engine(dialog, engine_path))
+		layout.Add(browse, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 12)
+		panel.SetSizer(layout)
+		outer = wx.BoxSizer(wx.VERTICAL)
+		outer.Add(panel, 1, wx.EXPAND)
+		buttons = dialog.CreateButtonSizer(wx.OK | wx.CANCEL)
+		outer.Add(buttons, 0, wx.ALL | wx.EXPAND, 8)
+		dialog.SetSizer(outer)
+		try:
+			if dialog.ShowModal() != wx.ID_OK:
+				return None
+			is_engine = opponent.GetSelection() == 1
+			path = engine_path.GetValue().strip()
+			if is_engine and not path:
+				self._announce("Choose an installed UCI engine executable first.", force=True)
+				return None
+			self.engine_path.SetValue(path)
+			engine_options = self._engine_options() if is_engine else None
+			if engine_options is not None:
+				engine_options = replace(engine_options, path=path)
+				self._save_engine_options(engine_options)
+			color_value = (PlayerColor.WHITE, PlayerColor.BLACK, PlayerColor.RANDOM)[color.GetSelection()]
+			difficulty_value = ("beginner", "easy", "medium", "hard", "maximum")[difficulty.GetSelection()]
+			minutes = clock_minutes.GetValue()
+			seconds = float(minutes * 60) if minutes else None
+			inc = float(increment.GetValue()) if minutes else 0.0
+			settings = GameSettings(
+				OpponentKind.ENGINE if is_engine else OpponentKind.HUMAN,
+				color_value,
+				engine_options=engine_options,
+				engine_difficulty=difficulty_value,
+				initial_seconds=seconds,
+				increment_seconds=inc,
+				auto_flip=auto_flip.GetValue(),
+				white_name=white_name.GetValue().strip(),
+				black_name=black_name.GetValue().strip(),
+			)
+			config.conf[_GAME_CONFIG_SECTION].update({
+				"opponent": settings.opponent.value,
+				"playerColor": settings.player_color.value,
+				"engineDifficulty": settings.engine_difficulty.value,
+				"clockMinutes": minutes,
+				"incrementSeconds": int(inc),
+				"autoFlip": settings.auto_flip,
+				"whiteName": settings.white_name,
+				"blackName": settings.black_name,
+			})
+			return settings
+		except ValueError as error:
+			self._announce(str(error), force=True)
+			return None
+		finally:
+			dialog.Destroy()
+
+	@staticmethod
+	def _browse_game_engine(parent: wx.Window, path_control: wx.TextCtrl) -> None:
+		dialog = wx.FileDialog(parent, message="Choose an installed UCI chess engine", wildcard="Executable files (*.exe)|*.exe|All files (*.*)|*.*", style=wx.FD_OPEN | wx.FD_FILE_MUST_EXIST)
+		try:
+			if dialog.ShowModal() == wx.ID_OK:
+				path_control.SetValue(dialog.GetPath())
+		finally:
+			dialog.Destroy()
+
+	def _install_session(self, session: OfflineGameSession, *, dirty: bool = False) -> None:
+		if self._engine_shutdown:
+			return
+		engine_controller = EngineOpponentController(session, self.engine_service) if session.settings.opponent is OpponentKind.ENGINE else None
+		self.game_controller.replace_session(session, engine_controller)
+		self.session = session
+		self.engine_opponent_controller = engine_controller
+		self._dirty = dirty
+		self._last_announced_moves = session.snapshot.move_uci
+		self._last_announced_result = session.snapshot.result
+		self._last_announced_status = session.snapshot.status
+		self._clock_warnings.reset()
+		self._apply_auto_orientation(session.snapshot)
+		self._render_all()
+		self._update_game_controls()
+		if engine_controller is not None:
+			engine_controller.start_if_engine_turn()
+
+	def _confirm_replace(self, on_ready: Callable[[], None]) -> None:
+		if not self._dirty:
+			on_ready()
+			return
+		answer = wx.MessageBox(
+			"Save the current game before replacing it? Yes saves, No discards, Cancel keeps the game.",
+			"Unsaved offline game",
+			wx.YES_NO | wx.CANCEL | wx.ICON_QUESTION,
+			self,
+		)
+		if answer == wx.NO:
+			on_ready()
+		elif answer == wx.YES:
+			self._save_session_async(self.session, lambda success: on_ready() if success else None)
+
+	def _save_game(self) -> None:
+		self._save_session_async(self.session, lambda success: setattr(self, "_dirty", not success))
+
+	def _save_session_async(self, session: OfflineGameSession, on_complete: Callable[[bool], None]) -> None:
 		dialog = wx.FileDialog(
 			self,
-			message="Open a PGN game",
+			message="Save ChessBeacon game",
+			wildcard="Portable Game Notation (*.pgn)|*.pgn",
+			style=wx.FD_SAVE | wx.FD_OVERWRITE_PROMPT,
+		)
+		try:
+			if dialog.ShowModal() != wx.ID_OK:
+				on_complete(False)
+				return
+			path = dialog.GetPath()
+		finally:
+			dialog.Destroy()
+		revision = session.snapshot.position_revision
+
+		def finish(success: bool, error_message: str | None = None) -> None:
+			if self._engine_shutdown:
+				return
+			still_current = session is not self.session or session.snapshot.position_revision == revision
+			if success and still_current and session is self.session:
+				self._dirty = False
+			if error_message:
+				self._announce(error_message, force=True)
+			elif success and not still_current:
+				self._announce("The game changed while it was being saved. Save again before replacing it.", force=True)
+			on_complete(success and still_current)
+
+		def worker() -> None:
+			try:
+				pgn = serialize_session(session)
+				with open(path, "w", encoding="utf-8", newline="\n") as pgn_file:
+					pgn_file.write(pgn)
+				wx.CallAfter(finish, True)
+			except (OSError, ValueError) as error:
+				log.warning("Could not save offline game: %s", error)
+				wx.CallAfter(finish, False, "Unable to save the PGN file.")
+
+		threading.Thread(target=worker, name="ChessBeaconPgnSave", daemon=True).start()
+		self._last_saved_revision = revision
+
+	def _open_pgn_collection(self, action: Literal["review", "resume"]) -> None:
+		dialog = wx.FileDialog(
+			self,
+			message="Open a PGN collection",
 			wildcard="Portable Game Notation (*.pgn)|*.pgn|All files (*.*)|*.*",
 			style=wx.FD_OPEN | wx.FD_FILE_MUST_EXIST,
 		)
-		announcement: str | None = None
-		load_failed = False
 		try:
 			if dialog.ShowModal() != wx.ID_OK:
 				return
-			with open(dialog.GetPath(), encoding="utf-8-sig") as pgn_file:
-				self.controller.load_pgn(pgn_file.read())
-			self._render_all()
-			announcement = "PGN loaded. Use Shift+D for the next move."
-		except (OSError, UnicodeError, ValueError):
-			log.warning("Unable to load PGN file")
-			announcement = "Unable to load that PGN file."
-			load_failed = True
+			path = dialog.GetPath()
 		finally:
 			dialog.Destroy()
-		if announcement:
-			if load_failed:
-				wx.MessageBox(announcement, "ChessBeacon", wx.OK | wx.ICON_WARNING, self)
+
+		def worker() -> None:
+			try:
+				with open(path, encoding="utf-8-sig") as pgn_file:
+					games = parse_pgn_collection(pgn_file.read())
+				wx.CallAfter(self._show_pgn_collection, games, action)
+			except (OSError, UnicodeError, ValueError) as error:
+				log.warning("Unable to load PGN collection: %s", error)
+				wx.CallAfter(self._announce_if_open, "Unable to load that PGN file.")
+
+		threading.Thread(target=worker, name="ChessBeaconPgnLoad", daemon=True).start()
+
+	def _review_pgn(self) -> None:
+		self._open_pgn_collection("review")
+
+	def _resume_pgn(self) -> None:
+		self._open_pgn_collection("resume")
+
+	def _show_pgn_collection(self, games: tuple[LoadedGame, ...], action: Literal["review", "resume"]) -> None:
+		if self._engine_shutdown:
+			return
+		labels = []
+		for game in games:
+			if game.error:
+				labels.append(f"Invalid PGN: {game.error[:100]}")
 			else:
-				self._announce(announcement, force=True)
+				labels.append(f"{game.headers.get('Event', 'Game')} — {game.headers.get('White', 'White')} vs {game.headers.get('Black', 'Black')} — {game.result}")
+		dialog = wx.SingleChoiceDialog(self, "Choose a game", "PGN collection", labels)
+		try:
+			if dialog.ShowModal() != wx.ID_OK:
+				return
+			game = games[dialog.GetSelection()]
+		finally:
+			dialog.Destroy()
+		if game.error:
+			self._announce("That PGN entry is invalid. Other games in the collection remain available.", force=True)
+			return
+		if action == "review":
+			if game.review is None:
+				return
+			self.controller.load_review(game.review)
+			self._render_all()
+			self._update_game_controls()
+			self.focus_selected_square()
+			self._announce("PGN review opened. Use Shift+D for the next move, then Return to game.", force=True)
+			return
+		if not game.resumable:
+			self._announce(game.resume_error or "This game cannot be resumed.", force=True)
+			return
+		try:
+			opponent = OpponentKind(game.headers.get("ChessBeaconOpponent", "human"))
+			color = PlayerColor(game.headers.get("ChessBeaconPlayerColor", "white"))
+			settings = GameSettings(
+				opponent,
+				color,
+				engine_options=self._engine_options() if opponent is OpponentKind.ENGINE else None,
+				engine_difficulty=game.headers.get("ChessBeaconEngineDifficulty", "medium"),
+				white_name=game.headers.get("White", "White"),
+				black_name=game.headers.get("Black", "Black"),
+			)
+			self._confirm_replace(lambda: self._install_session(resume_game(game, settings)))
+		except (ValueError, PolicyError) as error:
+			self._announce(str(error), force=True)
+
+	def _return_to_game(self) -> None:
+		self._variation_navigator = None
+		self.controller.set_position_snapshot(self.session.snapshot, context=self.game_controller.context)
+		self._render_all()
+		self._update_game_controls()
 		self.focus_selected_square()
+		self._announce("Returned to the current game.", force=True)
+
+	def _open_pgn(self) -> None:
+		self._review_pgn()
 
 	def _navigate_pgn(self, *, forward: bool) -> None:
 		if self._variation_navigator is not None:
@@ -1515,7 +1987,12 @@ class ChessDialog(wx.Dialog):
 		if self._engine_shutdown:
 			return
 		self._engine_shutdown = True
-		self.engine_controller.shutdown()
+		if self._clock_timer.IsRunning():
+			self._clock_timer.Stop()
+		self._game_unsubscribe()
+		self.game_controller.close()
+		self.engine_controller.stop_analysis()
+		threading.Thread(target=self.engine_controller.shutdown, name="ChessBeaconEngineShutdown", daemon=True).start()
 		self._shutdown_online()
 
 	def _shutdown_online(self) -> None:
@@ -1533,6 +2010,20 @@ class ChessDialog(wx.Dialog):
 			)
 			return
 		try:
+			if self._dirty:
+				answer = wx.MessageBox(
+					"Save the current game before closing? Yes saves, No discards, Cancel keeps the board open.",
+					"Unsaved offline game",
+					wx.YES_NO | wx.CANCEL | wx.ICON_QUESTION,
+					self,
+				)
+				if answer == wx.CANCEL:
+					event.Veto()
+					return
+				if answer == wx.YES:
+					event.Veto()
+					self._save_session_async(self.session, lambda success: self.Close() if success else None)
+					return
 			self._shutdown_engine()
 			self._on_destroy(self)
 			self.Destroy()

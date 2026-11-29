@@ -25,3 +25,8 @@ def test_lichess_board_commands_and_supported_shortcuts_map_once() -> None:
 
 def test_non_board_focus_is_not_intercepted() -> None:
 	assert map_board_gesture(KeyGesture("SPACE"), board_focused=False, command_focused=False) is None
+
+
+def test_game_actions_do_not_bind_keys_while_command_input_has_focus() -> None:
+	for gesture in (KeyGesture("N"), KeyGesture("R"), KeyGesture("U"), KeyGesture("SPACE"), KeyGesture("ENTER")):
+		assert map_board_gesture(gesture, board_focused=True, command_focused=True) is None

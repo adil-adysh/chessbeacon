@@ -1,8 +1,9 @@
 import globalPlugins.accessibleLichess  # noqa: F401 - adds the bundled chess package to sys.path
 import pytest
-
 from globalPlugins.accessibleLichess.accessible_lichess.controller.controller import ChessController
-from globalPlugins.accessibleLichess.accessible_lichess.controller.game_controller import OfflineGameController
+from globalPlugins.accessibleLichess.accessible_lichess.controller.game_controller import (
+	OfflineGameController,
+)
 from globalPlugins.accessibleLichess.accessible_lichess.engine.controller import EngineAnalysisController
 from globalPlugins.accessibleLichess.accessible_lichess.engine.models import EngineOptions
 from globalPlugins.accessibleLichess.accessible_lichess.engine.opponent import EngineOpponentController
@@ -128,5 +129,36 @@ def test_paused_engine_game_allows_practice_analysis_and_resume_cancels_it():
 		"search_id": "analysis-1",
 		"position_id": game.position_id,
 	})())
+	analysis.shutdown()
+	game.close()
+
+
+def test_pausing_local_human_game_does_not_enable_engine_analysis():
+	session = OfflineGameSession(GameSettings(OpponentKind.HUMAN, PlayerColor.WHITE))
+	session.perform_action("pause")
+	game = OfflineGameController(session, ChessController())
+	service = FakeService()
+	analysis = EngineAnalysisController(game, service)
+
+	with pytest.raises(PolicyError):
+		analysis.start_analysis(EngineOptions(path="unused"))
+	assert service.analysis_starts == []
+	analysis.shutdown()
+	game.close()
+
+
+def test_analysis_only_offline_board_preserves_local_analysis_capability():
+	session = OfflineGameSession(GameSettings(
+		OpponentKind.HUMAN,
+		PlayerColor.WHITE,
+		analysis_only=True,
+	))
+	game = OfflineGameController(session, ChessController())
+	service = FakeService()
+	analysis = EngineAnalysisController(game, service)
+
+	analysis.start_analysis(EngineOptions(path="unused"))
+
+	assert len(service.analysis_starts) == 1
 	analysis.shutdown()
 	game.close()

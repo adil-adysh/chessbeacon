@@ -113,3 +113,45 @@ def format_move(move: MoveRecord, verbosity: Verbosity = Verbosity.STANDARD) -> 
 	if move.capture:
 		return f"{move.color.capitalize()} captures on {move.to_square}: {move.san}."
 	return f"{move.san}, {move.color} move."
+
+
+def format_game_status(*, side_to_move: str, status: str, result: str | None = None) -> str:
+	if side_to_move not in ("white", "black"):
+		raise ValueError("Side to move must be white or black")
+	text = f"{side_to_move.capitalize()} to move. Game {status.replace('_', ' ')}."
+	if result:
+		text += f" Result: {result}."
+	return text
+
+
+def format_clock_announcement(side: str, seconds: float) -> str:
+	if side not in ("white", "black"):
+		raise ValueError("Side must be white or black")
+	seconds = max(seconds, 0)
+	minutes = int(seconds // 60)
+	remaining_seconds = int(seconds % 60)
+	minute_word = "minute" if minutes == 1 else "minutes"
+	second_word = "second" if remaining_seconds == 1 else "seconds"
+	return f"{side.capitalize()} has {minutes} {minute_word} {remaining_seconds} {second_word} remaining."
+
+
+class ClockWarningTracker:
+	"""Emit each configured low-time warning once for each side in one game."""
+
+	def __init__(self, thresholds: tuple[int, ...] = (60, 30, 10)):
+		if any(not isinstance(value, int) or value <= 0 for value in thresholds):
+			raise ValueError("Clock warning thresholds must be positive whole seconds")
+		self._thresholds = tuple(sorted(set(thresholds), reverse=True))
+		self._warned = {"white": set(), "black": set()}
+
+	def warning(self, side: str, seconds: float) -> str | None:
+		if side not in ("white", "black"):
+			raise ValueError("Side must be white or black")
+		for threshold in self._thresholds:
+			if seconds <= threshold and threshold not in self._warned[side]:
+				self._warned[side].add(threshold)
+				return f"{side.capitalize()} has {threshold} seconds remaining."
+		return None
+
+	def reset(self) -> None:
+		self._warned = {"white": set(), "black": set()}

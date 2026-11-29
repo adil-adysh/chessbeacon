@@ -1,6 +1,9 @@
 from globalPlugins.accessibleLichess.accessible_lichess.chess_core.board import BoardState
 from globalPlugins.accessibleLichess.accessible_lichess.presentation.announcements import (
+	ClockWarningTracker,
 	Verbosity,
+	format_clock_announcement,
+	format_game_status,
 	format_move_announcement,
 	format_pgn_boundary,
 	format_position,
@@ -74,3 +77,30 @@ def test_summary_describes_position_without_repeating_focus_square() -> None:
 	text = summary_announcement(board)
 	assert "White to move" in text
 	assert "e4" not in text
+
+
+def test_game_announcement_reports_side_move_capture_check_and_terminal_result() -> None:
+	board = BoardState()
+	for uci in ("e2e4", "d7d5"):
+		board.push_uci(uci)
+	move = board.push_uci("e4d5")
+	assert "White captures the black pawn on d5" in format_move_announcement(move, board)
+	assert "Black to move. Game active." == format_game_status(side_to_move="black", status="active")
+
+	mate = BoardState()
+	for uci in ("f2f3", "e7e5", "g2g4"):
+		mate.push_uci(uci)
+	last_move = mate.push_uci("d8h4")
+	assert "Checkmate" in format_move_announcement(last_move, mate)
+	assert "Result: 0-1" in format_game_status(side_to_move="white", status="completed", result="0-1")
+
+
+def test_clock_warning_is_concise_and_not_repeated_per_tick() -> None:
+	tracker = ClockWarningTracker()
+	assert tracker.warning("white", 59.9) == "White has 60 seconds remaining."
+	assert tracker.warning("white", 59.0) is None
+	assert tracker.warning("white", 29.9) == "White has 30 seconds remaining."
+	assert tracker.warning("black", 29.9) == "Black has 60 seconds remaining."
+	assert format_clock_announcement("black", 75) == "Black has 1 minute 15 seconds remaining."
+	tracker.reset()
+	assert tracker.warning("white", 59) == "White has 60 seconds remaining."

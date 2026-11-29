@@ -128,6 +128,7 @@ class ChessController:
 		snapshot: SessionSnapshot,
 		*,
 		context: GameContext | str | None = None,
+		preserve_focus: bool = False,
 	) -> None:
 		"""Render one authoritative session snapshot while retaining board navigation state."""
 		new_context = self._context if context is None else GameContext(context)
@@ -149,10 +150,10 @@ class ChessController:
 		self._pgn = None
 		self._board = snapshot.to_board_state()
 		self._context = new_context
-		if old_fen != snapshot.fen and snapshot.move_history:
+		if old_fen != snapshot.fen and snapshot.move_history and not preserve_focus:
 			self._selected_square = snapshot.move_history[-1].to_square
 			self._move_origin = None
-		elif session_changed:
+		elif preserve_focus or session_changed:
 			self._move_origin = None
 		self._mode = AppMode.OFFLINE_BOARD
 		self._session_snapshot_key = key
@@ -300,10 +301,15 @@ class ChessController:
 		if self._online_game_id is not None:
 			raise ValueError("Cannot replace the board during an active online game")
 		review = PGNReview.from_text(text)
+		self.load_review(review)
+
+	def load_review(self, review: PGNReview) -> None:
+		if not isinstance(review, PGNReview):
+			raise TypeError("Review must be a PGNReview")
 		self._pgn = review
 		self._board = review.board
-		if self._mode is AppMode.OFFLINE_BOARD and self._context is GameContext.OFFLINE_ANALYSIS:
-			self._context = GameContext.COMPLETED_GAME_REVIEW
+		self._session_snapshot_key = None
+		self._context = GameContext.COMPLETED_GAME_REVIEW
 		self._mode = AppMode.PGN_REVIEW
 		self._selected_square = "a1"
 		self._move_origin = None

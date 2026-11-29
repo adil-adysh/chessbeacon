@@ -20,13 +20,23 @@ from .controller import ChessController
 class OfflineGameController:
 	"""Connects an authoritative offline session to board navigation and engine policy."""
 
-	def __init__(self, session: GameSession, board_controller: ChessController, engine_controller=None):
+	def __init__(
+		self,
+		session: GameSession,
+		board_controller: ChessController,
+		engine_controller=None,
+		*,
+		dispatch: Callable[[Callable[[], None]], None] | None = None,
+	):
 		self._session = session
 		self._board_controller = board_controller
 		self._engine_controller = engine_controller
 		self._listeners: list[Callable[[], None]] = []
+		self._dispatch = dispatch or (lambda callback: callback())
 		self._closed = False
+		self._rendering_session = False
 		self._unsubscribe = session.subscribe(self._on_session_event)
+		self._board_unsubscribe = board_controller.subscribe_position_changes(self._on_board_position_change)
 		self._render(session.snapshot)
 
 	@property
@@ -35,21 +45,38 @@ class OfflineGameController:
 
 	@property
 	def fen(self) -> str:
+		if self._review_board_is_active():
+			return self._board_controller.fen
 		return self._session.snapshot.fen
 
 	@property
 	def position_id(self) -> str:
 		snapshot = self._session.snapshot
+		if self._review_board_is_active():
+			return f"{snapshot.session_id}:review:{self._board_controller.position_id}"
 		return f"{snapshot.session_id}:{snapshot.position_revision}:{snapshot.fen}"
 
 	@property
 	def context(self) -> GameContext:
-		status = self._session.snapshot.status
+		snapshot = self._session.snapshot
+		status = snapshot.status
 		if status is SessionStatus.COMPLETED:
 			return GameContext.COMPLETED_GAME_REVIEW
+		if getattr(getattr(self._session, "settings", None), "analysis_only", False):
+			return GameContext.OFFLINE_ANALYSIS
+		if status in (SessionStatus.ACTIVE, SessionStatus.PAUSED) and (
+			snapshot.white.kind is PlayerKind.HUMAN and snapshot.black.kind is PlayerKind.HUMAN
+		):
+			return GameContext.ACTIVE_COMPETITIVE_GAME
 		if status is SessionStatus.ACTIVE:
 			return GameContext.ACTIVE_COMPETITIVE_GAME
-		return GameContext.OFFLINE_ANALYSIS
+		if status is SessionStatus.PAUSED or status is SessionStatus.ENGINE_ERROR:
+			return (
+				GameContext.OFFLINE_ANALYSIS
+				if PlayerKind.ENGINE in (snapshot.white.kind, snapshot.black.kind)
+				else GameContext.ACTIVE_COMPETITIVE_GAME
+			)
+		return GameContext.ACTIVE_COMPETITIVE_GAME
 
 	@property
 	def board_controller(self) -> ChessController:
@@ -88,11 +115,13 @@ class OfflineGameController:
 			raise ValueError("Game controller is closed")
 		old_session = self._session
 		self._unsubscribe()
+		self._board_unsubscribe()
 		if self._engine_controller is not None:
 			self._engine_controller.close()
 		self._session = session
 		self._engine_controller = engine_controller
 		self._unsubscribe = session.subscribe(self._on_session_event)
+		self._board_unsubscribe = self._board_controller.subscribe_position_changes(self._on_board_position_change)
 		self._render(session.snapshot)
 		old_session.close()
 
@@ -101,6 +130,7 @@ class OfflineGameController:
 			return
 		self._closed = True
 		self._unsubscribe()
+		self._board_unsubscribe()
 		if self._engine_controller is not None:
 			self._engine_controller.close()
 		self._session.close()
@@ -110,23 +140,58 @@ class OfflineGameController:
 		if self._closed or event.session_id != self._session.snapshot.session_id:
 			return
 		if isinstance(event, PositionChanged):
-			self._render(event.snapshot or self._session.snapshot)
+			snapshot = event.snapshot or self._session.snapshot
+			self._dispatch(lambda: self._render(snapshot))
 		elif isinstance(event, MoveRejected):
 			return
 		elif isinstance(event, SessionClosed):
-			self._render(self._session.snapshot)
+			snapshot = self._session.snapshot
+			self._dispatch(lambda: self._render(snapshot))
 
 	def _render(self, snapshot: SessionSnapshot) -> None:
-		if snapshot.session_id != self._session.snapshot.session_id:
+		if self._closed or snapshot.session_id != self._session.snapshot.session_id:
 			return
-		self._board_controller.set_position_snapshot(snapshot, context=self._context_for(snapshot))
+		latest = self._session.snapshot
+		if snapshot.position_revision < latest.position_revision:
+			snapshot = latest
+		last_move = snapshot.move_history[-1] if snapshot.move_history else None
+		mover_role = (
+			snapshot.white if last_move.color == "white" else snapshot.black
+		) if last_move is not None else None
+		self._rendering_session = True
+		try:
+			if self._board_controller.mode.value != "pgnReview":
+				self._board_controller.set_position_snapshot(
+					snapshot,
+					context=self._context_for(snapshot),
+					preserve_focus=mover_role is not None and mover_role.kind is PlayerKind.ENGINE,
+				)
+		finally:
+			self._rendering_session = False
 		for listener in tuple(self._listeners):
 			listener()
 
-	@staticmethod
-	def _context_for(snapshot: SessionSnapshot) -> GameContext:
+	def _on_board_position_change(self) -> None:
+		if self._closed or self._rendering_session:
+			return
+		for listener in tuple(self._listeners):
+			listener()
+
+	def _review_board_is_active(self) -> bool:
+		return (
+			self._board_controller.mode.value == "pgnReview"
+			and self.context is not GameContext.ACTIVE_COMPETITIVE_GAME
+		)
+
+	def _context_for(self, snapshot: SessionSnapshot) -> GameContext:
 		if snapshot.status is SessionStatus.COMPLETED:
 			return GameContext.COMPLETED_GAME_REVIEW
+		if getattr(getattr(self._session, "settings", None), "analysis_only", False):
+			return GameContext.OFFLINE_ANALYSIS
 		if snapshot.status is SessionStatus.ACTIVE:
 			return GameContext.ACTIVE_COMPETITIVE_GAME
-		return GameContext.OFFLINE_ANALYSIS
+		if snapshot.status in (SessionStatus.PAUSED, SessionStatus.ENGINE_ERROR):
+			if PlayerKind.ENGINE in (snapshot.white.kind, snapshot.black.kind):
+				return GameContext.OFFLINE_ANALYSIS
+			return GameContext.ACTIVE_COMPETITIVE_GAME
+		return GameContext.ACTIVE_COMPETITIVE_GAME
