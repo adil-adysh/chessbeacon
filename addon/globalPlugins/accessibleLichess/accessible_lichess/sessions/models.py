@@ -71,12 +71,15 @@ class ClockSnapshot:
 	black_seconds: float
 	active_side: str | None
 	paused: bool
+	increment_seconds: float = 0
 
 	def __post_init__(self) -> None:
 		if self.white_seconds < 0 or self.black_seconds < 0:
 			raise ValueError("Remaining clock times cannot be negative")
 		if self.active_side not in (None, "white", "black"):
 			raise ValueError("Active side must be white, black, or None")
+		if self.increment_seconds < 0:
+			raise ValueError("Clock increment cannot be negative")
 
 
 @dataclass(frozen=True)

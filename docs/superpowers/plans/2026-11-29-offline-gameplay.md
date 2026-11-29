@@ -60,7 +60,6 @@
 - Create: `addon/globalPlugins/accessibleLichess/accessible_lichess/offline/__init__.py`
 - Create: `addon/globalPlugins/accessibleLichess/accessible_lichess/offline/game_settings.py`
 - Create: `addon/globalPlugins/accessibleLichess/accessible_lichess/offline/clock.py`
-- Modify: `addon/globalPlugins/accessibleLichess/nvda_integration.py` (persist settings in NVDA user configuration)
 - Test: `tests/unit/test_offline_settings.py`
 - Test: `tests/unit/test_offline_clock.py`
 
@@ -76,7 +75,7 @@
   - `test_clock_reports_flag_fall_once_at_zero`
 - [ ] **Step 2: Run** `python -m pytest tests/unit/test_offline_settings.py tests/unit/test_offline_clock.py -q`; expect failures for absent modules.
 - [ ] **Step 3: Implement settings validation and a monotonic clock.** Clock values remain non-negative; pausing freezes the exact snapshot and restore does not start it.
-- [ ] **Step 4: Run** the two targeted test files; expect all four tests to pass.
+- [ ] **Step 4: Run** the two targeted test files; expect all six tests to pass.
 - [ ] **Step 5: Commit** `feat: add offline game settings and chess clock`.
 
 ### Task 3: Implement `OfflineGameSession`
@@ -187,7 +186,7 @@
 ### Task 7: Add accessible NVDA game workflows
 
 **Files:**
-- Modify: `addon/globalPlugins/accessibleLichess/nvda_integration.py`
+- Modify: `addon/globalPlugins/accessibleLichess/nvda_integration.py` (dialog workflows and NVDA user configuration fields)
 - Modify: `addon/globalPlugins/accessibleLichess/accessible_lichess/presentation/announcements.py`
 - Test: `tests/unit/test_announcements.py`
 - Test: `tests/unit/test_keyboard.py`
