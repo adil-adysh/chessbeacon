@@ -4,6 +4,7 @@ from urllib.error import HTTPError
 
 import pytest
 from globalPlugins.accessibleLichess.accessible_lichess.lichess.client import (
+	AuthenticatedLichessClient,
 	LichessClient,
 	LichessConnectionError,
 	LichessHTTPError,
@@ -172,3 +173,68 @@ def test_urllib_transport_does_not_read_a_rate_limit_error_body(monkeypatch: pyt
 	assert result.headers["Retry-After"] == "60"
 	assert result.body == b""
 	assert body.closed is True
+
+
+def test_authenticated_client_sends_bearer_token_and_form_post() -> None:
+	calls: list[tuple[str, str, bytes | None, dict[str, str]]] = []
+
+	def transport(url: str, timeout: float, headers: dict[str, str], method: str, body: bytes | None) -> HTTPResponse:
+		calls.append((url, method, body, headers))
+		return response(200, b'{"ok":true}')
+
+	client = AuthenticatedLichessClient("secret-token", transport=transport)
+	client.post_form("/api/challenge/example", {"rated": "false", "clock.limit": "300"})
+	url, method, body, headers = calls[0]
+	assert url == "https://lichess.org/api/challenge/example"
+	assert method == "POST"
+	assert body == b"rated=false&clock.limit=300"
+	assert headers["Authorization"] == "Bearer secret-token"
+	assert headers["Content-Type"] == "application/x-www-form-urlencoded"
+
+
+def test_open_stream_does_not_block_a_regular_authenticated_request() -> None:
+	class BlockingStream:
+		closed = False
+
+		def __iter__(self):
+			return iter(())
+
+		def close(self):
+			self.closed = True
+
+	stream_response = HTTPResponse(200, {}, stream=BlockingStream())
+	calls: list[tuple[str, str]] = []
+
+	def transport(url: str, timeout: float, headers: dict[str, str], method: str, body: bytes | None) -> HTTPResponse:
+		calls.append((url, method))
+		return stream_response if "/stream/" in url else response(200, b'{"ok":true}')
+
+	client = AuthenticatedLichessClient("secret-token", transport=transport)
+	with client.open_stream("/api/stream/event") as stream:
+		assert stream.read_events() == []
+		assert client.get_json("/api/account") == {"ok": True}
+	assert stream_response.stream.closed is True
+	assert [method for _, method in calls] == ["GET", "GET"]
+
+
+def test_stream_rate_limit_closes_response_and_applies_client_cooldown() -> None:
+	class CloseTrackedResponse(HTTPResponse):
+		closed = False
+
+		def close(self):
+			self.closed = True
+
+	clock = [10.0]
+	responses = [CloseTrackedResponse(429, {"Retry-After": "30"}), response(200, b'{"ok":true}')]
+
+	def transport(*args) -> HTTPResponse:
+		return responses.pop(0)
+
+	client = AuthenticatedLichessClient("secret-token", transport=transport, clock=lambda: clock[0])
+	with pytest.raises(LichessRateLimitError):
+		client.open_stream("/api/stream/event")
+	assert len(responses) == 1
+	with pytest.raises(LichessRateLimitError) as exc:
+		client.get_json("/api/account")
+	assert exc.value.retry_after == "30"
+	assert len(responses) == 1

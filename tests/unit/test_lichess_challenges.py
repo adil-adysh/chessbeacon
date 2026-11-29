@@ -1,0 +1,66 @@
+from __future__ import annotations
+
+import pytest
+from globalPlugins.accessibleLichess.accessible_lichess.lichess.challenges import (
+	ChallengeLists,
+	LichessChallenges,
+)
+
+
+class FakeAPI:
+	def __init__(self):
+		self.calls = []
+
+	def get_json(self, path):
+		self.calls.append(("GET", path, None))
+		return {
+			"in": [{"id": "incoming-1", "status": "created", "challenger": {"name": "Opponent"}}],
+			"out": [{"id": "outgoing-1", "status": "created", "destUser": {"name": "Friend"}}],
+		}
+
+	def post(self, path):
+		self.calls.append(("POST", path, None))
+		return b""
+
+	def post_form(self, path, values):
+		self.calls.append(("POST", path, values))
+		return b"{}"
+
+	def open_stream(self, path, *, method="GET", form=None):
+		self.calls.append((method, path, form))
+		return "challenge-stream"
+
+
+def test_challenge_list_validates_ids_and_separates_incoming_from_outgoing() -> None:
+	challenges = LichessChallenges(FakeAPI())
+	result = challenges.list_challenges()
+	assert isinstance(result, ChallengeLists)
+	assert result.incoming[0].opponent == "Opponent"
+	assert result.outgoing[0].opponent == "Friend"
+
+
+def test_create_challenge_uses_supported_keepalive_form_and_action_endpoints() -> None:
+	api = FakeAPI()
+	challenges = LichessChallenges(api)
+	stream = challenges.create("Friend Name", rated=False, initial_seconds=300, increment_seconds=2, color="white")
+	assert stream == "challenge-stream"
+	challenges.accept("incoming-1")
+	challenges.decline("incoming-1", reason="later")
+	challenges.cancel("outgoing-1")
+	assert api.calls == [
+		("POST", "/api/challenge/Friend%20Name", {
+			"rated": "false", "clock.limit": "300", "clock.increment": "2",
+			"color": "white", "variant": "standard", "keepAliveStream": "true",
+		}),
+		("POST", "/api/challenge/incoming-1/accept", None),
+		("POST", "/api/challenge/incoming-1/decline", {"reason": "later"}),
+		("POST", "/api/challenge/outgoing-1/cancel", None),
+	]
+
+
+def test_challenge_validation_rejects_unsupported_time_controls_and_reasons() -> None:
+	challenges = LichessChallenges(FakeAPI())
+	with pytest.raises(ValueError, match="time control"):
+		challenges.create("friend", rated=True, initial_seconds=17, increment_seconds=0)
+	with pytest.raises(ValueError, match="reason"):
+		challenges.decline("challenge-1", reason="unsupported")

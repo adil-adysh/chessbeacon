@@ -49,4 +49,6 @@ When analysis completes, the dialog announces the depth, candidate count and fir
 
 Engine settings are saved in NVDA's user configuration. The engine executable is external; ChessBeacon does not bundle, download or install it. See [the engine integration guide](engine_integration.md) for setup, score, fair-play and manual-test details.
 
-Online play, clocks, puzzles and network gameplay commands are not implemented. See [the Lichess Blind Mode tutorial](https://lichess.org/page/blind-mode-tutorial) for the reference interaction model.
+See the **Lichess online play** panel for account connection, challenge lists, active games, clock reading, draw controls, resignation, and completed-game import/save. Square selection works on an active online board; selected moves are submitted to Lichess and the board changes only when the game stream confirms them. Type SAN or UCI in the command field to submit a move online. Network operations run in the background, and an incoming move does not change keyboard focus. Engine analysis is unavailable during an active online game.
+
+Online play currently supports standard chess and direct challenges. Broadcast viewing, puzzles and network matchmaking are not implemented. See [the Lichess Blind Mode tutorial](https://lichess.org/page/blind-mode-tutorial) for the reference interaction model.
