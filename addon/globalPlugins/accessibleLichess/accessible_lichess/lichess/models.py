@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
+from uuid import uuid4
 
 
 class OnlineSessionState(str, Enum):
@@ -31,6 +32,7 @@ class PendingMove:
 	uci: str
 	base_moves: tuple[str, ...]
 	state: MoveSubmissionState
+	request_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -46,3 +48,12 @@ class OnlineGameSnapshot:
 	status: str
 	winner: str | None
 	draw_offered_by: str | None
+	revision: int = 0
+	initial_fen: str | None = None
+	white_seconds: float | None = None
+	black_seconds: float | None = None
+	increment_seconds: float = 0.0
+
+
+def new_move_request_id() -> str:
+	return uuid4().hex

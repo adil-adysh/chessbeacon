@@ -2,7 +2,6 @@ import threading
 from collections.abc import Callable
 
 from ..controller.controller import ChessController
-from ..policies.capabilities import Capability
 from .models import AnalysisResult, EngineOptions
 from .service import EngineService
 
@@ -24,9 +23,7 @@ class EngineAnalysisController:
 		*,
 		callback: Callable[[AnalysisResult], None] | None = None,
 	) -> str:
-		self._chess_controller.require_capability(Capability.ENGINE_RECOMMENDATIONS)
-		fen = self._chess_controller.fen
-		position_id = self._chess_controller.position_id
+		fen, position_id = self._chess_controller.engine_position_snapshot()
 		with self._lock:
 			self._generation += 1
 			generation = self._generation
@@ -48,12 +45,9 @@ class EngineAnalysisController:
 				callback(result)
 
 		search_id = self._service.start_analysis(fen, options, position_id=position_id, callback=deliver)
+		position_is_current = self._chess_controller.engine_position_is_current(position_id)
 		with self._lock:
-			search_is_current = (
-				generation == self._generation
-				and position_id == self._chess_controller.position_id
-				and self._chess_controller.capability_allowed(Capability.ENGINE_RECOMMENDATIONS)
-			)
+			search_is_current = generation == self._generation and position_is_current
 			if search_is_current:
 				self._active_search_id = search_id
 				ready_results = tuple(pending_results)
@@ -75,11 +69,8 @@ class EngineAnalysisController:
 
 	def is_result_current(self, result: AnalysisResult) -> bool:
 		with self._lock:
-			return (
-				result.search_id == self._active_search_id
-				and result.position_id == self._chess_controller.position_id
-				and self._chess_controller.capability_allowed(Capability.ENGINE_RECOMMENDATIONS)
-			)
+			search_is_current = result.search_id == self._active_search_id
+		return search_is_current and self._chess_controller.engine_position_is_current(result.position_id)
 
 	def shutdown(self) -> None:
 		self._unsubscribe()

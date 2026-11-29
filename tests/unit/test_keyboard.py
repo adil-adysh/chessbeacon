@@ -18,10 +18,21 @@ def test_command_text_and_unknown_modified_keys_pass_through() -> None:
 def test_lichess_board_commands_and_supported_shortcuts_map_once() -> None:
 	assert map_board_gesture(KeyGesture("F"), board_focused=True, command_focused=False).name == "flip"
 	assert map_board_gesture(KeyGesture("O"), board_focused=True, command_focused=False).name == "announce_square"
-	assert map_board_gesture(KeyGesture("A", shift=True), board_focused=True, command_focused=False).name == "previous_pgn"
+	assert map_board_gesture(KeyGesture("A", shift=True), board_focused=True, command_focused=False).name == "previous_move"
 	assert map_board_gesture(KeyGesture("X", alt=True, shift=True), board_focused=True, command_focused=False).name == "reverse_ray"
 	assert map_board_gesture(KeyGesture("!", shift=True), board_focused=True, command_focused=False).argument == "1"
 
 
 def test_non_board_focus_is_not_intercepted() -> None:
 	assert map_board_gesture(KeyGesture("SPACE"), board_focused=False, command_focused=False) is None
+	assert map_board_gesture(KeyGesture("O", control=True), board_focused=False, command_focused=False) is None
+
+
+def test_lichess_clock_analysis_and_variation_gestures_map_to_semantic_actions() -> None:
+	assert map_board_gesture(KeyGesture("T"), board_focused=True, command_focused=False).name == "announce_clock"
+	assert map_board_gesture(KeyGesture("V"), board_focused=True, command_focused=False).name == "analysis_eval"
+	assert map_board_gesture(KeyGesture("G"), board_focused=True, command_focused=False).name == "analysis_best"
+	assert map_board_gesture(KeyGesture("G", shift=True), board_focused=True, command_focused=False).name == "analysis_play_best"
+	assert map_board_gesture(KeyGesture("A", shift=True, alt=True), board_focused=True, command_focused=False).name == "analysis_prev_line"
+	assert map_board_gesture(KeyGesture("D", shift=True, alt=True), board_focused=True, command_focused=False).name == "analysis_next_line"
+	assert map_board_gesture(KeyGesture("V"), board_focused=False, command_focused=False) is None

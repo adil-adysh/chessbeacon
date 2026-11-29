@@ -28,6 +28,16 @@ def format_variation(variation: Variation, verbosity: str = "standard") -> str:
 	return text
 
 
+def format_evaluation(variation: Variation) -> str:
+	if variation.mate is not None:
+		return f"Mate in {abs(variation.mate)} for {'White' if variation.mate > 0 else 'Black'}."
+	if variation.score_cp is None:
+		return "Evaluation unavailable."
+	if variation.score_cp == 0:
+		return "Equal."
+	return f"{'White' if variation.score_cp > 0 else 'Black'} advantage, {abs(variation.score_cp) / 100:.1f} pawns."
+
+
 def format_engine_error(code: str) -> str:
 	"""Return a short, actionable announcement without exposing exception internals."""
 	return {

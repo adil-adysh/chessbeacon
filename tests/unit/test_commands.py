@@ -9,6 +9,8 @@ from globalPlugins.accessibleLichess.accessible_lichess.controller.commands impo
 	("text", "expected"),
 	[
 		("b e4", BoardCommand("board", "e4")),
+		("b", BoardCommand("board", None)),
+		("board", BoardCommand("board", None)),
 		("BOARD E4", BoardCommand("board", "e4")),
 		("p N", BoardCommand("pieces", "N")),
 		("p a", BoardCommand("pieces", "a")),
@@ -19,13 +21,24 @@ from globalPlugins.accessibleLichess.accessible_lichess.controller.commands impo
 		("Nf3", BoardCommand("move", "Nf3")),
 		("e2e4", BoardCommand("move", "e2e4")),
 		("a7a8n", BoardCommand("move", "a7a8n")),
+		(" eval ", BoardCommand("analysis_eval", None)),
+		("BEST", BoardCommand("analysis_best", None)),
+		("prev", BoardCommand("previous_move", None)),
+		("  NEXT ", BoardCommand("next_move", None)),
+		("prev line", BoardCommand("analysis_prev_line", None)),
+		("next line", BoardCommand("analysis_next_line", None)),
+		("c", BoardCommand("announce_clock", None)),
+		("clock", BoardCommand("announce_clock", None)),
+		("l last", BoardCommand("announce_last_move", None)),
+		("last", BoardCommand("announce_last_move", None)),
+		("o", BoardCommand("announce_opponent", None)),
 	],
 )
 def test_parse_board_command(text: str, expected: BoardCommand) -> None:
 	assert parse_board_command(text) == expected
 
 
-@pytest.mark.parametrize("text", ["", "b", "b i4", "p x", "s 9", "s z", "eval", "next extra"])
+@pytest.mark.parametrize("text", ["", "b i4", "p x", "s 9", "s z", "prev extra", "next extra", "c nope"])
 def test_parse_board_command_rejects_unknown_or_malformed_input(text: str) -> None:
 	with pytest.raises(ValueError):
 		parse_board_command(text)

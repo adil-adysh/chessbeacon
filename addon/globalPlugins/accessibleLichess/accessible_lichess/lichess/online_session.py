@@ -8,9 +8,14 @@ from urllib.parse import quote
 
 import chess
 
-from ..controller.controller import ChessController
 from .client import LichessConnectionError, LichessHTTPError, LichessTimeoutError
-from .models import MoveSubmissionState, OnlineGameSnapshot, OnlineSessionState, PendingMove
+from .models import (
+	MoveSubmissionState,
+	OnlineGameSnapshot,
+	OnlineSessionState,
+	PendingMove,
+	new_move_request_id,
+)
 
 
 @dataclass(frozen=True)
@@ -20,6 +25,34 @@ class ClockReading:
 	increment_seconds: float
 	turn: str
 	received_at: float
+
+
+@dataclass(frozen=True)
+class AccountRefreshToken:
+	request_id: int
+	activity_revision: int
+
+
+class AccountRefreshFence:
+	"""Reject account-list responses superseded by newer refreshes or stream events."""
+
+	def __init__(self):
+		self._lock = threading.Lock()
+		self._request_id = 0
+		self._activity_revision = 0
+
+	def begin(self) -> AccountRefreshToken:
+		with self._lock:
+			self._request_id += 1
+			return AccountRefreshToken(self._request_id, self._activity_revision)
+
+	def note_activity(self) -> None:
+		with self._lock:
+			self._activity_revision += 1
+
+	def accepts(self, token: AccountRefreshToken) -> bool:
+		with self._lock:
+			return token == AccountRefreshToken(self._request_id, self._activity_revision)
 
 
 class OnlineClock:
@@ -64,7 +97,7 @@ class OnlineGameSession:
 		self,
 		api,
 		account_id: str,
-		chess_controller: ChessController,
+		chess_controller=None,
 		*,
 		monotonic=monotonic,
 	):
@@ -74,12 +107,13 @@ class OnlineGameSession:
 		self._account_id = account_id.casefold()
 		self._monotonic = monotonic
 		self._clock = OnlineClock(monotonic)
-		self._chess_controller = chess_controller
+		# Kept as a compatibility argument. Stream workers intentionally never mutate UI/controller state.
 		self._initial_fen: str | None = None
 		self._increment_seconds = 0.0
 		self._board: chess.Board | None = None
 		self._snapshot: OnlineGameSnapshot | None = None
 		self._pending: PendingMove | None = None
+		self._move_requests: dict[str, PendingMove] = {}
 		self._state = OnlineSessionState.DISCONNECTED
 		self._lock = threading.RLock()
 
@@ -114,6 +148,8 @@ class OnlineGameSession:
 
 	def close(self) -> None:
 		with self._lock:
+			if self._pending is not None and self._pending.state is MoveSubmissionState.SUBMITTING:
+				self._replace_pending_state(self._pending, MoveSubmissionState.PENDING_CONFIRMATION)
 			self._state = OnlineSessionState.CLOSED
 
 	def apply_event(self, event: dict[str, Any]) -> bool:
@@ -121,6 +157,14 @@ class OnlineGameSession:
 			raise ValueError("game stream event must be an object")
 		type_value = event.get("type")
 		with self._lock:
+			if self._state is OnlineSessionState.CLOSED:
+				return False
+			if (
+				self._state is OnlineSessionState.COMPLETED
+				and self._snapshot is not None
+				and self._snapshot.status != "started"
+			):
+				return False
 			if type_value == "gameFull":
 				return self._apply_full(event)
 			if type_value == "gameState":
@@ -147,21 +191,41 @@ class OnlineGameSession:
 				raise ValueError("Move is not legal in the current server position")
 			move_uci = move.uci()
 			base_moves = self._snapshot.moves
-			self._pending = PendingMove(move_uci, base_moves, MoveSubmissionState.SUBMITTING)
+			request_id = new_move_request_id()
+			self._pending = PendingMove(move_uci, base_moves, MoveSubmissionState.SUBMITTING, request_id)
+			self._move_requests[request_id] = self._pending
 			path = f"/api/board/game/{quote(self._snapshot.game_id, safe='')}/move/{move_uci}"
 		try:
 			self._api.post(path)
-		except LichessHTTPError:
+		except LichessHTTPError as error:
 			with self._lock:
-				self._pending = PendingMove(move_uci, base_moves, MoveSubmissionState.REJECTED)
-			raise
+				ambiguous = error.status_code >= 500
+				fallback_state = (
+					MoveSubmissionState.PENDING_CONFIRMATION if ambiguous else MoveSubmissionState.REJECTED
+				)
+				current = self._move_requests.get(
+					request_id,
+					PendingMove(move_uci, base_moves, fallback_state, request_id),
+				)
+				if current.state is MoveSubmissionState.SUBMITTING:
+					current = self._replace_pending_state(current, fallback_state)
+				self._move_requests.pop(request_id, None)
+				if current.state is MoveSubmissionState.REJECTED and not ambiguous:
+					raise
+				return current
 		except (TimeoutError, OSError, LichessTimeoutError, LichessConnectionError):
 			with self._lock:
-				self._pending = PendingMove(move_uci, base_moves, MoveSubmissionState.PENDING_CONFIRMATION)
-			return self._pending
+				current = self._move_requests.get(request_id, PendingMove(move_uci, base_moves, MoveSubmissionState.PENDING_CONFIRMATION, request_id))
+				if current.state is MoveSubmissionState.SUBMITTING:
+					current = self._replace_pending_state(current, MoveSubmissionState.PENDING_CONFIRMATION)
+				self._move_requests.pop(request_id, None)
+				return current
 		with self._lock:
-			self._pending = PendingMove(move_uci, base_moves, MoveSubmissionState.PENDING_CONFIRMATION)
-			return self._pending
+			current = self._move_requests.get(request_id, PendingMove(move_uci, base_moves, MoveSubmissionState.PENDING_CONFIRMATION, request_id))
+			if current.state is MoveSubmissionState.SUBMITTING:
+				current = self._replace_pending_state(current, MoveSubmissionState.PENDING_CONFIRMATION)
+			self._move_requests.pop(request_id, None)
+			return current
 
 	def offer_draw(self) -> None:
 		with self._lock:
@@ -218,6 +282,14 @@ class OnlineGameSession:
 			raise ValueError("This action is unavailable because there is no active game")
 		return self._snapshot
 
+	def _replace_pending_state(self, pending: PendingMove, state: MoveSubmissionState) -> PendingMove:
+		updated = PendingMove(pending.uci, pending.base_moves, state, pending.request_id)
+		if pending.request_id in self._move_requests:
+			self._move_requests[pending.request_id] = updated
+		if self._pending is not None and self._pending.request_id == pending.request_id:
+			self._pending = updated
+		return updated
+
 	def _apply_full(self, event: dict[str, Any]) -> bool:
 		game_id = event.get("id")
 		variant = event.get("variant")
@@ -237,11 +309,13 @@ class OnlineGameSession:
 		if not isinstance(full_moves, str) or not isinstance(state.get("status"), str):
 			raise ValueError("gameFull event contains an invalid game state")
 		incoming_moves = tuple(full_moves.split())
+		previous_revision = -1
 		if self._snapshot is not None and self._snapshot.game_id == game_id:
 			if self._snapshot.status != "started":
 				return False
 			if incoming_moves[: len(self._snapshot.moves)] != self._snapshot.moves:
 				return False
+			previous_revision = self._snapshot.revision
 		white_id, black_id = white.get("id"), black.get("id")
 		if not isinstance(white_id, str) or not isinstance(black_id, str):
 			raise ValueError("gameFull event is missing player ids")
@@ -267,7 +341,6 @@ class OnlineGameSession:
 				board.push_uci(move)
 		except (ValueError, chess.InvalidMoveError, chess.IllegalMoveError) as error:
 			raise ValueError("gameFull event contains an invalid server move list") from error
-		self._chess_controller.begin_online_game(game_id)
 		self._initial_fen = initial_fen_value
 		self._increment_seconds = float(increment)
 		self._board = board
@@ -283,6 +356,8 @@ class OnlineGameSession:
 			status="started",
 			winner=None,
 			draw_offered_by=None,
+			revision=previous_revision,
+			initial_fen=initial_fen_value,
 		)
 		self._state = OnlineSessionState.PLAYING
 		return self._apply_state(state)
@@ -315,6 +390,10 @@ class OnlineGameSession:
 		elif event.get("bdraw") is True:
 			draw_offer = "black"
 		self._board = board
+		clock_values = event.get("wtime"), event.get("btime")
+		clock_is_valid = all(isinstance(value, int) and not isinstance(value, bool) and value >= 0 for value in clock_values)
+		if clock_is_valid:
+			self._clock.update(clock_values[0], clock_values[1], self._increment_seconds, turn)
 		self._snapshot = OnlineGameSnapshot(
 			self._snapshot.game_id,
 			self._snapshot.player_color,
@@ -327,21 +406,20 @@ class OnlineGameSession:
 			status,
 			winner_value,
 			draw_offer,
+			self._snapshot.revision + 1,
+			self._initial_fen,
+			clock_values[0] / 1000.0 if clock_is_valid else None,
+			clock_values[1] / 1000.0 if clock_is_valid else None,
+			self._increment_seconds,
 		)
-		self._chess_controller.set_online_position(board.fen())
-		clock_values = event.get("wtime"), event.get("btime")
-		if all(isinstance(value, int) and not isinstance(value, bool) for value in clock_values):
-			self._clock.update(clock_values[0], clock_values[1], self._increment_seconds, turn)
 		if self._pending and self._pending.state in {
 			MoveSubmissionState.SUBMITTING,
 			MoveSubmissionState.PENDING_CONFIRMATION,
 		}:
 			base = self._pending.base_moves
 			if len(moves) > len(base) and moves[: len(base)] == base and moves[len(base)] == self._pending.uci:
-				self._pending = PendingMove(self._pending.uci, base, MoveSubmissionState.CONFIRMED)
+				self._replace_pending_state(self._pending, MoveSubmissionState.CONFIRMED)
 			elif len(moves) > len(base) or status != "started":
-				self._pending = PendingMove(self._pending.uci, base, MoveSubmissionState.REJECTED)
+				self._replace_pending_state(self._pending, MoveSubmissionState.REJECTED)
 		self._state = OnlineSessionState.PLAYING if status == "started" else OnlineSessionState.COMPLETED
-		if status != "started":
-			self._chess_controller.finish_online_game(self._snapshot.game_id, status)
 		return True

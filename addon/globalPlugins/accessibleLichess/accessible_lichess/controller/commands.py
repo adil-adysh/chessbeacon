@@ -23,10 +23,13 @@ def parse_board_command(text: str) -> BoardCommand:
 	if not parts:
 		raise ValueError("Enter a board command")
 	name = parts[0].lower()
-	if name in ("b", "board") and len(parts) == 2:
-		coordinate = parts[1].lower()
-		parse_square(coordinate)
-		return BoardCommand("board", coordinate)
+	if name in ("b", "board"):
+		if len(parts) == 1:
+			return BoardCommand("board")
+		if len(parts) == 2:
+			coordinate = parts[1].lower()
+			parse_square(coordinate)
+			return BoardCommand("board", coordinate)
 	if name == "p" and len(parts) == 2 and len(parts[1]) == 1 and parts[1].lower() in "kqrbnpa":
 		return BoardCommand("pieces", parts[1])
 	if name == "s" and len(parts) == 2:
@@ -35,6 +38,27 @@ def parse_board_command(text: str) -> BoardCommand:
 			return BoardCommand("scan", value)
 	if name == "help" and len(parts) == 1:
 		return BoardCommand("help")
+	if (name in {"c", "clock"} and (len(parts) == 1 or len(parts) == 2 and parts[1].lower() == "clock")):
+		return BoardCommand("announce_clock")
+	if (name in {"l", "last"} and (len(parts) == 1 or len(parts) == 2 and parts[1].lower() == "last")):
+		return BoardCommand("announce_last_move")
+	if name == "o" and len(parts) == 1:
+		return BoardCommand("announce_opponent")
+	if len(parts) == 1:
+		analysis_actions = {
+			"eval": "analysis_eval",
+			"best": "analysis_best",
+			"prev": "previous_move",
+			"previous": "previous_move",
+			"next": "next_move",
+		}
+		if name in analysis_actions:
+			return BoardCommand(analysis_actions[name])
+	if len(parts) == 2 and name in ("prev", "previous", "next") and parts[1].lower() == "line":
+		return BoardCommand("analysis_prev_line" if name in ("prev", "previous") else "analysis_next_line")
 	if len(parts) == 1 and (_UCI_MOVE.fullmatch(parts[0]) or _SAN_MOVE.fullmatch(parts[0])):
 		return BoardCommand("move", parts[0])
-	raise ValueError("Use b <square>, p <piece>, s <rank or file>, a SAN/UCI move, or help")
+	raise ValueError(
+		"Use b <square>, p <piece>, s <rank or file>, a SAN/UCI move, "
+		"c/clock, l/last, o, eval, best, prev, next, prev line, next line, or help"
+	)

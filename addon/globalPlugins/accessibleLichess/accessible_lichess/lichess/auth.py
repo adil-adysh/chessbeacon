@@ -96,6 +96,7 @@ class LichessOAuth:
 		*,
 		browser_open=webbrowser.open,
 		callback_timeout: float = 180.0,
+		cancel_event: threading.Event | None = None,
 	) -> LichessAccount:
 		"""Open the system browser and receive the redirect on an ephemeral loopback port."""
 		if callback_timeout <= 0:
@@ -130,6 +131,8 @@ class LichessOAuth:
 			if not browser_open(request.authorization_url):
 				raise OAuthError("Could not open the system browser for Lichess sign-in")
 			while not callback_received.is_set():
+				if cancel_event is not None and cancel_event.is_set():
+					raise OAuthError("Lichess sign-in was canceled")
 				remaining = deadline - monotonic()
 				if remaining <= 0:
 					raise OAuthError("Timed out waiting for Lichess sign-in")

@@ -1,4 +1,5 @@
 from globalPlugins.accessibleLichess.accessible_lichess.chess_core.board import BoardState
+from globalPlugins.accessibleLichess.accessible_lichess.engine import presentation
 from globalPlugins.accessibleLichess.accessible_lichess.engine.models import Variation
 from globalPlugins.accessibleLichess.accessible_lichess.engine.presentation import (
 	format_engine_error,
@@ -24,6 +25,14 @@ def test_detailed_speech_includes_depth_and_complete_principal_variation() -> No
 def test_mate_is_announced_explicitly_without_converting_to_pawns() -> None:
 	variation = Variation(1, None, 3, ("g1f3",), ("Nf3",), 12)
 	assert format_variation(variation) == "First choice: knight to f3. mate in 3 for White."
+
+
+def test_format_evaluation_announces_pawns_mates_and_missing_score() -> None:
+	formatter = getattr(presentation, "format_evaluation", None)
+	assert callable(formatter)
+	assert formatter(Variation(1, 40, None, ("g1f3",), ("Nf3",), 18)) == "White advantage, 0.4 pawns."
+	assert formatter(Variation(1, None, -2, ("g1f3",), ("Nf3",), 18)) == "Mate in 2 for Black."
+	assert formatter(Variation(1, None, None, ("g1f3",), ("Nf3",), 18)) == "Evaluation unavailable."
 
 
 def test_san_speech_expands_captures_castling_disambiguation_and_promotion() -> None:

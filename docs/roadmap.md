@@ -6,7 +6,7 @@ Implemented scope: standard chess position, square inspection/navigation, legal 
 
 ## M1 — online standard chess
 
-Implemented on `feature/lichess-online`: optional Lichess OAuth with PKCE and Windows Credential Manager storage, authenticated Board API client, account/game streams with reconnect and cooldown behavior, direct challenges, ongoing-game resume, server-authoritative standard chess moves and clocks, draw/resign actions, and completed game import/save. Engine recommendations remain denied during active online play. Automated tests use mocked HTTP and stream responses; live Lichess and NVDA acceptance remains outstanding.
+Implemented: optional Lichess OAuth with PKCE and Windows Credential Manager storage, authenticated Board API client, account/game streams with reconnect and cooldown behavior, direct challenges, ongoing-game resume, server-authoritative standard chess moves and clocks, draw/resign actions, and completed game import/save. Session snapshots are applied on the UI timer, account-level active games gate engine analysis, reconnect revisions stay monotonic, and authoritative move history supports capture announcements and a separate review cursor. Engine recommendations remain denied while any competitive game is active. Automated tests use mocked HTTP and stream responses; live Lichess and NVDA acceptance remains outstanding. See the [Lichess keyboard compatibility matrix](lichess_keyboard_compatibility.md) for supported and unsupported shortcuts and typed commands.
 
 Not implemented in this phase: matchmaking, broad completed-game browsing UI, abort/claim-victory controls, and read-only broadcast spectating.
 

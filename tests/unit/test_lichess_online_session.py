@@ -1,12 +1,19 @@
 from __future__ import annotations
 
+import threading
+from concurrent.futures import ThreadPoolExecutor
+
 import pytest
 from globalPlugins.accessibleLichess.accessible_lichess.controller.controller import ChessController
+from globalPlugins.accessibleLichess.accessible_lichess.lichess.client import LichessHTTPError
 from globalPlugins.accessibleLichess.accessible_lichess.lichess.models import (
 	MoveSubmissionState,
 	OnlineSessionState,
 )
-from globalPlugins.accessibleLichess.accessible_lichess.lichess.online_session import OnlineGameSession
+from globalPlugins.accessibleLichess.accessible_lichess.lichess.online_session import (
+	AccountRefreshFence,
+	OnlineGameSession,
+)
 from globalPlugins.accessibleLichess.accessible_lichess.policies.capabilities import (
 	Capability,
 	GameContext,
@@ -26,6 +33,27 @@ class FakeAPI:
 		return b''
 
 
+def test_account_refresh_fence_rejects_responses_superseded_by_events_or_newer_requests() -> None:
+	fence = AccountRefreshFence()
+	controller = ChessController()
+	started_before_game_start = fence.begin()
+	fence.note_activity()
+	assert fence.accepts(started_before_game_start) is False
+	controller.register_active_competitive_game("game-1")
+	if fence.accepts(started_before_game_start):
+		controller.reconcile_active_competitive_games(())
+	assert controller.active_competitive_game_ids == frozenset({"game-1"})
+	assert controller.capability_allowed(Capability.ENGINE_RECOMMENDATIONS) is False
+
+	fresh_after_game_start = fence.begin()
+	assert fence.accepts(fresh_after_game_start) is True
+
+	older_request = fence.begin()
+	newer_request = fence.begin()
+	assert fence.accepts(older_request) is False
+	assert fence.accepts(newer_request) is True
+
+
 def game_full(variant: str = "standard") -> dict:
 	return {
 		"type": "gameFull",
@@ -42,9 +70,11 @@ def game_full(variant: str = "standard") -> dict:
 def test_server_game_events_rebuild_authoritative_position_and_confirm_pending_move() -> None:
 	api = FakeAPI()
 	clock = [100.0]
-	session = OnlineGameSession(api, "me", ChessController(), monotonic=lambda: clock[0])
+	controller = ChessController()
+	session = OnlineGameSession(api, "me", controller, monotonic=lambda: clock[0])
 	session.apply_event(game_full())
 	assert session.snapshot.fen.endswith(" w KQkq - 0 1")
+	assert controller.fen.endswith(" w KQkq - 0 1")
 	pending = session.submit_move("e2e4")
 	assert pending.state is MoveSubmissionState.PENDING_CONFIRMATION
 	assert session.snapshot.moves == ()
@@ -52,6 +82,11 @@ def test_server_game_events_rebuild_authoritative_position_and_confirm_pending_m
 	session.apply_event({"type": "gameState", "moves": "e2e4", "wtime": 299000, "btime": 300000, "status": "started"})
 	assert session.snapshot.moves == ("e2e4",)
 	assert session.pending_move.state is MoveSubmissionState.CONFIRMED
+	assert controller.fen.endswith(" w KQkq - 0 1")
+	controller.begin_online_game("game-1")
+	controller.apply_online_snapshot(session.snapshot)
+	assert controller.fen == session.snapshot.fen
+	assert controller.last_move.uci == "e2e4"
 	clock[0] += 3
 	assert session.clock.remaining_black == pytest.approx(297.0)
 	assert session.state is OnlineSessionState.PLAYING
@@ -64,6 +99,146 @@ def test_timeout_keeps_move_pending_and_does_not_retry_blindly() -> None:
 	pending = session.submit_move("e2e4")
 	assert pending.state is MoveSubmissionState.PENDING_CONFIRMATION
 	assert len(api.calls) == 1
+	assert pending.request_id
+
+
+def test_stream_confirmation_before_http_response_cannot_regress_pending_state() -> None:
+	started = threading.Event()
+	release = threading.Event()
+
+	class BlockingAPI(FakeAPI):
+		def post(self, path):
+			self.calls.append(path)
+			started.set()
+			assert release.wait(2)
+			return b""
+
+	api = BlockingAPI()
+	controller = ChessController()
+	session = OnlineGameSession(api, "me", controller)
+	session.apply_event(game_full())
+	with ThreadPoolExecutor(max_workers=1) as executor:
+		future = executor.submit(session.submit_move, "e2e4")
+		assert started.wait(1)
+		session.apply_event({"type": "gameState", "moves": "e2e4", "wtime": 299000, "btime": 300000, "status": "started"})
+		request_id = session.pending_move.request_id
+		assert session.pending_move.state is MoveSubmissionState.CONFIRMED
+		release.set()
+		returned = future.result(timeout=2)
+
+	assert returned.request_id == request_id
+	assert returned.state is MoveSubmissionState.CONFIRMED
+
+
+def test_server_confirmation_wins_over_late_http_rejection() -> None:
+	class ConfirmThenRejectAPI(FakeAPI):
+		session = None
+
+		def post(self, path):
+			self.calls.append(path)
+			self.session.apply_event(
+				{"type": "gameState", "moves": "e2e4", "wtime": 299000, "btime": 300000, "status": "started"}
+			)
+			raise LichessHTTPError(400)
+
+	api = ConfirmThenRejectAPI()
+	session = OnlineGameSession(api, "me", ChessController())
+	api.session = session
+	session.apply_event(game_full())
+	pending = session.submit_move("e2e4")
+	assert pending.state is MoveSubmissionState.CONFIRMED
+
+
+def test_server_http_5xx_keeps_move_pending_for_stream_reconciliation() -> None:
+	api = FakeAPI(LichessHTTPError(500))
+	session = OnlineGameSession(api, "me", ChessController())
+	session.apply_event(game_full())
+	pending = session.submit_move("e2e4")
+	assert pending.state is MoveSubmissionState.PENDING_CONFIRMATION
+	assert session.pending_move.request_id == pending.request_id
+	assert len(api.calls) == 1
+
+
+def test_session_stream_event_does_not_mutate_controller_before_ui_apply() -> None:
+	controller = ChessController()
+	session = OnlineGameSession(FakeAPI(), "me", controller)
+	session.apply_event(game_full())
+	session.apply_event({"type": "gameState", "moves": "e2e4", "wtime": 299000, "btime": 300000, "status": "started"})
+
+	assert controller.mode.value == "offlineBoard"
+	assert controller.context is GameContext.OFFLINE_ANALYSIS
+	assert controller.fen.endswith(" w KQkq - 0 1")
+
+	controller.begin_online_game("game-1")
+	assert controller.apply_online_snapshot(session.snapshot) is True
+	assert controller.fen == session.snapshot.fen
+	assert controller.board.board.move_stack
+
+
+def test_controller_rejects_stale_online_snapshot_revisions() -> None:
+	controller = ChessController()
+	controller.begin_online_game("game-1")
+	session = OnlineGameSession(FakeAPI(), "me", controller)
+	session.apply_event(game_full())
+	first = session.snapshot
+	assert controller.apply_online_snapshot(first) is True
+	session.apply_event({"type": "gameState", "moves": "e2e4", "wtime": 299000, "btime": 300000, "status": "started"})
+	second = session.snapshot
+	assert controller.apply_online_snapshot(second) is True
+	assert controller.apply_online_snapshot(first) is False
+	assert controller.fen == second.fen
+
+
+def test_reconnected_game_full_keeps_revisions_monotonic_for_controller() -> None:
+	controller = ChessController()
+	controller.begin_online_game("game-1")
+	session = OnlineGameSession(FakeAPI(), "me", controller)
+	session.apply_event(game_full())
+	controller.apply_online_snapshot(session.snapshot)
+	session.apply_event({"type": "gameState", "moves": "e2e4", "wtime": 299000, "btime": 300000, "status": "started"})
+	first_connection_snapshot = session.snapshot
+	assert controller.apply_online_snapshot(first_connection_snapshot) is True
+
+	reconnected = game_full()
+	reconnected["state"].update(moves="e2e4", wtime=298000, btime=300000)
+	assert session.apply_event(reconnected) is True
+	reconnected_snapshot = session.snapshot
+	assert reconnected_snapshot.revision > first_connection_snapshot.revision
+	assert controller.apply_online_snapshot(reconnected_snapshot) is True
+	assert controller.fen == reconnected_snapshot.fen
+
+
+def test_online_history_cursor_stays_separate_while_live_snapshot_advances() -> None:
+	controller = ChessController()
+	controller.begin_online_game("game-1")
+	session = OnlineGameSession(FakeAPI(), "me", controller)
+	session.apply_event(game_full())
+	controller.apply_online_snapshot(session.snapshot)
+	session.apply_event({"type": "gameState", "moves": "e2e4", "wtime": 299000, "btime": 300000, "status": "started"})
+	controller.apply_online_snapshot(session.snapshot)
+	assert controller.previous_move().uci == "e2e4"
+	assert controller.is_live_online_position is False
+	historical_fen = controller.fen
+	session.apply_event({"type": "gameState", "moves": "e2e4 e7e5", "wtime": 299000, "btime": 299000, "status": "started"})
+	controller.apply_online_snapshot(session.snapshot)
+	assert controller.fen == historical_fen
+	assert controller.next_move().uci == "e2e4"
+	assert controller.next_move().uci == "e7e5"
+	assert controller.is_live_online_position is True
+	assert controller.fen == session.snapshot.fen
+
+
+def test_online_authoritative_move_stack_preserves_capture_details() -> None:
+	controller = ChessController()
+	controller.begin_online_game("game-1")
+	session = OnlineGameSession(FakeAPI(), "me", controller)
+	session.apply_event(game_full())
+	session.apply_event(
+		{"type": "gameState", "moves": "e2e4 d7d5 e4d5", "status": "started", "wtime": 290000, "btime": 290000}
+	)
+	assert controller.apply_online_snapshot(session.snapshot) is True
+	assert controller.last_move.san == "exd5"
+	assert controller.last_move.captured_piece == "black pawn"
 
 
 def test_nonstandard_variant_is_rejected_before_position_is_created() -> None:
@@ -94,16 +269,37 @@ def test_replayed_stale_game_full_does_not_roll_back_authoritative_moves() -> No
 	assert session.snapshot.moves == ("e2e4",)
 
 
+def test_terminal_and_closed_sessions_reject_late_stream_events() -> None:
+	session = OnlineGameSession(FakeAPI(), "me", ChessController())
+	session.apply_event(game_full())
+	terminal = {"type": "gameState", "moves": "e2e4", "wtime": 0, "btime": 300000, "status": "resign", "winner": "black"}
+	assert session.apply_event(terminal) is True
+	terminal_snapshot = session.snapshot
+	assert session.apply_event({"type": "gameState", "moves": "e2e4", "wtime": 100, "btime": 300000, "status": "started"}) is False
+	assert session.snapshot == terminal_snapshot
+	session.close()
+	assert session.apply_event({"type": "gameState", "moves": "e2e4 e7e5", "status": "started"}) is False
+	assert session.state is OnlineSessionState.CLOSED
+	assert session.snapshot == terminal_snapshot
+
+
 def test_game_session_locks_engine_capabilities_until_server_completion() -> None:
 	controller = ChessController()
 	session = OnlineGameSession(FakeAPI(), "me", chess_controller=controller)
+	controller.begin_online_game("game-1")
 	session.apply_event(game_full())
 	assert controller.context is GameContext.ACTIVE_COMPETITIVE_GAME
+	assert controller.mode.value == "onlineGame"
+	assert controller.fen.endswith(" w KQkq - 0 1")
+	assert controller.apply_online_snapshot(session.snapshot) is True
 	assert controller.fen == session.snapshot.fen
 	assert controller.capability_allowed(Capability.ENGINE_RECOMMENDATIONS) is False
 	with pytest.raises(PolicyError):
 		controller.set_context(GameContext.OFFLINE_ANALYSIS)
 	session.apply_event({"type": "gameState", "moves": "e2e4", "wtime": 299000, "btime": 300000, "status": "resign", "winner": "black"})
+	assert controller.fen.endswith(" w KQkq - 0 1")
+	assert controller.apply_online_snapshot(session.snapshot) is True
+	controller.finish_online_game("game-1", "resign")
 	assert controller.fen == session.snapshot.fen
 	assert controller.context is GameContext.COMPLETED_GAME_REVIEW
 	assert controller.capability_allowed(Capability.ENGINE_RECOMMENDATIONS) is True

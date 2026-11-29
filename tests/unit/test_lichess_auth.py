@@ -135,3 +135,11 @@ def test_authorize_uses_loopback_callback_and_system_browser() -> None:
 	callback_thread[0].join(2)
 	assert account.username == "ChessUser"
 	assert credentials.load() == "secret-token"
+
+
+def test_authorize_honors_cancellation_while_waiting_for_browser_callback() -> None:
+	oauth = LichessOAuth("chessbeacon-nvda", MemoryCredentials(), transport=lambda *args: HTTPResponse(200))
+	cancel = threading.Event()
+	cancel.set()
+	with pytest.raises(OAuthError, match="canceled"):
+		oauth.authorize(browser_open=lambda _url: True, cancel_event=cancel)

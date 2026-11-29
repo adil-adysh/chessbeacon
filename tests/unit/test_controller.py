@@ -197,6 +197,18 @@ def test_board_items_include_all_squares_in_current_orientation() -> None:
 	assert controller.board_items()[0] == "h1: white rook"
 
 
+def test_engine_position_snapshot_reads_fen_and_revision_as_one_locked_value() -> None:
+	controller = ChessController()
+	snapshot = getattr(controller, "engine_position_snapshot", None)
+	assert callable(snapshot)
+	fen, position_id = snapshot()
+	assert position_id.endswith(fen)
+	controller.play_move("e2", "e4")
+	new_fen, new_position_id = snapshot()
+	assert new_position_id.endswith(new_fen)
+	assert new_position_id != position_id
+
+
 def test_controller_context_blocks_engine_and_ai_capabilities_during_competition() -> None:
 	for context in (GameContext.ACTIVE_COMPETITIVE_GAME, GameContext.CORRESPONDENCE_GAME):
 		controller = ChessController(context=context)
@@ -223,7 +235,33 @@ def test_online_game_context_cannot_be_downgraded_before_server_completion() -> 
 	assert controller.capability_allowed(Capability.ENGINE_RECOMMENDATIONS) is True
 
 
-@pytest.mark.parametrize("context", [GameContext.OFFLINE_ANALYSIS, GameContext.COMPLETED_GAME_REVIEW, GameContext.TRAINING])
+def test_engine_stays_disabled_until_every_account_game_is_server_terminal() -> None:
+	controller = ChessController()
+	controller.begin_online_game("game-1")
+	controller.register_active_competitive_game("game-2")
+	controller.finish_online_game("game-1", "mate")
+	assert controller.context is GameContext.ACTIVE_COMPETITIVE_GAME
+	assert controller.active_competitive_game_ids == frozenset({"game-2"})
+	assert controller.capability_allowed(Capability.ENGINE_RECOMMENDATIONS) is False
+	with pytest.raises(PolicyError):
+		controller.set_context(GameContext.OFFLINE_ANALYSIS)
+	with pytest.raises(ValueError, match="active online game"):
+		controller.load_pgn('[Event "Study"]\\n\\n1. e4 *')
+	controller.finish_online_game("game-2", "mate")
+	assert controller.context is GameContext.COMPLETED_GAME_REVIEW
+	assert controller.capability_allowed(Capability.ENGINE_RECOMMENDATIONS) is True
+
+
+@pytest.mark.parametrize(
+	"context",
+	[
+		GameContext.OFFLINE_ANALYSIS,
+		GameContext.ENGINE_ANALYSIS,
+		GameContext.LOCAL_ENGINE_GAME,
+		GameContext.COMPLETED_GAME_REVIEW,
+		GameContext.TRAINING,
+	],
+)
 def test_analysis_capabilities_are_allowed_outside_active_competition(context: GameContext) -> None:
 	controller = ChessController(context=context)
 	assert controller.capability_allowed(Capability.ENGINE_RECOMMENDATIONS) is True

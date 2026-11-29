@@ -3,6 +3,8 @@ from enum import Enum
 
 class GameContext(str, Enum):
 	OFFLINE_ANALYSIS = "offlineAnalysis"
+	ENGINE_ANALYSIS = "engineAnalysis"
+	LOCAL_ENGINE_GAME = "localEngineGame"
 	COMPLETED_GAME_REVIEW = "completedGameReview"
 	TRAINING = "training"
 	LIVE_SPECTATOR = "liveSpectator"
@@ -30,6 +32,8 @@ def capability_allowed(context: GameContext, capability: Capability) -> bool:
 	if capability is Capability.ENGINE_RECOMMENDATIONS:
 		return context in {
 			GameContext.OFFLINE_ANALYSIS,
+			GameContext.ENGINE_ANALYSIS,
+			GameContext.LOCAL_ENGINE_GAME,
 			GameContext.COMPLETED_GAME_REVIEW,
 			GameContext.TRAINING,
 		}

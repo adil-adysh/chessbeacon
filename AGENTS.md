@@ -22,10 +22,11 @@ ChessBeacon is a keyboard-first chess add-on for the NVDA screen reader. The rep
 - `.../chess_core/pgn.py`: `PGNReview`, parsing/validation, mainline seek and previous/next.
 - `.../controller/controller.py`: `ChessController`, `AppMode`, square selection, orientation, navigation, PGN state, capability enforcement.
 - `.../engine/`: UCI engine models, configuration, asynchronous process ownership, fair-play controller, result presentation, and temporary-board variation navigation. Read `docs/engine_integration.md` before changing engine behavior.
-- `.../controller/commands.py`: parsed board-command grammar (`b`, `p`, `s`, `help`); keep input validation separate from wx handlers.
+- `.../controller/commands.py`: parsed board-command grammar (`b`, `p`, `s`, game-information commands, analysis commands); keep input validation separate from wx handlers.
 - `.../presentation/announcements.py`: semantic chess information -> speech text, `Verbosity`, `PositionAnnouncement`. Keep output concise and testable.
 - `.../policies/capabilities.py`: `GameContext`, `Capability`, `PolicyError`, `capability_allowed`.
-- `.../lichess/client.py`, `transport.py`: injectable synchronous urllib HTTP transport, public user lookup, NDJSON stream primitive; **not yet authenticated gameplay**.
+- `.../lichess/client.py`, `transport.py`: injectable synchronous urllib HTTP transport, OAuth-authenticated Board API, public user lookup, and NDJSON stream primitive.
+- `.../lichess/online_session.py`, `streams.py`: server-authoritative online state, immutable snapshots, request-specific pending moves, reconnect/reconciliation, and bounded account/game event queues. Stream workers must never mutate controller or wx state; the dialog timer applies snapshots on the UI thread.
 - `.../vendor/chess/`: vendored python-chess (README identifies 1.11.2), including license/attribution. Do not edit vendor code for product logic.
 - `tests/unit/`, `tests/integration/`: pytest tests without requiring the NVDA runtime; integration tests currently use mocked HTTP.
 - `buildVars.py`, `sconstruct`, `site_scons/`, `manifest.ini.tpl`: SCons add-on packaging and manifest.
@@ -39,10 +40,12 @@ Some documentation may lag the code (for example the architecture prose refers t
 
 - **Chess core is authoritative for chess rules.** Use bundled `python-chess` for legality, turn, castling, en passant, promotion, PGN/FEN, and SAN/UCI. Do not write a second chess rules engine.
 - **Controller owns user/application state.** UI forwards actions; chess, network, and engine services should expose small, typed, independently testable interfaces. Do not mutate controller/board internals from wx event handlers where a controller command can be added.
+- **Online session ownership.** `OnlineGameSession` owns its authoritative chess state and immutable snapshots. Only the UI coordinator applies snapshots to `ChessController`; revisions are monotonic across reconnects and the controller rejects stale snapshots. Preserve server UCI history so last-move/capture details survive updates. Online history navigation is a separate cursor and historical positions cannot submit moves.
 - **Presentation is separate from state.** Keep structured move/position data independent of spoken strings. Do not make parsing of speech output part of game logic.
 - **Offline-first.** No login, network connection, AI service, or Stockfish executable should be required to open a board or review PGN.
 - **NVDA responsiveness is mandatory.** Never perform HTTP, blocking stream reads, UCI engine I/O, large parsing, or unbounded waits on NVDA's main/UI thread. Marshal UI changes through documented wx/NVDA mechanisms; stop workers and close sockets/processes on shutdown.
 - **Resource ownership.** Model cancellation, bounded timeouts, reconnection, errors, and stale-event rejection explicitly. For an online game, the Lichess server—not a speculative local push—is authoritative for move acceptance, clocks, and results.
+- **Account-wide fair play.** Track all active competitive game IDs, including correspondence. Engine access remains disabled until authoritative account/game state confirms every active game has ended. Protect this state across dialog/add-on restart. Do not let board switching, PGN import, keyboard shortcuts, command parsing, or direct engine APIs bypass capabilities.
 - **No hidden workarounds.** Fix issues at the appropriate boundary; avoid placeholder functionality, excessive abstractions, or broad unrelated refactors.
 
 ## Accessibility contract
@@ -52,6 +55,7 @@ Some documentation may lag the code (for example the architecture prose refers t
 - Preserve 64-square orientation, correct square/piece names, spatial arrow navigation, nonvisual move selection, and usable focus restoration. Test both board orientations.
 - Handle all legal move types, especially **four promotion choices**, castling and en passant. Announce last move, captures, check, terminal status and errors accurately.
 - Minimize unsolicited speech, avoid duplicate announcements, keep labels up to date after moves, and preserve user focus after notifications. Provide concise and detailed modes rather than flooding speech.
+- Keep board shortcuts scoped to board focus. The separate command field and other wx controls must retain their own typing and native keyboard behavior. Track Lichess compatibility and unsupported contexts in `docs/lichess_keyboard_compatibility.md`.
 - Use Lichess Blind Mode as a **behavioral reference**, not a requirement to copy its entire shortcut scheme: https://lichess.org/page/blind-mode-tutorial.
 - UI behavior, actual screen-reader output, focus and key interception must be validated manually under a running NVDA installation; pure Python tests cannot prove accessibility.
 
