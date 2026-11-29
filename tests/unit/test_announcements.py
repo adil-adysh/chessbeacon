@@ -3,6 +3,7 @@ from globalPlugins.accessibleLichess.accessible_lichess.presentation.announcemen
 	ClockWarningTracker,
 	Verbosity,
 	format_clock_announcement,
+	format_coordinate_move,
 	format_game_status,
 	format_history_move,
 	format_move_announcement,
@@ -123,3 +124,9 @@ def test_online_result_uses_human_wording_without_raw_status_codes() -> None:
 	assert format_online_result("draw", None) == "Game drawn."
 	assert format_online_result("aborted", None) == "Game aborted."
 	assert format_online_result("someFutureStatus", "black") == "Black wins. Game ended."
+
+
+def test_coordinate_move_fallback_is_readable_and_handles_promotion() -> None:
+	assert format_coordinate_move("e2e4") == "Last move: e2 to e4."
+	assert format_coordinate_move("a7a8q") == "Last move: a7 to a8, promotes to queen."
+	assert format_coordinate_move("invalid") == "Last move details are unavailable."

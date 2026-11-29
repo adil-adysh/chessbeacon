@@ -1,6 +1,8 @@
 from dataclasses import dataclass
 from enum import Enum
 
+import chess
+
 from ..chess_core.board import BoardState, MoveRecord, SquareInfo
 
 
@@ -155,6 +157,18 @@ def format_online_result(status: str, winner: str | None) -> str:
 	if status == "unknownFinish":
 		return f"{winner.capitalize()} wins. Game ended." if winner else "Game ended."
 	return f"{winner.capitalize()} wins. Game ended." if winner else "Game ended."
+
+
+def format_coordinate_move(uci: str) -> str:
+	"""Provide a readable square fallback when full move history is unavailable."""
+	try:
+		move = chess.Move.from_uci(uci)
+	except ValueError:
+		return "Last move details are unavailable."
+	text = f"{chess.square_name(move.from_square)} to {chess.square_name(move.to_square)}"
+	if move.promotion:
+		text += f", promotes to {chess.piece_name(move.promotion)}"
+	return f"Last move: {text}."
 
 
 def format_clock_announcement(side: str, seconds: float) -> str:

@@ -74,6 +74,31 @@ def test_background_status_from_hidden_session_is_suppressed() -> None:
 	assert spoken == []
 
 
+def test_background_progress_is_suppressed_briefly_after_a_user_requested_read() -> None:
+	clock = [10.0]
+	coordinator = SpeechCoordinator(clock=lambda: clock[0])
+	coordinator.set_foreground_session("game-a")
+	spoken: list[str] = []
+	requested = event(
+		"E4, white pawn.",
+		category=AnnouncementCategory.USER_REQUESTED,
+		priority=AnnouncementPriority.USER_REQUESTED,
+		event_id="read-square-e4",
+	)
+	background = event(
+		"Refreshing games.",
+		category=AnnouncementCategory.BACKGROUND,
+		priority=AnnouncementPriority.BACKGROUND,
+		event_id="refresh-started",
+	)
+
+	assert coordinator.announce(requested, spoken.append)
+	assert not coordinator.announce(background, spoken.append)
+	clock[0] += 2.1
+	assert coordinator.announce(background, spoken.append)
+	assert spoken == ["E4, white pawn.", "Refreshing games."]
+
+
 def test_hidden_session_game_events_are_suppressed_but_critical_events_can_interrupt() -> None:
 	coordinator = SpeechCoordinator()
 	coordinator.set_foreground_session("game-b")

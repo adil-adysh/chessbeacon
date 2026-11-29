@@ -86,6 +86,7 @@ from .accessible_lichess.policies.capabilities import Capability, PolicyError
 from .accessible_lichess.presentation.announcements import (
 	ClockWarningTracker,
 	format_clock_announcement,
+	format_coordinate_move,
 	format_game_status,
 	format_history_move,
 	format_move_announcement,
@@ -3587,7 +3588,7 @@ class WatchGameDialog(wx.Dialog):
 		if move is not None:
 			self._announce(format_move_announcement(move, self._display_board))
 		elif self.cursor.view.following_live and self._last_snapshot and self._last_snapshot.last_move:
-			self._announce(f"Last move UCI: {self._last_snapshot.last_move}.")
+			self._announce(format_coordinate_move(self._last_snapshot.last_move))
 		else:
 			self._announce("Last move details are unavailable for this position.")
 

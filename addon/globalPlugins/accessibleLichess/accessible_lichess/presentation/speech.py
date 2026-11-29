@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
+from time import monotonic
 
 
 class AnnouncementCategory(str, Enum):
@@ -33,10 +34,15 @@ class SpeechEvent:
 class SpeechCoordinator:
 	"""Apply session, priority and semantic deduplication rules before calling NVDA speech."""
 
-	def __init__(self):
+	def __init__(self, *, background_quiet_period: float = 2.0, clock: Callable[[], float] = monotonic):
+		if background_quiet_period < 0:
+			raise ValueError("Background quiet period cannot be negative")
 		self._foreground_session: str | None = None
 		self._invalid_sessions: set[str] = set()
 		self._seen_events: dict[tuple[str | None, str, int | str | None, str], None] = {}
+		self._background_quiet_period = background_quiet_period
+		self._clock = clock
+		self._last_user_requested_at: float | None = None
 
 	@property
 	def foreground_session(self) -> str | None:
@@ -56,10 +62,18 @@ class SpeechCoordinator:
 	def announce(self, event: SpeechEvent, sink: Callable[[str], None]) -> bool:
 		if not event.text.strip() or (event.session_id is not None and event.session_id in self._invalid_sessions):
 			return False
+		now = self._clock()
 		if (
 			event.session_id is not None
 			and event.session_id != self._foreground_session
 			and event.priority is not AnnouncementPriority.CRITICAL
+		):
+			return False
+		if (
+			event.category is AnnouncementCategory.BACKGROUND
+			and event.priority is not AnnouncementPriority.CRITICAL
+			and self._last_user_requested_at is not None
+			and now - self._last_user_requested_at < self._background_quiet_period
 		):
 			return False
 		key = None
@@ -70,5 +84,7 @@ class SpeechCoordinator:
 			self._seen_events[key] = None
 			if len(self._seen_events) > 4096:
 				self._seen_events.pop(next(iter(self._seen_events)))
+		if event.category is AnnouncementCategory.USER_REQUESTED:
+			self._last_user_requested_at = now
 		sink(event.text)
 		return True

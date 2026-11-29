@@ -105,8 +105,8 @@
 
 **Files:** branch changes from Tasks 1–5
 
-- [ ] Run `python -m pytest`.
-- [ ] Run `python -m ruff check addon/globalPlugins/accessibleLichess tests scripts`.
-- [ ] Run `scons` and `python scripts/validate_addon_package.py` (remove only verified duplicate generated add-on archives if the validator requires exactly one).
+- [x] Run `python -m pytest`.
+- [x] Run `python -m ruff check addon/globalPlugins/accessibleLichess tests scripts`.
+- [x] Run `scons` and `python scripts/validate_addon_package.py` (remove only verified duplicate generated add-on archives if the validator requires exactly one).
 - [ ] Perform a safe installed-package NVDA pass, first confirming no active session will be disrupted; report any unrun steps.
-- [ ] Review diff and branch status; create a PR against `main` without merging.
+- [x] Review diff and branch status; create a PR against `main` without merging.
