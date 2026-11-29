@@ -1,7 +1,6 @@
 import pytest
 
 from globalPlugins.accessibleLichess.accessible_lichess.offline.clock import GameClock
-from globalPlugins.accessibleLichess.accessible_lichess.sessions.models import ClockSnapshot
 
 
 class FakeMonotonic:
