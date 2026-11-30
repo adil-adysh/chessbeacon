@@ -121,3 +121,47 @@ class AnalysisResult:
 	@property
 	def best_move_san(self) -> str | None:
 		return self.variations[0].san_moves[0] if self.variations and self.variations[0].san_moves else None
+
+
+@dataclass(frozen=True)
+class ExplorationBudgets:
+	per_stage_seconds: float = 10.0
+	overall_seconds: float = 60.0
+
+
+@dataclass(frozen=True)
+class ExplorationLineResult:
+	rank_path: tuple[int, ...]
+	uci_moves: tuple[str, ...]
+	san_moves: tuple[str, ...]
+	final_fen: str
+	score_cp: int | None
+	mate: int | None
+	depth: int | None
+	stage_depths: tuple[int, ...]
+	elapsed_ms: int
+	settings: EngineOptions
+	complete: bool
+	explanation: str | None = None
+
+	def __post_init__(self) -> None:
+		object.__setattr__(self, "rank_path", tuple(self.rank_path))
+		object.__setattr__(self, "uci_moves", tuple(self.uci_moves))
+		object.__setattr__(self, "san_moves", tuple(self.san_moves))
+		object.__setattr__(self, "stage_depths", tuple(self.stage_depths))
+
+
+@dataclass(frozen=True)
+class ExplorationResult:
+	job_id: str
+	source_position_id: str
+	lines: tuple[ExplorationLineResult, ...]
+	requested_plies: int
+	complete: bool
+	error: str | None = None
+	requested_count: int | None = None
+	available_count: int = 0
+	elapsed_ms: int = 0
+
+	def __post_init__(self) -> None:
+		object.__setattr__(self, "lines", tuple(self.lines))

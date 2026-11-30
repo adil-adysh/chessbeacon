@@ -5,9 +5,11 @@ from functools import wraps
 
 import chess
 
+from ..application.interaction_mode import InteractionMode, InteractionModeState
 from ..chess_core.board import BoardState, MoveRecord, parse_square
 from ..chess_core.pgn import PGNReview
-from ..policies.capabilities import Capability, GameContext, PolicyError, capability_allowed
+from ..policies.capabilities import Capability, GameContext, PolicyAction, PolicyError
+from ..policies.service import PolicyRequest, PolicyService
 from ..sessions.models import SessionSnapshot
 
 
@@ -31,20 +33,33 @@ def _controller_locked(method):
 class ChessController:
 	"""Coordinates chess state and navigation without importing NVDA or HTTP code."""
 
-	def __init__(self, context: GameContext | str = GameContext.OFFLINE_ANALYSIS):
+	def __init__(
+		self,
+		context: GameContext | str = GameContext.OFFLINE_ANALYSIS,
+		*,
+		policy_service: PolicyService | None = None,
+	):
 		self._state_lock = threading.RLock()
+		self._policy_service = policy_service or PolicyService()
 		self._board = BoardState()
 		self._pgn: PGNReview | None = None
 		self._selected_square = "a1"
 		self._move_origin: str | None = None
 		self._white_at_bottom = True
 		self._context = GameContext(context)
+		initial_interaction_mode = (
+			InteractionMode.ANALYZE
+			if self._context is GameContext.OFFLINE_ANALYSIS
+			else InteractionMode.PLAY
+			if self._context is GameContext.ACTIVE_COMPETITIVE_GAME
+			else InteractionMode.VIEW
+		)
+		self._interaction_mode = InteractionModeState(initial_interaction_mode)
 		self._mode = AppMode.OFFLINE_BOARD
 		self._position_revision = 0
 		self._session_snapshot_key: tuple[object, ...] | None = None
 		self._change_listeners: list[Callable[[], None]] = []
 		self._online_game_id: str | None = None
-		self._active_competitive_game_ids: set[str] = set()
 		self._online_revision = -1
 		self._online_history_game_id: str | None = None
 		self._online_history: list[BoardState] = []
@@ -57,8 +72,47 @@ class ChessController:
 
 	@property
 	@_controller_locked
+	def interaction_mode(self) -> InteractionMode:
+		return self._interaction_mode.mode
+
+	@property
+	@_controller_locked
+	def interaction_mode_state(self) -> InteractionModeState:
+		return self._interaction_mode
+
+	@_controller_locked
+	def set_interaction_mode(
+		self,
+		mode: InteractionMode | str,
+		*,
+		can_analyze: Callable[[], bool],
+		can_play: Callable[[], bool],
+	) -> InteractionMode:
+		mode = InteractionMode(mode)
+		if mode is InteractionMode.ANALYZE:
+			self._policy_service.require(
+				PolicyRequest(
+					action=PolicyAction.ANALYSIS_MUTATION,
+					context=self._context,
+					source_capabilities=frozenset({Capability.ENGINE_RECOMMENDATIONS}),
+				)
+			)
+		if mode is InteractionMode.VIEW:
+			self._move_origin = None
+		return self._interaction_mode.set_mode(
+			mode,
+			can_analyze=can_analyze,
+			can_play=can_play,
+		)
+
+	@property
+	@_controller_locked
 	def context(self) -> GameContext:
 		return self._context
+
+	@property
+	def policy_service(self) -> PolicyService:
+		return self._policy_service
 
 	@property
 	@_controller_locked
@@ -128,18 +182,24 @@ class ChessController:
 	@_controller_locked
 	def set_context(self, context: GameContext | str) -> None:
 		new_context = GameContext(context)
-		if self._active_competitive_game_ids and new_context is not GameContext.ACTIVE_COMPETITIVE_GAME:
+		if self._policy_service.active_competitive_game_ids and new_context is not GameContext.ACTIVE_COMPETITIVE_GAME:
 			raise PolicyError("Game context cannot change during an active online game or account game")
 		if new_context is self._context:
 			return
 		self._context = new_context
+		if new_context in {GameContext.ACTIVE_COMPETITIVE_GAME, GameContext.CORRESPONDENCE_GAME}:
+			self._interaction_mode.set_mode(
+				InteractionMode.VIEW,
+				can_analyze=lambda: False,
+				can_play=lambda: False,
+			)
 		self._notify_position_changed()
 
 	@_controller_locked
 	def begin_online_game(self, game_id: str) -> None:
 		if not game_id:
 			raise ValueError("game_id must not be empty")
-		self._active_competitive_game_ids.add(game_id)
+		self._policy_service.register_active_competitive_game(game_id)
 		if self._online_history_game_id != game_id:
 			self._online_history = []
 			self._online_history_cursor = None
@@ -147,6 +207,11 @@ class ChessController:
 		self._online_game_id = game_id
 		self._online_revision = -1
 		self._context = GameContext.ACTIVE_COMPETITIVE_GAME
+		self._interaction_mode.set_mode(
+			InteractionMode.PLAY,
+			can_analyze=lambda: False,
+			can_play=lambda: True,
+		)
 		self._mode = AppMode.ONLINE_GAME
 		self._pgn = None
 		self._move_origin = None
@@ -156,16 +221,21 @@ class ChessController:
 	def register_active_competitive_game(self, game_id: str) -> None:
 		if not isinstance(game_id, str) or not game_id:
 			raise ValueError("game_id must not be empty")
-		if game_id in self._active_competitive_game_ids:
+		if game_id in self._policy_service.active_competitive_game_ids:
 			return
-		self._active_competitive_game_ids.add(game_id)
+		self._policy_service.register_active_competitive_game(game_id)
 		self._context = GameContext.ACTIVE_COMPETITIVE_GAME
+		self._interaction_mode.set_mode(
+			InteractionMode.VIEW,
+			can_analyze=lambda: False,
+			can_play=lambda: False,
+		)
 		self._notify_position_changed()
 
 	@property
 	@_controller_locked
 	def active_competitive_game_ids(self) -> frozenset[str]:
-		return frozenset(self._active_competitive_game_ids)
+		return self._policy_service.active_competitive_game_ids
 
 	@property
 	@_controller_locked
@@ -183,9 +253,14 @@ class ChessController:
 		current = set(game_ids)
 		if any(not isinstance(game_id, str) or not game_id for game_id in current):
 			raise ValueError("active game ids must be nonempty strings")
-		previous = self._active_competitive_game_ids
-		removed = tuple(sorted(previous - current))
-		self._active_competitive_game_ids = current
+		previous = self._policy_service.active_competitive_game_ids
+		removed = self._policy_service.reconcile_active_competitive_games(current)
+		if current and self._online_game_id not in current:
+			self._interaction_mode.set_mode(
+				InteractionMode.VIEW,
+				can_analyze=lambda: False,
+				can_play=lambda: False,
+			)
 		if self._online_game_id not in current:
 			self._online_game_id = None
 			if self._mode is AppMode.ONLINE_GAME:
@@ -237,20 +312,25 @@ class ChessController:
 
 	@_controller_locked
 	def finish_online_game(self, game_id: str, server_status: str) -> None:
-		if game_id not in self._active_competitive_game_ids:
+		if game_id not in self._policy_service.active_competitive_game_ids:
 			raise ValueError("game_id is not tracked as active")
 		if not server_status or server_status == "started":
 			raise ValueError("Online game can finish only after a server terminal status")
-		self._active_competitive_game_ids.discard(game_id)
+		self._policy_service.remove_active_competitive_game(game_id)
 		if self._online_game_id == game_id:
 			self._online_game_id = None
 			self._online_revision = -1
 			self._mode = AppMode.OFFLINE_BOARD
 			self._move_origin = None
 			self._session_snapshot_key = None
+			self._interaction_mode.set_mode(
+				InteractionMode.VIEW,
+				can_analyze=lambda: False,
+				can_play=lambda: False,
+			)
 		self._context = (
 			GameContext.ACTIVE_COMPETITIVE_GAME
-			if self._active_competitive_game_ids
+			if self._policy_service.active_competitive_game_ids
 			else GameContext.COMPLETED_GAME_REVIEW
 		)
 		self._notify_position_changed()
@@ -264,7 +344,7 @@ class ChessController:
 		preserve_focus: bool = False,
 	) -> None:
 		"""Render one authoritative session snapshot while retaining board navigation state."""
-		if self._active_competitive_game_ids:
+		if self._policy_service.active_competitive_game_ids:
 			raise PolicyError("Cannot replace the board while an online or account game is active")
 		new_context = self._context if context is None else GameContext(context)
 		key = (
@@ -408,6 +488,10 @@ class ChessController:
 	def _require_offline_move_context(self) -> None:
 		if self._mode is AppMode.PGN_REVIEW:
 			raise ValueError("Moves are disabled during PGN review")
+		if self._interaction_mode.mode is InteractionMode.VIEW:
+			raise ValueError("Moves are disabled in View mode")
+		if self._interaction_mode.mode is InteractionMode.PLAY:
+			raise ValueError("Play moves must be submitted through the owning game session")
 		if self._mode not in (AppMode.OFFLINE_BOARD, AppMode.ANALYSIS) or self._context is not GameContext.OFFLINE_ANALYSIS:
 			raise ValueError("Local moves are only available on the offline analysis board")
 
@@ -452,14 +536,14 @@ class ChessController:
 
 	@_controller_locked
 	def load_pgn(self, text: str) -> None:
-		if self._active_competitive_game_ids:
+		if self._policy_service.active_competitive_game_ids:
 			raise ValueError("Cannot replace the board during an active online game")
 		review = PGNReview.from_text(text)
 		self.load_review(review)
 
 	@_controller_locked
 	def load_review(self, review: PGNReview) -> None:
-		if self._active_competitive_game_ids:
+		if self._policy_service.active_competitive_game_ids:
 			raise PolicyError("Cannot open PGN review while an online or account game is active")
 		if not isinstance(review, PGNReview):
 			raise TypeError("Review must be a PGNReview")
@@ -468,6 +552,11 @@ class ChessController:
 		self._session_snapshot_key = None
 		self._context = GameContext.COMPLETED_GAME_REVIEW
 		self._mode = AppMode.PGN_REVIEW
+		self._interaction_mode.set_mode(
+			InteractionMode.VIEW,
+			can_analyze=lambda: False,
+			can_play=lambda: False,
+		)
 		self._selected_square = "a1"
 		self._move_origin = None
 		self._notify_position_changed()
@@ -537,9 +626,22 @@ class ChessController:
 
 	@_controller_locked
 	def capability_allowed(self, capability: Capability) -> bool:
-		return capability_allowed(self._context, capability)
+		return self._policy_service.evaluate(
+			PolicyRequest(
+				action=PolicyAction.CAPABILITY_ACCESS,
+				context=self._context,
+				source_capabilities=frozenset({Capability.ENGINE_RECOMMENDATIONS}),
+				capability=capability,
+			)
+		).allowed
 
 	@_controller_locked
 	def require_capability(self, capability: Capability) -> None:
-		if not self.capability_allowed(capability):
-			raise PolicyError(f"{capability.value} is disabled during an active competitive game")
+		self._policy_service.require(
+			PolicyRequest(
+				action=PolicyAction.CAPABILITY_ACCESS,
+				context=self._context,
+				source_capabilities=frozenset({Capability.ENGINE_RECOMMENDATIONS}),
+				capability=capability,
+			)
+		)

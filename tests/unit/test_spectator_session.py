@@ -2,7 +2,11 @@ from __future__ import annotations
 
 import pytest
 from globalPlugins.accessibleLichess.accessible_lichess.controller.controller import ChessController
-from globalPlugins.accessibleLichess.accessible_lichess.policies.capabilities import Capability, PolicyError
+from globalPlugins.accessibleLichess.accessible_lichess.policies.capabilities import (
+	Capability,
+	PolicyError,
+	PolicyReasonCode,
+)
 from globalPlugins.accessibleLichess.accessible_lichess.sessions.spectator import (
 	SpectatorAnalysisPositionSource,
 	SpectatorCursor,
@@ -95,6 +99,7 @@ def test_spectator_analysis_checks_account_guard_and_tracks_only_viewed_position
 	cursor.update_live(_snapshot(AFTER_E5, 2))
 	guard = ChessController()
 	source = SpectatorAnalysisPositionSource(cursor, guard)
+	assert source.source_identity == "lichess:game:abcd1234"
 	fired = []
 	source.subscribe_position_changes(lambda: fired.append(source.position_id))
 	assert source.engine_position_snapshot() == (AFTER_E5, source.position_id)
@@ -103,9 +108,15 @@ def test_spectator_analysis_checks_account_guard_and_tracks_only_viewed_position
 	fired.clear()
 	cursor.update_live(_snapshot(AFTER_E5, 2, revision=3))
 	assert fired == []
-	guard.register_active_competitive_game("other1ab")
-	with pytest.raises(PolicyError):
+	guard.policy_service.mark_account_activity_unknown()
+	with pytest.raises(PolicyError) as error:
 		source.require_capability(Capability.ENGINE_RECOMMENDATIONS)
+	assert error.value.reason_code is PolicyReasonCode.ACCOUNT_ACTIVITY_UNKNOWN
+	guard.reconcile_active_competitive_games(())
+	guard.register_active_competitive_game("other1ab")
+	with pytest.raises(PolicyError) as error:
+		source.require_capability(Capability.ENGINE_RECOMMENDATIONS)
+	assert error.value.reason_code is PolicyReasonCode.ACCOUNT_ACTIVE_COMPETITIVE_GAME
 	assert source.engine_position_is_current(source.position_id) is False
 	source.close()
 

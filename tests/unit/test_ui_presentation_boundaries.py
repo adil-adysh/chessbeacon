@@ -1,0 +1,49 @@
+import ast
+from pathlib import Path
+
+UI = Path("addon/globalPlugins/accessibleLichess/accessible_lichess/ui")
+
+
+def _imports(path: Path) -> set[str]:
+	tree = ast.parse(path.read_text(encoding="utf-8"))
+	modules = set()
+	for node in ast.walk(tree):
+		if isinstance(node, ast.Import):
+			modules.update(alias.name for alias in node.names)
+		elif isinstance(node, ast.ImportFrom):
+			modules.add(node.module or "")
+	return modules
+
+
+def test_workspace_dialog_does_not_import_plugin_or_spectator_dialogs() -> None:
+	path = UI / "workspace_dialog.py"
+	assert path.is_file()
+	imports = _imports(path)
+	assert not any("nvda_integration" in module or "spectator_dialogs" in module for module in imports)
+
+
+def test_spectator_dialogs_do_not_import_global_plugin() -> None:
+	path = UI / "spectator_dialogs.py"
+	assert path.is_file()
+	imports = _imports(path)
+	assert not any("nvda_integration" in module for module in imports)
+
+
+def test_global_plugin_reexports_the_dialog_compatibility_names() -> None:
+	path = Path("addon/globalPlugins/accessibleLichess/nvda_integration.py")
+	tree = ast.parse(path.read_text(encoding="utf-8"))
+
+	all_names = next(
+		node.value
+		for node in tree.body
+		if isinstance(node, ast.Assign)
+		and any(isinstance(target, ast.Name) and target.id == "__all__" for target in node.targets)
+	)
+
+	assert isinstance(all_names, ast.List)
+	assert {value.value for value in all_names.elts if isinstance(value, ast.Constant)} >= {
+		"ChessDialog",
+		"WatchLiveDialog",
+		"OfficialBroadcastsDialog",
+		"WatchGameDialog",
+	}

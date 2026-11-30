@@ -1,8 +1,20 @@
+from addon.globalPlugins.accessibleLichess.accessible_lichess.controller.interaction_mode import (
+	InteractionMode,
+)
+from addon.globalPlugins.accessibleLichess.accessible_lichess.engine.models import (
+	EngineOptions,
+	ExplorationLineResult,
+	ExplorationResult,
+)
 from addon.globalPlugins.accessibleLichess.accessible_lichess.presentation.speech import (
 	AnnouncementCategory,
 	AnnouncementPriority,
 	SpeechCoordinator,
 	SpeechEvent,
+	format_exploration_line,
+	format_exploration_request,
+	format_exploration_summary,
+	format_interaction_mode,
 )
 
 
@@ -16,6 +28,23 @@ def event(
 	event_id: str | None = "opponent-move",
 ) -> SpeechEvent:
 	return SpeechEvent(text, category, priority, "test", session, revision, event_id)
+
+
+def test_mode_and_exploration_speech_is_concise_and_partial_is_explicit() -> None:
+	line = ExplorationLineResult(
+		rank_path=(2, 1), uci_moves=("d2d4",), san_moves=("d4",), final_fen="fen",
+		score_cp=35, mate=None, depth=18, stage_depths=(16, 18), elapsed_ms=500,
+		settings=EngineOptions(), complete=False, explanation="Engine returned 1 of 4 requested plies",
+	)
+	result = ExplorationResult("job", "branch-position", (line,), 4, False, requested_count=3, available_count=1)
+
+	assert format_interaction_mode(InteractionMode.ANALYZE) == "Analyze mode."
+	assert format_exploration_summary(result) == "Found 1 of 3 requested engine lines."
+	assert format_exploration_line(line) == (
+		"Line 2: d4. White advantage, 0.3 pawns. Depth 18. Partial. Engine returned 1 of 4 requested plies"
+	)
+	assert format_exploration_request((2, 1), 4) == "Exploring rank 2 then rank 1 for 4 plies."
+	assert format_exploration_request((), 8, line_count=4) == "Exploring up to 4 engine lines for 8 plies."
 
 
 def test_same_semantic_event_is_announced_once_per_session_revision() -> None:

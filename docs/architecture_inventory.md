@@ -1,0 +1,186 @@
+# ChessBeacon Architecture Inventory
+
+## Scope and baseline
+
+Inspected the current open PR #10 head, `f5606ee5dbf81834629bc1480b1be0c47d65df88`, on 2026-11-30. PR #10 is open and its latest GitHub build check passes. The audit fixes from PR #1 are already merged into `main` and are ancestors of this head; there is no separate audit change set to replay. The repository checkout supplied with the task remains clean and unchanged; refactoring work is isolated on `codex/production-architecture-refactor`.
+
+Baseline commands on the PR head:
+
+- `python -m pytest`: **549 passed** (Python 3.13.17).
+- `python -m ruff check addon/globalPlugins/accessibleLichess tests scripts`: **passed**.
+- The CI workflow also runs `scons` and `python scripts/validate_addon_package.py`. `pyproject.toml` contains Pyright settings, but CI does not run a type-check command and `pyright` is not installed in this environment.
+- No NVDA runtime test was performed for this baseline. The accessibility checklist records a partial earlier NVDA 2026.3.1 run; it does not validate the current PR head or any refactor changes.
+
+## Dependency map
+
+```mermaid
+flowchart TD
+    NVDA["nvda_integration.py\nplugin lifecycle, navigation, composition"] --> UI["accessible_lichess.ui\nworkspace/spectator dialogs\nmenu and NVDA adapters"]
+NVDA --> APP["application\nBoardWorkspaceSession\ncommands, modes, snapshots"]
+    NVDA --> CTRL["controller\ncommands, board state, offline coordinator"]
+    NVDA --> SESS["sessions\noffline session, spectator cursor"]
+    NVDA --> LICH["lichess\nclient, online session, streams"]
+    NVDA --> ENG["engine\nbranch, preview, analysis, service"]
+    CTRL --> CORE["chess_core\nBoardState, PGNReview"]
+    CTRL --> POL["policies.capabilities"]
+    SESS --> CORE
+    SESS --> LICH
+    LICH --> CORE
+    LICH --> SESS
+    ENG --> CORE
+    ENG --> POL
+    UI --> ENG
+    UI --> POL
+    UI --> SPEECH["presentation.speech"]
+    NVDA --> INFRA["infrastructure.logging_diagnostics"]
+    INFRA --> DIAG["application.diagnostics\nevent contract"]
+    APP --> DIAG
+    NVDA --> VIEW["presentation.board_view / announcements"]
+APP --> ENG
+```
+
+This is still not a complete Clean Architecture boundary. The application package owns canonical commands, interaction modes, `AnalysisModeCoordinator`, `BoardWorkspaceSession`, immutable workspace contracts, source ports, job coordination and the diagnostic event contract; controller command/mode and UI mode paths remain compatibility re-exports. `nvda_integration.py` now provides plugin lifecycle, navigation, shared-service composition and compatibility re-exports; `ui.workspace_dialog` and `ui.spectator_dialogs` own the native workflows. Remaining known dependency debt includes application analysis orchestration using engine branch models, `engine.controller` naming concrete `EngineService`, `sessions.spectator` importing the Lichess stream snapshot type, and infrastructure/session modules referring to concrete session implementations. Phase 10 added automated checks for the agreed import boundaries; these checks do not imply that every known dependency has already been inverted.
+
+## State ownership
+
+| State | Current owner | Boundary or ambiguity |
+| --- | --- | --- |
+| Chess rules and board snapshots | Bundled `python-chess`; `BoardState` wraps board queries and move records | Preserved boundary; vendored code is untouched. |
+| Offline game | `OfflineGameSession` | `OfflineGameController` mirrors snapshots into `ChessController`; the dialog also coordinates lifecycle and rendering. |
+| Freeform board and PGN cursor | `ChessController`; PGN parsing/history in `PGNReview` | Controller owns both board navigation and source review state. |
+| Lichess game | `OnlineGameSession` | Server-authoritative state and pending move IDs are separate from the controller's rendered board/history mirror. |
+| Public spectator game | `SpectatorSession`; view/history cursor in `SpectatorCursor` | Good source/view split, but the cursor imports a concrete infrastructure snapshot. |
+| Hypothetical analysis | `AnalysisWorkspace` owns registered `AnalysisBranch` trees; `AnalysisModeCoordinator` owns the active branch selection | Dialogs still hold active branch references and presentation state. |
+| Shared board workflow | `BoardWorkspaceSession` owns common command decisions, workspace revision/events and close state for PGN/offline and spectator dialogs | Source sessions, branches, engine services and wx presentation remain separate owners behind injected callbacks. |
+| Engine PV preview | `EngineLineViewer` owns temporary line selection/cursor on a copied board; `AnalysisModeCoordinator` composes it with `AnalysisWorkspace` | Dialogs still render the preview, and a small compatibility alias remains at the old navigator import path. |
+| Focus and orientation | `ChessController` for the main workspace; `WatchGameDialog` fields for spectator | Similar state is held in different owners and restored by separate code paths. |
+| Engine process and searches | Shared `EngineService`; application-level `AnalysisJobManager` owns request identity across ordinary, branch and staged exploration jobs | The manager invalidates result identity; each engine owner separately stops searches and releases staged resources. |
+| Account competitive games | `ChessController` tracks active IDs; NVDA integration persists a protected marker | Defensive checks exist at controller, engine controller/service, and spectator source boundaries. |
+| Application boundary snapshot | `application.workspace` carries immutable source and display references | It does not own sessions, branches or engine processes; it records one current displayed position and its view metadata. |
+| Offline persistence | `offline.persistence` uses the existing PGN representation for save, collection review and resume | Format and ownership are preserved; analysis branches are not persisted. |
+| User preferences and credentials | NVDA configuration map and the `Credentials`/Windows Credential Manager adapter | Existing storage formats and credential boundary are unchanged; native Windows credential acceptance remains unverified here. |
+| Diagnostics | `application.diagnostics` defines optional structured events; infrastructure logging adapter emits approved metadata | Events are transient; no board position, move, account/game ID, token or raw exception message is logged. |
+
+## Command and event flow
+
+- Board gestures pass through `controller.keyboard.map_board_gesture`. Common semantic actions in both dialogs become canonical `BoardCommand`s and use their `BoardWorkspaceSession`; ordinary square/control actions remain wx event handlers.
+- Typed input is parsed by canonical `application.commands.parse_board_command` (the `controller.commands` path re-exports it), then sent to each dialog's `_execute_command`. Both PGN/offline and spectator dialogs dispatch mode, hypothetical branch moves, branch navigation, staged-line commands, branch analysis and stop-analysis through the same session implementation. Source history/live navigation, clocks, opponent information, online move submission, real offline moves and ordinary candidate rendering remain source-specific adapter callbacks.
+- Offline moves pass through `OfflineGameController` to `OfflineGameSession`; session events update the board controller through its injected dispatcher.
+- Online moves are validated against the displayed controller board, submitted through `OnlineGameSession`, tagged with a request ID, and later reconciled against server snapshots.
+- Spectator moves are never submitted. The UI timer applies confirmed stream snapshots to `SpectatorSession` and `SpectatorCursor`.
+- PGN history navigation changes the review cursor, not the authoritative offline or online game.
+
+## Asynchronous job lifecycle
+
+- Engine searches use one `ThreadPoolExecutor(max_workers=1)` and one lazily owned UCI process in `EngineService`. Search IDs, bounded timeouts and execution-time fair-play authorization remain service responsibilities. `application.analysis_jobs.AnalysisJobManager` adds one bounded, shared identity contract across workspaces and ordinary, branch and staged-exploration jobs: job ID, request generation, workspace, source and source-position IDs, authorization context, policy revision, cancellation and completion state. The shared manager invalidates results immediately and notifies owners outside its lock; `EngineAnalysisController`, branch adapters and `EngineExplorationService` separately stop the owned engine search and staged resources. Dialog callbacks use `wx.CallAfter` and recheck ticket, source, policy and workspace before updating controls.
+- Account and online-game NDJSON streams use separate worker threads and bounded queues. A UI timer consumes events and applies snapshots; workers do not update wx controls.
+- Spectator streaming has a worker and bounded snapshot queue. The dialog timer applies confirmed snapshots and keeps a distinct review cursor.
+- Offline UCI opponent moves are tagged by session/request/revision and accepted through the owning session. PGN parsing and file operations use background workers.
+- Cancellation invalidates engine results independently from stopping/closing the shared process. The manager keeps a bounded 256-snapshot job history and adds no queued worker tasks; the existing serialized service and bounded exploration deadlines remain the resource limits.
+
+## Authorization map
+
+`policies.service.PolicyService` owns the shared account-game set, account relevance/freshness, policy revision and structured decisions with stable reason codes. It evaluates source context, explicit source capabilities, correspondence restrictions, writability and authorization freshness. `ChessController`, `OfflineGameController` and `SpectatorAnalysisPositionSource` use that authority; the authenticated stream marks policy stale on reconnect/failure and records game-start events immediately without touching wx/controller state. Protected startup IDs are restored as active and unconfirmed, and only an authoritative account refresh clears unknown state. `EngineService` keeps its execution-time authorization callback; `EngineAnalysisController` cancels when the policy revision changes and checks again before result presentation. Branch and staged-exploration callbacks fence their results by policy revision. Offline and online session owners require `MOVE_SUBMISSION`, writable position and fresh source authorization for real moves.
+
+## Behavioral baseline and coverage
+
+| Workflow | Existing behavior and evidence | Baseline gap |
+| --- | --- | --- |
+| View / Analyze / Play | Modes are separate from source type; policy-authorized engine lines can be browsed temporarily in View or Analyze, while persistent branch edits and `insertline` require Analyze. `test_analysis_modes.py`, `test_analysis_line_viewer.py` and `test_analysis_workspace.py` cover ownership and policy checks. | Dialog routing still contains duplicated mode checks; NVDA focus/speech for both dialogs remains a manual check. |
+| Offline moves | Session owns legal move state, clocks, history and results; controller renders session snapshots. Unit tests cover move/revision and session behavior. | Native focus, speech and modal promotion are manual NVDA checks. |
+| Online moves | Server snapshots are authoritative; request-specific pending moves reconcile HTTP and stream races. Mocked session/stream tests pass. | No live authenticated game was used for this baseline. |
+| PGN history | `PGNReview` navigates a copied board; failed imports are validated before replacement. Unit tests cover parsing and cursor movement. | Combined dialog restoration is not exercised headlessly. |
+| Spectator history | Confirmed history is capped to confirmed snapshots; cursor can stay historical while live state advances and can return to live. `test_spectator_session.py` covers this. | Native watcher dialog construction and focus restoration are not tested. |
+| Engine analysis / lines | Shared serialized service and `AnalysisJobManager` associate ordinary, branch and staged results with workspace/source/policy identity. Tests cover same-FEN cancellation, two workspaces, workspace close, policy/source invalidation, staged cancellation and timeout. | Wx event ordering, live UCI shutdown and native controls still require NVDA runtime acceptance. |
+| Branch navigation | Tree supports root/parent/undo/redo and siblings; `BoardWorkspaceSession` dispatches the same branch and staged-line commands for PGN/offline and spectator sources. | Focus, accessible labels and speech after those actions still need NVDA runtime acceptance. |
+| Command field | Parser and typed `CommandResult` preserve nested acceptance, asynchronous input-clear policy and parse/policy errors. Workspace dispatch rejects branches from another source session while retaining valid frozen branches as live cursors advance. | Real command-field focus and speech timing still need NVDA runtime acceptance. |
+| Fair play | Shared `PolicyService` decisions deny offline, PGN, spectator/broadcast, branch and temporary-preview engine work when account activity is active or unknown; revision changes cancel searches and fence late results. Source owners gate real moves. Policy, controller, engine, spectator, offline-session, online-session and stream tests cover these boundaries. | NVDA speech for stable denial explanations and live account reconnect behavior still need runtime acceptance. |
+| Window lifecycle | Dialog lifecycle helpers cover modal/modeless close behavior; services expose close/shutdown. | No real NVDA unload/reload was performed on the current PR head. |
+
+## Phase 1 defect fixes and evidence
+
+1. `WatchGameDialog` now initializes focused square and orientation from `SpectatorBoardViewState` before deriving its analysis square. `tests/unit/test_spectator_view_state.py` covers the default values and focus-derived square. Native dialog construction remains an NVDA/wx check.
+2. `AnalysisNode.destination_square` is `None` at the branch root and supplies the move destination elsewhere. Both line-navigation paths preserve their current square at the root instead of slicing `None`; branch tests cover the root → two moves → back to root cursor sequence.
+3. `execute_board_command` returns a `CommandResult` with separate acceptance and input-clear policy. Both dialog dispatchers propagate nested outcomes; rejected commands retain their text, and online move text remains until Lichess confirms or rejects the request. Command, controller, analysis-mode, spectator-session and online-session tests pass.
+4. Keyboard square activation and command moves enter the isolated Analyze branch before applying the historical-source guard. `historical_position_blocks_real_move` keeps historical Play/View moves blocked. Pure-Python tests cover Analyze, Play and View decisions.
+
+View restoration tests now assert the captured source position ID/FEN, focused square and board orientation for PGN and spectator sources. Engine-controller tests deliver a canceled callback after a new search starts at the same FEN and verify the older result is ignored.
+
+## Phase 2 application contracts
+
+`application.interaction_mode` and `application.commands` are the canonical definitions; the legacy controller modules re-export those same objects. `application.workspace` adds frozen `SourceIdentity`, `PositionRef`, `DisplayPosition`, `WorkspaceSnapshot` and `WorkspaceEvent` models. The position reference uses source and cursor identities in addition to FEN, while the snapshot separates its source position from exactly one displayed position. Display kinds distinguish source view, analysis branch and temporary engine preview. The models do not mutate authoritative sessions and import neither wx nor NVDA.
+
+Transition coverage includes authorized/denied modes, repeated Analyze selection, source navigation, focus/orientation restoration, live-update branch isolation and engine-preview isolation. Shared command execution moved in Phase 3; formal source ports and adapters were added in Phase 4.
+
+## Phase 3 shared workspace
+
+`application.analysis_modes` is the canonical pure-Python location for `AnalysisModeCoordinator`; `ui.analysis_modes` remains a compatibility re-export. Each PGN/offline and spectator dialog composes a `BoardWorkspaceSession`. It owns common command routing, workspace revisions and command/close events, and dispatches mode transitions, branch creation/moves/navigation, staged-line selection/read/step, branch analysis requests, engine variation selection fallback and stop-analysis requests through injected callbacks. Source-history commands leave Analyze for View before the adapter changes its cursor. Before branch commands, the workspace checks that the active branch belongs to the source session and is still registered under its stable source-position key. A source cursor may advance while a branch remains frozen, including spectator live updates. Async callbacks remain fenced by branch object, branch position, mode, policy and lifecycle checks.
+
+The session does not own rendering, source cursors, engine/network services or speech. Dialogs still implement source-specific history and live-follow behavior, offline/online real-move submission, clock/opponent announcements, UCI work scheduling and wx focus/rendering. `BoardWorkspaceSession` unit tests cover accepted and denied modes, common tree/line commands, hypothetical move atomicity, typed asynchronous outcomes, stale source, subscriptions, close events and post-close rejection. NVDA behavior remains manual.
+
+## Phase 4 position source adapters
+
+`application.position_sources` defines separate structural protocols for reading the current immutable `PositionRef`, navigating validated history and submitting a real move. `HistoryState` reports cursor bounds and whether live-follow is available/current. Source IDs are stable for an adapter instance; cursor IDs distinguish positions, and the `PositionRef.revision` carries each owner's revision semantics. Change listeners are removed through idempotent unsubscribe callables and run on the publishing thread.
+
+`OfflineGamePositionSource` delegates revision-bound requests to `GameSession`. `PGNReviewPositionSource` navigates an independent `PGNReview.fork()` cursor and does not implement `MoveSubmitter`. `OnlineGamePositionSource` builds its history only from confirmed server UCI moves, preserves a pinned history cursor across live updates, returns the exact session request ID for a submitted live move and delegates revision enforcement/reconciliation to `OnlineGameSession`. That session publishes immutable snapshot changes after releasing its lock. `SpectatorPositionSource` and `OfficialBroadcastPositionSource` wrap the same `SpectatorCursor`; the latter changes only the source namespace. Neither read-only type implements move submission. Fair-play checks remain in existing policy/controller/service boundaries rather than being inferred from a protocol.
+
+## Phase 5 engine preview and analysis workspace
+
+`application.engine_line_viewer.EngineLineViewer` owns ranked temporary engine lines and a separate cursor over a copied board. It validates replayed UCI moves, supports candidate selection, forward/back and return-to-root, and fences the viewer by source position identity. It never creates or changes `AnalysisBranch` nodes. `engine.variation.VariationNavigator` is a compatibility alias during migration.
+
+`application.analysis_workspace.AnalysisWorkspace` owns branches keyed by source session and source position, validates branch ownership for move/navigation/evaluation operations, and explicitly inserts a selected line only after validating every move. Insertion reuses equivalent children at the same parent, preserves siblings and attaches final-position exploration scores when available. `AnalysisModeCoordinator` composes this persistent tree with the temporary viewer. Policy-authorized line search, selection, reading and stepping are available in View and Analyze; persistent branch edits and the `insertline` command require Analyze. Both PGN/offline and spectator dialogs use the application viewer for direct candidate previews and staged lines. Delayed results are rechecked against source identity, branch position, mode, policy and workspace lifecycle.
+
+## Phase 6 centralized policy service
+
+`PolicyService` now returns immutable allow/deny decisions with stable reasons for missing source capability, correspondence restrictions, context restrictions, active or unknown account activity, read-only positions and stale source authorization. A never-connected offline installation stays usable; after sign-in or a restored marker, unknown activity blocks engine assistance until an authoritative playing-games refresh. Policy revisions invalidate captured decisions and cancel current `EngineAnalysisController` work. The account stream reports state transitions and immediately feeds game start/finish activity into the policy service from its worker; lifecycle transitions also invalidate in-flight account-list refreshes. The protected marker stores active IDs as unconfirmed and has a separate unknown sentinel; marker revision checks make close persist freshness changes even after an authoritative empty refresh. Explicit disconnect marks policy unknown and saves the sentinel before clearing the account-stream reference; disconnect remains open if a required marker cannot be saved. Offline adapter moves and their owning sessions both authorize `REAL_MOVE_SUBMISSION` against writability and source freshness.
+
+Focused Phase 6 final verification: policy, position-source, account-stream and offline game-controller tests → **43 passed** on Python 3.13.17. This includes stream-reconnect refresh fencing, disconnect marker serialization/restoration, and the offline adapter's read-only move denial.
+
+## Phase 7 centralized asynchronous job coordination
+
+`application.analysis_jobs.AnalysisJobManager` owns immutable tickets and snapshots for requests across shared-engine workspaces. Tickets carry a stable job ID, manager-monotonic request generation, workspace ID, source ID, source-position ID, authorization context and policy revision. Snapshots distinguish owner invalidation from pending, successful, failed and engine-cancelled completion. Superseding or canceling a pending job revokes its result identity under lock; invalidation callbacks run after lock release so owners can stop engine I/O without manager lock inversion. The retained history is bounded to 256 snapshots.
+
+`EngineAnalysisController` registers ordinary and spectator searches with the manager, validates the captured source/policy before acceptance, and subscribes to invalidation so a superseding workspace stops its old search. `EngineExplorationService` registers its parent ticket for a staged MultiPV sequence; invalidation cancels its timer and stops the active stage without invoking a stale result callback. Both NVDA workspaces submit direct branch searches through the same ticket contract and use `wx.CallAfter` before rechecking the ticket, source identity/position, context, policy revision and branch. `ChessDialog` composes one manager with the shared engine service and passes it to Watch Live and broadcast viewers under distinct workspace IDs. The old search-ID-only result fence was removed.
+
+Review follow-up adds explicit cancellation and cleanup when an ordinary search's source identity changes during registration or before result delivery. A shared application helper now requires ordinary and direct-branch callback FEN and position IDs to match the captured ticket, source, context and policy revision before acceptance. A current engine-reported cancellation now records a distinct cancelled completion and diagnostic; owner-triggered invalidation still revokes the ticket before engine cleanup. Phase 7 verification at implementation time on Python 3.13.17: full `python -m pytest` → **664 passed**; Ruff passed; in-memory compilation of 71 non-vendor production files passed; SCons built `accessibleLichess-0.1.0.nvda-addon`; package validation passed; `git diff --check` reported only configured LF-to-CRLF working-copy notices. Review feedback was applied to the stale-result paths; that run did not include the later cancellation-result regression or the final Phase 10 changes.
+
+## Phase 8 NVDA presentation adapters
+
+`ui.workspace_dialog` now owns `ChessDialog`; `ui.spectator_dialogs` owns `WatchLiveDialog`, `OfficialBroadcastsDialog` and `WatchGameDialog`. The plugin module is reduced to retained-window lifecycle, navigation, service composition and compatibility re-exports. The structural `WorkspaceHost` protocol keeps the spectator module independent from both the plugin and workspace implementation. Accessibility naming, key-event conversion, NVDA speech delivery and config registration live in `ui.accessibility`, `ui.keyboard_adapter`, `ui.nvda_speech` and `ui.settings_adapter`. Existing dialog code and shared manager wiring were moved without changing its owner.
+
+Phase 8 final verification on Python 3.13.17: keyboard, boundary, job-manager and engine-controller focus → **41 passed**; full `python -m pytest` → **674 passed**; `python -m ruff check addon/globalPlugins/accessibleLichess tests scripts` passed; in-memory compilation of 77 non-vendor production files passed; SCons built the add-on; package validation passed; archive inspection confirmed all six new UI modules; `git diff --check` reported only configured LF-to-CRLF notices. NVDA screen-reader speech, focus, native accessibility labels and key interception remain unverified on this branch.
+
+## Phase 9 persistence and diagnostics
+
+Existing PGN save/load/resume, NVDA preference configuration, protected account-marker and Windows Credential Manager boundaries remain in place. No database or analysis-tree persistence was added; branches and engine previews stay session-only. `application.diagnostics` defines immutable events and a sink port, while `infrastructure.logging_diagnostics` logs only kind, operation, outcome, stable reason and correlation metadata. Workspace command/source navigation, policy denial, analysis-job lifecycle/stale rejection and add-on shutdown events are correlated where an owning command or job ID exists. Sink errors are isolated and privacy tests reject board, move, account/game and credential content.
+
+Phase 9 focused persistence/diagnostics/policy/job tests: **97 passed**. Final Phase 9 verification on Python 3.13.17: full `python -m pytest` → **684 passed**; Ruff passed; in-memory compilation of 80 non-vendor production files passed; SCons built `accessibleLichess-0.1.0.nvda-addon`; package validation passed; archive inspection confirmed the diagnostic application contract and logging adapter are packaged. Windows Credential Manager, NVDA runtime behavior and real-account flows were not exercised.
+
+## Phase 10 architecture enforcement and typing
+
+`scripts/check_architecture.py` resolves absolute and relative imports and fails on forbidden imports from domain, application, policy, engine, infrastructure and other non-UI production modules. NVDA/wx imports are permitted only in UI adapters and the plugin composition root. Its AST checks also flag direct writes/mutator calls against named authoritative state fields from UI adapters, obvious UI-object mutations in engine code, and internal import cycles. It verifies the stable add-on name and package entry points, rejects changes under the vendored python-chess tree, and accepts a base ref so CI detects vendor edits in a pull request. Unit tests exercise permitted examples and each forbidden boundary. CI checks out full history and runs the checker against the pull-request base.
+
+Pyright now checks the application package using the bundled python-chess path. The first run exposed optional branch/viewer values and an untyped engine-line union; those contracts now use explicit narrowing and application commands reject absent move/rank arguments without mutating a branch. No runtime behavior or storage format changed.
+
+Phase 10 and engine-cancellation follow-up verification on Python 3.13.17: architecture-boundary tests → **11 passed**; full `python -m pytest` → **697 passed**; `python -m ruff check addon/globalPlugins/accessibleLichess tests scripts` passed; `python -m pyright addon/globalPlugins/accessibleLichess/accessible_lichess/application` → **0 errors, 0 warnings**; `python scripts/check_architecture.py --base-ref origin/main` passed; in-memory compilation of 80 non-vendor files passed; SCons built `accessibleLichess-0.1.0.nvda-addon`; package validation passed. The AST checker is a source-level guardrail: dynamic imports, aliases, callback behavior and real worker/UI scheduling still need review or runtime validation.
+
+## Remaining verification limits
+
+- Phase 1 verification on Python 3.13.17: `python -m pytest` → **563 passed**; Ruff, SCons and archive validation passed.
+- Phase 2 verification on Python 3.13.17: `python -m pytest` → **577 passed**; Ruff, SCons and archive validation passed; `git diff --check` reported only configured LF-to-CRLF notices on new compatibility shims.
+- Phase 3 focused verification on Python 3.13.17: workspace, command, mode, variation, spectator-view, workspace-contract, session, engine and Lichess tests → **233 passed**; full `python -m pytest` → **604 passed**; Ruff, SCons, add-on archive validation and `py_compile` passed. `git diff --check` passed with expected LF-to-CRLF working-copy warnings.
+- Phase 4 focused verification on Python 3.13.17: position-source, online-session, spectator-session, PGN and offline-session tests → **51 passed**; full `python -m pytest` → **610 passed**; Ruff, SCons, add-on archive validation, `py_compile` and `git diff --check` passed. The diff check reported only configured LF-to-CRLF working-copy notices.
+- Phase 5 focused verification on Python 3.13.17: line viewer, analysis workspace/modes, shared board workspace and command tests → **157 passed**; full `python -m pytest` → **619 passed**; Ruff, SCons, add-on archive validation and in-memory compilation of 78 Python files passed. `git diff --check` passed with configured LF-to-CRLF working-copy notices. An independent review found and verified fixes for direct spectator evaluation attachment and an offline-session preview-isolation regression test.
+- Phase 6 final verification on Python 3.13.17: full `python -m pytest` → **647 passed**; `python -m ruff check addon/globalPlugins/accessibleLichess tests scripts` passed; in-memory compilation of 71 non-vendor Python files passed; `scons` built `accessibleLichess-0.1.0.nvda-addon`; `python scripts/validate_addon_package.py` passed; `git diff --check` reported only configured LF-to-CRLF working-copy notices. Independent review rechecked refresh fencing, marker freshness across disconnect/restart and the offline adapter move boundary. NVDA runtime checks remain unperformed.
+- Pyright checks `accessible_lichess/application` in CI; other packages are not part of that type-check scope.
+- No NVDA runtime checks have been performed on this branch. The accessibility checklist remains the acceptance record for focus, speech, key routing, command-field behavior and live online confirmation.
+
+## Existing boundaries to preserve
+
+- `python-chess` remains the only chess-rules engine.
+- Offline, online, spectator and PGN state retain their distinct owners; online state remains server-authoritative.
+- Engine preview remains temporary; hypothetical branches never submit real moves.
+- Stream and engine workers never mutate wx/NVDA state; UI updates remain marshaled to the UI thread.
+- Account-wide fair-play tracking and service-level authorization remain in force.
+- Offline boards and PGN review remain usable without network, credentials or an engine.
+- `accessibleLichess`, `accessible_lichess`, add-on metadata and vendored chess code keep their current identities and contents.

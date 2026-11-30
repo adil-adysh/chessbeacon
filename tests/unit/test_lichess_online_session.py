@@ -109,6 +109,16 @@ def test_lowercase_san_command_move_is_submitted_to_online_session_once() -> Non
 	assert api.calls == ["/api/board/game/game-1/move/g1f3"]
 
 
+def test_online_move_submission_rejects_a_superseded_server_revision() -> None:
+	session = OnlineGameSession(FakeAPI(), "me")
+	session.apply_event(game_full())
+	old_revision = session.snapshot.revision
+	session.apply_event({"type": "gameState", "moves": "e2e4", "wtime": 299000, "btime": 300000, "status": "started"})
+
+	with pytest.raises(ValueError, match="position changed"):
+		session.submit_move("e7e5", expected_revision=old_revision)
+
+
 def test_timeout_keeps_move_pending_and_does_not_retry_blindly() -> None:
 	api = FakeAPI(TimeoutError("response lost"))
 	session = OnlineGameSession(api, "me", ChessController())
@@ -342,3 +352,16 @@ def test_game_actions_use_supported_draw_and_confirmed_destructive_endpoints() -
 		"/api/board/game/game-1/draw/no",
 		"/api/board/game/game-1/resign",
 	]
+
+
+def test_online_real_move_is_allowed_while_account_has_competitive_activity():
+	api = FakeAPI()
+	controller = ChessController()
+	controller.policy_service.register_active_competitive_game("game-1")
+	session = OnlineGameSession(api, "me", controller)
+	session.apply_event(game_full())
+
+	pending = session.submit_move("e2e4")
+
+	assert pending.uci == "e2e4"
+	assert api.calls == ["/api/board/game/game-1/move/e2e4"]

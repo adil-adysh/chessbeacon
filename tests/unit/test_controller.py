@@ -98,6 +98,57 @@ def test_controller_plays_typed_san_and_uci_moves_offline() -> None:
 	assert controller.mode is AppMode.ANALYSIS
 
 
+def test_view_mode_rejects_moves_without_changing_source_position_or_game_context() -> None:
+	from globalPlugins.accessibleLichess.accessible_lichess.controller.interaction_mode import InteractionMode
+
+	controller = ChessController()
+	fen = controller.fen
+	context = controller.context
+	controller.set_interaction_mode(
+		InteractionMode.VIEW,
+		can_analyze=lambda: True,
+		can_play=lambda: True,
+	)
+	with pytest.raises(ValueError, match="View"):
+		controller.play_notation("e4")
+	assert controller.fen == fen
+	assert controller.context is context
+
+
+def test_analyze_mode_transition_fails_closed_for_active_competitive_context() -> None:
+	from globalPlugins.accessibleLichess.accessible_lichess.controller.interaction_mode import InteractionMode
+
+	controller = ChessController(GameContext.ACTIVE_COMPETITIVE_GAME)
+	with pytest.raises(PolicyError, match="Analyze"):
+		controller.set_interaction_mode(
+			InteractionMode.ANALYZE,
+			can_analyze=lambda: False,
+			can_play=lambda: True,
+		)
+
+
+def test_account_game_registration_leaves_analysis_mode_for_read_only_view() -> None:
+	from globalPlugins.accessibleLichess.accessible_lichess.controller.interaction_mode import InteractionMode
+
+	controller = ChessController()
+	controller.register_active_competitive_game("game-1")
+	assert controller.interaction_mode is InteractionMode.VIEW
+	with pytest.raises(PolicyError):
+		controller.set_interaction_mode(
+			InteractionMode.ANALYZE,
+			can_analyze=lambda: True,
+			can_play=lambda: True,
+		)
+
+
+def test_authoritative_account_reconciliation_leaves_review_in_read_only_view() -> None:
+	from globalPlugins.accessibleLichess.accessible_lichess.controller.interaction_mode import InteractionMode
+
+	controller = ChessController()
+	controller.reconcile_active_competitive_games({"game-1"})
+	assert controller.interaction_mode is InteractionMode.VIEW
+
+
 def test_controller_rejects_invalid_or_pgn_typed_moves_without_mutation() -> None:
 	controller = ChessController()
 	fen = controller.fen

@@ -2,6 +2,8 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
+from globalPlugins.accessibleLichess.accessible_lichess.application.analysis_jobs import AnalysisJobManager
+from globalPlugins.accessibleLichess.accessible_lichess.application.diagnostics import DiagnosticKind
 from globalPlugins.accessibleLichess.accessible_lichess.controller.controller import ChessController
 from globalPlugins.accessibleLichess.accessible_lichess.engine.controller import EngineAnalysisController
 from globalPlugins.accessibleLichess.accessible_lichess.engine.models import (
@@ -62,6 +64,66 @@ def test_position_change_cancels_search_and_rejects_its_result() -> None:
 	controller.play_move("e2", "e4")
 	assert service.stop_calls == 1
 	assert not engine_controller.is_result_current(result)
+
+
+def test_engine_reported_cancellation_is_not_recorded_as_worker_failure() -> None:
+	class RecordingSink:
+		def __init__(self):
+			self.events = []
+
+		def record(self, event):
+			self.events.append(event)
+
+	sink = RecordingSink()
+	manager = AnalysisJobManager(diagnostic_sink=sink)
+	service = FakeService()
+	controller = ChessController()
+	engine_controller = EngineAnalysisController(controller, service, job_manager=manager)
+	results = []
+	search_id = engine_controller.start_analysis(EngineOptions(path="unused"), callback=results.append)
+	fen, _options, position_id, deliver = service.starts[0]
+	result = AnalysisResult(fen, search_id, position_id, 1, 1, None, (), AnalysisStatus.CANCELLED)
+
+	deliver(result)
+
+	ticket = engine_controller.active_job_ticket
+	assert ticket is not None
+	state = manager.status(ticket.job_id)
+	assert state is not None
+	assert state.cancelled is False
+	assert state.completion.value == "cancelled"
+	assert [event.kind for event in sink.events] == [
+		DiagnosticKind.ANALYSIS_JOB_STARTED,
+		DiagnosticKind.ANALYSIS_JOB_CANCELLED,
+	]
+	assert results == [result]
+	assert engine_controller.is_result_current(result)
+
+
+def test_canceled_search_callback_is_ignored_after_same_position_search_starts() -> None:
+	service = FakeService()
+	controller = ChessController()
+	engine_controller = EngineAnalysisController(controller, service)
+	results = []
+	options = EngineOptions(path="unused")
+
+	old_search_id = engine_controller.start_analysis(options, callback=results.append)
+	old_fen, _old_options, old_position_id, old_callback = service.starts[0]
+	assert engine_controller.stop_analysis()
+	new_search_id = engine_controller.start_analysis(options, callback=results.append)
+	new_fen, _new_options, new_position_id, new_callback = service.starts[1]
+	assert new_fen == old_fen == controller.fen
+	assert new_position_id == old_position_id
+	new_result = AnalysisResult(
+		new_fen, new_search_id, new_position_id, 1, 2, None, (), AnalysisStatus.COMPLETE
+	)
+	new_callback(new_result)
+	old_callback(
+		AnalysisResult(old_fen, old_search_id, old_position_id, 1, 1, None, (), AnalysisStatus.CANCELLED)
+	)
+
+	assert results == [new_result]
+	assert engine_controller.is_result_current(new_result)
 
 
 def test_enabled_auto_analysis_restarts_for_each_new_position_until_stopped() -> None:
@@ -164,3 +226,180 @@ def test_context_change_during_search_registration_cancels_the_new_search() -> N
 	assert service.stop_calls == 1
 	assert engine_controller._active_search_id is None
 	assert results == []
+
+
+def test_account_activity_change_cancels_search_and_hides_late_result() -> None:
+	service = FakeService()
+	controller = ChessController()
+	engine_controller = EngineAnalysisController(controller, service)
+	results = []
+	search_id = engine_controller.start_analysis(EngineOptions(path="unused"), callback=results.append)
+	fen, _options, position_id, deliver = service.starts[0]
+
+	controller.policy_service.register_active_competitive_game("correspondence-game")
+	deliver(AnalysisResult(fen, search_id, position_id, 8, 20, None, (), AnalysisStatus.COMPLETE))
+
+	assert service.stop_calls == 1
+	assert results == []
+	assert engine_controller.is_result_current(
+		AnalysisResult(fen, search_id, position_id, 8, 20, None, (), AnalysisStatus.COMPLETE)
+	) is False
+
+
+def test_retained_workspace_engine_uses_shared_account_policy_revision() -> None:
+	from globalPlugins.accessibleLichess.accessible_lichess.policies.service import PolicyService
+
+	policy = PolicyService()
+	first = ChessController(policy_service=policy)
+	retained = ChessController(policy_service=policy)
+	service = FakeService()
+	engine_controller = EngineAnalysisController(retained, service)
+	results = []
+	search_id = engine_controller.start_analysis(EngineOptions(path="unused"), callback=results.append)
+	fen, _options, position_id, deliver = service.starts[0]
+
+	first.register_active_competitive_game("remote-game")
+	deliver(AnalysisResult(fen, search_id, position_id, 10, 30, None, (), AnalysisStatus.COMPLETE))
+
+	assert service.stop_calls == 1
+	assert results == []
+
+
+def test_shared_job_manager_rejects_old_workspace_callback_at_the_same_fen() -> None:
+	manager = AnalysisJobManager()
+	service = FakeService()
+	first_source = ChessController()
+	second_source = ChessController()
+	first_results = []
+	second_results = []
+	first = EngineAnalysisController(
+		first_source,
+		service,
+		job_manager=manager,
+		workspace_id="workspace-first",
+		source_identity="offline:first",
+	)
+	second = EngineAnalysisController(
+		second_source,
+		service,
+		job_manager=manager,
+		workspace_id="workspace-second",
+		source_identity="offline:second",
+	)
+
+	first_search = first.start_analysis(EngineOptions(path="unused"), callback=first_results.append)
+	second_search = second.start_analysis(EngineOptions(path="unused"), callback=second_results.append)
+	assert service.stop_calls == 1
+	first_fen, _options, first_position, deliver_first = service.starts[0]
+	second_fen, _options, second_position, deliver_second = service.starts[1]
+	deliver_first(AnalysisResult(first_fen, first_search, first_position, 8, 20, None, (), AnalysisStatus.COMPLETE))
+	deliver_second(AnalysisResult(second_fen, second_search, second_position, 9, 21, None, (), AnalysisStatus.COMPLETE))
+
+	assert first_results == []
+	assert len(second_results) == 1
+	assert second_results[0].search_id == second_search
+
+
+def test_workspace_close_invalidates_ticket_and_releases_its_engine_search() -> None:
+	manager = AnalysisJobManager()
+	service = FakeService()
+	controller = ChessController()
+	engine_controller = EngineAnalysisController(
+		controller,
+		service,
+		job_manager=manager,
+		workspace_id="workspace-close",
+		source_identity="offline:close",
+	)
+	results = []
+	search_id = engine_controller.start_analysis(EngineOptions(path="unused"), callback=results.append)
+	fence = service.starts[0]
+
+	engine_controller.close_workspace()
+	fence[3](AnalysisResult(fence[0], search_id, fence[2], 8, 20, None, (), AnalysisStatus.COMPLETE))
+	assert service.stop_calls == 1
+	assert results == []
+
+	engine_controller.stop_analysis()
+	assert service.stop_calls == 1
+
+
+def test_source_identity_provider_is_captured_for_each_job() -> None:
+	service = FakeService()
+	controller = ChessController()
+	manager = AnalysisJobManager()
+	current_source = ["pgn:review-1"]
+	engine_controller = EngineAnalysisController(
+		controller,
+		service,
+		job_manager=manager,
+		workspace_id="workspace-source-change",
+		source_identity=lambda: current_source[0],
+	)
+	engine_controller.start_analysis(EngineOptions(path="unused"))
+	first = engine_controller.active_job_ticket
+	current_source[0] = "spectator:game-2"
+	engine_controller.start_analysis(EngineOptions(path="unused"))
+	second = engine_controller.active_job_ticket
+
+	assert first.source_identity == "pgn:review-1"
+	assert second.source_identity == "spectator:game-2"
+
+
+def test_source_identity_change_rejects_result_even_when_position_id_is_unchanged() -> None:
+	service = FakeService()
+	controller = ChessController()
+	manager = AnalysisJobManager()
+	current_source = ["pgn:review-1"]
+	engine_controller = EngineAnalysisController(
+		controller,
+		service,
+		job_manager=manager,
+		source_identity=lambda: current_source[0],
+	)
+	results = []
+	search_id = engine_controller.start_analysis(EngineOptions(path="unused"), callback=results.append)
+	ticket = engine_controller.active_job_ticket
+	fen, _options, position_id, deliver = service.starts[0]
+	current_source[0] = "pgn:review-2"
+
+	deliver(AnalysisResult(fen, search_id, position_id, 8, 20, None, (), AnalysisStatus.COMPLETE))
+
+	assert results == []
+	assert ticket is not None
+	assert manager.status(ticket.job_id).cancelled is True
+	assert service.stop_calls == 1
+	assert engine_controller.active_job_ticket is None
+
+
+def test_source_identity_change_during_registration_cancels_ticket_and_stops_search() -> None:
+	current_source = ["pgn:review-1"]
+	manager = AnalysisJobManager()
+	controller = ChessController()
+
+	class SourceChangingService(FakeService):
+		def start_analysis(self, fen, options, *, position_id, callback):
+			search_id = super().start_analysis(fen, options, position_id=position_id, callback=callback)
+			current_source[0] = "pgn:review-2"
+			return search_id
+
+	service = SourceChangingService()
+	invalidated = []
+	manager.subscribe_invalidations(
+		lambda ticket: invalidated.append(manager.status(ticket.job_id))
+	)
+	engine_controller = EngineAnalysisController(
+		controller,
+		service,
+		job_manager=manager,
+		workspace_id="workspace-source-registration",
+		source_identity=lambda: current_source[0],
+	)
+
+	search_id = engine_controller.start_analysis(EngineOptions(path="unused"))
+
+	assert search_id == "search-1"
+	assert engine_controller.active_job_ticket is None
+	assert service.stop_calls == 1
+	assert len(invalidated) == 1
+	assert invalidated[0].cancelled is True

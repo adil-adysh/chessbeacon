@@ -9,7 +9,8 @@ import chess
 from ..chess_core.board import BoardState
 from ..chess_core.pgn import PGNReview
 from ..lichess.spectator_stream import SpectatorSnapshot
-from ..policies.capabilities import Capability, GameContext, PolicyError, capability_allowed
+from ..policies.capabilities import Capability, GameContext, PolicyAction, PolicyError
+from ..policies.service import PolicyRequest, PolicyService
 
 
 @dataclass(frozen=True)
@@ -22,6 +23,7 @@ class SpectatorView:
 	plies_behind_live: int
 	history_available: bool
 	position_id: str
+	revision: int = 0
 
 
 @dataclass(frozen=True)
@@ -56,6 +58,7 @@ class SpectatorCursor:
 		self._history_available = False
 		self._viewed_ply: int | None = None
 		self._listeners: list[Callable[[], None]] = []
+		self._source_listeners: list[Callable[[], None]] = []
 
 	@property
 	def view(self) -> SpectatorView:
@@ -77,6 +80,7 @@ class SpectatorCursor:
 				plies_behind_live=max(0, live.turns - ply),
 				history_available=self._history_available,
 				position_id=position_id,
+				revision=live.revision,
 			)
 
 	@property
@@ -109,6 +113,19 @@ class SpectatorCursor:
 			with self._lock:
 				if listener in self._listeners:
 					self._listeners.remove(listener)
+
+		return unsubscribe
+
+	def subscribe_source_changes(self, listener: Callable[[], None]) -> Callable[[], None]:
+		"""Subscribe to every newer server snapshot, including while history is pinned."""
+		with self._lock:
+			if listener not in self._source_listeners:
+				self._source_listeners.append(listener)
+
+		def unsubscribe() -> None:
+			with self._lock:
+				if listener in self._source_listeners:
+					self._source_listeners.remove(listener)
 
 		return unsubscribe
 
@@ -147,7 +164,9 @@ class SpectatorCursor:
 			self._snapshot = snapshot
 			after = self._current_position_id_locked()
 			listeners = tuple(self._listeners) if before != after else ()
+			source_listeners = tuple(self._source_listeners)
 		self._notify(listeners)
+		self._notify(source_listeners)
 
 	def previous_move(self) -> bool:
 		with self._lock:
@@ -257,6 +276,7 @@ class SpectatorAnalysisPositionSource:
 	def __init__(self, cursor: SpectatorCursor, account_guard):
 		self._cursor = cursor
 		self._account_guard = account_guard
+		self._policy_service: PolicyService = getattr(account_guard, "policy_service", account_guard)
 		self._lock = threading.RLock()
 		self._analysis_fen: str | None = None
 		self._analysis_position_id: str | None = None
@@ -267,6 +287,10 @@ class SpectatorAnalysisPositionSource:
 	def fen(self) -> str:
 		with self._lock:
 			return self._position_locked()[0]
+
+	@property
+	def source_identity(self) -> str:
+		return f"lichess:game:{self._cursor.game_id}"
 
 	@property
 	def position_id(self) -> str:
@@ -319,9 +343,18 @@ class SpectatorAnalysisPositionSource:
 			listener()
 
 	def require_capability(self, capability: Capability) -> None:
-		if not capability_allowed(self.context, capability):
-			raise PolicyError(f"{capability.value} is not available while spectating")
-		self._account_guard.require_capability(capability)
+		self._policy_service.require(
+			PolicyRequest(
+				action=PolicyAction.CAPABILITY_ACCESS,
+				context=self.context,
+				source_capabilities=frozenset({Capability.ENGINE_RECOMMENDATIONS}),
+				capability=capability,
+			)
+		)
+
+	@property
+	def policy_service(self) -> PolicyService:
+		return self._policy_service
 
 	def engine_position_snapshot(self) -> tuple[str, str]:
 		self.require_capability(Capability.ENGINE_RECOMMENDATIONS)

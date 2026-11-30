@@ -1,0 +1,214 @@
+from __future__ import annotations
+
+import pytest
+from globalPlugins.accessibleLichess.accessible_lichess.application.position_sources import (
+	HistoryNavigator,
+	MoveSubmitter,
+	OfficialBroadcastPositionSource,
+	OfflineGamePositionSource,
+	OnlineGamePositionSource,
+	PGNReviewPositionSource,
+	PositionReader,
+	SpectatorPositionSource,
+)
+from globalPlugins.accessibleLichess.accessible_lichess.chess_core.pgn import PGNReview
+from globalPlugins.accessibleLichess.accessible_lichess.lichess.online_session import OnlineGameSession
+from globalPlugins.accessibleLichess.accessible_lichess.lichess.spectator import SpectatorPlayer
+from globalPlugins.accessibleLichess.accessible_lichess.lichess.spectator_stream import SpectatorSnapshot
+from globalPlugins.accessibleLichess.accessible_lichess.offline.game_settings import (
+	GameSettings,
+	OpponentKind,
+	PlayerColor,
+)
+from globalPlugins.accessibleLichess.accessible_lichess.policies.capabilities import (
+	PolicyError,
+	PolicyReasonCode,
+)
+from globalPlugins.accessibleLichess.accessible_lichess.policies.service import PolicyService
+from globalPlugins.accessibleLichess.accessible_lichess.sessions.models import SessionAction
+from globalPlugins.accessibleLichess.accessible_lichess.sessions.offline import OfflineGameSession
+from globalPlugins.accessibleLichess.accessible_lichess.sessions.spectator import SpectatorCursor
+
+START = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
+AFTER_E4 = "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1"
+AFTER_E5 = "rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2"
+PGN = '[Event "Test"]\n[White "Alice"]\n[Black "Bob"]\n\n1. e4 e5 *\n'
+
+
+class FakeAPI:
+	def __init__(self):
+		self.calls: list[str] = []
+
+	def post(self, path: str) -> bytes:
+		self.calls.append(path)
+		return b""
+
+
+def game_full() -> dict:
+	return {
+		"type": "gameFull",
+		"id": "game-1",
+		"rated": True,
+		"variant": {"key": "standard"},
+		"clock": {"initial": 300, "increment": 2},
+		"white": {"id": "me", "name": "Local"},
+		"black": {"id": "opponent", "name": "Other"},
+		"state": {"moves": "", "wtime": 300000, "btime": 300000, "status": "started"},
+	}
+
+
+def spectator_snapshot(fen: str, turns: int, revision: int) -> SpectatorSnapshot:
+	return SpectatorSnapshot(
+		"abcd1234", fen, START, turns, "started", None, SpectatorPlayer(), SpectatorPlayer(),
+		"standard", None, False, None, None, None, revision,
+	)
+
+
+def test_pgn_adapter_is_read_only_and_uses_an_isolated_cursor() -> None:
+	review = PGNReview.from_text(PGN)
+	review.seek(1)
+	source = PGNReviewPositionSource(review, source_id="pgn:import-1")
+	changes = []
+	unsubscribe = source.subscribe_position_changes(changes.append)
+	initial = source.current_position
+
+	assert isinstance(source, PositionReader)
+	assert isinstance(source, HistoryNavigator)
+	assert not isinstance(source, MoveSubmitter)
+	assert source.source_identity == initial.source_id
+	assert source.next_position() is True
+	assert source.source_identity == source.current_position.source_id
+	assert source.current_position.cursor_id != initial.cursor_id
+	assert changes == [source.current_position]
+	assert review.index == 1
+	assert source.previous_position() is True
+	unsubscribe()
+	unsubscribe()
+	assert source.first_position() is True
+	assert source.next_position() is True
+	assert len(changes) == 2
+	assert source.latest_position() is True
+	assert source.history_state.can_next is False
+	assert source.history_state.following_live is False
+	assert source.history_state.can_return_to_live is False
+	assert source.return_to_live() is False
+
+
+def test_offline_adapter_delegates_moves_and_rejects_stale_position_refs() -> None:
+	policy = PolicyService()
+	session = OfflineGameSession(
+		GameSettings(OpponentKind.HUMAN, PlayerColor.WHITE),
+		session_id="offline-1",
+		policy_service=policy,
+	)
+	source = OfflineGamePositionSource(session, policy_service=policy)
+	changes = []
+	source.subscribe_position_changes(changes.append)
+	before = source.current_position
+	assert isinstance(source, MoveSubmitter)
+	assert isinstance(source, PositionReader)
+	assert not isinstance(source, HistoryNavigator)
+
+	request_id = source.submit_move("e2e4", before)
+
+	assert request_id
+	assert source.current_position.fen == AFTER_E4
+	assert source.current_position.source_id == before.source_id
+	assert source.current_position.cursor_id != before.cursor_id
+	assert changes[-1] == source.current_position
+	with pytest.raises(PolicyError) as error:
+		source.submit_move("e7e5", before)
+	assert error.value.reason_code is PolicyReasonCode.AUTHORIZATION_STALE
+	source.close()
+	session.close()
+
+
+def test_offline_adapter_checks_shared_policy_before_delegating_read_only_move(monkeypatch) -> None:
+	policy = PolicyService()
+	session = OfflineGameSession(
+		GameSettings(OpponentKind.HUMAN, PlayerColor.WHITE), policy_service=policy
+	)
+	source = OfflineGamePositionSource(session, policy_service=policy)
+	position = source.current_position
+	session.perform_action(SessionAction.RESIGN)
+	monkeypatch.setattr(
+		session,
+		"request_move",
+		lambda *args, **kwargs: pytest.fail("read-only move reached the session owner"),
+	)
+
+	with pytest.raises(PolicyError) as error:
+		source.submit_move("e2e4", position)
+
+	assert error.value.reason_code is PolicyReasonCode.POSITION_NOT_WRITABLE
+	assert session.snapshot.move_uci == ()
+	source.close()
+	session.close()
+
+
+def test_online_adapter_preserves_server_revision_live_follow_and_request_identity() -> None:
+	api = FakeAPI()
+	session = OnlineGameSession(api, "me")
+	session.apply_event(game_full())
+	source = OnlineGamePositionSource(session, game_id="game-1")
+	changes = []
+	source.subscribe_position_changes(changes.append)
+	initial = source.current_position
+
+	request_id = source.submit_move("e2e4", initial)
+	assert request_id == session.pending_move.request_id
+	assert source.current_position == initial
+	session.apply_event({"type": "gameState", "moves": "e2e4", "wtime": 299000, "btime": 300000, "status": "started"})
+	assert source.current_position.fen == AFTER_E4
+	assert source.current_position.revision == session.snapshot.revision
+	assert changes[-1] == source.current_position
+
+	assert source.previous_position() is True
+	historical = source.current_position
+	session.apply_event({"type": "gameState", "moves": "e2e4 e7e5", "wtime": 299000, "btime": 299000, "status": "started"})
+	assert source.current_position.fen == START
+	assert source.current_position.cursor_id == historical.cursor_id
+	assert source.current_position.revision > historical.revision
+	with pytest.raises(ValueError, match="live"):
+		source.submit_move("e7e5", source.current_position)
+	assert source.latest_position() is True
+	assert source.history_state.following_live is False
+	assert source.return_to_live() is True
+	assert source.history_state.following_live is True
+	assert source.current_position.fen == AFTER_E5
+	source.close()
+
+
+@pytest.mark.parametrize(
+	"source_type,namespace",
+	[(SpectatorPositionSource, "arena"), (OfficialBroadcastPositionSource, "broadcast")],
+)
+def test_spectator_and_broadcast_adapters_share_navigation_but_not_move_submission(
+	source_type, namespace: str,
+) -> None:
+	cursor = SpectatorCursor("abcd1234")
+	cursor.load_pgn(PGN, expected_fen=AFTER_E5)
+	cursor.update_live(spectator_snapshot(AFTER_E5, 2, 7))
+	source = source_type(cursor)
+	changes = []
+	unsubscribe = source.subscribe_position_changes(changes.append)
+
+	assert isinstance(source, PositionReader)
+	assert isinstance(source, HistoryNavigator)
+	assert not isinstance(source, MoveSubmitter)
+	assert source.source_identity.source_id == f"lichess:{namespace}:abcd1234"
+	assert source.history_state.following_live is True
+	assert source.previous_position() is True
+	assert source.current_position.fen == AFTER_E4
+	assert source.history_state.following_live is False
+	assert source.history_state.can_return_to_live is True
+	cursor.update_live(spectator_snapshot(AFTER_E5, 2, 8))
+	assert source.current_position.fen == AFTER_E4
+	assert source.current_position.cursor_id == changes[0].cursor_id
+	assert source.return_to_live() is True
+	assert source.current_position.fen == AFTER_E5
+	assert len(changes) == 3
+	unsubscribe()
+	cursor.previous_move()
+	assert len(changes) == 3
+	source.close()

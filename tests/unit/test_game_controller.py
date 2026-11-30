@@ -54,6 +54,18 @@ def test_game_controller_renders_only_accepted_session_revision():
 	game.close()
 
 
+def test_real_offline_move_remains_available_while_account_activity_is_unknown():
+	session = OfflineGameSession(GameSettings(OpponentKind.HUMAN, PlayerColor.WHITE))
+	board = ChessController()
+	board.policy_service.mark_account_activity_unknown()
+	game = OfflineGameController(session, board)
+
+	game.request_move("e2e4")
+
+	assert session.snapshot.move_uci == ("e2e4",)
+	game.close()
+
+
 def test_engine_position_snapshot_is_atomic_for_offline_game_controller():
 	session = OfflineGameSession(GameSettings(OpponentKind.HUMAN, PlayerColor.WHITE, analysis_only=True))
 	game = OfflineGameController(session, ChessController())

@@ -46,6 +46,8 @@ def map_board_gesture(
 	if gesture.control:
 		if gesture.shift or gesture.alt:
 			return None
+		if spectator_mode and key == "O":
+			return None
 		return {"O": BoardKeyAction("open_pgn"), "F": BoardKeyAction("announce_fen")}.get(key)
 	if gesture.alt:
 		if gesture.shift and key in ("A", "D"):
@@ -83,7 +85,7 @@ def map_board_gesture(
 	if key == "D" and gesture.shift:
 		return BoardKeyAction("next_move")
 	if key in ("PAGEUP", "PAGEDOWN") and not gesture.shift:
-		return BoardKeyAction("previous_pgn" if key == "PAGEUP" else "next_pgn")
+		return BoardKeyAction("previous_move" if key == "PAGEUP" else "next_move")
 	if len(key) == 1 and key in "12345678":
 		return BoardKeyAction("navigate_file" if gesture.shift else "navigate_rank", key)
 	if key == "X":

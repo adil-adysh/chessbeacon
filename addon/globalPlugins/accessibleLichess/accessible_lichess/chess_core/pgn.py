@@ -123,6 +123,12 @@ class PGNReview:
 	def board(self) -> BoardState:
 		return BoardState(self._board)
 
+	def fork(self) -> PGNReview:
+		"""Return an independent navigation cursor over the same imported mainline."""
+		review = PGNReview(self._initial_board, list(self._moves), dict(self._headers))
+		review.seek(self._index)
+		return review
+
 	def next_move(self) -> MoveRecord | None:
 		if self._index >= len(self._moves):
 			return None

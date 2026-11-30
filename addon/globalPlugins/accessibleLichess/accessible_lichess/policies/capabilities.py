@@ -16,10 +16,33 @@ class Capability(str, Enum):
 	ENGINE_RECOMMENDATIONS = "engineRecommendations"
 	AI_MOVE_SUGGESTIONS = "aiMoveSuggestions"
 	EXTERNAL_EVALUATIONS = "externalEvaluations"
+	MOVE_SUBMISSION = "moveSubmission"
+
+
+class PolicyAction(str, Enum):
+	CAPABILITY_ACCESS = "capabilityAccess"
+	ENGINE_ANALYSIS = "engineAnalysis"
+	ANALYSIS_MUTATION = "analysisMutation"
+	ENGINE_RESULT_PRESENTATION = "engineResultPresentation"
+	REAL_MOVE_SUBMISSION = "realMoveSubmission"
+
+
+class PolicyReasonCode(str, Enum):
+	SOURCE_CAPABILITY_UNAVAILABLE = "sourceCapabilityUnavailable"
+	CORRESPONDENCE_RESTRICTED = "correspondenceRestricted"
+	CONTEXT_RESTRICTED = "contextRestricted"
+	ACCOUNT_ACTIVE_COMPETITIVE_GAME = "accountActiveCompetitiveGame"
+	ACCOUNT_ACTIVITY_UNKNOWN = "accountActivityUnknown"
+	POSITION_NOT_WRITABLE = "positionNotWritable"
+	AUTHORIZATION_STALE = "authorizationStale"
 
 
 class PolicyError(PermissionError):
 	"""Raised when a requested chess capability is disallowed by game context."""
+
+	def __init__(self, message: str, reason_code: PolicyReasonCode | str | None = None):
+		super().__init__(message)
+		self.reason_code = PolicyReasonCode(reason_code) if reason_code is not None else None
 
 
 def capability_allowed(context: GameContext, capability: Capability) -> bool:

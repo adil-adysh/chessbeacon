@@ -5,6 +5,8 @@ from dataclasses import dataclass
 from enum import Enum
 from time import monotonic
 
+from ..engine.models import ExplorationLineResult, ExplorationResult
+
 
 class AnnouncementCategory(str, Enum):
 	USER_REQUESTED = "userRequested"
@@ -88,3 +90,55 @@ class SpeechCoordinator:
 			self._last_user_requested_at = now
 		sink(event.text)
 		return True
+
+
+def format_interaction_mode(mode: str) -> str:
+	label = str(getattr(mode, "value", mode)).strip().capitalize()
+	if label not in {"View", "Analyze", "Play"}:
+		raise ValueError("Unknown chess interaction mode")
+	return f"{label} mode."
+
+
+def format_exploration_summary(result: ExplorationResult) -> str:
+	if result.error:
+		return f"Engine line exploration stopped: {result.error}."
+	if result.requested_count is not None and result.available_count < result.requested_count:
+		return f"Found {result.available_count} of {result.requested_count} requested engine lines."
+	count = len(result.lines)
+	partial = any(not line.complete for line in result.lines)
+	status = "Partial engine line exploration" if partial or not result.complete else "Engine line exploration complete"
+	return f"{status} with {count} line{'s' if count != 1 else ''}."
+
+
+def format_exploration_request(
+	rank_path: tuple[int, ...], requested_plies: int, *, line_count: int | None = None
+) -> str:
+	if requested_plies < 1:
+		raise ValueError("Requested exploration length must be positive")
+	if line_count is not None:
+		if line_count < 1:
+			raise ValueError("Requested line count must be positive")
+		return f"Exploring up to {line_count} engine lines for {requested_plies} plies."
+	if not rank_path or any(rank < 1 for rank in rank_path):
+		raise ValueError("Exploration rank path must contain positive ranks")
+	path = " then ".join(f"rank {rank}" for rank in rank_path)
+	return f"Exploring {path} for {requested_plies} plies."
+
+
+def format_exploration_line(line: ExplorationLineResult) -> str:
+	rank = line.rank_path[0] if line.rank_path else 1
+	move = line.san_moves[0] if line.san_moves else "no move"
+	if line.mate is not None:
+		evaluation = f"mate in {abs(line.mate)} for {'White' if line.mate > 0 else 'Black'}"
+	elif line.score_cp is None:
+		evaluation = "evaluation unavailable"
+	elif line.score_cp == 0:
+		evaluation = "equal"
+	else:
+		evaluation = f"{'White' if line.score_cp > 0 else 'Black'} advantage, {abs(line.score_cp) / 100:.1f} pawns"
+	message = f"Line {rank}: {move}. {evaluation}."
+	if line.depth is not None:
+		message += f" Depth {line.depth}."
+	if not line.complete:
+		message += f" Partial. {line.explanation or ''}"
+	return message.strip()

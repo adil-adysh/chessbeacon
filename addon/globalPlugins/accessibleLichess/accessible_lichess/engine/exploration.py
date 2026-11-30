@@ -1,0 +1,502 @@
+from __future__ import annotations
+
+import logging
+import threading
+import time
+import uuid
+from collections.abc import Callable
+from dataclasses import replace
+
+import chess
+
+from ..application.analysis_jobs import AnalysisJobManager, AnalysisJobTicket
+from ..policies.capabilities import GameContext, PolicyError
+from .models import (
+	AnalysisResult,
+	AnalysisStatus,
+	EngineOptions,
+	ExplorationBudgets,
+	ExplorationLineResult,
+	ExplorationResult,
+	Variation,
+)
+
+log = logging.getLogger(__name__)
+_DEFAULT_BUDGETS = ExplorationBudgets()
+_ENGINE_JOB_LOCK = threading.Lock()
+_ACTIVE_ENGINE_IDS: set[int] = set()
+MAX_CANDIDATES = 4
+MAX_RANK_DEPTH = 8
+MAX_PLIES = 20
+
+
+class EngineExplorationService:
+	"""Run bounded sequential MultiPV searches on temporary positions."""
+
+	def __init__(
+		self,
+		engine_service,
+		*,
+		job_manager: AnalysisJobManager | None = None,
+		workspace_id: str | None = None,
+	):
+		self._engine = engine_service
+		self._job_manager = job_manager or AnalysisJobManager()
+		self._workspace_id = workspace_id or f"exploration:{uuid.uuid4().hex}"
+		self._lock = threading.RLock()
+		self._job: dict | None = None
+		self._starting = False
+		self._unsubscribe_job = self._job_manager.subscribe_invalidations(self._on_job_invalidated)
+
+	def explore_line(
+		self,
+		fen: str,
+		source_position_id: str,
+		rank_path: tuple[int, ...],
+		requested_plies: int,
+		options: EngineOptions,
+		*,
+		budgets: ExplorationBudgets | None = None,
+		authorize: Callable[[], bool] | None,
+		is_current: Callable[[str], bool],
+		callback: Callable[[ExplorationResult], None],
+		source_identity: str | None = None,
+		authorization_context: GameContext | str = GameContext.OFFLINE_ANALYSIS,
+		policy_revision: int | None = None,
+	) -> str:
+		rank_path = tuple(rank_path)
+		if not rank_path or len(rank_path) > MAX_RANK_DEPTH or len(rank_path) > requested_plies:
+			raise ValueError("Rank path must contain 1 to 8 ranks")
+		if any(not isinstance(rank, int) or rank < 1 or rank > MAX_CANDIDATES for rank in rank_path):
+			raise ValueError("Ranks must be between 1 and 4")
+		budgets = budgets or _DEFAULT_BUDGETS
+		self._validate_length(requested_plies, budgets)
+		return self._start(
+			fen, source_position_id, requested_plies, options, budgets, authorize, is_current, callback,
+			kind="line", rank_path=rank_path, source_identity=source_identity,
+			authorization_context=authorization_context, policy_revision=policy_revision,
+		)
+
+	def explore_lines(
+		self,
+		fen: str,
+		source_position_id: str,
+		requested_count: int,
+		requested_plies: int,
+		options: EngineOptions,
+		*,
+		budgets: ExplorationBudgets | None = None,
+		authorize: Callable[[], bool] | None,
+		is_current: Callable[[str], bool],
+		callback: Callable[[ExplorationResult], None],
+		source_identity: str | None = None,
+		authorization_context: GameContext | str = GameContext.OFFLINE_ANALYSIS,
+		policy_revision: int | None = None,
+	) -> str:
+		if not isinstance(requested_count, int) or not 1 <= requested_count <= MAX_CANDIDATES:
+			raise ValueError("Candidate count must be between 1 and 4")
+		budgets = budgets or _DEFAULT_BUDGETS
+		self._validate_length(requested_plies, budgets)
+		return self._start(
+			fen, source_position_id, requested_plies, options, budgets, authorize, is_current, callback,
+			kind="lines", requested_count=requested_count, source_identity=source_identity,
+			authorization_context=authorization_context, policy_revision=policy_revision,
+		)
+
+	@staticmethod
+	def _validate_length(plies: int, budgets: ExplorationBudgets) -> None:
+		if not isinstance(plies, int) or not 1 <= plies <= MAX_PLIES:
+			raise ValueError("Exploration length must be between 1 and 20 plies")
+		if budgets.per_stage_seconds <= 0 or budgets.overall_seconds <= 0:
+			raise ValueError("Exploration time budgets must be positive")
+
+	def _start(
+		self,
+		fen,
+		source_id,
+		plies,
+		options,
+		budgets,
+		authorize,
+		is_current,
+		callback,
+		*,
+		kind,
+		rank_path=None,
+		requested_count=None,
+		source_identity=None,
+		authorization_context=GameContext.OFFLINE_ANALYSIS,
+		policy_revision=None,
+	) -> str:
+		try:
+			board = chess.Board(fen)
+			if not board.is_valid():
+				raise ValueError("Position is not a valid chess position")
+		except (TypeError, ValueError) as error:
+			raise ValueError(str(error)) from error
+		if not callable(authorize) or not callable(is_current) or not callable(callback):
+			raise TypeError("Exploration requires authorization, current-position, and callback guards")
+		with self._lock:
+			if self._job is not None or self._starting:
+				raise RuntimeError("An active exploration job already exists")
+			self._starting = True
+		job_id = uuid.uuid4().hex
+		try:
+			ticket = self._job_manager.begin(
+				self._workspace_id,
+				source_identity or self._workspace_id,
+				source_id,
+				authorization_context,
+				policy_revision=policy_revision,
+				job_id=job_id,
+			)
+		except (RuntimeError, ValueError):
+			with self._lock:
+				self._starting = False
+			raise
+		with self._lock, _ENGINE_JOB_LOCK:
+			engine_identity = id(self._engine)
+			active_conflict = self._job is not None or engine_identity in _ACTIVE_ENGINE_IDS
+			if active_conflict or not self._job_manager.is_current(ticket):
+				conflict = "active" if active_conflict else "superseded"
+				self._starting = False
+			else:
+				conflict = None
+				self._starting = False
+				_ACTIVE_ENGINE_IDS.add(engine_identity)
+				job = {
+					"id": job_id, "source": source_id, "plies": plies, "options": options,
+					"budgets": budgets, "authorize": authorize, "is_current": is_current,
+					"callback": callback, "kind": kind, "rank_path": rank_path or (),
+					"requested_count": requested_count, "started": time.monotonic(), "lines": [],
+					"board": board, "moves_uci": [], "moves_san": [], "depths": [], "index": 0,
+					"candidate_variations": [], "active_search": None, "timer": None,
+					"generation": 0, "done": False, "pending": None,
+					"analysis_ticket": ticket,
+				}
+				self._job = job
+		if conflict:
+			self._job_manager.cancel(ticket)
+			if conflict == "active":
+				raise RuntimeError("An active exploration job already exists")
+			raise RuntimeError("The exploration request was superseded before it started")
+		self._begin(job)
+		return job_id
+
+	def _begin(self, job):
+		if job["kind"] == "lines":
+			self._search(job, job["board"], job["requested_count"], job["plies"], "root_lines")
+		else:
+			self._rank_stage(job)
+
+	def _rank_stage(self, job):
+		if job["index"] < len(job["rank_path"]):
+			rank = job["rank_path"][job["index"]]
+			self._search(job, job["board"], rank, min(job["options"].pv_length, MAX_PLIES), "rank")
+		elif len(job["moves_uci"]) < job["plies"]:
+			remaining = job["plies"] - len(job["moves_uci"])
+			self._search(job, job["board"], 1, remaining, "continuation")
+		else:
+			self._search(job, job["board"], 1, 1, "evaluate")
+
+	def _search(self, job, board, multipv, pv_length, stage):
+		if not self._allowed(job):
+			self._finish(job, "permission or source-position check failed")
+			return
+		if time.monotonic() - job["started"] >= job["budgets"].overall_seconds:
+			self._finish(job, "overall_timeout")
+			return
+		job["generation"] += 1
+		generation = job["generation"]
+		job["stage"] = stage
+		job["pending"] = None
+		stage_options = replace(
+			job["options"], multipv=multipv, pv_length=pv_length,
+			time_limit=min(job["options"].time_limit, job["budgets"].per_stage_seconds),
+		)
+		remaining = max(0.001, job["budgets"].overall_seconds - (time.monotonic() - job["started"]))
+		deadline = min(job["budgets"].per_stage_seconds, remaining)
+		timeout_error = "overall_timeout" if remaining <= job["budgets"].per_stage_seconds else "stage_timeout"
+		job["timer"] = threading.Timer(deadline, self._timeout, (job, generation, timeout_error))
+		job["timer"].daemon = True
+		job["timer"].start()
+		stage_id = f"{job['id']}:{generation}"
+
+		def receive(result):
+			with self._lock:
+				if self._job is not job or job["done"] or job["generation"] != generation:
+					return
+				if job["active_search"] is None:
+					job["pending"] = result
+					return
+			self._on_result(job, generation, board.fen(), result)
+
+		try:
+			search_id = self._engine.start_analysis(
+				board.fen(), stage_options, position_id=stage_id, callback=receive
+			)
+		except (RuntimeError, ValueError) as error:
+			self._finish(job, str(error))
+			return
+		with self._lock:
+			if self._job is not job or job["done"] or job["generation"] != generation:
+				self._engine.stop_analysis(search_id)
+				return
+			job["active_search"] = search_id
+			pending = job["pending"]
+			job["pending"] = None
+		if pending is not None:
+			self._on_result(job, generation, board.fen(), pending)
+
+	def _on_result(self, job, generation, fen, result: AnalysisResult):
+		with self._lock:
+			if self._job is not job or job["done"] or job["generation"] != generation:
+				return
+			if job["timer"] is not None:
+				job["timer"].cancel()
+			job["timer"] = None
+			job["active_search"] = None
+		if not self._allowed(job):
+			self._finish(job, "permission or source-position check failed")
+			return
+		if result.fen != fen or result.status != AnalysisStatus.COMPLETE:
+			message = result.error.message if result.error else result.status.value
+			self._finish(job, message)
+			return
+		stage = job["stage"]
+		variations = result.variations
+		if stage in ("rank", "continuation"):
+			wanted = job["rank_path"][job["index"]] if stage == "rank" else 1
+			variation = next((item for item in variations if item.rank == wanted), None)
+			if variation is None:
+				self._finish(job, f"Requested rank {wanted} was not returned")
+				return
+			if stage == "rank":
+				moves = variation.uci_moves[:1]
+				sans = variation.san_moves[:1]
+			else:
+				moves, sans = variation.uci_moves, variation.san_moves
+			if not self._apply_moves(job, moves, sans):
+				self._finish(job, "Engine returned an illegal variation")
+				return
+			if result.depth is not None:
+				job["depths"].append(result.depth)
+			if stage == "rank":
+				job["index"] += 1
+				self._rank_stage(job)
+			elif len(job["moves_uci"]) < job["plies"]:
+				job["line_complete"] = False
+				self._search(job, job["board"], 1, 1, "evaluate")
+			else:
+				job["line_complete"] = True
+				self._search(job, job["board"], 1, 1, "evaluate")
+		elif stage == "root_lines":
+			valid = []
+			for variation in variations:
+				if not self._variation_is_legal(job["board"], variation):
+					self._finish(job, "Engine returned an illegal variation")
+					return
+				valid.append(variation)
+			job["candidate_variations"] = valid
+			job["candidate_index"] = 0
+			self._evaluate_next_candidate(job)
+		elif stage == "candidate_evaluate":
+			candidate = job["candidate_variations"][job["candidate_index"]]
+			job["lines"].append(self._make_line(
+				job, candidate.rank, candidate.uci_moves, candidate.san_moves, job["candidate_board"],
+				variations[0] if variations else None, len(candidate.uci_moves) >= job["plies"],
+			))
+			job["candidate_index"] += 1
+			self._evaluate_next_candidate(job)
+		elif stage == "evaluate":
+			if job["kind"] == "lines":
+				self._finish(job, None)
+			else:
+				variation = variations[0] if variations else None
+				self._append_explicit_line(job, variation)
+				self._finish(job, None)
+
+	def _evaluate_next_candidate(self, job):
+		if job["candidate_index"] >= len(job["candidate_variations"]):
+			self._finish(job, None)
+			return
+		candidate = job["candidate_variations"][job["candidate_index"]]
+		board = job["board"].copy(stack=True)
+		moves = candidate.uci_moves[:job["plies"]]
+		sans = candidate.san_moves[:len(moves)]
+		if not self._apply_to_board(board, moves):
+			self._finish(job, "Engine returned an illegal variation")
+			return
+		job["candidate_board"] = board
+		job["candidate_moves"] = moves
+		job["candidate_sans"] = sans
+		if len(moves) < job["plies"]:
+			job["candidate_partial"] = True
+		else:
+			job["candidate_partial"] = False
+		self._search(job, board, 1, 1, "candidate_evaluate")
+
+	def _append_explicit_line(self, job, evaluation):
+		board = job["board"]
+		self._append_line(
+			job, job["rank_path"], job["moves_uci"], job["moves_san"], board,
+			evaluation, bool(job.get("line_complete", len(job["moves_uci"]) >= job["plies"])),
+		)
+
+	def _append_line(self, job, ranks, moves, sans, board, evaluation, complete):
+		line = self._make_line(job, ranks, moves, sans, board, evaluation, complete)
+		job["lines"].append(line)
+
+	def _make_line(self, job, ranks, moves, sans, board, evaluation, complete):
+		count = len(moves)
+		return ExplorationLineResult(
+			rank_path=(ranks,) if isinstance(ranks, int) else tuple(ranks),
+			uci_moves=tuple(moves), san_moves=tuple(sans), final_fen=board.fen(),
+			score_cp=evaluation.score_cp if evaluation else None,
+			mate=evaluation.mate if evaluation else None,
+			depth=evaluation.depth if evaluation else None,
+			stage_depths=tuple(job["depths"]),
+			elapsed_ms=round((time.monotonic() - job["started"]) * 1000),
+			settings=job["options"], complete=complete,
+			explanation=None if complete else f"Engine returned {count} of {job['plies']} requested plies",
+		)
+
+	def _apply_moves(self, job, moves, sans):
+		if len(moves) != len(sans):
+			return False
+		board = job["board"]
+		for uci, san in zip(moves, sans):
+			try:
+				move = chess.Move.from_uci(uci)
+				if move not in board.legal_moves or board.san(move) != san:
+					return False
+			except (ValueError, TypeError):
+				return False
+			board.push(move)
+		job["moves_uci"].extend(moves)
+		job["moves_san"].extend(sans)
+		return True
+
+	@staticmethod
+	def _apply_to_board(board, moves):
+		try:
+			for uci in moves:
+				move = chess.Move.from_uci(uci)
+				if move not in board.legal_moves:
+					return False
+				board.push(move)
+		except (ValueError, TypeError):
+			return False
+		return True
+
+	@classmethod
+	def _variation_is_legal(cls, board, variation: Variation):
+		if len(variation.uci_moves) != len(variation.san_moves):
+			return False
+		copy = board.copy(stack=True)
+		for uci, san in zip(variation.uci_moves, variation.san_moves):
+			try:
+				move = chess.Move.from_uci(uci)
+				if move not in copy.legal_moves or copy.san(move) != san:
+					return False
+				copy.push(move)
+			except (ValueError, TypeError):
+				return False
+		return True
+
+	def _allowed(self, job):
+		if not self._job_manager.is_current(job["analysis_ticket"]):
+			return False
+		return self._authorization_allowed(job) and self._source_position_is_current(job)
+
+	@staticmethod
+	def _authorization_allowed(job):
+		try:
+			return bool(job["authorize"]())
+		except (PolicyError, RuntimeError, ValueError):
+			return False
+
+	@staticmethod
+	def _source_position_is_current(job):
+		try:
+			return bool(job["is_current"](job["source"]))
+		except (PolicyError, RuntimeError, ValueError):
+			return False
+
+	def _timeout(self, job, generation, error):
+		with self._lock:
+			if self._job is not job or job["done"] or job["generation"] != generation:
+				return
+			search_id = job["active_search"]
+			job["active_search"] = None
+		self._finish(job, error, stop_search=search_id)
+
+	def cancel(self, job_id: str | None = None) -> bool:
+		with self._lock:
+			job = self._job
+			if job is None or (job_id is not None and job["id"] != job_id):
+				return False
+			ticket = job["analysis_ticket"]
+		return self._job_manager.cancel(ticket)
+
+	def close(self) -> None:
+		"""Cancel owned exploration work and detach from a shared job manager."""
+		self.cancel()
+		self._unsubscribe_job()
+
+	def _on_job_invalidated(self, ticket: AnalysisJobTicket) -> None:
+		with self._lock:
+			job = self._job
+			if job is None or job["analysis_ticket"] != ticket:
+				return
+			job["done"] = True
+			job["generation"] += 1
+			if job["timer"] is not None:
+				job["timer"].cancel()
+			job["timer"] = None
+			search_id = job["active_search"]
+			job["active_search"] = None
+			self._job = None
+			with _ENGINE_JOB_LOCK:
+				_ACTIVE_ENGINE_IDS.discard(id(self._engine))
+		if search_id is not None:
+			self._engine.stop_analysis(search_id)
+
+	def _finish(self, job, error, *, stop_search=None):
+		with self._lock:
+			if self._job is not job or job["done"]:
+				return
+			job["done"] = True
+			if job["timer"] is not None:
+				job["timer"].cancel()
+			job["timer"] = None
+			self._job = None
+			with _ENGINE_JOB_LOCK:
+				_ACTIVE_ENGINE_IDS.discard(id(self._engine))
+		if stop_search is not None:
+			self._engine.stop_analysis(stop_search)
+		authorized = self._authorization_allowed(job)
+		source_current = self._source_position_is_current(job)
+		if error is None and not (authorized and source_current):
+			error = "permission or source-position check failed"
+		complete = error is None and all(line.complete for line in job["lines"])
+		if job["kind"] == "lines" and len(job["candidate_variations"]) < job["requested_count"]:
+			complete = False
+		result = ExplorationResult(
+			job_id=job["id"], source_position_id=job["source"], lines=tuple(job["lines"]),
+			requested_plies=job["plies"], complete=complete, error=error,
+			requested_count=job["requested_count"],
+			available_count=len(job["candidate_variations"]) if job["kind"] == "lines" else 1,
+			elapsed_ms=round((time.monotonic() - job["started"]) * 1000),
+		)
+		if not self._job_manager.accept_result(
+			job["analysis_ticket"],
+			authorized=authorized,
+			source_current=source_current,
+			successful=error is None and complete,
+		):
+			return
+		try:
+			job["callback"](result)
+		except Exception:
+			log.exception("Engine exploration result callback failed")
