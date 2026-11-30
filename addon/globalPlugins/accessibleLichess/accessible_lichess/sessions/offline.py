@@ -10,6 +10,8 @@ import chess
 from ..chess_core.board import BoardState, MoveRecord, _record_move
 from ..offline.clock import GameClock
 from ..offline.game_settings import GameSettings, OpponentKind
+from ..policies.capabilities import Capability, GameContext, PolicyAction
+from ..policies.service import PolicyRequest, PolicyService
 from .base import SessionEventBus
 from .models import (
 	ClockExpired,
@@ -41,8 +43,10 @@ class OfflineGameSession:
 		random_color: Callable[[], bool] | None = None,
 		monotonic: Callable[[], float] = time.monotonic,
 		initial_fen: str | None = None,
+		policy_service: PolicyService | None = None,
 	):
 		self._settings = settings
+		self._policy_service = policy_service or PolicyService()
 		self._session_id = session_id or uuid.uuid4().hex
 		self._monotonic = monotonic
 		self._initial_board = BoardState(initial_fen)
@@ -79,6 +83,18 @@ class OfflineGameSession:
 		return self._settings
 
 	@property
+	def policy_service(self) -> PolicyService:
+		return self._policy_service
+
+	def bind_policy_service(self, policy_service: PolicyService) -> None:
+		if not isinstance(policy_service, PolicyService):
+			raise TypeError("policy_service must be a PolicyService")
+		with self._lock:
+			if self._revision and self._policy_service is not policy_service:
+				raise ValueError("Cannot replace the policy authority after moves have been accepted")
+			self._policy_service = policy_service
+
+	@property
 	def clock_history(self) -> tuple[ClockSnapshot | None, ...]:
 		with self._lock:
 			return tuple(self._clock_history)
@@ -106,11 +122,23 @@ class OfflineGameSession:
 			events: list = []
 			if self._expire_flagfall(events):
 				events.append(MoveRejected(self._session_id, self._revision, request_id, "The game ended on time."))
-			elif expected_revision != self._revision:
-				events.append(MoveRejected(self._session_id, self._revision, request_id, "The position changed before this move was applied."))
-			elif self._status is not SessionStatus.ACTIVE:
-				events.append(MoveRejected(self._session_id, self._revision, request_id, "The game is not active."))
 			else:
+				decision = self._policy_service.evaluate(
+					PolicyRequest(
+						action=PolicyAction.REAL_MOVE_SUBMISSION,
+						context=GameContext.OFFLINE_ANALYSIS,
+						source_capabilities=frozenset({Capability.MOVE_SUBMISSION}),
+						position_writable=self._status is SessionStatus.ACTIVE,
+						authorization_fresh=expected_revision == self._revision,
+					)
+				)
+			if not events and not decision.allowed:
+				events.append(MoveRejected(self._session_id, self._revision, request_id, decision.explanation))
+			elif not events and expected_revision != self._revision:
+				events.append(MoveRejected(self._session_id, self._revision, request_id, "The position changed before this move was applied."))
+			elif not events and self._status is not SessionStatus.ACTIVE:
+				events.append(MoveRejected(self._session_id, self._revision, request_id, "The game is not active."))
+			elif not events:
 				try:
 					actor = PlayerKind(actor)
 					expected_actor = self._role_for_color(self._side(self._board.board.turn)).kind

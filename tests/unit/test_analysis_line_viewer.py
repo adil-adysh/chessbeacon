@@ -1,0 +1,75 @@
+from __future__ import annotations
+
+import pytest
+from globalPlugins.accessibleLichess.accessible_lichess.application.engine_line_viewer import (
+	EngineLineViewer,
+)
+from globalPlugins.accessibleLichess.accessible_lichess.chess_core.board import BoardState
+from globalPlugins.accessibleLichess.accessible_lichess.engine.branch import AnalysisBranch
+from globalPlugins.accessibleLichess.accessible_lichess.engine.models import Variation
+from globalPlugins.accessibleLichess.accessible_lichess.offline.game_settings import (
+	GameSettings,
+	OpponentKind,
+	PlayerColor,
+)
+from globalPlugins.accessibleLichess.accessible_lichess.sessions.offline import OfflineGameSession
+
+START = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
+
+
+def _variation(rank: int, moves: tuple[str, ...]) -> Variation:
+	return Variation(rank, 20 - rank, None, moves, (), 12)
+
+
+def test_viewer_selects_and_steps_a_temporary_line_without_mutating_branch() -> None:
+	branch = AnalysisBranch("session-1", "source-position-1", START)
+	root_node_id = branch.current_node_id
+	viewer = EngineLineViewer(START, (_variation(1, ("e2e4", "e7e5")), _variation(2, ("d2d4",))), "source-position-1")
+
+	assert viewer.select_line(2).rank == 2
+	assert viewer.move_forward() == "d4"
+	assert viewer.move_forward() is None
+	assert viewer.move_backward() == "d4"
+	assert viewer.move_forward() == "d4"
+	assert viewer.return_to_root() is True
+	assert viewer.board.fen() == START
+	assert viewer.current_ply == 0
+	assert branch.current_node_id == root_node_id
+	assert branch.history == (branch.current_node,)
+
+
+def test_viewer_preserves_selection_for_same_source_and_rejects_stale_source() -> None:
+	viewer = EngineLineViewer(START, (_variation(1, ("e2e4", "e7e5")), _variation(2, ("d2d4",))), "position-1")
+	viewer.select_line(1)
+	viewer.move_forward()
+	viewer.replace_lines(START, (_variation(1, ("e2e4",)), _variation(2, ("d2d4", "d7d5"))), "position-1")
+
+	assert viewer.selected_line.rank == 1
+	assert viewer.current_ply == 1
+	assert viewer.move_backward() == "e4"
+	viewer.replace_lines(START, (_variation(2, ("d2d4",)),), "position-2")
+	assert viewer.selected_line.rank == 2
+	assert viewer.current_ply == 0
+	with pytest.raises(ValueError, match="position changed"):
+		viewer.assert_current("position-3")
+
+
+def test_viewer_replays_only_legal_moves_on_its_private_board() -> None:
+	viewer = EngineLineViewer(START, (_variation(1, ("e2e5",)),), "position-1")
+	with pytest.raises(ValueError, match="illegal"):
+		viewer.move_forward()
+	assert viewer.current_ply == 0
+	assert BoardState(START).fen == START
+
+
+def test_viewer_does_not_change_the_offline_game_session() -> None:
+	session = OfflineGameSession(GameSettings(OpponentKind.HUMAN, PlayerColor.WHITE))
+	before = session.snapshot
+	viewer = EngineLineViewer(before.fen, (_variation(1, ("e2e4", "e7e5")),), "offline:revision:0")
+
+	viewer.select_line(1)
+	assert viewer.move_forward() == "e4"
+	assert viewer.move_forward() == "e5"
+	viewer.return_to_root()
+
+	assert session.snapshot == before

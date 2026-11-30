@@ -1,0 +1,163 @@
+from scripts.check_architecture import (
+	check_package_identity,
+	check_source_boundaries,
+	check_vendor_paths,
+	find_import_cycles,
+)
+
+PACKAGE = "addon/globalPlugins/accessibleLichess/accessible_lichess"
+
+
+def test_existing_architecture_sources_respect_import_boundaries() -> None:
+	assert check_source_boundaries(
+		{
+			f"{PACKAGE}/chess_core/board.py": "import chess\n",
+			f"{PACKAGE}/application/commands.py": "from ..chess_core.board import parse_square\n",
+			f"{PACKAGE}/policies/service.py": "from ..application.diagnostics import DiagnosticEvent\n",
+			f"{PACKAGE}/ui/workspace_dialog.py": "import wx\n",
+			f"{PACKAGE}/engine/service.py": "import chess.engine\n",
+			"addon/globalPlugins/accessibleLichess/infrastructure/logging_diagnostics.py": (
+				"from ..accessible_lichess.application.diagnostics import DiagnosticEvent\n"
+			),
+		}
+	) == []
+
+
+def test_domain_cannot_import_application_infrastructure_or_presentation() -> None:
+	violations = check_source_boundaries(
+		{
+			f"{PACKAGE}/chess_core/board.py": "from ..application.workspace import PositionRef\n",
+			f"{PACKAGE}/engine/branch.py": "from ..infrastructure.storage import Store\n",
+			f"{PACKAGE}/policies/capabilities.py": "from ..presentation.speech import Announcement\n",
+		}
+	)
+
+	assert {violation.code for violation in violations} == {"domain-import"}
+
+
+def test_application_cannot_import_ui_nvdas_or_concrete_network_clients() -> None:
+	violations = check_source_boundaries(
+		{
+			f"{PACKAGE}/application/commands.py": "import wx\n",
+			f"{PACKAGE}/application/position_sources.py": "from ..lichess.client import LichessClient\n",
+			f"{PACKAGE}/application/analysis_jobs.py": "from ..lichess.transport import HTTPTransport\n",
+			f"{PACKAGE}/application/workspace.py": "from NVDAObjects.IAccessible import IAccessible\n",
+		}
+	)
+
+	assert len(violations) == 4
+	assert all(violation.code == "application-import" for violation in violations)
+
+
+def test_policy_cannot_depend_on_wx_or_dialog_modules() -> None:
+	violations = check_source_boundaries(
+		{
+			f"{PACKAGE}/policies/service.py": "from ..ui.workspace_dialog import ChessDialog\n",
+			f"{PACKAGE}/policies/decisions.py": "import wx\n",
+		}
+	)
+
+	assert len(violations) == 2
+	assert all(violation.code == "policy-ui-import" for violation in violations)
+
+
+def test_ui_cannot_assign_to_authoritative_private_state() -> None:
+	violations = check_source_boundaries(
+		{
+			f"{PACKAGE}/ui/workspace_dialog.py": (
+				"self._session._history = []\n"
+				"self._session._board.clear()\n"
+				"self._session._board.push(move)\n"
+				"self._session._history[0] = move\n"
+				"self._focused_square = 'e4'\n"
+			),
+		}
+	)
+
+	assert len(violations) == 4
+	assert all(violation.code == "ui-state-mutation" for violation in violations)
+
+
+def test_engine_workers_cannot_import_or_mutate_ui_objects() -> None:
+	violations = check_source_boundaries(
+		{
+			f"{PACKAGE}/engine/service.py": (
+				"import wx\n"
+				"def publish(dialog):\n"
+				"\tdialog.SetLabel('ready')\n"
+				"\tself._dialog.SetLabel('ready')\n"
+			),
+		}
+	)
+
+	assert len(violations) == 3
+	assert {violation.code for violation in violations} == {"engine-ui-access"}
+
+
+def test_infrastructure_cannot_import_ui_adapters() -> None:
+	violations = check_source_boundaries(
+		{
+			"addon/globalPlugins/accessibleLichess/infrastructure/cache.py": (
+				"from ..accessible_lichess.ui.main_menu import MainMenuDialog\n"
+			),
+			f"{PACKAGE}/lichess/client.py": "from ..ui.workspace_dialog import ChessDialog\n",
+		}
+	)
+
+	assert len(violations) == 2
+	assert all(violation.code == "infrastructure-ui-import" for violation in violations)
+
+
+def test_other_production_packages_keep_nvda_and_wx_imports_in_ui_adapters() -> None:
+	violations = check_source_boundaries(
+		{
+			f"{PACKAGE}/controller/controller.py": "import wx\n",
+			f"{PACKAGE}/presentation/speech.py": "from addonHandler import initTranslation\n",
+		}
+	)
+
+	assert len(violations) == 2
+	assert all(violation.code == "core-ui-import" for violation in violations)
+
+
+def test_import_cycle_detection_finds_internal_cycle() -> None:
+	cycles = find_import_cycles(
+		{
+			f"{PACKAGE}/application/first.py": "from . import second\n",
+			f"{PACKAGE}/application/second.py": "from . import first\n",
+		}
+	)
+
+	assert cycles == [("accessible_lichess.application.first", "accessible_lichess.application.second")]
+
+
+def test_vendor_change_paths_are_rejected() -> None:
+	violations = check_vendor_paths(
+		[
+			"addon/globalPlugins/accessibleLichess/accessible_lichess/vendor/chess/__init__.py",
+			"addon/globalPlugins/accessibleLichess/accessible_lichess/application/workspace.py",
+		]
+	)
+
+	assert len(violations) == 1
+	assert violations[0].code == "vendor-modified"
+
+
+def test_addon_package_and_metadata_identity_are_preserved(tmp_path) -> None:
+	(tmp_path / "buildVars.py").write_text(
+		'addon_info = AddonInfo(addon_name="accessibleLichess")\n', encoding="utf-8"
+	)
+	(tmp_path / "manifest.ini.tpl").write_text("name = {addon_name}\n", encoding="utf-8")
+	package = tmp_path / "addon/globalPlugins/accessibleLichess"
+	(package / "accessible_lichess").mkdir(parents=True)
+	(package / "__init__.py").write_text('__all__ = ["GlobalPlugin"]\n', encoding="utf-8")
+	(package / "accessible_lichess/__init__.py").write_text("", encoding="utf-8")
+
+	assert check_package_identity(tmp_path) == []
+
+	(tmp_path / "buildVars.py").write_text(
+		'addon_info = AddonInfo(addon_name="ChessBeacon")\n', encoding="utf-8"
+	)
+	violations = check_package_identity(tmp_path)
+	assert len(violations) == 1
+	assert violations[0].code == "addon-identity"

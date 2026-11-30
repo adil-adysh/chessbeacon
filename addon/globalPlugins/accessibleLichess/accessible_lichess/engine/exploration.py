@@ -9,7 +9,8 @@ from dataclasses import replace
 
 import chess
 
-from ..policies.capabilities import PolicyError
+from ..application.analysis_jobs import AnalysisJobManager, AnalysisJobTicket
+from ..policies.capabilities import GameContext, PolicyError
 from .models import (
 	AnalysisResult,
 	AnalysisStatus,
@@ -32,10 +33,20 @@ MAX_PLIES = 20
 class EngineExplorationService:
 	"""Run bounded sequential MultiPV searches on temporary positions."""
 
-	def __init__(self, engine_service):
+	def __init__(
+		self,
+		engine_service,
+		*,
+		job_manager: AnalysisJobManager | None = None,
+		workspace_id: str | None = None,
+	):
 		self._engine = engine_service
+		self._job_manager = job_manager or AnalysisJobManager()
+		self._workspace_id = workspace_id or f"exploration:{uuid.uuid4().hex}"
 		self._lock = threading.RLock()
 		self._job: dict | None = None
+		self._starting = False
+		self._unsubscribe_job = self._job_manager.subscribe_invalidations(self._on_job_invalidated)
 
 	def explore_line(
 		self,
@@ -49,6 +60,9 @@ class EngineExplorationService:
 		authorize: Callable[[], bool] | None,
 		is_current: Callable[[str], bool],
 		callback: Callable[[ExplorationResult], None],
+		source_identity: str | None = None,
+		authorization_context: GameContext | str = GameContext.OFFLINE_ANALYSIS,
+		policy_revision: int | None = None,
 	) -> str:
 		rank_path = tuple(rank_path)
 		if not rank_path or len(rank_path) > MAX_RANK_DEPTH or len(rank_path) > requested_plies:
@@ -59,7 +73,8 @@ class EngineExplorationService:
 		self._validate_length(requested_plies, budgets)
 		return self._start(
 			fen, source_position_id, requested_plies, options, budgets, authorize, is_current, callback,
-			kind="line", rank_path=rank_path,
+			kind="line", rank_path=rank_path, source_identity=source_identity,
+			authorization_context=authorization_context, policy_revision=policy_revision,
 		)
 
 	def explore_lines(
@@ -74,6 +89,9 @@ class EngineExplorationService:
 		authorize: Callable[[], bool] | None,
 		is_current: Callable[[str], bool],
 		callback: Callable[[ExplorationResult], None],
+		source_identity: str | None = None,
+		authorization_context: GameContext | str = GameContext.OFFLINE_ANALYSIS,
+		policy_revision: int | None = None,
 	) -> str:
 		if not isinstance(requested_count, int) or not 1 <= requested_count <= MAX_CANDIDATES:
 			raise ValueError("Candidate count must be between 1 and 4")
@@ -81,7 +99,8 @@ class EngineExplorationService:
 		self._validate_length(requested_plies, budgets)
 		return self._start(
 			fen, source_position_id, requested_plies, options, budgets, authorize, is_current, callback,
-			kind="lines", requested_count=requested_count,
+			kind="lines", requested_count=requested_count, source_identity=source_identity,
+			authorization_context=authorization_context, policy_revision=policy_revision,
 		)
 
 	@staticmethod
@@ -91,8 +110,24 @@ class EngineExplorationService:
 		if budgets.per_stage_seconds <= 0 or budgets.overall_seconds <= 0:
 			raise ValueError("Exploration time budgets must be positive")
 
-	def _start(self, fen, source_id, plies, options, budgets, authorize, is_current, callback, *, kind,
-			 rank_path=None, requested_count=None) -> str:
+	def _start(
+		self,
+		fen,
+		source_id,
+		plies,
+		options,
+		budgets,
+		authorize,
+		is_current,
+		callback,
+		*,
+		kind,
+		rank_path=None,
+		requested_count=None,
+		source_identity=None,
+		authorization_context=GameContext.OFFLINE_ANALYSIS,
+		policy_revision=None,
+	) -> str:
 		try:
 			board = chess.Board(fen)
 			if not board.is_valid():
@@ -101,22 +136,50 @@ class EngineExplorationService:
 			raise ValueError(str(error)) from error
 		if not callable(authorize) or not callable(is_current) or not callable(callback):
 			raise TypeError("Exploration requires authorization, current-position, and callback guards")
+		with self._lock:
+			if self._job is not None or self._starting:
+				raise RuntimeError("An active exploration job already exists")
+			self._starting = True
 		job_id = uuid.uuid4().hex
+		try:
+			ticket = self._job_manager.begin(
+				self._workspace_id,
+				source_identity or self._workspace_id,
+				source_id,
+				authorization_context,
+				policy_revision=policy_revision,
+				job_id=job_id,
+			)
+		except (RuntimeError, ValueError):
+			with self._lock:
+				self._starting = False
+			raise
 		with self._lock, _ENGINE_JOB_LOCK:
 			engine_identity = id(self._engine)
-			if self._job is not None or engine_identity in _ACTIVE_ENGINE_IDS:
+			active_conflict = self._job is not None or engine_identity in _ACTIVE_ENGINE_IDS
+			if active_conflict or not self._job_manager.is_current(ticket):
+				conflict = "active" if active_conflict else "superseded"
+				self._starting = False
+			else:
+				conflict = None
+				self._starting = False
+				_ACTIVE_ENGINE_IDS.add(engine_identity)
+				job = {
+					"id": job_id, "source": source_id, "plies": plies, "options": options,
+					"budgets": budgets, "authorize": authorize, "is_current": is_current,
+					"callback": callback, "kind": kind, "rank_path": rank_path or (),
+					"requested_count": requested_count, "started": time.monotonic(), "lines": [],
+					"board": board, "moves_uci": [], "moves_san": [], "depths": [], "index": 0,
+					"candidate_variations": [], "active_search": None, "timer": None,
+					"generation": 0, "done": False, "pending": None,
+					"analysis_ticket": ticket,
+				}
+				self._job = job
+		if conflict:
+			self._job_manager.cancel(ticket)
+			if conflict == "active":
 				raise RuntimeError("An active exploration job already exists")
-			_ACTIVE_ENGINE_IDS.add(engine_identity)
-			job = {
-				"id": job_id, "source": source_id, "plies": plies, "options": options,
-				"budgets": budgets, "authorize": authorize, "is_current": is_current,
-				"callback": callback, "kind": kind, "rank_path": rank_path or (),
-				"requested_count": requested_count, "started": time.monotonic(), "lines": [],
-				"board": board, "moves_uci": [], "moves_san": [], "depths": [], "index": 0,
-				"candidate_variations": [], "active_search": None, "timer": None,
-				"generation": 0, "done": False, "pending": None,
-			}
-			self._job = job
+			raise RuntimeError("The exploration request was superseded before it started")
 		self._begin(job)
 		return job_id
 
@@ -342,8 +405,21 @@ class EngineExplorationService:
 		return True
 
 	def _allowed(self, job):
+		if not self._job_manager.is_current(job["analysis_ticket"]):
+			return False
+		return self._authorization_allowed(job) and self._source_position_is_current(job)
+
+	@staticmethod
+	def _authorization_allowed(job):
 		try:
-			return bool(job["authorize"]()) and bool(job["is_current"](job["source"]))
+			return bool(job["authorize"]())
+		except (PolicyError, RuntimeError, ValueError):
+			return False
+
+	@staticmethod
+	def _source_position_is_current(job):
+		try:
+			return bool(job["is_current"](job["source"]))
 		except (PolicyError, RuntimeError, ValueError):
 			return False
 
@@ -360,9 +436,31 @@ class EngineExplorationService:
 			job = self._job
 			if job is None or (job_id is not None and job["id"] != job_id):
 				return False
+			ticket = job["analysis_ticket"]
+		return self._job_manager.cancel(ticket)
+
+	def close(self) -> None:
+		"""Cancel owned exploration work and detach from a shared job manager."""
+		self.cancel()
+		self._unsubscribe_job()
+
+	def _on_job_invalidated(self, ticket: AnalysisJobTicket) -> None:
+		with self._lock:
+			job = self._job
+			if job is None or job["analysis_ticket"] != ticket:
+				return
+			job["done"] = True
+			job["generation"] += 1
+			if job["timer"] is not None:
+				job["timer"].cancel()
+			job["timer"] = None
 			search_id = job["active_search"]
-		self._finish(job, "cancelled", stop_search=search_id)
-		return True
+			job["active_search"] = None
+			self._job = None
+			with _ENGINE_JOB_LOCK:
+				_ACTIVE_ENGINE_IDS.discard(id(self._engine))
+		if search_id is not None:
+			self._engine.stop_analysis(search_id)
 
 	def _finish(self, job, error, *, stop_search=None):
 		with self._lock:
@@ -377,8 +475,9 @@ class EngineExplorationService:
 				_ACTIVE_ENGINE_IDS.discard(id(self._engine))
 		if stop_search is not None:
 			self._engine.stop_analysis(stop_search)
-		authorized = self._allowed(job)
-		if error is None and not authorized:
+		authorized = self._authorization_allowed(job)
+		source_current = self._source_position_is_current(job)
+		if error is None and not (authorized and source_current):
 			error = "permission or source-position check failed"
 		complete = error is None and all(line.complete for line in job["lines"])
 		if job["kind"] == "lines" and len(job["candidate_variations"]) < job["requested_count"]:
@@ -390,6 +489,13 @@ class EngineExplorationService:
 			available_count=len(job["candidate_variations"]) if job["kind"] == "lines" else 1,
 			elapsed_ms=round((time.monotonic() - job["started"]) * 1000),
 		)
+		if not self._job_manager.accept_result(
+			job["analysis_ticket"],
+			authorized=authorized,
+			source_current=source_current,
+			successful=error is None and complete,
+		):
+			return
 		try:
 			job["callback"](result)
 		except Exception:

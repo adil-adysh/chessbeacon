@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import queue
 import threading
 from collections import deque
@@ -10,9 +11,12 @@ from enum import Enum
 from types import MappingProxyType
 from typing import Any, Protocol
 
+from ..policies.service import PolicyService
 from .client import LichessHTTPError, LichessRateLimitError
 from .models import OnlineGameSnapshot
-from .online_session import OnlineGameSession
+from .online_session import AccountRefreshFence, OnlineGameSession
+
+log = logging.getLogger(__name__)
 
 
 class EventStream(Protocol):
@@ -36,6 +40,31 @@ class AccountConnectionState(str, Enum):
 	RECONNECTING = "reconnecting"
 	FAILED = "failed"
 	CLOSED = "closed"
+
+
+def apply_account_stream_state(
+	state: AccountConnectionState,
+	*,
+	refresh_fence: AccountRefreshFence,
+	policy_service: PolicyService,
+) -> None:
+	"""Invalidate stale account refreshes and authorization after stream lifecycle changes."""
+	state = AccountConnectionState(state)
+	if state in {
+		AccountConnectionState.CONNECTING,
+		AccountConnectionState.CONNECTED,
+		AccountConnectionState.RECONNECTING,
+		AccountConnectionState.FAILED,
+		AccountConnectionState.CLOSED,
+	}:
+		refresh_fence.note_activity()
+	if state in {
+		AccountConnectionState.CONNECTING,
+		AccountConnectionState.RECONNECTING,
+		AccountConnectionState.FAILED,
+		AccountConnectionState.CLOSED,
+	}:
+		policy_service.mark_account_activity_unknown()
 
 
 @dataclass(frozen=True)
@@ -79,6 +108,7 @@ class AccountEventService:
 		join_timeout: float = 2.0,
 		dedupe_limit: int = 512,
 		on_publish: Callable[[AccountEvent], None] | None = None,
+		on_state_change: Callable[[AccountConnectionState], None] | None = None,
 	):
 		if queue_limit < 1 or reconnect_delay < 0 or join_timeout <= 0 or dedupe_limit < 1:
 			raise ValueError("invalid account stream limits")
@@ -90,6 +120,7 @@ class AccountEventService:
 		self._max_reconnects = max_reconnects
 		self._join_timeout = join_timeout
 		self._on_publish = on_publish
+		self._on_state_change = on_state_change
 		self._seen: deque[tuple[AccountEventKind, str, str]] = deque(maxlen=dedupe_limit)
 		self._seen_set: set[tuple[AccountEventKind, str, str]] = set()
 		self._cancel = threading.Event()
@@ -107,9 +138,10 @@ class AccountEventService:
 		with self._lock:
 			if self._thread is not None:
 				return
-			self._state = AccountConnectionState.CONNECTING
-			self._thread = threading.Thread(target=self._run, name="ChessBeacon-LichessEvents", daemon=True)
-			self._thread.start()
+			thread = threading.Thread(target=self._run, name="ChessBeacon-LichessEvents", daemon=True)
+			self._thread = thread
+		self._set_state(AccountConnectionState.CONNECTING)
+		thread.start()
 
 	def get_event(self, timeout: float | None = None) -> AccountEvent | None:
 		if timeout is not None and timeout < 0:
@@ -124,7 +156,9 @@ class AccountEventService:
 		with self._lock:
 			stream = self._active_stream
 			thread = self._thread
-			self._state = AccountConnectionState.CLOSED
+			changed = self._set_state_locked(AccountConnectionState.CLOSED)
+		if changed:
+			self._notify_state_change(AccountConnectionState.CLOSED)
 		if stream is not None:
 			stream.close()
 		if thread is not None and thread is not threading.current_thread():
@@ -139,7 +173,9 @@ class AccountEventService:
 				stream = self._client.open_stream("/api/stream/event")
 				with self._lock:
 					self._active_stream = stream
-					self._state = AccountConnectionState.CONNECTED
+					changed = self._set_state_locked(AccountConnectionState.CONNECTED)
+				if changed:
+					self._notify_state_change(AccountConnectionState.CONNECTED)
 				for data in stream.iter_events(self._cancel):
 					if self._cancel.is_set():
 						return
@@ -154,8 +190,7 @@ class AccountEventService:
 			except LichessRateLimitError as error:
 				reconnect_delay = _rate_limit_delay(error, self._reconnect_delay)
 			except LichessHTTPError:
-				with self._lock:
-					self._state = AccountConnectionState.FAILED
+				self._set_state(AccountConnectionState.FAILED)
 				return
 			except (OSError, TimeoutError, RuntimeError):
 				pass
@@ -169,13 +204,30 @@ class AccountEventService:
 				return
 			reconnects += 1
 			if self._max_reconnects is not None and reconnects > self._max_reconnects:
-				with self._lock:
-					self._state = AccountConnectionState.FAILED
+				self._set_state(AccountConnectionState.FAILED)
 				return
-			with self._lock:
-				self._state = AccountConnectionState.RECONNECTING
+			self._set_state(AccountConnectionState.RECONNECTING)
 			if self._cancel.wait(reconnect_delay):
 				return
+
+	def _set_state(self, state: AccountConnectionState) -> None:
+		with self._lock:
+			changed = self._set_state_locked(state)
+		if changed:
+			self._notify_state_change(state)
+
+	def _set_state_locked(self, state: AccountConnectionState) -> bool:
+		if self._state is state:
+			return False
+		self._state = state
+		return True
+
+	def _notify_state_change(self, state: AccountConnectionState) -> None:
+		if self._on_state_change is not None:
+			try:
+				self._on_state_change(state)
+			except Exception:
+				log.exception("Account stream state listener failed")
 
 	def _publish(self, event: AccountEvent) -> None:
 		key = (event.kind, event.entity_id, event.fingerprint)

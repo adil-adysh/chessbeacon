@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import logging
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass
 from time import monotonic
 from typing import Any
@@ -8,6 +10,8 @@ from urllib.parse import quote
 
 import chess
 
+from ..policies.capabilities import Capability, GameContext, PolicyAction
+from ..policies.service import PolicyRequest, PolicyService
 from .client import LichessConnectionError, LichessHTTPError, LichessTimeoutError
 from .models import (
 	MoveSubmissionState,
@@ -16,6 +20,8 @@ from .models import (
 	PendingMove,
 	new_move_request_id,
 )
+
+log = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -99,12 +105,16 @@ class OnlineGameSession:
 		account_id: str,
 		chess_controller=None,
 		*,
+		policy_service: PolicyService | None = None,
 		monotonic=monotonic,
 	):
 		if not account_id:
 			raise ValueError("account_id must not be empty")
 		self._api = api
 		self._account_id = account_id.casefold()
+		self._policy_service = (
+			policy_service or getattr(chess_controller, "policy_service", None) or PolicyService()
+		)
 		self._monotonic = monotonic
 		self._clock = OnlineClock(monotonic)
 		# Kept as a compatibility argument. Stream workers intentionally never mutate UI/controller state.
@@ -116,6 +126,7 @@ class OnlineGameSession:
 		self._move_requests: dict[str, PendingMove] = {}
 		self._state = OnlineSessionState.DISCONNECTED
 		self._lock = threading.RLock()
+		self._snapshot_listeners: list[Callable[[OnlineGameSnapshot], None]] = []
 
 	@property
 	def state(self) -> OnlineSessionState:
@@ -136,6 +147,22 @@ class OnlineGameSession:
 		with self._lock:
 			return self._pending
 
+	@property
+	def policy_service(self) -> PolicyService:
+		return self._policy_service
+
+	def subscribe_snapshot_changes(self, listener: Callable[[OnlineGameSnapshot], None]) -> Callable[[], None]:
+		with self._lock:
+			if listener not in self._snapshot_listeners:
+				self._snapshot_listeners.append(listener)
+
+		def unsubscribe() -> None:
+			with self._lock:
+				if listener in self._snapshot_listeners:
+					self._snapshot_listeners.remove(listener)
+
+		return unsubscribe
+
 	def mark_reconnecting(self) -> None:
 		with self._lock:
 			if self._state not in {OnlineSessionState.COMPLETED, OnlineSessionState.CLOSED}:
@@ -151,6 +178,7 @@ class OnlineGameSession:
 			if self._pending is not None and self._pending.state is MoveSubmissionState.SUBMITTING:
 				self._replace_pending_state(self._pending, MoveSubmissionState.PENDING_CONFIRMATION)
 			self._state = OnlineSessionState.CLOSED
+			self._snapshot_listeners.clear()
 
 	def apply_event(self, event: dict[str, Any]) -> bool:
 		if not isinstance(event, dict):
@@ -166,15 +194,36 @@ class OnlineGameSession:
 			):
 				return False
 			if type_value == "gameFull":
-				return self._apply_full(event)
-			if type_value == "gameState":
-				return self._apply_state(event)
-			return False
+				changed = self._apply_full(event)
+			elif type_value == "gameState":
+				changed = self._apply_state(event)
+			else:
+				return False
+			snapshot = self._snapshot if changed else None
+			listeners = tuple(self._snapshot_listeners) if snapshot is not None else ()
+		if snapshot is not None:
+			for listener in listeners:
+				try:
+					listener(snapshot)
+				except Exception:
+					log.exception("Online snapshot listener failed")
+		return changed
 
-	def submit_move(self, uci: str) -> PendingMove:
+	def submit_move(self, uci: str, *, expected_revision: int | None = None) -> PendingMove:
 		with self._lock:
 			if self._snapshot is None or self._board is None or self._state is not OnlineSessionState.PLAYING:
 				raise ValueError("No active online game")
+			if expected_revision is not None and expected_revision != self._snapshot.revision:
+				raise ValueError("Online position changed before this move was submitted")
+			self._policy_service.require(
+				PolicyRequest(
+					action=PolicyAction.REAL_MOVE_SUBMISSION,
+					context=GameContext.ACTIVE_COMPETITIVE_GAME,
+					source_capabilities=frozenset({Capability.MOVE_SUBMISSION}),
+					position_writable=self._snapshot.status == "started",
+					authorization_fresh=self._state is OnlineSessionState.PLAYING,
+				)
+			)
 			if self._pending and self._pending.state in {
 				MoveSubmissionState.SUBMITTING,
 				MoveSubmissionState.PENDING_CONFIRMATION,

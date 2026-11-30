@@ -1,6 +1,7 @@
 import chess
 import pytest
 from globalPlugins.accessibleLichess.accessible_lichess.controller.controller import ChessController
+from globalPlugins.accessibleLichess.accessible_lichess.engine.branch import AnalysisBranch
 from globalPlugins.accessibleLichess.accessible_lichess.engine.models import Variation
 from globalPlugins.accessibleLichess.accessible_lichess.engine.variation import (
 	StaleVariationError,
@@ -63,6 +64,21 @@ def test_temporary_selection_navigation_does_not_mutate_controller_selection() -
 	cursor = move_variation_selection(cursor, 0, 1, white_at_bottom=False)
 	assert cursor == "f3"
 	assert controller.selected_square == original
+
+
+def test_engine_preview_navigation_does_not_change_analysis_branch() -> None:
+	fen = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
+	branch = AnalysisBranch("source-1", "position-1", fen)
+	root_node_id = branch.current_node_id
+	navigator = VariationNavigator(fen, (_variation(1, ("e2e4", "e7e5")),), "position-1")
+
+	assert navigator.move_forward() == "e4"
+	assert navigator.move_forward() == "e5"
+	assert navigator.move_backward() == "e5"
+
+	assert branch.current_node_id == root_node_id
+	assert branch.current_fen == fen
+	assert branch.history == (branch.current_node,)
 
 
 def test_temporary_piece_cycling_uses_the_pv_board_and_orientation() -> None:

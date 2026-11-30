@@ -55,6 +55,6 @@ These patterns follow [wx.Dialog](https://docs.wxpython.org/wx.Dialog.html), the
 
 ## Implementation boundary
 
-This is a phased UI refactor. Navigation and menu presentation live in `accessible_lichess.ui`; the existing gameplay controls and wx integration remain in the NVDA integration module and are presented as pages in the retained workspace. Chess, OAuth, game-session, engine, and fair-play logic continue to be owned by their existing services. Full module extraction and real-account end-to-end acceptance are not claimed by the navigation layer.
+Navigation and menu presentation live in `accessible_lichess.ui`. `ui.workspace_dialog` owns the retained gameplay workspace, while `ui.spectator_dialogs` owns Watch Live and spectator dialogs. The NVDA integration module provides plugin lifecycle, navigation, shared-service composition and compatibility re-exports. Chess, OAuth, game-session, engine and fair-play logic continue to be owned by their existing services. Real-account end-to-end acceptance is not claimed by the navigation layer.
 
 See [nvda_accessibility_test_checklist.md](nvda_accessibility_test_checklist.md) for observed and pending runtime checks.

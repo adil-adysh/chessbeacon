@@ -37,6 +37,20 @@ def test_branch_moves_and_sibling_navigation_never_change_source_board() -> None
 	assert branch.history[-1].node_id == e5.node_id
 
 
+def test_destination_square_stays_valid_when_line_navigation_returns_to_root() -> None:
+	AnalysisBranch = _analysis_branch_type()
+	branch = AnalysisBranch("pgn:test", "pgn:test:0", BoardState().fen)
+
+	assert branch.current_node.destination_square is None
+	first = branch.push_notation("e4")
+	assert first.destination_square == "e4"
+	second = branch.push_notation("e5")
+	assert second.destination_square == "e5"
+
+	assert branch.parent().destination_square == "e4"
+	assert branch.parent().destination_square is None
+
+
 def test_branch_rejects_illegal_move_without_changing_cursor_or_revision() -> None:
 	AnalysisBranch = _analysis_branch_type()
 	branch = AnalysisBranch("pgn:test", "pgn:test:0", BoardState().fen)

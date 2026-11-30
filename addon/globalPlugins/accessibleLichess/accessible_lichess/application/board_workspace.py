@@ -1,0 +1,382 @@
+from collections.abc import Callable
+from uuid import uuid4
+
+from ..engine.branch import AnalysisNode
+from ..policies.capabilities import PolicyError
+from .analysis_modes import AnalysisModeCoordinator
+from .commands import BoardCommand, CommandResult
+from .diagnostics import DiagnosticEvent, DiagnosticKind, DiagnosticSink, record_diagnostic
+from .interaction_mode import InteractionMode
+from .workspace import DisplayKind, WorkspaceEvent, WorkspaceEventKind, WorkspaceSnapshot
+
+_CommandOutcome = bool | CommandResult
+_WorkspaceListener = Callable[[WorkspaceEvent], None]
+
+
+class BoardWorkspaceSession:
+	"""Shared application dispatch for mode, analysis-branch and staged-line commands."""
+
+	def __init__(
+		self,
+		workspace_id: str,
+		analysis_modes: AnalysisModeCoordinator,
+		*,
+		snapshot_provider: Callable[[int], WorkspaceSnapshot],
+		before_mode_change: Callable[[InteractionMode], None],
+		before_branch_change: Callable[[], None],
+		on_branch_position_changed: Callable[[AnalysisNode], None],
+		start_exploration: Callable[[str, str | None], _CommandOutcome],
+		request_branch_analysis: Callable[[str, int], _CommandOutcome],
+		cycle_engine_variation: Callable[[bool], _CommandOutcome],
+		stop_analysis: Callable[[], _CommandOutcome],
+		format_line_summary: Callable[[object], str],
+		fallback: Callable[[BoardCommand], _CommandOutcome],
+		diagnostic_sink: DiagnosticSink | None = None,
+	):
+		if not workspace_id.strip():
+			raise ValueError("Workspace identity must not be empty")
+		self.workspace_id = workspace_id
+		self.analysis_modes = analysis_modes
+		self._snapshot_provider = snapshot_provider
+		self._before_mode_change = before_mode_change
+		self._before_branch_change = before_branch_change
+		self._on_branch_position_changed = on_branch_position_changed
+		self._start_exploration = start_exploration
+		self._request_branch_analysis = request_branch_analysis
+		self._cycle_engine_variation = cycle_engine_variation
+		self._stop_analysis = stop_analysis
+		self._format_line_summary = format_line_summary
+		self._fallback = fallback
+		self._diagnostic_sink = diagnostic_sink
+		self._revision = 0
+		self._listeners: list[_WorkspaceListener] = []
+		self._closed = False
+
+	def dispatch(self, command: BoardCommand) -> CommandResult:
+		"""Execute one parsed command and publish its outcome with the resulting snapshot."""
+		correlation_id = uuid4().hex
+		if self._closed:
+			record_diagnostic(
+				self._diagnostic_sink,
+				DiagnosticEvent(
+					DiagnosticKind.COMMAND_COMPLETED,
+					correlation_id=correlation_id,
+					operation="board_command",
+					outcome="rejected",
+					reason_code="workspace_closed",
+				),
+			)
+			return CommandResult(False, False, "Workspace is closed")
+		before_source = self.snapshot().source_position
+		reason_code = None
+		try:
+			result = self._dispatch_common(command)
+			if result is None:
+				if (
+					command.name in {"previous_move", "next_move", "first_position", "return_live", "latest_position"}
+					and self.analysis_modes.mode_state.mode is InteractionMode.ANALYZE
+				):
+					self._change_mode(InteractionMode.VIEW)
+				result = self._as_result(self._fallback(command))
+		except PolicyError as error:
+			reason_code = error.reason_code.value if error.reason_code is not None else None
+			result = CommandResult(False, False, str(error))
+		except (RuntimeError, ValueError) as error:
+			result = CommandResult(False, False, str(error))
+		self._revision += 1
+		snapshot = self.snapshot()
+		event = WorkspaceEvent(snapshot, WorkspaceEventKind.COMMAND_COMPLETED, result)
+		if (
+			before_source.source_id != snapshot.source_position.source_id
+			or before_source.cursor_id != snapshot.source_position.cursor_id
+			or before_source.revision != snapshot.source_position.revision
+		):
+			record_diagnostic(
+				self._diagnostic_sink,
+				DiagnosticEvent(
+					DiagnosticKind.SOURCE_CHANGED,
+					correlation_id=correlation_id,
+					operation="source_navigation",
+					outcome="changed",
+				),
+			)
+		record_diagnostic(
+			self._diagnostic_sink,
+			DiagnosticEvent(
+				DiagnosticKind.COMMAND_COMPLETED,
+				correlation_id=correlation_id,
+				operation="board_command",
+				outcome="accepted" if result.accepted else "rejected",
+				reason_code=reason_code,
+			),
+		)
+		self._publish(event)
+		return result
+
+	def snapshot(self) -> WorkspaceSnapshot:
+		"""Return the current immutable source/display state at this workspace revision."""
+		snapshot = self._snapshot_provider(self._revision)
+		if snapshot.workspace_id != self.workspace_id or snapshot.revision != self._revision:
+			raise ValueError("Snapshot provider returned a different workspace identity or revision")
+		return snapshot
+
+	def subscribe(self, listener: _WorkspaceListener) -> Callable[[], None]:
+		"""Subscribe to command and lifecycle events; return an idempotent unsubscribe action."""
+		if self._closed:
+			return lambda: None
+		self._listeners.append(listener)
+		active = True
+
+		def unsubscribe() -> None:
+			nonlocal active
+			if active:
+				active = False
+				if listener in self._listeners:
+					self._listeners.remove(listener)
+
+		return unsubscribe
+
+	def close(self) -> None:
+		"""Stop workspace analysis and publish a final close event before detaching listeners."""
+		if self._closed:
+			return
+		try:
+			self._before_mode_change(InteractionMode.VIEW)
+		finally:
+			self._closed = True
+			self._revision += 1
+			try:
+				self._publish(WorkspaceEvent(self.snapshot(), WorkspaceEventKind.CLOSED))
+			finally:
+				record_diagnostic(
+					self._diagnostic_sink,
+					DiagnosticEvent(
+						DiagnosticKind.WORKSPACE_CLOSED,
+						operation="close",
+						outcome="closed",
+					),
+				)
+				self._listeners.clear()
+
+	def _dispatch_common(self, command: BoardCommand) -> CommandResult | None:
+		name = command.name
+		if name in {"move", "analysis_engine_move"} and self.analysis_modes.mode_state.mode is InteractionMode.ANALYZE:
+			branch = self.analysis_modes.active_branch
+			if branch is None:
+				return CommandResult(False, False, "Analysis branch is unavailable for this position.")
+			if self.snapshot().display_position.kind is DisplayKind.ENGINE_PREVIEW:
+				return CommandResult(False, False, "Engine variations are read only.")
+			if command.argument is None:
+				return CommandResult(False, False, "Move notation is required.")
+			self._require_valid_branch_context()
+			self.analysis_modes.require_analyze()
+			self._before_branch_change()
+			if name == "analysis_engine_move":
+				node = self.analysis_modes.analysis_workspace.apply_engine_move(branch, command.argument)
+			else:
+				node = self.analysis_modes.analysis_workspace.apply_move(branch, command.argument)
+			self.analysis_modes.clear_exploration_lines()
+			self._on_branch_position_changed(node)
+			return CommandResult(True, True, node.san)
+		if name in {"mode_view", "mode_analyze", "mode_play"}:
+			mode = {
+				"mode_view": InteractionMode.VIEW,
+				"mode_analyze": InteractionMode.ANALYZE,
+				"mode_play": InteractionMode.PLAY,
+			}[name]
+			self._change_mode(mode)
+			return CommandResult(True, True)
+		if name in ("analysis_line", "analysis_nextline", "analysis_lines"):
+			if self.analysis_modes.mode_state.mode not in {InteractionMode.VIEW, InteractionMode.ANALYZE}:
+				return CommandResult(False, False, "Engine lines can be inspected in View or Analyze mode.")
+			self.analysis_modes.require_engine_access()
+			if self.analysis_modes.mode_state.mode is InteractionMode.ANALYZE:
+				self._require_valid_branch_context()
+			return self._as_result(self._start_exploration(name, command.argument))
+		if name == "analysis_select_line":
+			if self.analysis_modes.mode_state.mode not in {InteractionMode.VIEW, InteractionMode.ANALYZE}:
+				return CommandResult(False, False, "Engine lines can be inspected in View or Analyze mode.")
+			self.analysis_modes.require_engine_access()
+			self._require_valid_engine_line_context()
+			if command.argument is None:
+				return CommandResult(False, False, "An engine line rank is required.")
+			line = self.analysis_modes.select_line(int(command.argument))
+			return CommandResult(True, True, self._format_line_summary(line))
+		if name == "analysis_read_line":
+			if self.analysis_modes.mode_state.mode not in {InteractionMode.VIEW, InteractionMode.ANALYZE}:
+				return CommandResult(False, False, "Engine lines can be read in View or Analyze mode.")
+			self.analysis_modes.require_engine_access()
+			line = self.analysis_modes.selected_line
+			viewer = self.analysis_modes.engine_line_viewer
+			if line is None or viewer is None:
+				return CommandResult(False, False, "No engine line is selected.")
+			self._require_valid_engine_line_context()
+			return CommandResult(True, True, " ".join(viewer.selected_san_moves))
+		if name == "analysis_insert_line":
+			if self.analysis_modes.mode_state.mode is not InteractionMode.ANALYZE:
+				return CommandResult(False, False, "Enter Analyze mode before inserting an engine line.")
+			self.analysis_modes.require_analyze()
+			self._require_valid_branch_context()
+			self._require_valid_engine_line_context()
+			branch = self.analysis_modes.active_branch
+			viewer = self.analysis_modes.engine_line_viewer
+			if branch is None or viewer is None:
+				return CommandResult(False, False, "No engine line is selected.")
+			if self.analysis_modes.engine_line_origin_branch is branch:
+				base_node_id = self.analysis_modes.engine_line_base_node_id
+			elif (
+				self.analysis_modes.engine_line_origin_branch is None
+				and viewer.source_position_id == branch.source_position_id
+				and viewer.root_fen == branch.root_fen
+			):
+				base_node_id = branch.root_node.node_id
+			else:
+				return CommandResult(False, False, "This engine line belongs to a different analysis position.")
+			if base_node_id is None:
+				return CommandResult(False, False, "This engine line has no saved analysis origin.")
+			self._before_branch_change()
+			node = self.analysis_modes.analysis_workspace.insert_engine_line(
+				branch, viewer, base_node_id=base_node_id, root_fen=viewer.root_fen
+			)
+			self._on_branch_position_changed(node)
+			return CommandResult(True, True, f"Inserted engine line through {node.san or 'the analysis root'}.")
+		if name == "analysis_branch":
+			self._require_valid_branch_context()
+			branch = self.analysis_modes.active_branch
+			if branch is None:
+				return CommandResult(False, False, "Enter Analyze mode first.")
+			children = branch.current_children
+			if not children:
+				return CommandResult(False, False, "No saved branches at this position.")
+			if command.argument is None:
+				return CommandResult(
+					True,
+				True,
+				"Branch choices: " + ", ".join(node.san for node in children if node.san is not None),
+				)
+			return self._navigate_branch("analysis_branch", command.argument)
+		if name in ("analysis_parent", "analysis_root", "analysis_undo", "analysis_redo"):
+			self._require_valid_branch_context()
+			return self._navigate_branch(name, command.argument)
+		if name == "analysis_back":
+			self._change_mode(InteractionMode.VIEW)
+			return CommandResult(True, True)
+		if name in ("analysis_eval", "analysis_best", "analysis_play_best"):
+			if self.analysis_modes.mode_state.mode is not InteractionMode.ANALYZE:
+				return None
+			if self.analysis_modes.active_branch is None:
+				return CommandResult(False, False, "Analysis branch is unavailable for this position.")
+			self._require_valid_branch_context()
+			self.analysis_modes.require_analyze()
+			action = {
+				"analysis_eval": "evaluation",
+				"analysis_best": "best",
+				"analysis_play_best": "play_best",
+			}[name]
+			rank = int(command.argument) if name == "analysis_best" and command.argument else 1
+			return self._as_result(self._request_branch_analysis(action, rank))
+		if name in ("analysis_prev_line", "analysis_next_line"):
+			if self.analysis_modes.engine_line_viewer is not None:
+				if self.analysis_modes.mode_state.mode not in {InteractionMode.VIEW, InteractionMode.ANALYZE}:
+					return CommandResult(False, False, "Engine lines can be inspected in View or Analyze mode.")
+				self.analysis_modes.require_engine_access()
+				self._require_valid_engine_line_context()
+				viewer = self.analysis_modes.engine_line_viewer
+				at_boundary = (
+					viewer.current_ply >= len(viewer.selected_line.uci_moves)
+					if name == "analysis_next_line"
+					else viewer.current_ply <= 0
+				)
+				if at_boundary:
+					message = "End of this engine line." if name == "analysis_next_line" else "At the start of this engine line."
+					return CommandResult(False, False, message)
+				move = (
+					self.analysis_modes.next_line_move()
+					if name == "analysis_next_line"
+					else self.analysis_modes.previous_line_move()
+				)
+				if move is None:
+					message = "End of this engine line." if name == "analysis_next_line" else "At the start of this engine line."
+					return CommandResult(False, False, message)
+				return CommandResult(True, True, move)
+			if self.analysis_modes.mode_state.mode is InteractionMode.ANALYZE:
+				self._require_valid_branch_context()
+			return self._as_result(self._cycle_engine_variation(name == "analysis_next_line"))
+		if name == "analysis_stop":
+			return self._as_result(self._stop_analysis())
+		return None
+
+	def _change_mode(self, mode: InteractionMode) -> None:
+		self._before_mode_change(mode)
+		self.analysis_modes.set_mode(mode)
+
+	def _require_valid_branch_context(self) -> None:
+		if self.analysis_modes.mode_state.mode is not InteractionMode.ANALYZE:
+			raise ValueError("Enter Analyze mode first.")
+		branch = self.analysis_modes.active_branch
+		if branch is None:
+			raise ValueError("Analysis branch is unavailable for this position.")
+		source = self.snapshot().source_position
+		if (
+			source.source_id.source_id != branch.source_session_id
+			or not self.analysis_modes.owns_branch(branch)
+		):
+			raise ValueError("The analysis branch no longer matches the source session")
+
+	def _require_valid_engine_line_context(self) -> None:
+		viewer = self.analysis_modes.engine_line_viewer
+		if viewer is None:
+			raise ValueError("No engine line is selected")
+		branch = self.analysis_modes.active_branch
+		origin_branch = self.analysis_modes.engine_line_origin_branch
+		if self.analysis_modes.mode_state.mode is InteractionMode.ANALYZE:
+			if origin_branch is not None:
+				if origin_branch is not branch or not self.analysis_modes.owns_branch(origin_branch):
+					raise ValueError("The engine line no longer matches this analysis branch")
+				base_node_id = self.analysis_modes.engine_line_base_node_id
+				if base_node_id is None or branch is None:
+					raise ValueError("The engine line has no valid analysis origin")
+				if branch.node(base_node_id).fen != viewer.root_fen:
+					raise ValueError("The engine line no longer matches its analysis origin")
+			elif branch is None or viewer.source_position_id != branch.source_position_id or viewer.root_fen != branch.root_fen:
+				raise ValueError("The engine line no longer matches this analysis branch")
+		else:
+			source = self.snapshot().source_position
+			viewer.assert_current(source.cursor_id)
+
+	def _navigate_branch(self, action: str, argument: str | None) -> CommandResult:
+		self.analysis_modes.require_analyze()
+		self._require_valid_branch_context()
+		branch = self.analysis_modes.active_branch
+		if branch is None:
+			return CommandResult(False, False, "Enter Analyze mode first.")
+		self._before_branch_change()
+		if action == "analysis_branch" or action == "analysis_redo" and argument:
+			children = branch.current_children
+			index = int(argument or "1") - 1
+			if not 0 <= index < len(children):
+				raise ValueError("That branch choice is unavailable")
+			node = self.analysis_modes.analysis_workspace.select_node(branch, children[index].node_id)
+		else:
+			node = {
+				"analysis_parent": lambda: self.analysis_modes.analysis_workspace.parent(branch),
+				"analysis_root": lambda: self.analysis_modes.analysis_workspace.root(branch),
+				"analysis_undo": lambda: self.analysis_modes.analysis_workspace.undo(branch),
+				"analysis_redo": lambda: self.analysis_modes.analysis_workspace.redo(branch),
+			}[action]()
+		if node is None:
+			return CommandResult(False, False, "No branch move is available in that direction.")
+		self.analysis_modes.clear_exploration_lines()
+		self._on_branch_position_changed(node)
+		return CommandResult(True, True, node.san or "Analysis branch root.")
+
+	@staticmethod
+	def _as_result(result: _CommandOutcome) -> CommandResult:
+		if isinstance(result, CommandResult):
+			return result
+		accepted = bool(result)
+		return CommandResult(accepted, accepted)
+
+	def _publish(self, event: WorkspaceEvent) -> None:
+		for listener in tuple(self._listeners):
+			listener(event)

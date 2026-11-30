@@ -1,0 +1,89 @@
+from dataclasses import FrozenInstanceError
+
+import pytest
+from globalPlugins.accessibleLichess.accessible_lichess.application.interaction_mode import InteractionMode
+from globalPlugins.accessibleLichess.accessible_lichess.application.workspace import (
+	DisplayKind,
+	DisplayPosition,
+	PositionRef,
+	SourceIdentity,
+	WorkspaceEvent,
+	WorkspaceEventKind,
+	WorkspaceSnapshot,
+)
+
+_START_FEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
+_AFTER_E4_FEN = "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1"
+
+
+def _source_position() -> PositionRef:
+	return PositionRef(SourceIdentity("pgn-session-1"), "pgn:0", _START_FEN, revision=3)
+
+
+def test_workspace_snapshot_keeps_source_and_one_display_position_separate() -> None:
+	source = _source_position()
+	branch_position = PositionRef(source.source_id, "branch:node-1", _AFTER_E4_FEN, revision=3)
+	display = DisplayPosition(branch_position, "e4", False, DisplayKind.ANALYSIS_BRANCH)
+
+	snapshot = WorkspaceSnapshot("workspace-1", 7, source, display, InteractionMode.ANALYZE)
+
+	assert snapshot.source_position == source
+	assert snapshot.display_position == display
+	assert snapshot.display_position.position.fen != snapshot.source_position.fen
+	assert snapshot.mode is InteractionMode.ANALYZE
+	with pytest.raises(FrozenInstanceError):
+		snapshot.revision = 8
+
+
+def test_source_display_and_engine_preview_positions_keep_source_identity() -> None:
+	source = _source_position()
+	preview = PositionRef(source.source_id, "pv:rank-2:ply-1", _AFTER_E4_FEN, revision=3)
+	snapshot = WorkspaceSnapshot(
+		"workspace-1", 4, source,
+		DisplayPosition(preview, "f3", True, DisplayKind.ENGINE_PREVIEW),
+		InteractionMode.VIEW,
+	)
+
+	assert snapshot.source_position.cursor_id == "pgn:0"
+	assert snapshot.display_position.position.cursor_id == "pv:rank-2:ply-1"
+	assert snapshot.display_position.kind is DisplayKind.ENGINE_PREVIEW
+
+
+def test_workspace_event_exposes_the_snapshot_revision_and_optional_command_outcome() -> None:
+	snapshot = WorkspaceSnapshot(
+		"workspace-1", 8, _source_position(),
+		DisplayPosition(_source_position(), "e4", True),
+		InteractionMode.VIEW,
+	)
+	event = WorkspaceEvent(snapshot, WorkspaceEventKind.STATE_CHANGED)
+
+	assert event.workspace_id == snapshot.workspace_id
+	assert event.revision == snapshot.revision
+	assert event.snapshot is snapshot
+	assert event.command_result is None
+
+
+@pytest.mark.parametrize(
+	"factory",
+	[
+		lambda: SourceIdentity(" "),
+		lambda: PositionRef(SourceIdentity("pgn"), "", _START_FEN),
+		lambda: PositionRef(SourceIdentity("pgn"), "cursor", _START_FEN, revision=-1),
+		lambda: DisplayPosition(_source_position(), "i9", True),
+		lambda: WorkspaceSnapshot("workspace", -1, _source_position(), DisplayPosition(_source_position(), "e4", True), InteractionMode.VIEW),
+	],
+)
+def test_workspace_contracts_reject_invalid_identity_revision_or_focus(factory) -> None:
+	with pytest.raises(ValueError):
+		factory()
+
+
+def test_workspace_snapshot_rejects_a_display_from_another_source() -> None:
+	other_source = PositionRef(SourceIdentity("spectator-session"), "live:4", _START_FEN)
+
+	with pytest.raises(ValueError, match="same source"):
+		WorkspaceSnapshot(
+			"workspace-1", 1, _source_position(),
+			DisplayPosition(other_source, "e4", True),
+			InteractionMode.VIEW,
+		)

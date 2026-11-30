@@ -1,0 +1,508 @@
+from __future__ import annotations
+
+import logging
+import uuid
+from collections.abc import Callable
+from dataclasses import dataclass
+from threading import RLock
+from typing import Protocol, runtime_checkable
+
+import chess
+
+from ..chess_core.pgn import PGNReview
+from ..lichess.models import OnlineGameSnapshot
+from ..lichess.online_session import OnlineGameSession
+from ..policies.capabilities import Capability, GameContext, PolicyAction
+from ..policies.service import PolicyRequest, PolicyService
+from ..sessions.base import GameSession
+from ..sessions.models import PlayerKind, PositionChanged, SessionStatus
+from ..sessions.spectator import SpectatorCursor
+from .workspace import PositionRef, SourceIdentity
+
+PositionListener = Callable[[PositionRef], None]
+Unsubscribe = Callable[[], None]
+log = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class HistoryState:
+	"""Read-only cursor bounds for a source's validated move history."""
+
+	current_index: int
+	last_index: int
+	following_live: bool = False
+	available: bool = True
+	live_available: bool = False
+
+	def __post_init__(self) -> None:
+		if self.current_index < 0 or self.last_index < 0:
+			raise ValueError("History indices must be nonnegative")
+		if self.current_index > self.last_index:
+			raise ValueError("Current history index cannot exceed the latest index")
+
+	@property
+	def can_previous(self) -> bool:
+		return self.available and self.current_index > 0
+
+	@property
+	def can_next(self) -> bool:
+		return self.available and self.current_index < self.last_index
+
+	@property
+	def can_return_to_live(self) -> bool:
+		return self.live_available and not self.following_live
+
+
+@runtime_checkable
+class PositionReader(Protocol):
+	@property
+	def source_identity(self) -> SourceIdentity: ...
+
+	@property
+	def current_position(self) -> PositionRef: ...
+
+	def subscribe_position_changes(self, listener: PositionListener) -> Unsubscribe: ...
+
+
+@runtime_checkable
+class HistoryNavigator(Protocol):
+	@property
+	def history_state(self) -> HistoryState: ...
+
+	def previous_position(self) -> bool: ...
+
+	def next_position(self) -> bool: ...
+
+	def first_position(self) -> bool: ...
+
+	def latest_position(self) -> bool: ...
+
+	def return_to_live(self) -> bool: ...
+
+
+@runtime_checkable
+class MoveSubmitter(Protocol):
+	def submit_move(self, uci: str, expected_position: PositionRef) -> str: ...
+
+
+class _PositionListeners:
+	"""Small synchronous publisher; source owners decide how to marshal callbacks."""
+
+	def __init__(self) -> None:
+		self._lock = RLock()
+		self._listeners: list[PositionListener] = []
+
+	def subscribe(self, listener: PositionListener) -> Unsubscribe:
+		with self._lock:
+			if listener not in self._listeners:
+				self._listeners.append(listener)
+
+		def unsubscribe() -> None:
+			with self._lock:
+				if listener in self._listeners:
+					self._listeners.remove(listener)
+
+		return unsubscribe
+
+	def publish(self, position: PositionRef) -> None:
+		with self._lock:
+			listeners = tuple(self._listeners)
+		for listener in listeners:
+			try:
+				listener(position)
+			except Exception:
+				log.exception("Position source listener failed")
+
+	def clear(self) -> None:
+		with self._lock:
+			self._listeners.clear()
+
+
+class OfflineGamePositionSource:
+	"""Reads an offline session and delegates real moves to its authoritative owner."""
+
+	def __init__(self, session: GameSession, *, policy_service: PolicyService | None = None):
+		self._session = session
+		session_policy = getattr(session, "policy_service", None)
+		self._policy_service = policy_service or session_policy or PolicyService()
+		bind_policy_service = getattr(session, "bind_policy_service", None)
+		if callable(bind_policy_service) and session_policy is not self._policy_service:
+			bind_policy_service(self._policy_service)
+		self._session_id = session.snapshot.session_id
+		self._identity = SourceIdentity(f"offline:{self._session_id}")
+		self._lock = RLock()
+		self._listeners = _PositionListeners()
+		self._closed = False
+		self._last_published = self.current_position
+		self._unsubscribe_session = session.subscribe(self._on_session_event)
+
+	@property
+	def source_identity(self) -> SourceIdentity:
+		return self._identity
+
+	@property
+	def current_position(self) -> PositionRef:
+		snapshot = self._session.snapshot
+		if snapshot.session_id != self._session_id:
+			raise ValueError("Offline session identity changed")
+		return PositionRef(
+			self._identity,
+			f"revision:{snapshot.position_revision}",
+			snapshot.fen,
+			snapshot.position_revision,
+		)
+
+	def subscribe_position_changes(self, listener: PositionListener) -> Unsubscribe:
+		return self._listeners.subscribe(listener)
+
+	def submit_move(self, uci: str, expected_position: PositionRef) -> str:
+		if self._closed:
+			raise ValueError("Position source is closed")
+		if expected_position.source_id != self._identity:
+			raise ValueError("Move position reference belongs to another source")
+		snapshot = self._session.snapshot
+		policy_service = getattr(self._session, "policy_service", None) or self._policy_service
+		policy_service.require(
+			PolicyRequest(
+				action=PolicyAction.REAL_MOVE_SUBMISSION,
+				context=GameContext.OFFLINE_ANALYSIS,
+				source_capabilities=frozenset({Capability.MOVE_SUBMISSION}),
+				position_writable=snapshot.status is SessionStatus.ACTIVE,
+				authorization_fresh=expected_position == self.current_position,
+			)
+		)
+		return self._session.request_move(uci, expected_position.revision, actor=PlayerKind.HUMAN)
+
+	def close(self) -> None:
+		with self._lock:
+			if self._closed:
+				return
+			self._closed = True
+		self._unsubscribe_session()
+		self._listeners.clear()
+
+	def _require_current_position(self, expected_position: PositionRef) -> None:
+		if expected_position.source_id != self._identity or expected_position != self.current_position:
+			raise ValueError("Move position reference is stale")
+
+	def _on_session_event(self, event) -> None:
+		if not isinstance(event, PositionChanged) or event.session_id != self._session_id:
+			return
+		position = self.current_position
+		with self._lock:
+			if self._closed or position == self._last_published:
+				return
+			self._last_published = position
+		self._listeners.publish(position)
+
+
+class PGNReviewPositionSource:
+	"""Read-only navigation over a private cursor for one imported PGN mainline."""
+
+	def __init__(self, review: PGNReview, *, source_id: str | None = None):
+		self._review = review.fork()
+		identity = f"pgn:{uuid.uuid4().hex}" if source_id is None else source_id
+		self._identity = SourceIdentity(identity)
+		self._listeners = _PositionListeners()
+		self._closed = False
+		self._last_published = self.current_position
+
+	@property
+	def source_identity(self) -> SourceIdentity:
+		return self._identity
+
+	@property
+	def current_position(self) -> PositionRef:
+		return PositionRef(self._identity, f"ply:{self._review.index}", self._review.fen)
+
+	@property
+	def history_state(self) -> HistoryState:
+		return HistoryState(self._review.index, self._review.move_count)
+
+	def subscribe_position_changes(self, listener: PositionListener) -> Unsubscribe:
+		return self._listeners.subscribe(listener)
+
+	def previous_position(self) -> bool:
+		return self._navigate(self._review.previous_move)
+
+	def next_position(self) -> bool:
+		return self._navigate(self._review.next_move)
+
+	def first_position(self) -> bool:
+		if self._review.index == 0:
+			return False
+		self._review.seek(0)
+		self._publish_position()
+		return True
+
+	def latest_position(self) -> bool:
+		if self._review.index == self._review.move_count:
+			return False
+		self._review.seek(self._review.move_count)
+		self._publish_position()
+		return True
+
+	def return_to_live(self) -> bool:
+		return False
+
+	def close(self) -> None:
+		if self._closed:
+			return
+		self._closed = True
+		self._listeners.clear()
+
+	def _navigate(self, action: Callable[[], object | None]) -> bool:
+		if action() is None:
+			return False
+		self._publish_position()
+		return True
+
+	def _publish_position(self) -> None:
+		if self._closed:
+			return
+		position = self.current_position
+		if position != self._last_published:
+			self._last_published = position
+			self._listeners.publish(position)
+
+
+class OnlineGamePositionSource:
+	"""Reads confirmed online history while preserving server ownership and live-follow."""
+
+	def __init__(self, session: OnlineGameSession, *, game_id: str):
+		if not game_id:
+			raise ValueError("game_id must not be empty")
+		snapshot = session.snapshot
+		if snapshot is None or snapshot.game_id != game_id:
+			raise ValueError("Online session does not contain the requested game")
+		self._session = session
+		self._game_id = game_id
+		self._identity = SourceIdentity(f"lichess:online:{game_id}")
+		self._lock = RLock()
+		self._snapshot = snapshot
+		self._fens = self._history_fens(snapshot)
+		self._viewed_ply: int | None = None
+		self._listeners = _PositionListeners()
+		self._closed = False
+		self._last_published = self.current_position
+		self._unsubscribe_session = session.subscribe_snapshot_changes(self._on_snapshot_changed)
+
+	@property
+	def source_identity(self) -> SourceIdentity:
+		return self._identity
+
+	@property
+	def current_position(self) -> PositionRef:
+		with self._lock:
+			index = len(self._fens) - 1 if self._viewed_ply is None else self._viewed_ply
+			fen = self._fens[index]
+			cursor_id = f"live:{index}:{fen}" if self._viewed_ply is None else f"ply:{index}:{fen}"
+			return PositionRef(self._identity, cursor_id, fen, self._snapshot.revision)
+
+	@property
+	def history_state(self) -> HistoryState:
+		with self._lock:
+			latest = len(self._fens) - 1
+			current = latest if self._viewed_ply is None else self._viewed_ply
+			return HistoryState(
+				current, latest, following_live=self._viewed_ply is None, live_available=True
+			)
+
+	def subscribe_position_changes(self, listener: PositionListener) -> Unsubscribe:
+		return self._listeners.subscribe(listener)
+
+	def submit_move(self, uci: str, expected_position: PositionRef) -> str:
+		if expected_position.source_id != self._identity or expected_position != self.current_position:
+			raise ValueError("Move position reference is stale")
+		with self._lock:
+			if self._viewed_ply is not None:
+				raise ValueError("Moves can be submitted only from the live position")
+			revision = self._snapshot.revision
+		pending = self._session.submit_move(uci, expected_revision=revision)
+		return pending.request_id
+
+	def previous_position(self) -> bool:
+		with self._lock:
+			state = self._history_state_locked()
+			if not state.can_previous:
+				return False
+			self._viewed_ply = state.current_index - 1
+		self._publish_position()
+		return True
+
+	def next_position(self) -> bool:
+		with self._lock:
+			state = self._history_state_locked()
+			if self._viewed_ply is None or not state.can_next:
+				return False
+			self._viewed_ply += 1
+		self._publish_position()
+		return True
+
+	def first_position(self) -> bool:
+		with self._lock:
+			if self._viewed_ply == 0:
+				return False
+			self._viewed_ply = 0
+		self._publish_position()
+		return True
+
+	def latest_position(self) -> bool:
+		with self._lock:
+			latest = len(self._fens) - 1
+			if self._viewed_ply == latest:
+				return False
+			self._viewed_ply = latest
+		self._publish_position()
+		return True
+
+	def return_to_live(self) -> bool:
+		with self._lock:
+			if self._viewed_ply is None:
+				return False
+			self._viewed_ply = None
+		self._publish_position()
+		return True
+
+	def close(self) -> None:
+		with self._lock:
+			if self._closed:
+				return
+			self._closed = True
+		self._unsubscribe_session()
+		self._listeners.clear()
+
+	def _history_state_locked(self) -> HistoryState:
+		latest = len(self._fens) - 1
+		current = latest if self._viewed_ply is None else self._viewed_ply
+		return HistoryState(current, latest, following_live=self._viewed_ply is None, live_available=True)
+
+	@staticmethod
+	def _history_fens(snapshot: OnlineGameSnapshot) -> tuple[str, ...]:
+		board = chess.Board(snapshot.initial_fen) if snapshot.initial_fen else chess.Board()
+		fens = [board.fen()]
+		try:
+			for uci in snapshot.moves:
+				board.push_uci(uci)
+				fens.append(board.fen())
+		except (ValueError, chess.InvalidMoveError, chess.IllegalMoveError) as error:
+			raise ValueError("Online snapshot contains an invalid server move history") from error
+		if board.fen() != snapshot.fen:
+			raise ValueError("Online snapshot FEN does not match its server move history")
+		return tuple(fens)
+
+	def _on_snapshot_changed(self, snapshot: OnlineGameSnapshot) -> None:
+		if snapshot.game_id != self._game_id:
+			return
+		fens = self._history_fens(snapshot)
+		with self._lock:
+			if self._closed or snapshot.revision <= self._snapshot.revision:
+				return
+			self._snapshot = snapshot
+			self._fens = fens
+			if self._viewed_ply is not None:
+				self._viewed_ply = min(self._viewed_ply, len(fens) - 1)
+		self._publish_position()
+
+	def _publish_position(self) -> None:
+		with self._lock:
+			if self._closed:
+				return
+			position = self.current_position
+			if position == self._last_published:
+				return
+			self._last_published = position
+		self._listeners.publish(position)
+
+
+class SpectatorPositionSource:
+	"""Read-only history and live-follow adapter for an Arena spectator cursor."""
+
+	def __init__(self, cursor: SpectatorCursor):
+		self._cursor = cursor
+		self._identity = SourceIdentity(f"lichess:arena:{cursor.game_id}")
+		self._lock = RLock()
+		self._listeners = _PositionListeners()
+		self._closed = False
+		self._last_published = self.current_position
+		self._unsubscribe_position = cursor.subscribe_position_changes(self._on_cursor_position_changed)
+		self._unsubscribe_source = cursor.subscribe_source_changes(self._on_source_changed)
+
+	@property
+	def source_identity(self) -> SourceIdentity:
+		return self._identity
+
+	@property
+	def current_position(self) -> PositionRef:
+		view = self._cursor.view
+		kind = "live" if view.following_live else "ply"
+		return PositionRef(
+			self._identity,
+			f"{kind}:{view.ply}:{view.fen}",
+			view.fen,
+			view.revision,
+		)
+
+	@property
+	def history_state(self) -> HistoryState:
+		view = self._cursor.view
+		last = view.ply + view.plies_behind_live if view.history_available else view.ply
+		return HistoryState(
+			view.ply,
+			last,
+			following_live=view.following_live,
+			available=view.history_available,
+			live_available=True,
+		)
+
+	def subscribe_position_changes(self, listener: PositionListener) -> Unsubscribe:
+		return self._listeners.subscribe(listener)
+
+	def previous_position(self) -> bool:
+		return self._cursor.previous_move()
+
+	def next_position(self) -> bool:
+		return self._cursor.next_move()
+
+	def first_position(self) -> bool:
+		return self._cursor.first_position()
+
+	def latest_position(self) -> bool:
+		return self._cursor.latest_position()
+
+	def return_to_live(self) -> bool:
+		return self._cursor.return_to_live()
+
+	def close(self) -> None:
+		with self._lock:
+			if self._closed:
+				return
+			self._closed = True
+		self._unsubscribe_position()
+		self._unsubscribe_source()
+		self._listeners.clear()
+
+	def _on_cursor_position_changed(self) -> None:
+		self._publish_position()
+
+	def _on_source_changed(self) -> None:
+		self._publish_position()
+
+	def _publish_position(self) -> None:
+		with self._lock:
+			if self._closed:
+				return
+			position = self.current_position
+			if position == self._last_published:
+				return
+			self._last_published = position
+		self._listeners.publish(position)
+
+
+class OfficialBroadcastPositionSource(SpectatorPositionSource):
+	"""Read-only broadcast game source using the spectator cursor implementation."""
+
+	def __init__(self, cursor: SpectatorCursor):
+		super().__init__(cursor)
+		self._identity = SourceIdentity(f"lichess:broadcast:{cursor.game_id}")
+		self._last_published = self.current_position

@@ -35,3 +35,37 @@ def test_analyze_and_play_modes_require_their_own_source_authorization() -> None
 		state.set_mode(InteractionMode.PLAY, can_analyze=lambda: True, can_play=lambda: False)
 	assert state.mode is InteractionMode.VIEW
 	assert state.set_mode(InteractionMode.PLAY, can_analyze=lambda: False, can_play=lambda: True) is InteractionMode.PLAY
+
+
+@pytest.mark.parametrize(
+	("mode_name", "is_historical", "blocked"),
+	[
+		("ANALYZE", True, False),
+		("PLAY", True, True),
+		("VIEW", True, True),
+		("PLAY", False, False),
+		("VIEW", False, False),
+	],
+)
+def test_historical_source_blocks_real_moves_except_in_analyze_mode(
+	mode_name: str,
+	is_historical: bool,
+	blocked: bool,
+) -> None:
+	module = importlib.import_module(
+		"globalPlugins.accessibleLichess.accessible_lichess.controller.interaction_mode"
+	)
+	mode = getattr(module.InteractionMode, mode_name)
+	assert module.historical_position_blocks_real_move(mode, is_historical) is blocked
+
+
+def test_controller_interaction_mode_is_the_application_contract() -> None:
+	application = importlib.import_module(
+		"globalPlugins.accessibleLichess.accessible_lichess.application.interaction_mode"
+	)
+	compatibility = importlib.import_module(
+		"globalPlugins.accessibleLichess.accessible_lichess.controller.interaction_mode"
+	)
+	assert compatibility.InteractionMode is application.InteractionMode
+	assert compatibility.InteractionModeState is application.InteractionModeState
+	assert compatibility.historical_position_blocks_real_move is application.historical_position_blocks_real_move

@@ -1,5 +1,9 @@
 # NVDA accessibility acceptance checklist
 
+## Phase 8 extraction note
+
+The main workspace and spectator dialogs now live in `ui.workspace_dialog` and `ui.spectator_dialogs`. The keyboard adapter, accessibility wrapper, NVDA speech delivery and settings registration also moved under `accessible_lichess.ui`. Complete the manual checks below against the built archive to verify these relocated adapters under the supported NVDA runtime; headless tests do not exercise native focus, speech, labels or key interception.
+
 Record one run per built add-on package. Use NVDA Speech Viewer and note its exact text; also note the focused control's name and role after each action. Speech Viewer records text submitted to NVDA speech. It does not independently prove audible playback.
 
 ## Run details
@@ -162,8 +166,11 @@ Unit tests cover the branch/mode model, command grammar, deadlines, authorizatio
 | Rank path | Configure UCI, run `line 2>1(4)` | Ranks are re-searched at successive positions; final score is from the exact final FEN | | Not run |
 | Root candidates | Run `lines 4(8)`, then `selectline 2` and `readline` | Only returned candidates are available; selection speaks concise summary; full line is read only on request | | Not run |
 | Browse selected line | Select a completed line; type `next line` then `prev line` | SAN moves are spoken one at a time; branch board advances and returns without changing source history | | Not run |
+| Return selected line to root | Step forward twice, then back twice through a selected line | Focus remains on a valid square at the root and each move can be reversed | | Not run |
 | Partial PV and bounds | Use a short PV or invalid count/path/length | Partial status and actual count are spoken; invalid text stays editable | | Not run |
 | Cancellation/policy | Stop a search or make an account-policy transition during a stage | Search stops; stale or unauthorized result is not announced | | Not run |
 | Spectator live update | Analyze a spectator position while new stream snapshots arrive, then type `view` | Branch stays frozen during updates; source view restores selected snapshot; focus does not jump | | Not run |
 | Active-game denial | With any competitive account game active, type `analyze`, `line`, and `lines` in View | Analyze/engine actions are denied; no engine recommendation is spoken | | Not run |
 | Command typing | Focus command field and type mode/line text including `L` | Native text entry is preserved; successful command clears once; invalid command remains editable | | Not run |
+| Online command confirmation | Submit a move through the command field in an eligible online game | Text remains while confirmation is pending; only the matching confirmed move clears it; rejection leaves it editable | | Not run |
+| Historical Analyze routing | Review a historical position, enter Analyze, then make a hypothetical move; try the same from Play | Analyze changes only its branch; Play cannot submit from history; View remains read-only | | Not run |

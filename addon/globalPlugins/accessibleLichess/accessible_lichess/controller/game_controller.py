@@ -2,7 +2,8 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
-from ..policies.capabilities import Capability, GameContext, PolicyError, capability_allowed
+from ..policies.capabilities import Capability, GameContext, PolicyAction, PolicyError
+from ..policies.service import PolicyRequest
 from ..sessions.base import GameSession
 from ..sessions.models import (
 	MoveRejected,
@@ -28,8 +29,9 @@ class OfflineGameController:
 		*,
 		dispatch: Callable[[Callable[[], None]], None] | None = None,
 	):
-		self._session = session
 		self._board_controller = board_controller
+		self._bind_policy_authority(session)
+		self._session = session
 		self._engine_controller = engine_controller
 		self._listeners: list[Callable[[], None]] = []
 		self._rejection_listeners: list[Callable[[MoveRejected], None]] = []
@@ -83,6 +85,10 @@ class OfflineGameController:
 	def board_controller(self) -> ChessController:
 		return self._board_controller
 
+	@property
+	def policy_service(self):
+		return self._board_controller.policy_service
+
 	def subscribe_position_changes(self, listener: Callable[[], None]) -> Callable[[], None]:
 		if listener not in self._listeners:
 			self._listeners.append(listener)
@@ -104,11 +110,24 @@ class OfflineGameController:
 		return unsubscribe
 
 	def capability_allowed(self, capability: Capability) -> bool:
-		return capability_allowed(self.context, capability)
+		return self.policy_service.evaluate(
+			PolicyRequest(
+				action=PolicyAction.CAPABILITY_ACCESS,
+				context=self.context,
+				source_capabilities=frozenset({Capability.ENGINE_RECOMMENDATIONS, Capability.MOVE_SUBMISSION}),
+				capability=capability,
+			)
+		).allowed
 
 	def require_capability(self, capability: Capability) -> None:
-		if not self.capability_allowed(capability):
-			raise PolicyError(f"{capability.value} is disabled during an active competitive game")
+		self.policy_service.require(
+			PolicyRequest(
+				action=PolicyAction.CAPABILITY_ACCESS,
+				context=self.context,
+				source_capabilities=frozenset({Capability.ENGINE_RECOMMENDATIONS, Capability.MOVE_SUBMISSION}),
+				capability=capability,
+			)
+		)
 
 	def engine_position_snapshot(self) -> tuple[str, str]:
 		self.require_capability(Capability.ENGINE_RECOMMENDATIONS)
@@ -128,6 +147,15 @@ class OfflineGameController:
 		if self._closed:
 			raise ValueError("Game controller is closed")
 		snapshot = self._session.snapshot
+		self.policy_service.require(
+			PolicyRequest(
+				action=PolicyAction.REAL_MOVE_SUBMISSION,
+				context=self.context,
+				source_capabilities=frozenset({Capability.MOVE_SUBMISSION}),
+				position_writable=snapshot.status is SessionStatus.ACTIVE,
+				authorization_fresh=True,
+			)
+		)
 		return self._session.request_move(uci, snapshot.position_revision, actor=actor)
 
 	def perform_action(self, action: SessionAction | str) -> None:
@@ -138,6 +166,7 @@ class OfflineGameController:
 	def replace_session(self, session: GameSession, engine_controller=None) -> None:
 		if self._closed:
 			raise ValueError("Game controller is closed")
+		self._bind_policy_authority(session)
 		old_session = self._session
 		self._unsubscribe()
 		self._board_unsubscribe()
@@ -149,6 +178,11 @@ class OfflineGameController:
 		self._board_unsubscribe = self._board_controller.subscribe_position_changes(self._on_board_position_change)
 		self._render(session.snapshot)
 		old_session.close()
+
+	def _bind_policy_authority(self, session: GameSession) -> None:
+		bind_policy_service = getattr(session, "bind_policy_service", None)
+		if callable(bind_policy_service):
+			bind_policy_service(self._board_controller.policy_service)
 
 	def close(self) -> None:
 		if self._closed:

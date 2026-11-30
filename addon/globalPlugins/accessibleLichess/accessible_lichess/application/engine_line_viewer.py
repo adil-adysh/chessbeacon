@@ -1,0 +1,175 @@
+from __future__ import annotations
+
+from collections.abc import Sequence
+
+import chess
+
+from ..chess_core.board import BoardState
+from ..engine.models import ExplorationLineResult, Variation
+
+EngineLine = Variation | ExplorationLineResult
+
+
+class StaleEngineLineError(ValueError):
+	"""Raised when a temporary line no longer belongs to the displayed source position."""
+
+
+class EngineLineViewer:
+	"""Owns temporary engine-line selection and board navigation without changing a game or branch."""
+
+	def __init__(self, root_fen: str, lines: Sequence[EngineLine], source_position_id: str):
+		if not source_position_id:
+			raise ValueError("Source position identity must not be empty")
+		self._root_board = BoardState(root_fen).board
+		self._root_fen = self._root_board.fen()
+		self._source_position_id = source_position_id
+		self._lines: tuple[EngineLine, ...] = ()
+		self._selected_index = 0
+		self._current_ply = 0
+		self.replace_lines(self._root_fen, lines, source_position_id)
+
+	@property
+	def root_fen(self) -> str:
+		return self._root_fen
+
+	@property
+	def source_position_id(self) -> str:
+		return self._source_position_id
+
+	@property
+	def position_id(self) -> str:
+		"""Compatibility alias used by the prior `VariationNavigator` API."""
+		return self._source_position_id
+
+	@property
+	def lines(self) -> tuple[EngineLine, ...]:
+		return self._lines
+
+	@property
+	def selected_line(self) -> EngineLine:
+		return self._lines[self._selected_index]
+
+	@property
+	def selected_variation(self) -> EngineLine:
+		"""Compatibility alias; the selected value may also be an exploration line."""
+		return self.selected_line
+
+	@property
+	def current_ply(self) -> int:
+		return self._current_ply
+
+	@property
+	def current_move_san(self) -> str | None:
+		if self._current_ply == 0:
+			return None
+		return self._san_moves()[self._current_ply - 1]
+
+	@property
+	def board(self) -> chess.Board:
+		board = self._root_board.copy(stack=True)
+		for uci in self.selected_line.uci_moves[: self._current_ply]:
+			move = self._parse_legal_move(board, uci)
+			board.push(move)
+		return board
+
+	@property
+	def selected_san_moves(self) -> tuple[str, ...]:
+		return self._san_moves()
+
+	def replace_lines(
+		self,
+		root_fen: str,
+		lines: Sequence[EngineLine],
+		source_position_id: str,
+	) -> None:
+		if not source_position_id:
+			raise ValueError("Source position identity must not be empty")
+		new_lines = tuple(lines)
+		if not new_lines:
+			raise ValueError("At least one engine line is required")
+		root_board = BoardState(root_fen).board
+		root_fen = root_board.fen()
+		preserve = source_position_id == self._source_position_id and root_fen == self._root_fen
+		previous_rank = self._line_rank(self.selected_line) if self._lines else None
+		previous_ply = self._current_ply
+		self._root_board = root_board
+		self._root_fen = root_fen
+		self._source_position_id = source_position_id
+		self._lines = new_lines
+		self._selected_index = 0
+		if preserve and previous_rank is not None:
+			self._selected_index = next(
+				(index for index, line in enumerate(new_lines) if self._line_rank(line) == previous_rank),
+				0,
+			)
+		self._current_ply = min(previous_ply, len(self.selected_line.uci_moves)) if preserve else 0
+
+	def select_line(self, rank: int) -> EngineLine:
+		if not isinstance(rank, int) or isinstance(rank, bool) or rank < 1:
+			raise ValueError("Select a line that is available in the latest engine result")
+		for index, line in enumerate(self._lines):
+			if self._line_rank(line) == rank:
+				self._selected_index = index
+				self._current_ply = 0
+				return line
+		raise ValueError(f"No engine line with rank {rank}")
+
+	def select_variation(self, rank: int) -> EngineLine:
+		"""Compatibility alias used by existing board dialogs."""
+		return self.select_line(rank)
+
+	def move_forward(self) -> str | None:
+		uci_moves = self.selected_line.uci_moves
+		if self._current_ply >= len(uci_moves):
+			return None
+		board = self.board
+		move = self._parse_legal_move(board, uci_moves[self._current_ply])
+		san = board.san(move)
+		self._current_ply += 1
+		return san
+
+	def move_backward(self) -> str | None:
+		if self._current_ply == 0:
+			return None
+		move = self._san_moves()[self._current_ply - 1]
+		self._current_ply -= 1
+		return move
+
+	def return_to_root(self) -> bool:
+		if self._current_ply == 0:
+			return False
+		self._current_ply = 0
+		return True
+
+	def square_description(self, coordinate: str) -> str:
+		piece = BoardState(self.board).describe_square(coordinate).piece
+		return f"{coordinate}: {piece or 'empty'}"
+
+	def assert_current(self, current_position_id: str) -> None:
+		if current_position_id != self._source_position_id:
+			raise StaleEngineLineError("The board position changed; this engine line is no longer available")
+
+	def _san_moves(self) -> tuple[str, ...]:
+		board = self._root_board.copy(stack=True)
+		sans = []
+		for uci in self.selected_line.uci_moves:
+			move = self._parse_legal_move(board, uci)
+			sans.append(board.san(move))
+			board.push(move)
+		return tuple(sans)
+
+	@staticmethod
+	def _line_rank(line: EngineLine) -> int:
+		if isinstance(line, Variation):
+			return line.rank
+		return line.rank_path[0] if line.rank_path else 0
+
+	@staticmethod
+	def _parse_legal_move(board: chess.Board, uci: str) -> chess.Move:
+		try:
+			move = chess.Move.from_uci(uci)
+			if move not in board.legal_moves:
+				raise ValueError(f"illegal move: {uci}")
+			return move
+		except (ValueError, chess.InvalidMoveError, chess.IllegalMoveError) as error:
+			raise ValueError(f"Engine line contains an illegal move: {uci}") from error

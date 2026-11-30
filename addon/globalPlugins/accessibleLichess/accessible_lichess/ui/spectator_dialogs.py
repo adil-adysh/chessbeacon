@@ -1,0 +1,2346 @@
+from __future__ import annotations
+
+import threading
+from pathlib import Path
+from typing import Protocol
+from uuid import uuid4
+
+import chess
+import logHandler
+import wx
+
+from ..application.analysis_jobs import (
+	AnalysisJobManager,
+	AnalysisJobTicket,
+	analysis_result_matches_ticket,
+)
+from ..application.analysis_modes import AnalysisModeCoordinator, ViewSnapshot
+from ..application.board_workspace import BoardWorkspaceSession
+from ..application.commands import BoardCommand, CommandResult, execute_board_command
+from ..application.engine_line_viewer import EngineLineViewer
+from ..application.interaction_mode import InteractionMode, InteractionModeState
+from ..application.workspace import (
+	DisplayKind,
+	DisplayPosition,
+	PositionRef,
+	SourceIdentity,
+	WorkspaceSnapshot,
+)
+from ..chess_core.board import BoardState
+from ..controller.controller import ChessController
+from ..controller.keyboard import map_board_gesture
+from ..engine.branch import AnalysisBranch, AnalysisNode
+from ..engine.controller import EngineAnalysisController
+from ..engine.exploration import EngineExplorationService
+from ..engine.models import AnalysisResult, AnalysisStatus, EngineOptions, ExplorationResult
+from ..engine.presentation import (
+	format_engine_error,
+	format_evaluation,
+	format_variation,
+	speak_san_move,
+	variation_by_rank,
+)
+from ..engine.service import EngineService
+from ..engine.variation import VariationNavigator, legal_variation_moves
+from ..lichess.auth import LichessAccount, LichessOAuth, OAuthError
+from ..lichess.broadcast_stream import BroadcastRoundStreamService
+from ..lichess.broadcasts import (
+	BroadcastGame,
+	BroadcastRound,
+	BroadcastTournament,
+	LichessBroadcastClient,
+	broadcast_game_snapshot,
+)
+from ..lichess.client import AuthenticatedLichessClient, LichessAPIError, LichessClient
+from ..lichess.spectator import LichessSpectator
+from ..lichess.spectator_stream import (
+	SpectatorConnectionState,
+	SpectatorSession,
+	SpectatorSnapshot,
+	SpectatorStreamService,
+)
+from ..lichess.tournament_watch import LichessTournamentClient, TournamentDiscoveryService, TournamentGame
+from ..policies.capabilities import Capability, GameContext, PolicyAction, PolicyError
+from ..policies.service import PolicyRequest
+from ..presentation.announcements import (
+	format_coordinate_move,
+	format_history_move,
+	format_move_announcement,
+	format_square,
+	square_accessible_name,
+)
+from ..presentation.speech import (
+	AnnouncementCategory,
+	AnnouncementPriority,
+	SpeechCoordinator,
+	SpeechEvent,
+	format_exploration_line,
+	format_exploration_request,
+	format_exploration_summary,
+	format_interaction_mode,
+)
+from ..sessions.spectator import (
+	SpectatorAnalysisPositionSource,
+	SpectatorCursor,
+	SpectatorHistory,
+	parse_spectator_history,
+)
+from ..ui.dialog_lifecycle import dismiss_dialog
+from ..ui.spectator_view_state import SpectatorBoardViewState
+from .accessibility import NamedAccessible as _NamedAccessible
+from .keyboard_adapter import key_gesture_from_event, wx_special_key_map
+from .nvda_speech import deliver_speech_message as _deliver_speech_message
+
+log = logHandler.log
+class WorkspaceHost(Protocol):
+	controller: ChessController
+	engine_service: EngineService
+	analysis_job_manager: AnalysisJobManager
+	_online_oauth: LichessOAuth | None
+	_online_account: LichessAccount | None
+
+	def _engine_options(self) -> EngineOptions: ...
+
+	def _connect_lichess(self) -> None: ...
+
+
+class WatchLiveDialog(wx.Dialog):
+	"""Browse live Arena tournaments and open one of their ongoing games."""
+
+	def __init__(
+		self,
+		parent: wx.Window,
+		account_guard: ChessController,
+		engine_service: EngineService,
+		engine_options: EngineOptions,
+		speech: SpeechCoordinator | None = None,
+		analysis_job_manager: AnalysisJobManager | None = None,
+	):
+		super().__init__(parent, title="ChessBeacon — Watch Live", size=(760, 640))
+		self._account_guard = account_guard
+		self._engine_service = engine_service
+		self._engine_options = engine_options
+		self._speech = speech or SpeechCoordinator()
+		self._analysis_job_manager = analysis_job_manager or AnalysisJobManager()
+		self._service = TournamentDiscoveryService(LichessTournamentClient())
+		self._tournaments = []
+		self._games: list[TournamentGame] = []
+		self._game_ids: list[str] = []
+		self._watcher: WatchGameDialog | None = None
+		self._closing = False
+		layout = wx.BoxSizer(wx.VERTICAL)
+		heading = wx.StaticText(self, label="Choose a live tournament, then choose a game in progress")
+		heading.SetName("Watch Live tournament instructions")
+		layout.Add(heading, 0, wx.ALL | wx.EXPAND, 10)
+		self.status = wx.StaticText(self, label="Loading current tournaments…")
+		self.status.SetName("Live tournament and game loading status")
+		layout.Add(self.status, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 10)
+		columns = wx.BoxSizer(wx.HORIZONTAL)
+		tournament_column = wx.BoxSizer(wx.VERTICAL)
+		tournament_column.Add(wx.StaticText(self, label="Tournaments in progress"), 0, wx.BOTTOM, 4)
+		self.tournament_list = wx.ListBox(self, choices=[])
+		self.tournament_list.SetName("Currently running Lichess Arena tournaments")
+		self.tournament_list.Bind(wx.EVT_LISTBOX, self._on_tournament_selected)
+		tournament_column.Add(self.tournament_list, 1, wx.EXPAND)
+		refresh_tournaments = wx.Button(self, label="Refresh tournaments")
+		refresh_tournaments.SetName("Refresh the list of live tournaments")
+		refresh_tournaments.Bind(wx.EVT_BUTTON, self._refresh_tournaments)
+		tournament_column.Add(refresh_tournaments, 0, wx.TOP, 6)
+		columns.Add(tournament_column, 1, wx.ALL | wx.EXPAND, 8)
+		game_column = wx.BoxSizer(wx.VERTICAL)
+		game_column.Add(wx.StaticText(self, label="Games currently in progress"), 0, wx.BOTTOM, 4)
+		self.game_list = wx.ListBox(self, choices=[])
+		self.game_list.SetName("Games currently being played in the selected tournament")
+		self.game_list.Bind(wx.EVT_LISTBOX_DCLICK, lambda _event: self._watch_selected_game())
+		game_column.Add(self.game_list, 1, wx.EXPAND)
+		self.refresh_games_button = wx.Button(self, label="Load games")
+		self.refresh_games_button.SetName("List current games in the selected tournament")
+		self.refresh_games_button.Bind(wx.EVT_BUTTON, self._refresh_games)
+		self.refresh_games_button.Disable()
+		game_column.Add(self.refresh_games_button, 0, wx.TOP, 6)
+		columns.Add(game_column, 1, wx.ALL | wx.EXPAND, 8)
+		layout.Add(columns, 1, wx.EXPAND)
+		buttons = wx.BoxSizer(wx.HORIZONTAL)
+		self.watch_button = wx.Button(self, label="Watch selected game")
+		self.watch_button.SetName("Open the selected live game in the read-only spectator board")
+		self.watch_button.Bind(wx.EVT_BUTTON, lambda _event: self._watch_selected_game())
+		self.watch_button.Disable()
+		buttons.Add(self.watch_button, 0, wx.RIGHT, 8)
+		back_button = wx.Button(self, label="Main menu")
+		back_button.SetName("Return from Watch Live to the ChessBeacon main menu")
+		back_button.Bind(wx.EVT_BUTTON, lambda _event: self._dismiss())
+		buttons.Add(back_button)
+		layout.Add(buttons, 0, wx.ALL | wx.ALIGN_RIGHT, 10)
+		self.SetSizer(layout)
+		self.Bind(wx.EVT_CHAR_HOOK, self._on_key)
+		self.Bind(wx.EVT_CLOSE, self._on_close)
+		self._timer = wx.Timer(self)
+		self.Bind(wx.EVT_TIMER, self._poll_service, self._timer)
+		self._timer.Start(100)
+		self._refresh_tournaments()
+		wx.CallAfter(self.tournament_list.SetFocus)
+
+	def _refresh_tournaments(self, _event: wx.CommandEvent | None = None) -> None:
+		self.status.SetLabel("Loading current tournaments from Lichess…")
+		try:
+			self._service.refresh_tournaments()
+		except RuntimeError:
+			self.status.SetLabel("Wait for the current tournament request to finish before refreshing.")
+
+	def _refresh_games(self, _event: wx.CommandEvent | None = None) -> None:
+		index = self.tournament_list.GetSelection()
+		if index == wx.NOT_FOUND or index >= len(self._tournaments):
+			self.status.SetLabel("Choose a tournament first.")
+			return
+		tournament = self._tournaments[index]
+		self._games.clear()
+		self._game_ids.clear()
+		self.game_list.Clear()
+		self.watch_button.Disable()
+		self.status.SetLabel(f"Loading games for {tournament.name}. Lichess streams the tournament list in the background…")
+		try:
+			self._service.refresh_games(tournament.id)
+		except RuntimeError:
+			self.status.SetLabel("Wait for the current tournament request to finish before loading games.")
+
+	def _on_tournament_selected(self, _event: wx.CommandEvent) -> None:
+		index = self.tournament_list.GetSelection()
+		self.refresh_games_button.Enable(index != wx.NOT_FOUND)
+
+	def _poll_service(self, _event: wx.TimerEvent) -> None:
+		for event in self._service.drain_events():
+			if self._closing:
+				return
+			if event.kind == "tournaments":
+				self._show_tournaments(event.tournaments)
+			elif event.kind == "game" and event.game is not None:
+				self._games.append(event.game)
+				self._render_games()
+				self.status.SetLabel(f"Found {len(self._games)} games in progress; scanning tournament…")
+			elif event.kind == "progress":
+				self.status.SetLabel(
+					f"Scanned {event.processed_games} tournament games; {len(self._games)} are in progress…"
+				)
+			elif event.kind == "games_complete":
+				self.status.SetLabel(
+					f"Found {len(self._games)} games currently in progress in the selected tournament."
+				)
+			elif event.kind == "error":
+				self.status.SetLabel(f"Tournament request failed: {event.error or 'Lichess returned an error.'}")
+				self.refresh_games_button.Enable(self.tournament_list.GetSelection() != wx.NOT_FOUND)
+
+	def _show_tournaments(self, tournaments) -> None:
+		selected = self._selected_tournament_id()
+		self._tournaments = list(tournaments)
+		self.tournament_list.Set([tournament.label for tournament in self._tournaments])
+		if selected is not None:
+			index = next(
+				(index for index, tournament in enumerate(self._tournaments) if tournament.id == selected),
+				wx.NOT_FOUND,
+			)
+			if index != wx.NOT_FOUND:
+				self.tournament_list.SetSelection(index)
+		self.refresh_games_button.Enable(self.tournament_list.GetSelection() != wx.NOT_FOUND)
+		if not self._tournaments:
+			self.status.SetLabel("No Arena tournaments are currently in progress. Refresh to check again.")
+		else:
+			self.status.SetLabel(f"Found {len(self._tournaments)} Arena tournaments in progress. Choose one and load its games.")
+
+	def _render_games(self) -> None:
+		selected_id = self._selected_game_id()
+		self._game_ids = [game.game_id for game in self._games]
+		self.game_list.Set([f"{game.label}, game {game.game_id}" for game in self._games])
+		if selected_id in self._game_ids:
+			self.game_list.SetSelection(self._game_ids.index(selected_id))
+		self.watch_button.Enable(self.game_list.GetSelection() != wx.NOT_FOUND)
+
+	def _selected_tournament_id(self) -> str | None:
+		index = self.tournament_list.GetSelection()
+		if index == wx.NOT_FOUND or index >= len(self._tournaments):
+			return None
+		return self._tournaments[index].id
+
+	def _selected_game_id(self) -> str | None:
+		index = self.game_list.GetSelection()
+		if index == wx.NOT_FOUND or index >= len(self._game_ids):
+			return None
+		return self._game_ids[index]
+
+	def _watch_selected_game(self) -> None:
+		game_id = self._selected_game_id()
+		if game_id is None:
+			self.status.SetLabel("Choose a game that is currently in progress.")
+			return
+		game = next((item for item in self._games if item.game_id == game_id), None)
+		if game is not None and game.variant and game.variant.casefold() not in {
+			"standard",
+			"chess",
+			"fromposition",
+		}:
+			self.status.SetLabel(
+				f"This {game.variant} game is listed, but only standard chess games can be opened in Watch Live."
+			)
+			return
+		initiating_control = wx.Window.FindFocus()
+		watcher = WatchGameDialog(
+			self,
+			game_id,
+			self._account_guard,
+			self._engine_service,
+			self._engine_options,
+			self._speech,
+			analysis_job_manager=self._analysis_job_manager,
+		)
+		self._watcher = watcher
+		try:
+			watcher.ShowModal()
+		finally:
+			watcher.Destroy()
+			self._watcher = None
+		if not self._closing:
+			self.Raise()
+			window = initiating_control
+			while window is not None and window is not self:
+				window = window.GetParent()
+			if (
+				window is self
+				and initiating_control is not None
+				and not initiating_control.IsBeingDeleted()
+				and initiating_control.IsEnabled()
+				and initiating_control.IsShown()
+			):
+				initiating_control.SetFocus()
+			else:
+				self.game_list.SetFocus()
+
+	def _on_key(self, event: wx.KeyEvent) -> None:
+		if event.GetKeyCode() in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER):
+			if self.FindFocus() is self.tournament_list:
+				self._refresh_games()
+			elif self.FindFocus() is self.game_list:
+				self._watch_selected_game()
+		elif event.GetKeyCode() == wx.WXK_ESCAPE:
+			self._dismiss()
+		else:
+			event.Skip()
+
+	def _dismiss(self) -> None:
+		self._begin_close()
+		dismiss_dialog(self, wx.ID_CANCEL)
+
+	def _begin_close(self) -> None:
+		if not self._closing:
+			self._closing = True
+			self._timer.Stop()
+			threading.Thread(target=self._service.close, name="ChessBeaconTournamentShutdown", daemon=True).start()
+
+	def _on_close(self, event: wx.CloseEvent) -> None:
+		self._begin_close()
+		if self.IsModal():
+			self.EndModal(wx.ID_CANCEL)
+		else:
+			event.Skip()
+
+	def close_for_shutdown(self) -> None:
+		if self._watcher is not None:
+			self._watcher.Close()
+		self._dismiss()
+
+class OfficialBroadcastsDialog(wx.Dialog):
+	"""Discover official Lichess broadcasts and follow one round's live PGN updates."""
+
+	def __init__(self, parent, workspace: WorkspaceHost, speech: SpeechCoordinator):
+		super().__init__(parent, title="ChessBeacon — Official broadcasts", size=(980, 680))
+		self._workspace = workspace
+		self._speech = speech
+		self._public_client = LichessClient()
+		self._tournaments_client = LichessBroadcastClient(self._public_client)
+		self._all_tournaments: tuple[BroadcastTournament, ...] = ()
+		self._tournaments: tuple[BroadcastTournament, ...] = ()
+		self._rounds: tuple[BroadcastRound, ...] = ()
+		self._games: dict[str, BroadcastGame] = {}
+		self._search_page = 1
+		self._list_accessibility: list[wx.Accessible] = []
+		self._round_service: BroadcastRoundStreamService | None = None
+		self._watcher: WatchGameDialog | None = None
+		self._loading = False
+		self._closing = False
+		self._list_cancel = threading.Event()
+		root = wx.BoxSizer(wx.VERTICAL)
+		heading = wx.StaticText(self, label="Browse official Lichess broadcasts, then choose a round and game")
+		heading.SetName("Official broadcasts instructions")
+		root.Add(heading, 0, wx.ALL | wx.EXPAND, 10)
+		self.status = wx.StaticText(self, label="Loading the public official broadcast list…")
+		self.status.SetName("Official broadcast loading and authorization status")
+		root.Add(self.status, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 10)
+		search_row = wx.BoxSizer(wx.HORIZONTAL)
+		self.search_input = wx.TextCtrl(self, style=wx.TE_PROCESS_ENTER)
+		self.search_input.SetName("Filter or search official Lichess broadcasts")
+		self.search_input.SetHint("Search, for example: World Chess Championship")
+		self._search_accessibility = _NamedAccessible(self.search_input, "Tournament name for official broadcast search")
+		self.search_input.SetAccessible(self._search_accessibility)
+		search_label = wx.StaticText(self, label="Tournament name:")
+		search_label.SetName("Official broadcast search label")
+		self.search_input.Bind(wx.EVT_TEXT, self._on_local_filter)
+		self.search_input.Bind(wx.EVT_TEXT_ENTER, self._search_all)
+		search_row.Add(search_label, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
+		search_row.Add(self.search_input, 1, wx.RIGHT, 6)
+		search_button = wx.Button(self, label="Search all broadcasts")
+		search_button.SetName("Search recent official broadcasts on Lichess using study:read")
+		search_button.Bind(wx.EVT_BUTTON, self._search_all)
+		search_row.Add(search_button, 0, wx.RIGHT, 6)
+		refresh_button = wx.Button(self, label="Refresh official list")
+		refresh_button.SetName("Refresh the public official broadcasts list")
+		refresh_button.Bind(wx.EVT_BUTTON, lambda _event: self._load_official())
+		search_row.Add(refresh_button)
+		root.Add(search_row, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 8)
+		page_row = wx.BoxSizer(wx.HORIZONTAL)
+		self.previous_page_button = wx.Button(self, label="Previous search results")
+		self.previous_page_button.SetName("Show the previous page of remote broadcast search results")
+		self.previous_page_button.Disable()
+		self.previous_page_button.Bind(wx.EVT_BUTTON, lambda _event: self._search_page_by(-1))
+		page_row.Add(self.previous_page_button, 0, wx.RIGHT, 6)
+		self.next_page_button = wx.Button(self, label="Next search results")
+		self.next_page_button.SetName("Show the next page of remote broadcast search results")
+		self.next_page_button.Disable()
+		self.next_page_button.Bind(wx.EVT_BUTTON, lambda _event: self._search_page_by(1))
+		page_row.Add(self.next_page_button)
+		root.Add(page_row, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
+		columns = wx.BoxSizer(wx.HORIZONTAL)
+		self.tournament_list = wx.ListBox(self, choices=[])
+		self.tournament_list.SetName("Official Lichess broadcast tournaments")
+		self.tournament_list.Bind(wx.EVT_LISTBOX, self._on_tournament_selected)
+		columns.Add(self._labeled_column("Official tournaments", self.tournament_list), 2, wx.ALL | wx.EXPAND, 6)
+		self.round_list = wx.ListBox(self, choices=[])
+		self.round_list.SetName("Rounds in the selected official broadcast")
+		self.round_list.Bind(wx.EVT_LISTBOX, self._on_round_selected)
+		columns.Add(self._labeled_column("Rounds", self.round_list), 1, wx.ALL | wx.EXPAND, 6)
+		self.game_list = wx.ListBox(self, choices=[])
+		self.game_list.SetName("Games in the selected broadcast round")
+		self.game_list.Bind(wx.EVT_LISTBOX_DCLICK, lambda _event: self._watch_selected_game())
+		self.game_list.Bind(wx.EVT_LISTBOX, self._on_game_selected)
+		columns.Add(self._labeled_column("Live games", self.game_list), 2, wx.ALL | wx.EXPAND, 6)
+		root.Add(columns, 1, wx.EXPAND)
+		buttons = wx.BoxSizer(wx.HORIZONTAL)
+		self.connect_button = wx.Button(self, label="Connect Lichess")
+		self.connect_button.SetName("Connect to Lichess and authorize broadcast read access")
+		self.connect_button.Bind(wx.EVT_BUTTON, lambda _event: self._workspace._connect_lichess())
+		buttons.Add(self.connect_button, 0, wx.RIGHT, 8)
+		self.load_round_button = wx.Button(self, label="Load selected round games")
+		self.load_round_button.SetName("Open the authenticated live PGN stream for the selected round")
+		self.load_round_button.Disable()
+		self.load_round_button.Bind(wx.EVT_BUTTON, lambda _event: self._load_selected_round())
+		buttons.Add(self.load_round_button, 0, wx.RIGHT, 8)
+		self.watch_button = wx.Button(self, label="Watch selected game")
+		self.watch_button.SetName("Open the selected broadcast game in a read-only chess board")
+		self.watch_button.Disable()
+		self.watch_button.Bind(wx.EVT_BUTTON, lambda _event: self._watch_selected_game())
+		buttons.Add(self.watch_button, 0, wx.RIGHT, 8)
+		back_button = wx.Button(self, label="Main menu")
+		back_button.SetName("Return from official broadcasts to the ChessBeacon main menu")
+		back_button.Bind(wx.EVT_BUTTON, lambda _event: self._dismiss())
+		buttons.Add(back_button)
+		root.Add(buttons, 0, wx.ALL | wx.ALIGN_RIGHT, 10)
+		self.SetSizer(root)
+		self.Bind(wx.EVT_CHAR_HOOK, self._on_key)
+		self.Bind(wx.EVT_CLOSE, self._on_close)
+		self._timer = wx.Timer(self)
+		self.Bind(wx.EVT_TIMER, self._poll_round_stream, self._timer)
+		self._timer.Start(100)
+		self._load_official()
+		wx.CallAfter(self.tournament_list.SetFocus)
+
+	def _labeled_column(self, label: str, control: wx.Window) -> wx.BoxSizer:
+		column = wx.BoxSizer(wx.VERTICAL)
+		heading = wx.StaticText(control.GetParent(), label=label)
+		heading.SetName(f"{label} list")
+		accessible = _NamedAccessible(control, label)
+		control.SetAccessible(accessible)
+		self._list_accessibility.append(accessible)
+		column.Add(heading, 0, wx.BOTTOM, 4)
+		column.Add(control, 1, wx.EXPAND)
+		return column
+
+	def _auth_client(self) -> AuthenticatedLichessClient | None:
+		oauth = self._workspace._online_oauth
+		if oauth is None or self._workspace._online_account is None:
+			return None
+		try:
+			return oauth.authenticated_client()
+		except OAuthError:
+			return None
+
+	def _load_official(self) -> None:
+		if self._closing or self._loading:
+			return
+		self._loading = True
+		self.status.SetLabel("Loading official Lichess broadcasts in the background…")
+		def load() -> None:
+			try:
+				tournaments = self._tournaments_client.list_official(self._list_cancel)
+				error = None
+			except (LichessAPIError, OSError, TimeoutError, ValueError) as caught:
+				tournaments = ()
+				error = str(caught)
+			wx.CallAfter(self._official_loaded, tournaments, error)
+		threading.Thread(target=load, name="ChessBeaconBroadcastIndex", daemon=True).start()
+
+	def _official_loaded(self, tournaments: tuple[BroadcastTournament, ...], error: str | None) -> None:
+		self._loading = False
+		if self._closing:
+			return
+		if error:
+			self.status.SetLabel(f"Could not load official broadcasts: {error}")
+			return
+		self._search_page = 1
+		self.previous_page_button.Disable()
+		self.next_page_button.Disable()
+		self._all_tournaments = tournaments
+		self._apply_local_filter()
+		self.status.SetLabel(
+			f"Found {len(tournaments)} official broadcasts. Local filtering works while signed out; remote search and live rounds require study:read."
+		)
+
+	def _on_local_filter(self, _event: wx.CommandEvent) -> None:
+		self._apply_local_filter()
+
+	def _apply_local_filter(self) -> None:
+		query = self.search_input.GetValue().strip().casefold()
+		self._tournaments = tuple(
+			tournament
+			for tournament in self._all_tournaments
+			if not query
+			or query in tournament.name.casefold()
+			or (tournament.description is not None and query in tournament.description.casefold())
+		)
+		self.tournament_list.Set([tournament.label for tournament in self._tournaments])
+		self.round_list.Clear()
+		self.game_list.Clear()
+		self._rounds = ()
+		self._games.clear()
+		self.load_round_button.Disable()
+		self.watch_button.Disable()
+		if not self._tournaments:
+			self.status.SetLabel("No official broadcasts match this filter. Search all broadcasts when connected, or refresh the public list.")
+
+	def _search_all(self, _event: wx.CommandEvent) -> None:
+		query = self.search_input.GetValue().strip()
+		if not query:
+			self.status.SetLabel("Enter a tournament name to search recent official broadcasts.")
+			return
+		self._search_page = 1
+		self._request_search(query, self._search_page)
+
+	def _search_page_by(self, increment: int) -> None:
+		query = self.search_input.GetValue().strip()
+		page = self._search_page + increment
+		if not query or page < 1 or page > 20:
+			return
+		self._request_search(query, page)
+
+	def _request_search(self, query: str, page: int) -> None:
+		client = self._auth_client()
+		if client is None:
+			self.status.SetLabel("Remote search requires a Lichess account with study:read. Connect, then search again.")
+			self._workspace._connect_lichess()
+			return
+		if self._loading:
+			self.status.SetLabel("Wait for the current broadcast request to finish.")
+			return
+		self._loading = True
+		self.status.SetLabel("Searching recent official broadcasts in the background…")
+		def search() -> None:
+			try:
+				items = LichessBroadcastClient(self._public_client, client).search(query, page=page)
+				error = None
+			except (LichessAPIError, OSError, TimeoutError, ValueError, PermissionError) as caught:
+				items = ()
+				error = str(caught)
+			wx.CallAfter(self._search_complete, items, error, page)
+		threading.Thread(target=search, name="ChessBeaconBroadcastSearch", daemon=True).start()
+
+	def _search_complete(
+		self,
+		items: tuple[BroadcastTournament, ...],
+		error: str | None,
+		page: int,
+	) -> None:
+		self._loading = False
+		if self._closing:
+			return
+		if error:
+			self.status.SetLabel(f"Broadcast search failed: {error}")
+			return
+		self._search_page = page
+		self.previous_page_button.Enable(page > 1)
+		self.next_page_button.Enable(page < 20 and bool(items))
+		self._all_tournaments = items
+		self._apply_local_filter()
+		self.status.SetLabel(f"Search page {page} returned {len(items)} official broadcasts.")
+
+	def _on_tournament_selected(self, _event: wx.CommandEvent) -> None:
+		index = self.tournament_list.GetSelection()
+		self._rounds = self._tournaments[index].rounds if 0 <= index < len(self._tournaments) else ()
+		self.round_list.Set([round_item.label for round_item in self._rounds])
+		self.game_list.Clear()
+		self._games.clear()
+		self.load_round_button.Disable()
+		self.watch_button.Disable()
+		if not self._rounds:
+			self.status.SetLabel("The selected broadcast does not include round details. Search for it again or choose another event.")
+
+	def _on_round_selected(self, _event: wx.CommandEvent) -> None:
+		self.load_round_button.Enable(self.round_list.GetSelection() != wx.NOT_FOUND)
+
+	def _on_game_selected(self, _event: wx.CommandEvent) -> None:
+		self.watch_button.Enable(self.game_list.GetSelection() != wx.NOT_FOUND)
+
+	def _load_selected_round(self) -> None:
+		index = self.round_list.GetSelection()
+		if index == wx.NOT_FOUND or index >= len(self._rounds):
+			self.status.SetLabel("Choose a broadcast round first.")
+			return
+		client = self._auth_client()
+		if client is None:
+			self.status.SetLabel("Live broadcast games require a Lichess account with study:read. Connect, then load the round again.")
+			self._workspace._connect_lichess()
+			return
+		if self._round_service is not None:
+			previous, self._round_service = self._round_service, None
+			threading.Thread(
+				target=previous.close,
+				name="ChessBeaconBroadcastRoundSwitch",
+				daemon=True,
+			).start()
+		round_item = self._rounds[index]
+		self._games.clear()
+		self.game_list.Clear()
+		self.watch_button.Disable()
+		self._round_service = BroadcastRoundStreamService(client, round_item.id)
+		try:
+			self._round_service.start()
+		except RuntimeError as error:
+			self.status.SetLabel(str(error))
+			return
+		self.status.SetLabel(f"Following live PGN updates for {round_item.name}…")
+
+	def _poll_round_stream(self, _event: wx.TimerEvent) -> None:
+		if self._workspace._online_account is not None:
+			self.connect_button.SetLabel(f"Connected as {self._workspace._online_account.username}")
+		if self._round_service is None:
+			return
+		for event in self._round_service.drain_events():
+			if self._closing:
+				return
+			if event.kind == "game" and event.game is not None:
+				self._games[event.game.game_id] = event.game
+				selected = self.game_list.GetSelection()
+				selected_id = self._game_id_at(selected)
+				self.game_list.Set([game.label for game in self._games.values()])
+				if selected_id in self._games:
+					self.game_list.SetSelection(list(self._games).index(selected_id))
+				elif self.game_list.GetCount() == 1:
+					self.game_list.SetSelection(0)
+				self.watch_button.Enable(self.game_list.GetSelection() != wx.NOT_FOUND)
+				if self._watcher is not None:
+					self._watcher.apply_broadcast_game(event.game)
+				self.status.SetLabel(f"Received live update for {event.game.white} versus {event.game.black}.")
+			elif event.kind == "error":
+				self.status.SetLabel(f"Broadcast stream failed: {event.message or 'Lichess returned an error.'}")
+			elif event.kind == "complete":
+				self.status.SetLabel("Broadcast round stream ended. Refresh or select another round to reconnect.")
+
+	def _game_id_at(self, index: int) -> str | None:
+		ids = tuple(self._games)
+		return ids[index] if 0 <= index < len(ids) else None
+
+	def _watch_selected_game(self) -> None:
+		game_id = self._game_id_at(self.game_list.GetSelection())
+		game = self._games.get(game_id) if game_id is not None else None
+		if game is None:
+			self.status.SetLabel("Choose a game from the selected broadcast round.")
+			return
+		initiating_control = wx.Window.FindFocus()
+		watcher = WatchGameDialog(
+			self,
+			game.game_id,
+			self._workspace.controller,
+			self._workspace.engine_service,
+			self._workspace._engine_options(),
+			self._speech,
+			broadcast_game=game,
+			analysis_job_manager=self._workspace.analysis_job_manager,
+		)
+		self._watcher = watcher
+		try:
+			watcher.ShowModal()
+		finally:
+			watcher.Destroy()
+			self._watcher = None
+		if not self._closing and initiating_control is not None and not initiating_control.IsBeingDeleted():
+			initiating_control.SetFocus()
+
+	def _begin_close(self) -> None:
+		if self._closing:
+			return
+		self._closing = True
+		self._list_cancel.set()
+		self._timer.Stop()
+		if self._watcher is not None:
+			self._watcher.Close()
+		if self._round_service is not None:
+			service, self._round_service = self._round_service, None
+			threading.Thread(target=service.close, name="ChessBeaconBroadcastShutdown", daemon=True).start()
+
+	def _dismiss(self) -> None:
+		self._begin_close()
+		dismiss_dialog(self, wx.ID_CANCEL)
+
+	def _on_key(self, event: wx.KeyEvent) -> None:
+		if event.GetKeyCode() == wx.WXK_ESCAPE:
+			self._dismiss()
+		else:
+			event.Skip()
+
+	def _on_close(self, event: wx.CloseEvent) -> None:
+		self._begin_close()
+		if self.IsModal():
+			self.EndModal(wx.ID_CANCEL)
+		else:
+			event.Skip()
+
+	def close_for_shutdown(self) -> None:
+		self._dismiss()
+
+class WatchGameDialog(wx.Dialog):
+	"""Read-only viewer for the public Lichess game stream."""
+
+	def __init__(
+		self,
+		parent,
+		game_id: str,
+		account_guard: ChessController,
+		engine_service: EngineService,
+		engine_options: EngineOptions,
+		speech: SpeechCoordinator | None = None,
+		broadcast_game: BroadcastGame | None = None,
+		analysis_job_manager: AnalysisJobManager | None = None,
+	):
+		title = "Watch Official Broadcast Game" if broadcast_game is not None else "Watch Lichess Game"
+		super().__init__(parent, title=title, size=(1120, 760), style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER)
+		self._account_guard = account_guard
+		self._engine_service = engine_service
+		self._engine_options = engine_options
+		self._speech = speech or SpeechCoordinator()
+		self._broadcast_mode = broadcast_game is not None
+		self._speech_session_id = f"spectator-{game_id}-{uuid4().hex}"
+		self._analysis_job_workspace_id = self._speech_session_id
+		self.analysis_job_manager = analysis_job_manager or AnalysisJobManager()
+		self._client = None if self._broadcast_mode else LichessSpectator()
+		self.session = SpectatorSession(game_id)
+		self.cursor = SpectatorCursor(game_id)
+		self.stream = (
+			None
+			if self._broadcast_mode
+			else SpectatorStreamService(self._client, self.session, game_id)
+		)
+		self.analysis_source = SpectatorAnalysisPositionSource(self.cursor, account_guard)
+		self.engine_controller = EngineAnalysisController(
+			self.analysis_source,
+			engine_service,
+			job_manager=self.analysis_job_manager,
+			workspace_id=self._analysis_job_workspace_id,
+			source_identity=self.analysis_source.source_identity,
+		)
+		self.engine_exploration = EngineExplorationService(
+			engine_service,
+			job_manager=self.analysis_job_manager,
+			workspace_id=self._analysis_job_workspace_id,
+		)
+		initial_view = SpectatorBoardViewState()
+		self._focused_square = initial_view.focused_square
+		self._white_at_bottom = initial_view.white_at_bottom
+		self._analysis_branch: AnalysisBranch | None = None
+		self._analysis_square = initial_view.analysis_square
+		self._analysis_move_origin: str | None = None
+		self._view_snapshot_override: ViewSnapshot | None = None
+		self._branch_analysis_search_id: str | None = None
+		self._branch_analysis_ticket: AnalysisJobTicket | None = None
+		self._branch_analysis_lock = threading.RLock()
+		self._unsubscribe_analysis_jobs = self.analysis_job_manager.subscribe_invalidations(
+			self._on_analysis_job_invalidated
+		)
+		self._branch_analysis_auto = False
+		self._analysis_mode_state = InteractionModeState(InteractionMode.VIEW)
+		self._unsubscribe_policy_revision = self._account_guard.policy_service.subscribe_revision_changes(
+			self._on_policy_revision_changed
+		)
+		self._unsubscribe_cursor = self.cursor.subscribe_position_changes(self._on_view_position_changed)
+		self._analysis_result: AnalysisResult | None = None
+		self._pending_engine_action: str | None = None
+		self._variation_navigator: VariationNavigator | None = None
+		self._variation_from_branch = False
+		self._pgn_text: str | None = None
+		self._spectator_history: SpectatorHistory | None = None
+		self._time_control: str | None = None
+		self._last_snapshot: SpectatorSnapshot | None = None
+		self._last_connection: SpectatorConnectionState | None = None
+		self._save_revision = 0
+		self._connection_revision = 0
+		self._closing = False
+		root = wx.BoxSizer(wx.VERTICAL)
+		self.game_info = wx.StaticText(self, label=f"Official broadcast game {game_id}" if self._broadcast_mode else f"Lichess game {game_id}")
+		self.game_info.SetName("Watched game and player information")
+		root.Add(self.game_info, 0, wx.ALL | wx.EXPAND, 8)
+		self.connection_info = wx.StaticText(
+			self,
+			label="Waiting for official broadcast PGN updates" if self._broadcast_mode else "Connecting to public spectator stream",
+		)
+		self.connection_info.SetName("Spectator connection state")
+		root.Add(self.connection_info, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 8)
+		self.position_info = wx.StaticText(self, label="Waiting for the first spectator position")
+		self.position_info.SetName("Currently viewed game position and live review state")
+		root.Add(self.position_info, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 8)
+		columns = wx.BoxSizer(wx.HORIZONTAL)
+		board_panel = wx.Panel(self)
+		board_layout = wx.BoxSizer(wx.VERTICAL)
+		feed_instruction = (
+			"Official broadcast PGN updates are supplied by Lichess."
+			if self._broadcast_mode
+			else "The public Lichess spectator feed is delayed by three plies."
+		)
+		board_instructions = wx.StaticText(
+			board_panel,
+			label=(
+				"Arrows: navigate. O: square. L: last move. C: last capture. M: legal moves. F: flip. "
+			"Shift+A/D and Page Up/Down: previous/next move. Home: return to the latest available live position. "
+			"End: return to the latest confirmed PGN position. "
+			"T: clocks. Ctrl+F: FEN. Ctrl+O passes through. Z: toggle analysis. V/G: evaluation/best move. "
+			"Alt+Shift+A/D: candidates or selected line. In Analyze, Shift+G applies only to the branch. "
+			"I: commands. Escape: close. "
+				+ feed_instruction
+			),
+		)
+		board_instructions.Wrap(650)
+		board_layout.Add(board_instructions, 0, wx.ALL | wx.EXPAND, 5)
+		self.board_panel = wx.Panel(board_panel)
+		self.board_grid = wx.GridSizer(rows=8, cols=8, vgap=1, hgap=1)
+		self.square_buttons: dict[str, wx.Button] = {}
+		self._square_accessibility: dict[str, _NamedAccessible] = {}
+		self._display_board = BoardState()
+		for coordinate in self._display_board.ordered_squares():
+			button = wx.Button(self.board_panel, label=coordinate.upper(), style=wx.BU_EXACTFIT)
+			name = square_accessible_name(self._display_board, coordinate)
+			button.SetName(name)
+			if hasattr(button, "SetAccessibleName"):
+				button.SetAccessibleName(name)
+			else:
+				accessible = _NamedAccessible(button, name)
+				button.SetAccessible(accessible)
+				self._square_accessibility[coordinate] = accessible
+			button.SetMinSize((60, 36))
+			button.Bind(wx.EVT_BUTTON, lambda _event, square=coordinate: self._focus_square(square))
+			self.square_buttons[coordinate] = button
+			self.board_grid.Add(button, 1, wx.EXPAND)
+		self.board_panel.SetSizer(self.board_grid)
+		board_layout.Add(self.board_panel, 1, wx.ALL | wx.EXPAND, 5)
+		self.command_input = wx.TextCtrl(board_panel, style=wx.TE_PROCESS_ENTER)
+		self.command_input.SetName("Spectator command input")
+		self.command_input.SetHint("Commands: view, analyze, line 1(4), lines 3(6), selectline 1, readline, insertline, prev, next, live")
+		self.command_input.Bind(wx.EVT_TEXT_ENTER, self._on_command)
+		board_layout.Add(self.command_input, 0, wx.ALL | wx.EXPAND, 5)
+		board_panel.SetSizer(board_layout)
+		columns.Add(board_panel, 3, wx.ALL | wx.EXPAND, 8)
+		controls = wx.ScrolledWindow(self, style=wx.VSCROLL)
+		controls.SetScrollRate(0, 12)
+		control_layout = wx.BoxSizer(wx.VERTICAL)
+		navigation = wx.StaticBoxSizer(wx.VERTICAL, controls, label="Game navigation")
+		navigation_row = wx.BoxSizer(wx.HORIZONTAL)
+		for label, name, callback in (
+			("First position", "Go to the first available game position", "first_position"),
+			("Previous move", "Review the previous game move", "previous_move"),
+			("Next move", "Review the next game move", "next_move"),
+			("Latest history", "Go to the latest position in available history", "latest_position"),
+			("Return to Live", "Follow the latest available spectator position", "return_live"),
+		):
+			button = wx.Button(navigation.GetStaticBox(), label=label)
+			button.SetName(name)
+			button.Bind(wx.EVT_BUTTON, lambda _event, action=callback: self._execute_semantic_action(action))
+			navigation_row.Add(button, 0, wx.RIGHT | wx.BOTTOM, 4)
+		navigation.Add(navigation_row, 0, wx.ALL | wx.EXPAND, 5)
+		control_layout.Add(navigation, 0, wx.ALL | wx.EXPAND, 5)
+		self.status_info = wx.StaticText(controls, label="History export is loading")
+		self.status_info.SetName("Spectator history availability")
+		control_layout.Add(self.status_info, 0, wx.ALL | wx.EXPAND, 5)
+		analysis = wx.StaticBoxSizer(wx.VERTICAL, controls, label="Engine analysis of viewed position")
+		analysis_buttons = wx.BoxSizer(wx.HORIZONTAL)
+		for label, name, callback in (
+			("Analyze current position", "Enable automatic analysis of the viewed position", "toggle_engine_analysis"),
+			("Stop analysis", "Disable automatic analysis of the viewed position", "analysis_stop"),
+		):
+			button = wx.Button(analysis.GetStaticBox(), label=label)
+			button.SetName(name)
+			button.Bind(wx.EVT_BUTTON, lambda _event, action=callback: self._execute_semantic_action(action))
+			analysis_buttons.Add(button, 0, wx.RIGHT | wx.BOTTOM, 4)
+		self.engine_toggle_button = wx.Button(analysis.GetStaticBox(), label="Toggle local engine (Z)")
+		self.engine_toggle_button.SetName("Toggle automatic local engine analysis")
+		self.engine_toggle_button.Bind(
+			wx.EVT_BUTTON, lambda _event: self._execute_semantic_action("toggle_engine_analysis")
+		)
+		analysis_buttons.Add(self.engine_toggle_button, 0, wx.RIGHT | wx.BOTTOM, 4)
+		analysis.Add(analysis_buttons, 0, wx.ALL, 5)
+		self.analysis_status = wx.StaticText(analysis.GetStaticBox(), label="Engine analysis is not running")
+		self.analysis_status.SetName("Spectator engine analysis status")
+		analysis.Add(self.analysis_status, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 5)
+		self.engine_results = wx.ListBox(analysis.GetStaticBox(), name="Spectator engine candidate moves")
+		self.engine_results.SetName("Spectator engine candidate moves")
+		self.engine_results.Bind(wx.EVT_LISTBOX, self._select_variation)
+		analysis.Add(self.engine_results, 0, wx.ALL | wx.EXPAND, 5)
+		pv_row = wx.BoxSizer(wx.HORIZONTAL)
+		for label, name, callback in (
+			("Previous PV move", "Previous spectator analysis variation move", self._step_variation_backward),
+			("Next PV move", "Next spectator analysis variation move", self._step_variation_forward),
+			("Return to viewed position", "Leave the temporary engine variation board", self._leave_variation),
+		):
+			button = wx.Button(analysis.GetStaticBox(), label=label)
+			button.SetName(name)
+			button.Bind(wx.EVT_BUTTON, lambda _event, action=callback: action())
+			pv_row.Add(button, 0, wx.RIGHT | wx.BOTTOM, 4)
+		analysis.Add(pv_row, 0, wx.ALL | wx.EXPAND, 5)
+		control_layout.Add(analysis, 0, wx.ALL | wx.EXPAND, 5)
+		save_button = wx.Button(controls, label="Save available PGN…")
+		save_button.SetName("Save the observed Lichess game as PGN when export is available")
+		save_button.Bind(wx.EVT_BUTTON, self._save_pgn)
+		control_layout.Add(save_button, 0, wx.ALL, 5)
+		close_button = wx.Button(controls, label="Close viewer")
+		close_button.SetName("Close spectator workspace without affecting the Lichess game")
+		close_button.Bind(wx.EVT_BUTTON, lambda _event: self.Close())
+		control_layout.Add(close_button, 0, wx.ALL, 5)
+		controls.SetSizer(control_layout)
+		controls.FitInside()
+		columns.Add(controls, 2, wx.ALL | wx.EXPAND, 8)
+		root.Add(columns, 1, wx.EXPAND)
+		self.SetSizer(root)
+		self.Bind(wx.EVT_CHAR_HOOK, self._on_key)
+		self.Bind(wx.EVT_CLOSE, self._on_close)
+		self._timer = wx.Timer(self)
+		self.Bind(wx.EVT_TIMER, self._poll_stream, self._timer)
+		if self.stream is not None:
+			self.stream.start()
+		self._speech.set_foreground_session(self._speech_session_id)
+		self.analysis_modes = AnalysisModeCoordinator(
+			self._speech_session_id,
+			self._analysis_mode_state,
+			get_source_position=self._mode_source_position,
+			get_view_snapshot=self._capture_view_snapshot,
+			restore_view=self._restore_view_snapshot,
+			show_branch=self._show_analysis_branch,
+			show_engine_line=self._show_engine_line,
+			can_analyze=self._can_analyze_mode,
+			can_play=lambda: False,
+			announce_mode=lambda mode: self._announce(
+				format_interaction_mode(mode), category=AnnouncementCategory.APPLICATION_STATE
+			),
+		)
+		self.workspace_session = BoardWorkspaceSession(
+			self._speech_session_id,
+			self.analysis_modes,
+			snapshot_provider=self._workspace_snapshot,
+			before_mode_change=self._before_workspace_mode_change,
+			before_branch_change=self._before_workspace_branch_change,
+			on_branch_position_changed=self._on_workspace_branch_position_changed,
+			start_exploration=self._start_branch_exploration,
+			request_branch_analysis=self._analyze_branch_position,
+			cycle_engine_variation=self._cycle_engine_variation,
+			stop_analysis=self._stop_workspace_analysis,
+			format_line_summary=format_exploration_line,
+			fallback=self._execute_source_semantic_action,
+			diagnostic_sink=self.analysis_job_manager.diagnostic_sink,
+		)
+		self._timer.Start(100)
+		if self._broadcast_mode:
+			self.session.mark_connecting()
+			self.session.mark_connected()
+			if broadcast_game is not None:
+				self.apply_broadcast_game(broadcast_game)
+		else:
+			threading.Thread(target=self._load_export, name="ChessBeaconSpectatorExport", daemon=True).start()
+		wx.CallAfter(self.square_buttons[self._focused_square].SetFocus)
+
+	def _load_export(self) -> None:
+		try:
+			pgn = self._client.export_pgn(self.session.game_id)
+			history = parse_spectator_history(pgn)
+		except (LichessAPIError, OSError, ValueError) as error:
+			wx.CallAfter(self._export_failed, str(error))
+			return
+		wx.CallAfter(self._export_loaded, pgn, history)
+
+	def _export_failed(self, _message: str) -> None:
+		if not self._closing:
+			self.status_info.SetLabel("Full PGN history is unavailable. Only confirmed positions can be reviewed.")
+
+	def _export_loaded(self, pgn: str, history: SpectatorHistory) -> None:
+		if self._closing:
+			return
+		self._pgn_text = pgn
+		self._spectator_history = history
+		self._time_control = history.time_control
+		self._reconcile_export_history()
+
+	def apply_broadcast_game(self, game: BroadcastGame) -> None:
+		if not self._broadcast_mode or self._closing or game.game_id != self.session.game_id:
+			return
+		if self._last_snapshot is not None and game.revision <= self._last_snapshot.revision:
+			return
+		snapshot = broadcast_game_snapshot(game)
+		previous = self._last_snapshot
+		followed_live = previous is None or self.cursor.view.following_live
+		self.cursor.update_live(snapshot)
+		history = SpectatorHistory(game.fens, game.uci_moves, None)
+		self.cursor.load_history(history, expected_fen=game.fen)
+		self._spectator_history = history
+		self._pgn_text = game.pgn
+		self._last_snapshot = snapshot
+		self._render_position()
+		self.game_info.SetLabel(f"{game.white} versus {game.black}, official broadcast game {game.game_id}")
+		self.connection_info.SetLabel("Broadcast connection: connected")
+		self.status_info.SetLabel("Validated live broadcast PGN history is available through the latest update.")
+		if previous is None:
+			self._announce(
+				f"Official broadcast game loaded. {game.white} versus {game.black}. Latest available position: move "
+				f"{snapshot.move_number}.",
+				category=AnnouncementCategory.APPLICATION_STATE,
+				event_id=f"broadcast-game-loaded:{game.game_id}",
+				revision=game.revision,
+			)
+		elif followed_live and snapshot.turns > previous.turns and game.last_move_san:
+			color = "White" if snapshot.turns % 2 else "Black"
+			self._announce(
+				f"{color} played {game.last_move_san}.",
+				event_id=f"broadcast-move:{game.game_id}:{game.revision}",
+				revision=game.revision,
+			)
+
+	def _reconcile_export_history(self) -> None:
+		if self._spectator_history is None or self._last_snapshot is None or self.cursor.view.history_available:
+			return
+		if not self.cursor.load_history(self._spectator_history, expected_fen=self._last_snapshot.fen):
+			self.status_info.SetLabel("PGN does not contain the latest confirmed position. History remains unavailable.")
+			return
+		self.status_info.SetLabel("Validated PGN history is available through the latest confirmed position.")
+		self._render_position()
+
+	def _poll_stream(self, _event: wx.TimerEvent) -> None:
+		while self.stream is not None and (snapshot := self.stream.get_snapshot(timeout=0)) is not None:
+			previous = self._last_snapshot
+			followed_live = (
+				(self._last_snapshot is None or self.cursor.view.following_live)
+				and self._variation_navigator is None
+			)
+			self.cursor.update_live(snapshot)
+			self._last_snapshot = snapshot
+			self._reconcile_export_history()
+			self._render_position()
+			if previous is None:
+				self._announce(
+					f"Game loaded. {self._player_label(snapshot.white, 'White')} versus "
+					f"{self._player_label(snapshot.black, 'Black')}. Latest available position: move "
+					f"{snapshot.move_number}.",
+					category=AnnouncementCategory.APPLICATION_STATE,
+					event_id="spectator-game-loaded",
+					revision=snapshot.revision,
+				)
+			elif followed_live and snapshot.turns > previous.turns and snapshot.last_move:
+				color = "White" if snapshot.turns % 2 else "Black"
+				move = self.cursor.last_move_record
+				move_text = speak_san_move(move.san) if move is not None else snapshot.last_move
+				self._announce(
+					f"{color} played {move_text}.",
+					event_id=f"spectator-move:{snapshot.game_id}:{snapshot.last_move}",
+					revision=snapshot.revision,
+				)
+		connection = self.session.connection_state
+		if connection is not self._last_connection:
+			self._connection_revision += 1
+			if connection is SpectatorConnectionState.RECONNECTING:
+				self._announce(
+					"Connection lost. Reconnecting.",
+					category=AnnouncementCategory.APPLICATION_STATE,
+					event_id="spectator-connection-transition",
+					revision=self._connection_revision,
+				)
+			elif connection is SpectatorConnectionState.CONNECTED and self._last_connection is SpectatorConnectionState.RECONNECTING:
+				self._announce(
+					"Connected. Game position synchronized.",
+					category=AnnouncementCategory.APPLICATION_STATE,
+					event_id="spectator-connection-transition",
+					revision=self._connection_revision,
+				)
+			elif connection is SpectatorConnectionState.ENDED:
+				self._announce(
+					"Game finished. The spectator stream has ended.",
+					priority=AnnouncementPriority.CRITICAL,
+					event_id="spectator-game-finished",
+					revision=self._connection_revision,
+				)
+			elif connection is SpectatorConnectionState.FAILED:
+				self._announce(
+					"Could not reconnect. The last confirmed position is preserved.",
+					category=AnnouncementCategory.APPLICATION_STATE,
+					priority=AnnouncementPriority.CRITICAL,
+					event_id="spectator-connection-transition",
+					revision=self._connection_revision,
+				)
+			self._last_connection = connection
+		self.connection_info.SetLabel(f"Spectator connection: {connection.value.replace('_', ' ')}")
+
+	@staticmethod
+	def _player_label(player, color: str) -> str:
+		name = player.name or player.username or color
+		return f"{color} {name}" + (f", rating {player.rating}" if player.rating is not None else "")
+
+	def _render_position(self) -> None:
+		try:
+			view = self.cursor.view
+		except RuntimeError:
+			return
+		if self._variation_navigator is not None:
+			self._display_board = BoardState(self._variation_navigator.board)
+			view_text = f"Temporary engine variation, ply {self._variation_navigator.current_ply}. "
+		elif self._analysis_branch is not None and self._analysis_mode_state.mode is InteractionMode.ANALYZE:
+			self._display_board = BoardState(self._analysis_branch.board)
+			board = self._display_board.board
+			view_text = (
+				f"Analyze branch, move {board.fullmove_number}, "
+				f"{'white' if board.turn else 'black'} to move."
+			)
+		elif self._view_snapshot_override is not None:
+			self._display_board = BoardState(self._view_snapshot_override.fen)
+			view_text = "Restored viewed source position."
+		elif self.analysis_source.position_id != self.cursor.position_id:
+			self._display_board = BoardState(self.analysis_source.fen)
+			board = self._display_board.board
+			view_text = f"Engine analysis position, move {board.fullmove_number}, {'white' if board.turn else 'black'} to move."
+		else:
+			self._display_board = BoardState(view.fen)
+			move = self.cursor.last_move_record
+			if move is not None:
+				move_number = self._position_move_number(view.fen)
+				view_text = format_history_move(move_number, move)
+			elif view.history_available:
+				view_text = "Starting position."
+			else:
+				view_text = (
+					f"Following latest available position, move {view.full_move_number}, {view.side_to_move} to move."
+			)
+		snapshot = self._last_snapshot
+		if snapshot is not None:
+			clock_text = self._clock_text(snapshot)
+			self.game_info.SetLabel(
+				f"{self._player_label(snapshot.white, 'White')} versus {self._player_label(snapshot.black, 'Black')}"
+				f" | {self._time_control or snapshot.speed or 'Time control unavailable'}"
+				f" | {snapshot.status or 'Status unavailable'}{clock_text}"
+			)
+		for square, button in self.square_buttons.items():
+			name = square_accessible_name(self._display_board, square)
+			button.SetName(name)
+			if hasattr(button, "SetAccessibleName"):
+				button.SetAccessibleName(name)
+			elif square in self._square_accessibility:
+				self._square_accessibility[square].name = name
+		self.position_info.SetLabel(view_text)
+
+	def _mode_source_position(self) -> tuple[str, str]:
+		if self._variation_navigator is not None and self._variation_root_fen and self._variation_root_position_id:
+			return self._variation_root_fen, self._variation_root_position_id
+		if self._view_snapshot_override is not None:
+			return self._view_snapshot_override.fen, self._view_snapshot_override.position_id
+		view = self.cursor.view
+		return view.fen, view.position_id
+
+	def _capture_view_snapshot(self) -> ViewSnapshot:
+		fen, position_id = self._mode_source_position()
+		return ViewSnapshot(
+			self._speech_session_id, position_id, fen, self._focused_square, self._white_at_bottom,
+		)
+
+	def _workspace_snapshot(self, revision: int) -> WorkspaceSnapshot:
+		source_fen, source_cursor = self._mode_source_position()
+		source_id = SourceIdentity(self._speech_session_id)
+		source = PositionRef(source_id, source_cursor, source_fen)
+		if self._variation_navigator is not None:
+			variation = self._variation_navigator.selected_variation
+			display_cursor = f"{self._variation_root_position_id}:pv:{variation.rank}:{self._variation_navigator.current_ply}"
+			display_kind = DisplayKind.ENGINE_PREVIEW
+		elif self._analysis_branch is not None and self._analysis_mode_state.mode is InteractionMode.ANALYZE:
+			display_cursor = self._analysis_branch.current_node.position_id
+			display_kind = DisplayKind.ANALYSIS_BRANCH
+		else:
+			display_cursor = self.analysis_source.position_id
+			display_kind = DisplayKind.SOURCE
+		display = PositionRef(source_id, display_cursor, self._display_board.fen)
+		return WorkspaceSnapshot(
+			self._speech_session_id,
+			revision,
+			source,
+			DisplayPosition(display, self._focused_square, self._white_at_bottom, display_kind),
+			self._analysis_mode_state.mode,
+		)
+
+	def _before_workspace_mode_change(self, mode: InteractionMode) -> None:
+		self.engine_controller.stop_analysis()
+		if mode is not InteractionMode.ANALYZE:
+			self._branch_analysis_auto = False
+			self.engine_exploration.cancel()
+			self._stop_branch_analysis()
+
+	def _before_workspace_branch_change(self) -> None:
+		self.engine_exploration.cancel()
+		self._stop_branch_analysis()
+		self._leave_variation()
+
+	def _on_workspace_branch_position_changed(self, node: AnalysisNode) -> None:
+		self._analysis_move_origin = None
+		self._analysis_square = node.destination_square or self._analysis_square
+		self._focused_square = self._analysis_square
+		self._render_position()
+		self._branch_position_changed()
+
+	def _restore_view_snapshot(self, snapshot: ViewSnapshot) -> None:
+		self._analysis_branch = None
+		self._variation_navigator = None
+		self._variation_root_fen = None
+		self._variation_root_position_id = None
+		self._focused_square = snapshot.selected_square
+		self._white_at_bottom = snapshot.white_at_bottom
+		self._view_snapshot_override = snapshot
+		self.analysis_source.set_analysis_position(None, None)
+		self._render_position()
+
+	def _show_analysis_branch(self, branch: AnalysisBranch) -> None:
+		self._analysis_branch = branch
+		self._analysis_square = self._focused_square
+		self._variation_navigator = None
+		self._render_position()
+
+	def _show_engine_line(self, viewer: EngineLineViewer) -> None:
+		if not self._can_analyze_mode():
+			self.analysis_modes.clear_exploration_lines()
+			self._variation_navigator = None
+			self._render_position()
+			return
+		self._variation_navigator = viewer
+		self._variation_root_fen = viewer.root_fen
+		self._variation_root_position_id = viewer.source_position_id
+		self._variation_from_branch = self.analysis_modes.engine_line_origin_branch is not None
+		if not self._variation_from_branch:
+			self._sync_variation_analysis_position(clear_results=viewer.current_ply > 0)
+		self._render_position()
+
+	def _can_analyze_mode(self) -> bool:
+		try:
+			self.analysis_source.require_capability(Capability.ENGINE_RECOMMENDATIONS)
+			return True
+		except PolicyError:
+			return False
+
+	@staticmethod
+	def _clock_text(snapshot: SpectatorSnapshot) -> str:
+		if snapshot.white_centiseconds is None or snapshot.black_centiseconds is None:
+			return ""
+		return (
+			f" | White {WatchGameDialog._format_clock(snapshot.white_centiseconds)}"
+			f" | Black {WatchGameDialog._format_clock(snapshot.black_centiseconds)}"
+		)
+
+	@staticmethod
+	def _format_clock(centiseconds: int) -> str:
+		seconds = centiseconds // 100
+		minutes, seconds = divmod(seconds, 60)
+		return f"{minutes}:{seconds:02d}"
+
+	def _on_view_position_changed(self) -> None:
+		if self._closing or not hasattr(self, "engine_results"):
+			return
+		if hasattr(self, "analysis_modes"):
+			self.analysis_modes.clear_exploration_lines()
+		self._analysis_result = None
+		if self._analysis_mode_state.mode is not InteractionMode.ANALYZE:
+			self._view_snapshot_override = None
+		self._pending_engine_action = None
+		self._variation_navigator = None
+		self._variation_from_branch = False
+		self._variation_root_fen = None
+		self._variation_root_position_id = None
+		self.engine_results.Clear()
+		self.analysis_status.SetLabel(
+			"Analyzing the new position" if self.engine_controller.auto_analysis_enabled
+			else "Position changed. Start analysis to inspect this position."
+		)
+		self._render_position()
+
+	def _on_square_button(self, coordinate: str) -> None:
+		self._focus_square(coordinate)
+		if self._analysis_mode_state.mode is InteractionMode.ANALYZE:
+			if self._variation_navigator is not None:
+				self._announce("Engine variations are read only. Return to the branch position before making a move.")
+				return
+			if not self._guard_analysis_mode():
+				return
+			self._activate_analysis_square()
+			return
+		self._announce(
+			format_square(self._display_board, coordinate),
+			category=AnnouncementCategory.USER_REQUESTED,
+			priority=AnnouncementPriority.USER_REQUESTED,
+		)
+
+	def _activate_analysis_square(self) -> None:
+		if self._variation_navigator is not None:
+			self._announce("Engine variations are read only. Return to the branch position before making a move.")
+			return
+		if not self._guard_analysis_mode():
+			return
+		branch = self._analysis_branch
+		if branch is None:
+			return
+		board = branch.board
+		coordinate = self._analysis_square
+		if self._analysis_move_origin is None:
+			piece = board.piece_at(chess.parse_square(coordinate))
+			if piece is None or piece.color != board.turn:
+				self._announce(f"No legal moves from {coordinate}.")
+				return
+			self._analysis_move_origin = coordinate
+			self._announce(f"Selected {piece.symbol()} on {coordinate}. Choose a destination.")
+			return
+		origin = self._analysis_move_origin
+		moves = [move for move in board.legal_moves if move.from_square == chess.parse_square(origin)
+			and move.to_square == chess.parse_square(coordinate)]
+		if not moves:
+			self._announce(f"Illegal move from {origin} to {coordinate}.")
+			return
+		move = moves[0]
+		if len(moves) > 1:
+			choices = [("Queen", "q"), ("Rook", "r"), ("Bishop", "b"), ("Knight", "n")]
+			dialog = wx.SingleChoiceDialog(self, "Promote pawn to:", "Pawn promotion", [label for label, _ in choices])
+			try:
+				if dialog.ShowModal() != wx.ID_OK:
+					return
+				piece_type = chess.Piece.from_symbol(choices[dialog.GetSelection()][1]).piece_type
+				move = next(candidate for candidate in moves if candidate.promotion == piece_type)
+			finally:
+				dialog.Destroy()
+		result = self.workspace_session.dispatch(BoardCommand("move", move.uci()))
+		if result.message:
+			self._announce(result.message, category=AnnouncementCategory.USER_REQUESTED)
+
+	def _focus_square(self, coordinate: str) -> None:
+		self._focused_square = coordinate
+		if self._analysis_branch is not None and self._analysis_mode_state.mode is InteractionMode.ANALYZE:
+			self._analysis_square = coordinate
+		self.square_buttons[coordinate].SetFocus()
+
+	def _on_key(self, event: wx.KeyEvent) -> None:
+		if self.FindFocus() is self.command_input:
+			if event.GetKeyCode() == wx.WXK_ESCAPE:
+				self.command_input.SetValue("")
+				self._focus_square(self._focused_square)
+			else:
+				event.Skip()
+			return
+		if isinstance(self.FindFocus(), wx.TextCtrl):
+			event.Skip()
+			return
+		if event.GetKeyCode() == wx.WXK_ESCAPE:
+			self.Close()
+			return
+		board_focused = self.FindFocus() in self.square_buttons.values()
+		engine_controls_focused = self.FindFocus() in {
+			getattr(self, "engine_toggle_button", None),
+			getattr(self, "engine_results", None),
+			getattr(self, "analysis_status", None),
+		}
+		action = map_board_gesture(
+			key_gesture_from_event(event, wx_special_key_map(wx)),
+			board_focused=board_focused,
+			command_focused=False,
+			spectator_mode=True,
+			engine_controls_focused=engine_controls_focused,
+		)
+		if action is None:
+			event.Skip()
+			return
+		if action.name == "escape":
+			self.Close()
+		elif action.name == "move_focus":
+			deltas = {"up": (0, 1), "down": (0, -1), "left": (-1, 0), "right": (1, 0)}
+			file_delta, rank_delta = deltas[action.argument]
+			if not self._white_at_bottom:
+				file_delta, rank_delta = -file_delta, -rank_delta
+			previous_square = self._focused_square
+			file_index = min(7, max(0, ord(self._focused_square[0]) - 97 + file_delta))
+			rank_index = min(7, max(0, int(self._focused_square[1]) - 1 + rank_delta))
+			target = f"{chr(97 + file_index)}{rank_index + 1}"
+			self._focus_square(target)
+			if target == previous_square:
+				self._announce(f"Board edge. {square_accessible_name(self._display_board, target)}")
+		elif action.name == "command_input":
+			self.command_input.SetFocus()
+			self.command_input.SetSelection(-1, -1)
+		elif action.name == "activate":
+			self._on_square_button(self._focused_square)
+		elif action.name == "announce_square":
+			self._announce(
+				format_square(self._display_board, self._focused_square),
+				category=AnnouncementCategory.USER_REQUESTED,
+				priority=AnnouncementPriority.USER_REQUESTED,
+			)
+		elif action.name == "announce_last_move":
+			self._announce_last_move()
+		elif action.name == "announce_capture":
+			self._announce_capture()
+		elif action.name in {"announce_legal_moves", "announce_legal_captures"}:
+			self._announce_legal_moves(captures_only=action.name == "announce_legal_captures")
+		elif action.name == "flip":
+			self._flip_board()
+		elif action.name == "announce_fen":
+			self._announce(f"FEN: {self._display_board.fen}")
+		elif action.name == "announce_clock":
+			self._announce_clock()
+		elif action.name in {"previous_move", "previous_pgn"}:
+			self._execute_semantic_action("previous_move")
+		elif action.name in {"next_move", "next_pgn"}:
+			self._execute_semantic_action("next_move")
+		elif action.name in {
+			"analysis_eval", "analysis_best", "analysis_play_best", "analysis_prev_line", "analysis_next_line",
+			"return_live", "latest_position", "toggle_engine_analysis",
+		}:
+			self._execute_semantic_action(action.name)
+		elif action.name == "cycle_piece":
+			self._cycle_piece(action.argument, reverse=False)
+		elif action.name == "cycle_piece_reverse":
+			self._cycle_piece(action.argument, reverse=True)
+		elif action.name == "navigate_rank":
+			previous = self._focused_square
+			target = self._focused_square[0] + action.argument
+			self._focus_square(target)
+			if target == previous:
+				self._announce(format_square(self._display_board, target))
+		elif action.name == "navigate_file":
+			previous = self._focused_square
+			target = action.argument + self._focused_square[1]
+			self._focus_square(target)
+			if target == previous:
+				self._announce(format_square(self._display_board, target))
+
+	def _on_command(self, _event: wx.CommandEvent) -> None:
+		result = execute_board_command(self.command_input.GetValue(), self._execute_command)
+		if result.message:
+			self._announce(result.message)
+		if result.clear_input:
+			self.command_input.SetValue("")
+
+	def _execute_command(self, command: BoardCommand) -> bool | CommandResult:
+		if command.name in {
+			"move",
+			"previous_move", "next_move", "return_live", "analysis_stop", "analysis_eval", "analysis_best",
+			"analysis_prev_line", "analysis_next_line", "mode_view", "mode_analyze", "mode_play",
+			"analysis_line", "analysis_lines", "analysis_nextline", "analysis_select_line",
+			"analysis_read_line", "analysis_insert_line", "analysis_branch", "analysis_parent", "analysis_root", "analysis_back",
+			"analysis_undo", "analysis_redo",
+		}:
+			return self.workspace_session.dispatch(command)
+		elif command.name == "help":
+			self._announce("Commands: view, analyze, line, lines, nextline, selectline, readline, insertline, branch, parent, root, back, undo, redo, prev, next, live, eval, best, or stop.")
+			return True
+		else:
+			raise ValueError("That command is unavailable in the read-only spectator workspace.")
+		return False
+
+	def _execute_semantic_action(self, name: str, argument: str | None = None) -> bool:
+		result = self.workspace_session.dispatch(BoardCommand(name, argument))
+		if result.message:
+			self._announce(result.message)
+		return result.accepted
+
+	def _execute_source_semantic_action(self, command: BoardCommand) -> bool | CommandResult:
+		name, argument = command.name, command.argument
+		if name == "move":
+			raise ValueError("Moves cannot be submitted from Watch Game. Switch to Analyze mode for hypothetical moves.")
+		if name == "first_position":
+			return self._first_position()
+		if name == "previous_move":
+			return self._previous_move()
+		if name == "next_move":
+			return self._next_move()
+		if name == "latest_position":
+			return self._latest_position()
+		if name == "return_live":
+			return self._return_live()
+		if name == "analysis_eval":
+			return self._announce_evaluation()
+		if name == "analysis_best":
+			return self._announce_best_move(int(argument) if argument else 1)
+		if name == "analysis_play_best":
+			self._announce("Watched game positions are read only. Switch to Analyze to apply a hypothetical engine move.")
+			return False
+		if name == "toggle_engine_analysis":
+			self._toggle_analysis()
+			return True
+		return False
+
+	def _start_branch_exploration(self, name: str, argument: str | None) -> bool:
+		try:
+			if self._analysis_mode_state.mode not in {InteractionMode.VIEW, InteractionMode.ANALYZE}:
+				raise ValueError("Engine lines can be inspected in View or Analyze mode")
+			if not self._guard_analysis_mode():
+				return False
+			self._leave_variation()
+			branch = (
+				self.analysis_modes.active_branch
+				if self._analysis_mode_state.mode is InteractionMode.ANALYZE
+				else None
+			)
+			if self._analysis_mode_state.mode is InteractionMode.ANALYZE and branch is None:
+				raise ValueError("Analysis branch is unavailable")
+			if branch is not None:
+				root_fen, position_id = branch.current_fen, branch.position_id
+				base_node_id = branch.current_node_id
+			else:
+				root_fen, position_id = self._mode_source_position()
+				base_node_id = None
+			policy_revision = self._account_guard.policy_service.revision
+			source_identity = branch.source_session_id if branch is not None else self.analysis_source.source_identity
+			authorization_context = self.analysis_source.context
+			path_text, length_text = (argument or "").split("|", 1)
+			plies = int(length_text)
+			self.analysis_modes.clear_exploration_lines()
+			self.engine_controller.stop_analysis()
+			is_current = lambda searched_position_id: (
+				self._account_guard.policy_service.revision == policy_revision
+				and (
+					branch.source_session_id == source_identity
+					if branch is not None
+					else self.analysis_source.source_identity == source_identity
+				)
+				and self._exploration_origin_is_current(
+					branch, root_fen, position_id, searched_position_id
+				)
+			)
+			callback = lambda result: wx.CallAfter(
+				self._apply_exploration_result,
+				root_fen,
+				position_id,
+				branch,
+				base_node_id,
+				policy_revision,
+				source_identity,
+				authorization_context,
+				result,
+			)
+			if name == "analysis_lines":
+				count = int(path_text)
+				request_speech = format_exploration_request((), plies, line_count=count)
+				self.engine_exploration.explore_lines(
+					root_fen, position_id, count, plies, self._engine_options(),
+					authorize=self._can_analyze_mode, is_current=is_current, callback=callback,
+					source_identity=source_identity,
+					authorization_context=authorization_context,
+					policy_revision=policy_revision,
+				)
+			else:
+				rank_path = tuple(int(rank) for rank in path_text.split(">"))
+				request_speech = format_exploration_request(rank_path, plies)
+				self.engine_exploration.explore_line(
+					root_fen, position_id, rank_path,
+					plies, self._engine_options(), authorize=self._can_analyze_mode,
+					is_current=is_current, callback=callback, source_identity=source_identity,
+					authorization_context=authorization_context,
+					policy_revision=policy_revision,
+				)
+			self._announce(request_speech, category=AnnouncementCategory.APPLICATION_STATE)
+			return True
+		except (PolicyError, ValueError, RuntimeError) as error:
+			self._announce(str(error))
+			return False
+
+	def _analyze_branch_position(self, action: str, rank: int = 1) -> bool:
+		if self._closing:
+			return False
+		branch = self._analysis_branch
+		if branch is None:
+			self._announce("Analysis is not allowed for this source position.")
+			return False
+		if not self._guard_analysis_mode():
+			return False
+		self.engine_exploration.cancel()
+		self.engine_controller.stop_analysis()
+		self._stop_branch_analysis()
+		position_id = branch.position_id
+		root_fen = branch.current_fen
+		policy_revision = self._account_guard.policy_service.revision
+		source_identity = branch.source_session_id
+		try:
+			ticket = self.analysis_job_manager.begin(
+				self._analysis_job_workspace_id,
+				source_identity,
+				position_id,
+				self.analysis_source.context,
+				policy_revision=policy_revision,
+			)
+		except (ValueError, RuntimeError) as error:
+			self._announce(str(error))
+			return False
+		with self._branch_analysis_lock:
+			self._branch_analysis_ticket = ticket
+		pending_results: list[AnalysisResult] = []
+		registered_search_id: list[str | None] = [None]
+
+		def deliver(result: AnalysisResult) -> None:
+			with self._branch_analysis_lock:
+				if self._branch_analysis_ticket != ticket:
+					return
+				if registered_search_id[0] is None:
+					pending_results.append(result)
+					return
+				if result.search_id != registered_search_id[0]:
+					return
+			wx.CallAfter(
+				self._apply_branch_analysis,
+				ticket,
+				branch,
+				position_id,
+				root_fen,
+				action,
+				rank,
+				policy_revision,
+				result,
+			)
+
+		try:
+			search_id = self._engine_service.start_analysis(
+				root_fen, self._engine_options, position_id=position_id,
+				callback=deliver,
+			)
+			with self._branch_analysis_lock:
+				if self._branch_analysis_ticket == ticket:
+					self._branch_analysis_search_id = search_id
+					registered_search_id[0] = search_id
+					ready_results = tuple(pending_results)
+				else:
+					ready_results = ()
+				search_is_current = self._branch_analysis_ticket == ticket
+			if not search_is_current:
+				self._engine_service.stop_analysis(search_id)
+			else:
+				for result in ready_results:
+					deliver(result)
+			return True
+		except (PolicyError, ValueError, RuntimeError) as error:
+			self.analysis_job_manager.cancel(ticket)
+			self._announce(str(error))
+			return False
+
+	def _stop_branch_analysis(self) -> None:
+		with self._branch_analysis_lock:
+			search_id = self._branch_analysis_search_id
+			ticket = self._branch_analysis_ticket
+			self._branch_analysis_search_id = None
+			self._branch_analysis_ticket = None
+		if ticket is not None:
+			self.analysis_job_manager.cancel(ticket)
+		if search_id is not None:
+			self._engine_service.stop_analysis(search_id)
+
+	def _on_analysis_job_invalidated(self, ticket: AnalysisJobTicket) -> None:
+		with self._branch_analysis_lock:
+			if self._branch_analysis_ticket != ticket:
+				return
+			search_id = self._branch_analysis_search_id
+			self._branch_analysis_ticket = None
+			self._branch_analysis_search_id = None
+		if search_id is not None:
+			self._engine_service.stop_analysis(search_id)
+
+	def _on_policy_revision_changed(self, _revision: int) -> None:
+		if not self._closing:
+			wx.CallAfter(self._cancel_policy_bound_searches)
+
+	def _cancel_policy_bound_searches(self) -> None:
+		if self._closing:
+			return
+		self.engine_exploration.cancel()
+		self._stop_branch_analysis()
+
+	def _apply_branch_analysis(
+		self, ticket, branch, position_id, root_fen, action, rank, policy_revision, result: AnalysisResult
+	) -> None:
+		with self._branch_analysis_lock:
+			if self._branch_analysis_ticket != ticket or self._branch_analysis_search_id != result.search_id:
+				return
+		source_current = analysis_result_matches_ticket(
+			self.analysis_job_manager,
+			ticket,
+			result_position_id=result.position_id,
+			result_fen=result.fen,
+			expected_fen=root_fen,
+			expected_position_id=position_id,
+			current_source_identity=branch.source_session_id,
+			authorization_context=self.analysis_source.context,
+			policy_revision=self._account_guard.policy_service.revision,
+		) and (
+			self._analysis_branch is branch
+			and branch.position_id == position_id
+			and branch.current_fen == root_fen
+			and branch.source_session_id == ticket.source_identity
+			and self._analysis_mode_state.mode is InteractionMode.ANALYZE
+		)
+		decision = self._account_guard.policy_service.evaluate(
+			PolicyRequest(
+				action=PolicyAction.ENGINE_RESULT_PRESENTATION,
+				context=self.analysis_source.context,
+				source_capabilities=frozenset({Capability.ENGINE_RECOMMENDATIONS}),
+			)
+		)
+		authorized = (
+			decision.allowed
+			and self._account_guard.policy_service.is_current(decision)
+			and decision.policy_revision == policy_revision == ticket.policy_revision
+			and ticket.authorization_context == self.analysis_source.context.value
+		)
+		if not self.analysis_job_manager.accept_result(
+			ticket,
+			authorized=authorized,
+			source_current=source_current,
+			successful=result.status is AnalysisStatus.COMPLETE,
+			engine_cancelled=result.status is AnalysisStatus.CANCELLED,
+		):
+			return
+		with self._branch_analysis_lock:
+			if self._branch_analysis_ticket != ticket:
+				return
+			self._branch_analysis_ticket = None
+			self._branch_analysis_search_id = None
+		if (
+			self._closing or self._analysis_branch is not branch or branch.position_id != position_id
+			or self._analysis_mode_state.mode is not InteractionMode.ANALYZE
+			or self._account_guard.policy_service.revision != policy_revision
+		):
+			return
+		if not self._guard_analysis_mode():
+			return
+		if result.status is AnalysisStatus.CANCELLED:
+			return
+		if result.status is not AnalysisStatus.COMPLETE:
+			self._announce(format_engine_error(result.error.code) if result.error else "Engine analysis failed.")
+			return
+		self.analysis_modes.analysis_workspace.attach_evaluation(branch, result)
+		self._analysis_result = result
+		self.engine_results.Set([format_variation(variation, "standard") for variation in result.variations])
+		if result.variations:
+			self.engine_results.SetSelection(0)
+		if action == "play_best":
+			if not result.variations or not result.variations[0].uci_moves:
+				self._announce("No best move is available from the current analysis.")
+				return
+			move_result = self.workspace_session.dispatch(
+				BoardCommand("analysis_engine_move", result.variations[0].uci_moves[0])
+			)
+			if not move_result.accepted:
+				self._announce(move_result.message or "Could not apply the engine move to the analysis branch.")
+				return
+			self._announce(f"Applied {move_result.message} to the analysis branch.")
+			return
+		if action == "evaluation":
+			self._announce(format_evaluation(result.variations[0]) if result.variations else "Evaluation unavailable.")
+		else:
+			variation = variation_by_rank(result.variations, rank)
+			self._announce(format_variation(variation) if variation else f"Engine candidate {rank} is unavailable.")
+
+	def _apply_exploration_result(
+		self,
+		root_fen: str,
+		position_id: str,
+		branch: AnalysisBranch | None,
+		base_node_id: str | None,
+		policy_revision: int,
+		source_identity: str,
+		authorization_context: GameContext,
+		result: ExplorationResult,
+	) -> None:
+		job_state = self.analysis_job_manager.status(result.job_id)
+		source_identity_is_current = (
+			branch.source_session_id == source_identity
+			if branch is not None
+			else self.analysis_source.source_identity == source_identity
+		)
+		job_is_current = (
+			job_state is not None
+			and not job_state.cancelled
+			and self.analysis_job_manager.is_current(job_state.ticket)
+			and job_state.completion.value != "pending"
+			and job_state.ticket.workspace_id == self._analysis_job_workspace_id
+			and job_state.ticket.source_identity == source_identity
+			and job_state.ticket.source_position_id == position_id
+			and job_state.ticket.authorization_context == authorization_context.value
+			and job_state.ticket.policy_revision == policy_revision
+		)
+		if (
+			self._closing or not job_is_current or not source_identity_is_current
+			or result.source_position_id != position_id
+			or self._account_guard.policy_service.revision != policy_revision
+			or not self._exploration_origin_is_current(branch, root_fen, position_id, result.source_position_id)
+			or not self._can_analyze_mode()
+		):
+			return
+		if result.error:
+			self._announce(format_exploration_summary(result))
+			return
+		self.analysis_modes.set_exploration_lines(
+			result,
+			root_fen=root_fen,
+			position_id=position_id,
+			origin_branch=branch,
+			base_node_id=base_node_id,
+		)
+		self._announce(format_exploration_summary(result))
+
+	def _exploration_origin_is_current(
+		self,
+		branch: AnalysisBranch | None,
+		root_fen: str,
+		position_id: str,
+		searched_position_id: str,
+	) -> bool:
+		if searched_position_id != position_id or not self._can_analyze_mode():
+			return False
+		if branch is None:
+			return (
+				self._analysis_mode_state.mode is InteractionMode.VIEW
+				and self._mode_source_position() == (root_fen, position_id)
+			)
+		return (
+			self._analysis_mode_state.mode is InteractionMode.ANALYZE
+			and self.analysis_modes.active_branch is branch
+			and branch.position_id == position_id
+			and branch.current_fen == root_fen
+		)
+
+	def _guard_analysis_mode(self) -> bool:
+		try:
+			self.analysis_modes.require_engine_access()
+		except PolicyError as error:
+			self._branch_analysis_auto = False
+			self.engine_controller.stop_analysis()
+			self.engine_exploration.cancel()
+			self._stop_branch_analysis()
+			self._variation_navigator = None
+			self._variation_from_branch = False
+			self._variation_root_fen = None
+			self._variation_root_position_id = None
+			self.analysis_source.set_analysis_position(None, None)
+			self._render_position()
+			self._announce(str(error))
+			return False
+		return True
+
+	def _branch_position_changed(self) -> None:
+		branch = self.analysis_modes.active_branch
+		result = branch.current_node.evaluation if branch is not None else None
+		self._analysis_result = result
+		if result is None:
+			self.engine_results.Clear()
+		else:
+			self.engine_results.Set([format_variation(variation, "standard") for variation in result.variations])
+			if result.variations:
+				self.engine_results.SetSelection(0)
+		if (
+			self._branch_analysis_auto
+			and self._analysis_mode_state.mode is InteractionMode.ANALYZE
+			and self._can_analyze_mode()
+		):
+			self._analyze_branch_position("evaluation")
+
+	def _announce(
+		self,
+		message: str,
+		*,
+		category: AnnouncementCategory = AnnouncementCategory.GAME_EVENT,
+		priority: AnnouncementPriority = AnnouncementPriority.NORMAL,
+		event_id: str | None = None,
+		revision: int | str | None = None,
+	) -> None:
+		self._speech.announce(
+			SpeechEvent(
+				text=message,
+				category=category,
+				priority=priority,
+				source="spectator-workspace",
+				session_id=self._speech_session_id,
+				revision=revision,
+				event_id=event_id,
+			),
+			lambda message: _deliver_speech_message(message, priority),
+		)
+
+	def _previous_move(self) -> bool:
+		self._view_snapshot_override = None
+		if not self.cursor.previous_move():
+			self._announce("Earlier game history is unavailable.")
+			return False
+		self._leave_variation()
+		self._render_position()
+		self._announce_view()
+		return True
+
+	def _next_move(self) -> bool:
+		self._view_snapshot_override = None
+		if not self.cursor.next_move():
+			self._announce("No later position is available in the exported game history.")
+			return False
+		self._leave_variation()
+		self._render_position()
+		self._announce_view()
+		return True
+
+	def _first_position(self) -> bool:
+		self._view_snapshot_override = None
+		if self.cursor.first_position():
+			self._leave_variation()
+			self._render_position()
+			self._announce_view()
+			return True
+		else:
+			self._announce("Full move history is unavailable.")
+			return False
+
+	def _latest_position(self) -> bool:
+		self._view_snapshot_override = None
+		if self.cursor.latest_position():
+			self._leave_variation()
+			self._render_position()
+			self._announce_view()
+			return True
+		else:
+			self._announce("Full move history is unavailable.")
+			return False
+
+	def _return_live(self) -> bool:
+		self._view_snapshot_override = None
+		was_reviewing = not self.cursor.view.following_live
+		if self.cursor.return_to_live():
+			self._leave_variation()
+			self._render_position()
+			self._announce("Returned to live position." if was_reviewing else "Following the latest available position.")
+			return True
+		self._announce("Live position is unavailable.")
+		return False
+
+	def _announce_view(self) -> None:
+		view = self.cursor.view
+		move = self.cursor.last_move_record
+		if move is not None:
+			self._announce(format_history_move(self._position_move_number(view.fen), move))
+		elif view.history_available:
+			self._announce("Starting position.")
+		elif view.following_live:
+			self._announce(f"Latest available position: move {view.full_move_number}, {view.side_to_move} to move.")
+		else:
+			self._announce("Move details are unavailable for this position.")
+
+	@staticmethod
+	def _position_move_number(fen: str) -> int:
+		board = BoardState(fen).board
+		return board.fullmove_number - (1 if board.turn == chess.WHITE else 0)
+
+	def _announce_last_move(self) -> None:
+		move = self.cursor.last_move_record
+		if move is not None:
+			self._announce(format_move_announcement(move, self._display_board))
+		elif self.cursor.view.following_live and self._last_snapshot and self._last_snapshot.last_move:
+			self._announce(format_coordinate_move(self._last_snapshot.last_move))
+		else:
+			self._announce("Last move details are unavailable for this position.")
+
+	def _announce_capture(self) -> None:
+		move = self.cursor.last_move_record
+		if move is not None and move.captured_piece:
+			self._announce(f"Captured {move.captured_piece}.")
+		elif move is not None:
+			self._announce("No piece was captured on the last move.")
+		elif self.cursor.view.following_live and self._last_snapshot is not None:
+			if self._last_snapshot.last_move_capture is True:
+				self._announce("A piece was captured on the last move.")
+			elif self._last_snapshot.last_move_capture is False:
+				self._announce("No piece was captured on the last move.")
+			else:
+				self._announce("Capture details are unavailable for the last move.")
+		else:
+			self._announce("Capture details are unavailable for the last move.")
+
+	def _announce_legal_moves(self, *, captures_only: bool) -> None:
+		moves = legal_variation_moves(self._display_board.board, self._focused_square, captures_only=captures_only)
+		if moves:
+			label = "Legal captures" if captures_only else "Legal moves"
+			self._announce(f"{label} from {self._focused_square}: " + ", ".join(moves))
+		else:
+			self._announce("No legal captures." if captures_only else "No legal moves from this square.")
+
+	def _flip_board(self) -> None:
+		self._white_at_bottom = not self._white_at_bottom
+		self.board_grid.Clear(False)
+		for square in self._display_board.ordered_squares(self._white_at_bottom):
+			self.board_grid.Add(self.square_buttons[square], 1, wx.EXPAND)
+		self.board_grid.Layout()
+		self._focus_square(self._focused_square)
+		self._announce("Board flipped. White at bottom." if self._white_at_bottom else "Board flipped. Black at bottom.")
+
+	def _announce_clock(self) -> None:
+		snapshot = self._last_snapshot
+		if snapshot is None or snapshot.white_centiseconds is None or snapshot.black_centiseconds is None:
+			self._announce("Clock information is unavailable for this position.")
+			return
+		self._announce(
+			f"White {self._format_clock(snapshot.white_centiseconds)}. "
+			f"Black {self._format_clock(snapshot.black_centiseconds)}."
+		)
+
+	def _cycle_piece(self, symbol: str, *, reverse: bool) -> None:
+		board = self._display_board.board
+		files = "abcdefgh" if self._white_at_bottom else "hgfedcba"
+		ranks = "87654321" if self._white_at_bottom else "12345678"
+		squares = [file + rank for rank in ranks for file in files]
+		start = squares.index(self._focused_square)
+		step = -1 if reverse else 1
+		for offset in range(1, 65):
+			square = squares[(start + step * offset) % 64]
+			piece = board.piece_at(chess.parse_square(square))
+			if piece is not None and piece.symbol().lower() == symbol:
+				self._focus_square(square)
+				self._announce(
+					square_accessible_name(self._display_board, square),
+					category=AnnouncementCategory.USER_REQUESTED,
+					priority=AnnouncementPriority.USER_REQUESTED,
+				)
+				return
+		self._announce(f"No {symbol} piece is on the board.")
+
+	def _start_analysis(self, _event: wx.CommandEvent | None = None) -> None:
+		try:
+			self._analysis_result = None
+			self._pending_engine_action = None
+			self.engine_results.Clear()
+			self._leave_variation()
+			self.analysis_status.SetLabel("Automatic analysis enabled")
+			position_board = chess.Board(self.analysis_source.fen)
+			self.engine_controller.enable_auto_analysis(
+				self._engine_options,
+				callback=lambda result: wx.CallAfter(self._on_engine_result, result),
+			)
+			self._announce(
+				f"Analyzing viewed position, move {position_board.fullmove_number}."
+			)
+		except PolicyError as error:
+			self._announce(str(error))
+		except (OSError, RuntimeError, ValueError):
+			log.exception("Could not start spectator engine analysis")
+			self._announce("Unable to start engine analysis. Check the engine path and settings.")
+
+	def _toggle_analysis(self) -> None:
+		if self._analysis_mode_state.mode is InteractionMode.ANALYZE:
+			if self._branch_analysis_auto:
+				self._branch_analysis_auto = False
+				self._stop_branch_analysis()
+				self._announce("Stopped analysis of the current branch position.")
+			else:
+				if not self._guard_analysis_mode():
+					return
+				self._branch_analysis_auto = True
+				self._analyze_branch_position("evaluation")
+				if self._branch_analysis_search_id is None:
+					self._branch_analysis_auto = False
+					return
+				self._announce("Automatic analysis enabled for the current analysis branch.")
+			return
+		if self.engine_controller.auto_analysis_enabled:
+			self._stop_analysis()
+		else:
+			self._start_analysis()
+
+	def _stop_workspace_analysis(self) -> bool:
+		was_auto_running = self._branch_analysis_auto
+		self._branch_analysis_auto = False
+		exploration_stopped = self.engine_exploration.cancel()
+		if self._analysis_mode_state.mode is InteractionMode.ANALYZE and self._analysis_branch is not None:
+			was_running = was_auto_running or exploration_stopped or self._branch_analysis_search_id is not None
+			was_running = self.engine_controller.stop_analysis() or was_running
+			self._stop_branch_analysis()
+			self._announce(
+				"Stopped analysis of the current branch."
+				if was_running
+				else "No analysis is running for the current branch."
+			)
+			return True
+		self._stop_branch_analysis()
+		self._stop_analysis()
+		return True
+
+	def _stop_analysis(self, _event: wx.CommandEvent | None = None) -> None:
+		stopped = self.engine_controller.stop_analysis()
+		self._pending_engine_action = None
+		self.analysis_status.SetLabel("Stopping analysis" if stopped else "No analysis is running")
+		self._announce("Stopping engine analysis." if stopped else "No engine analysis is running.")
+
+	def _current_result(self, *, pending_action: str | None = None) -> AnalysisResult | None:
+		if self._analysis_mode_state.mode is InteractionMode.ANALYZE and self._analysis_branch is not None:
+			if not self._guard_analysis_mode():
+				return None
+			result = self._analysis_branch.current_node.evaluation
+			if result is None or result.status is not AnalysisStatus.COMPLETE:
+				self._announce("No current engine analysis is available for this analysis branch.")
+				return None
+			return result
+		result = self._analysis_result
+		if result is None or result.status is not AnalysisStatus.COMPLETE or not self.engine_controller.is_result_current(result):
+			if pending_action and self.engine_controller.auto_analysis_enabled:
+				self._pending_engine_action = pending_action
+				self._announce("Engine analysis is running. Your request will be announced when it finishes.")
+			else:
+				self._announce("No current engine analysis is available for this viewed position.")
+			return None
+		return result
+
+	def _announce_evaluation(self) -> bool:
+		result = self._current_result(pending_action="evaluation")
+		if result and result.variations:
+			self._announce(
+				f"Viewed position evaluation: {format_evaluation(result.variations[0])}",
+				category=AnnouncementCategory.USER_REQUESTED,
+				priority=AnnouncementPriority.USER_REQUESTED,
+			)
+			return True
+		return self._pending_engine_action == "evaluation"
+
+	def _announce_best_move(self, rank: int = 1) -> bool:
+		result = self._current_result(pending_action=f"best_move:{rank}")
+		if result is None:
+			return self._pending_engine_action == f"best_move:{rank}"
+		if not result.variations:
+			self._announce("No best move is available for this viewed position.")
+			return False
+		variation = variation_by_rank(result.variations, rank)
+		if variation is None:
+			self._announce(
+				f"Only {len(result.variations)} candidate moves are available for this position; best {rank} is unavailable."
+			)
+			return False
+		if not variation.san_moves:
+			self._announce(f"Candidate move {rank} is unavailable.")
+			return False
+		self._announce(
+			f"Best move {rank}: {speak_san_move(variation.san_moves[0])}. {format_evaluation(variation)}",
+			category=AnnouncementCategory.USER_REQUESTED,
+			priority=AnnouncementPriority.USER_REQUESTED,
+		)
+		return True
+
+	def _on_engine_result(self, result: AnalysisResult) -> None:
+		if self._closing or not self.engine_controller.is_result_current(result):
+			return
+		self.analysis_status.SetLabel(result.status.value.replace("_", " ").capitalize())
+		if result.status is AnalysisStatus.ERROR:
+			self._pending_engine_action = None
+			self._announce(format_engine_error(result.error.code) if result.error else "Engine analysis failed.")
+		elif result.status is AnalysisStatus.CANCELLED:
+			self._pending_engine_action = None
+			self._announce("Engine analysis cancelled.")
+		elif result.variations:
+			self._analysis_result = result
+			self.engine_results.Set([format_variation(line) for line in result.variations])
+			pending_action = self._pending_engine_action
+			self._pending_engine_action = None
+			if pending_action == "evaluation":
+				self._announce_evaluation()
+				return
+			if pending_action and pending_action.startswith("best_move:"):
+				self._announce_best_move(int(pending_action.split(":", 1)[1]))
+				return
+			self._announce(f"Spectator-position analysis complete. {format_variation(result.variations[0])}")
+		else:
+			self._announce("Engine analysis returned no candidate lines.")
+
+	def _select_variation(self, _event: wx.CommandEvent) -> None:
+		if not self._guard_analysis_mode():
+			return
+		result = self._current_result()
+		selection = self.engine_results.GetSelection()
+		if result is None or selection == wx.NOT_FOUND:
+			return
+		branch_result = (
+			self._analysis_mode_state.mode is InteractionMode.ANALYZE
+			and self._analysis_branch is not None
+			and result is self._analysis_branch.current_node.evaluation
+		)
+		try:
+			viewer = EngineLineViewer(result.fen, result.variations, result.position_id)
+			variation = viewer.select_line(result.variations[selection].rank)
+			self.analysis_modes.set_engine_line_viewer(
+				viewer,
+				origin_branch=self._analysis_branch if branch_result else None,
+				base_node_id=self._analysis_branch.current_node_id if branch_result else None,
+			)
+			self._show_engine_line(viewer)
+			self._announce(format_variation(variation, "detailed"))
+		except ValueError:
+			log.exception("Could not select the engine variation")
+			self._announce("Unable to open this engine variation.")
+
+	def _step_variation_forward(self) -> None:
+		if self._variation_navigator is None:
+			self._announce("Select an engine candidate first.")
+			return
+		if not self._guard_analysis_mode():
+			return
+		move = self._variation_navigator.move_forward()
+		if move is None:
+			self._announce("End of this principal variation.")
+		else:
+			self._sync_variation_analysis_position(clear_results=True)
+			self._render_position()
+			self._announce(f"Exploratory engine move: {speak_san_move(move)}.")
+
+	def _step_variation_backward(self) -> None:
+		if self._variation_navigator is None:
+			self._announce("Select an engine candidate first.")
+			return
+		if not self._guard_analysis_mode():
+			return
+		move = self._variation_navigator.move_backward()
+		if move is None:
+			self._announce("At the start of this principal variation.")
+		else:
+			self._sync_variation_analysis_position(clear_results=True)
+			self._render_position()
+			self._announce(f"Back one exploratory move: {speak_san_move(move)}.")
+
+	def _sync_variation_analysis_position(self, *, clear_results: bool = False) -> None:
+		navigator = self._variation_navigator
+		if (
+			navigator is None or self._variation_from_branch
+			or self._variation_root_fen is None or self._variation_root_position_id is None
+		):
+			return
+		if navigator.current_ply == 0:
+			self.analysis_source.set_analysis_position(
+				self._variation_root_fen, self._variation_root_position_id
+			)
+		else:
+			fen = navigator.board.fen()
+			position_id = (
+				f"{self._variation_root_position_id}:pv:{navigator.selected_variation.rank}:"
+				f"{navigator.current_ply}:{fen}"
+			)
+			self.analysis_source.set_analysis_position(fen, position_id)
+		if clear_results:
+			self._analysis_result = None
+			self.engine_results.Clear()
+			self.analysis_status.SetLabel("Variation position changed. Analyze this position to inspect it.")
+
+	def _leave_variation(self) -> None:
+		if self._variation_navigator is not None:
+			variation_from_branch = self._variation_from_branch
+			self._variation_navigator = None
+			if variation_from_branch:
+				self._variation_from_branch = False
+			elif self._variation_root_position_id == self.cursor.position_id:
+				self.analysis_source.set_analysis_position(None, None)
+			elif self._variation_root_fen is not None and self._variation_root_position_id is not None:
+				self.analysis_source.set_analysis_position(
+					self._variation_root_fen, self._variation_root_position_id
+				)
+			self._variation_root_fen = None
+			self._variation_root_position_id = None
+			self._render_position()
+
+	def _cycle_engine_variation(self, forward: bool) -> bool:
+		if self._analysis_mode_state.mode is InteractionMode.ANALYZE and not self._guard_analysis_mode():
+			return False
+		result = self._current_result()
+		if result is None or len(result.variations) < 2:
+			self._announce("Only one engine variation is available.")
+			return False
+		selection = self.engine_results.GetSelection()
+		if selection == wx.NOT_FOUND:
+			selection = 0
+		selection = (selection + (1 if forward else -1)) % len(result.variations)
+		self.engine_results.SetSelection(selection)
+		self._select_variation(None)
+		return True
+
+	def _save_pgn(self, _event: wx.CommandEvent) -> None:
+		if self._pgn_text is None:
+			self._announce("PGN export is not available yet.")
+			return
+		dialog = wx.FileDialog(self, message="Save observed Lichess game as PGN", wildcard="PGN files (*.pgn)|*.pgn", style=wx.FD_SAVE | wx.FD_OVERWRITE_PROMPT)
+		try:
+			if dialog.ShowModal() != wx.ID_OK:
+				return
+			path = Path(dialog.GetPath())
+			pgn = self._pgn_text
+			self._save_revision += 1
+			revision = self._save_revision
+			threading.Thread(
+				target=lambda: self._write_pgn(path, pgn, revision),
+				name="ChessBeaconSpectatorSavePGN",
+				daemon=True,
+			).start()
+		finally:
+			dialog.Destroy()
+
+	def _write_pgn(self, path: Path, pgn: str, revision: int) -> None:
+		try:
+			path.write_text(pgn, encoding="utf-8")
+		except OSError:
+			log.exception("Could not save spectator PGN")
+			wx.CallAfter(
+				self._announce,
+				"Unable to save the PGN file.",
+				category=AnnouncementCategory.APPLICATION_STATE,
+				priority=AnnouncementPriority.NORMAL,
+				event_id="pgn-save-failed",
+				revision=revision,
+			)
+		else:
+			wx.CallAfter(
+				self._announce,
+				"PGN saved.",
+				category=AnnouncementCategory.APPLICATION_STATE,
+				priority=AnnouncementPriority.NORMAL,
+				event_id="pgn-save-complete",
+				revision=revision,
+			)
+
+	def _on_close(self, event: wx.CloseEvent) -> None:
+		if not self._closing:
+			self.workspace_session.close()
+			self.analysis_job_manager.cancel_workspace(self._analysis_job_workspace_id)
+			self._closing = True
+			self._unsubscribe_analysis_jobs()
+			self._unsubscribe_policy_revision()
+			self._speech.invalidate_session(self._speech_session_id)
+			if self._speech.foreground_session == self._speech_session_id:
+				self._speech.set_foreground_session(None)
+			self._timer.Stop()
+			self._unsubscribe_cursor()
+			self.engine_exploration.close()
+			self._stop_branch_analysis()
+			self.engine_controller.release()
+			self.analysis_source.close()
+			if self.stream is not None:
+				threading.Thread(target=self.stream.close, name="ChessBeaconSpectatorShutdown", daemon=True).start()
+		if self.IsModal():
+			self.EndModal(wx.ID_CANCEL)
+		else:
+			event.Skip()

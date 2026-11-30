@@ -1,0 +1,435 @@
+from dataclasses import dataclass
+
+import pytest
+from globalPlugins.accessibleLichess.accessible_lichess.application.analysis_modes import (
+	AnalysisModeCoordinator,
+	ViewSnapshot,
+)
+from globalPlugins.accessibleLichess.accessible_lichess.application.board_workspace import (
+	BoardWorkspaceSession,
+)
+from globalPlugins.accessibleLichess.accessible_lichess.application.commands import (
+	BoardCommand,
+	CommandResult,
+)
+from globalPlugins.accessibleLichess.accessible_lichess.application.diagnostics import DiagnosticKind
+from globalPlugins.accessibleLichess.accessible_lichess.application.interaction_mode import (
+	InteractionMode,
+	InteractionModeState,
+)
+from globalPlugins.accessibleLichess.accessible_lichess.application.workspace import (
+	DisplayKind,
+	DisplayPosition,
+	PositionRef,
+	SourceIdentity,
+	WorkspaceEventKind,
+	WorkspaceSnapshot,
+)
+
+_START_FEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
+_PROMOTION_FEN = "7k/P7/8/8/8/8/8/7K w - - 0 1"
+
+
+@dataclass
+class FakeSource:
+	fen: str = _START_FEN
+	cursor_id: str = "pgn:0"
+	session_id: str = "session-1"
+	focused_square: str = "e4"
+	white_at_bottom: bool = True
+	revision: int = 0
+
+
+def _workspace(
+	*, can_analyze=lambda: True, can_play=lambda: True, start_exploration=None, fallback=None,
+	source_fen: str = _START_FEN, diagnostic_sink=None,
+):
+	source = FakeSource(fen=source_fen)
+	mode = InteractionModeState()
+	views = []
+	shown = []
+	branch_updates = []
+	stop_calls = []
+	exploration_calls = []
+	analysis_calls = []
+	mode_messages = []
+	coordinator = AnalysisModeCoordinator(
+		"session-1",
+		mode,
+		get_source_position=lambda: (source.fen, source.cursor_id),
+		get_view_snapshot=lambda: ViewSnapshot(
+			"session-1", source.cursor_id, source.fen, source.focused_square, source.white_at_bottom
+		),
+		restore_view=views.append,
+		show_branch=shown.append,
+		can_analyze=can_analyze,
+		can_play=can_play,
+		announce_mode=mode_messages.append,
+	)
+
+	def get_snapshot(revision: int) -> WorkspaceSnapshot:
+		branch = coordinator.active_branch
+		if mode.mode is InteractionMode.ANALYZE and branch is not None:
+			position = PositionRef(SourceIdentity(source.session_id), branch.current_node.position_id, branch.current_fen)
+			kind = DisplayKind.ANALYSIS_BRANCH
+		else:
+			position = PositionRef(SourceIdentity(source.session_id), source.cursor_id, source.fen, source.revision)
+			kind = DisplayKind.SOURCE
+		return WorkspaceSnapshot(
+			"workspace-1", revision,
+			PositionRef(SourceIdentity(source.session_id), source.cursor_id, source.fen, source.revision),
+			DisplayPosition(position, source.focused_square, source.white_at_bottom, kind),
+			mode.mode,
+		)
+
+	workspace = BoardWorkspaceSession(
+		"workspace-1",
+		coordinator,
+		snapshot_provider=get_snapshot,
+		before_mode_change=lambda target: stop_calls.append(f"mode:{target.value}"),
+		before_branch_change=lambda: stop_calls.append("before"),
+		on_branch_position_changed=branch_updates.append,
+		start_exploration=start_exploration or (
+			lambda name, argument: exploration_calls.append((name, argument)) or True
+		),
+		request_branch_analysis=lambda action, rank: analysis_calls.append((action, rank)) or True,
+		cycle_engine_variation=lambda _forward: True,
+		stop_analysis=lambda: stop_calls.append("stop") or True,
+		format_line_summary=lambda line: f"line {line.rank_path[0]}: {line.san_moves[0]}",
+		fallback=fallback or (lambda _command: CommandResult(True, False)),
+		diagnostic_sink=diagnostic_sink,
+	)
+	return workspace, source, mode, views, shown, branch_updates, stop_calls, exploration_calls, analysis_calls
+
+
+def test_command_and_source_change_diagnostics_share_a_correlation_id_without_position_data() -> None:
+	class RecordingSink:
+		def __init__(self):
+			self.events = []
+
+		def record(self, event):
+			self.events.append(event)
+
+	sink = RecordingSink()
+	source_holder = {}
+
+	def navigate(_command):
+		source_holder["source"].cursor_id = "pgn:private-position"
+		source_holder["source"].revision += 1
+		return CommandResult(True, True)
+
+	workspace, source, *_ = _workspace(fallback=navigate, diagnostic_sink=sink)
+	source_holder["source"] = source
+
+	assert workspace.dispatch(BoardCommand("next_move")).accepted
+
+	assert [event.kind for event in sink.events] == [DiagnosticKind.SOURCE_CHANGED, DiagnosticKind.COMMAND_COMPLETED]
+	assert sink.events[0].correlation_id == sink.events[1].correlation_id
+	assert sink.events[1].operation == "board_command"
+	assert all("private-position" not in repr(event) for event in sink.events)
+	workspace.close()
+	assert sink.events[-1].kind is DiagnosticKind.WORKSPACE_CLOSED
+
+
+def test_analysis_move_without_notation_is_rejected_without_changing_branch() -> None:
+	workspace, *_ = _workspace()
+	assert workspace.dispatch(BoardCommand("mode_analyze")).accepted
+	branch = workspace.analysis_modes.active_branch
+	assert branch is not None
+	position_id = branch.position_id
+
+	result = workspace.dispatch(BoardCommand("move"))
+
+	assert not result.accepted
+	assert not result.clear_input
+	assert workspace.analysis_modes.active_branch is branch
+	assert branch.position_id == position_id
+
+	workspace.close()
+
+
+def test_failing_diagnostic_sink_does_not_change_command_outcome() -> None:
+	class FailingSink:
+		def record(self, _event):
+			raise RuntimeError("private details must not escape")
+
+	workspace, *_ = _workspace(diagnostic_sink=FailingSink())
+
+	assert workspace.dispatch(BoardCommand("mode_analyze")).accepted
+
+
+def test_workspace_dispatches_common_mode_changes_and_publishes_versioned_events() -> None:
+	workspace, _source, mode, views, shown, _updates, _stop, _explore, _analyze = _workspace()
+	events = []
+	workspace.subscribe(events.append)
+
+	assert workspace.dispatch(BoardCommand("mode_analyze")).accepted
+	branch = workspace.analysis_modes.active_branch
+	assert branch is not None
+	branch.push_notation("e4")
+	assert workspace.dispatch(BoardCommand("mode_view")).accepted
+	assert workspace.dispatch(BoardCommand("mode_analyze")).accepted
+	assert workspace.analysis_modes.active_branch is branch
+	assert branch.current_node.san == "e4"
+
+	assert mode.mode is InteractionMode.ANALYZE
+	assert views[0].position_id == "pgn:0"
+	assert shown
+	assert [event.revision for event in events] == [1, 2, 3]
+	assert all(event.kind is WorkspaceEventKind.COMMAND_COMPLETED for event in events)
+	assert events[-1].snapshot.display_position.kind is DisplayKind.ANALYSIS_BRANCH
+
+
+@pytest.mark.parametrize("denied_mode", ["mode_analyze", "mode_play"])
+def test_denied_mode_transition_preserves_view_and_branch_state(denied_mode: str) -> None:
+	workspace, _source, mode, _views, _shown, _updates, _stop, _explore, _analyze = _workspace(
+		can_analyze=lambda: False,
+		can_play=lambda: False,
+	)
+	result = workspace.dispatch(BoardCommand(denied_mode))
+
+	assert result.accepted is False
+	assert result.clear_input is False
+	assert isinstance(result.message, str)
+	assert mode.mode is InteractionMode.VIEW
+	assert workspace.analysis_modes.active_branch is None
+
+
+def test_branch_navigation_and_staged_line_steps_use_the_shared_coordinator() -> None:
+	workspace, _source, _mode, _views, _shown, updates, stops, _explore, _analyze = _workspace()
+	workspace.dispatch(BoardCommand("mode_analyze"))
+	branch = workspace.analysis_modes.active_branch
+	branch.push_notation("e4")
+	branch.push_notation("e5")
+
+	assert workspace.dispatch(BoardCommand("analysis_root")).accepted
+	assert branch.current_node.san is None
+	assert workspace.dispatch(BoardCommand("analysis_branch")).message == "Branch choices: e4"
+	assert workspace.dispatch(BoardCommand("analysis_branch", "1")).accepted
+	assert branch.current_node.san == "e4"
+	assert workspace.dispatch(BoardCommand("analysis_parent")).accepted
+	assert branch.current_node.san is None
+	assert len(updates) == 3
+	assert stops.count("before") == 3
+
+	line = type("Line", (), {"rank_path": (2,), "san_moves": ("d4",), "uci_moves": ("d2d4",)})()
+	workspace.analysis_modes.set_exploration_lines((line,))
+	assert workspace.dispatch(BoardCommand("analysis_select_line", "2")).message == "line 2: d4"
+	assert workspace.dispatch(BoardCommand("analysis_next_line")).message == "d4"
+	assert branch.current_node.san is None
+	assert workspace.dispatch(BoardCommand("analysis_prev_line")).message == "d4"
+	assert branch.current_node.san is None
+	assert workspace.dispatch(BoardCommand("analysis_insert_line")).accepted
+	assert branch.current_node.san == "d4"
+	first_inserted_node_id = branch.current_node_id
+	assert workspace.dispatch(BoardCommand("analysis_insert_line")).accepted
+	assert branch.current_node_id == first_inserted_node_id
+	assert len(branch.root_node.child_ids) == 2
+
+
+def test_analysis_move_is_created_by_the_workspace_and_invalid_move_is_atomic() -> None:
+	workspace, _source, _mode, _views, _shown, updates, _stops, _explore, _analyze = _workspace()
+	workspace.dispatch(BoardCommand("mode_analyze"))
+	branch = workspace.analysis_modes.active_branch
+	assert branch is not None
+
+	accepted = workspace.dispatch(BoardCommand("move", "e2e4"))
+	assert accepted.accepted is True
+	assert accepted.clear_input is True
+	assert accepted.message == "e4"
+	assert branch.current_node.san == "e4"
+	assert updates[-1] is branch.current_node
+
+	position_id = branch.current_node_id
+	rejected = workspace.dispatch(BoardCommand("move", "e7e4"))
+	assert rejected.accepted is False
+	assert rejected.clear_input is False
+	assert branch.current_node_id == position_id
+
+
+def test_engine_applied_branch_move_uses_shared_dispatch_and_keeps_its_origin() -> None:
+	workspace, _source, _mode, _views, _shown, updates, _stops, _explore, _analyze = _workspace()
+	workspace.dispatch(BoardCommand("mode_analyze"))
+
+	result = workspace.dispatch(BoardCommand("analysis_engine_move", "e2e4"))
+	branch = workspace.analysis_modes.active_branch
+
+	assert result.accepted is True
+	assert result.message == "e4"
+	assert branch.current_node.source == "engine"
+	assert updates[-1] is branch.current_node
+
+
+@pytest.mark.parametrize(
+	("uci", "piece_symbol"),
+	[("a7a8q", "Q"), ("a7a8r", "R"), ("a7a8b", "B"), ("a7a8n", "N")],
+)
+def test_workspace_move_dispatch_accepts_each_promotion_choice(uci: str, piece_symbol: str) -> None:
+	workspace, _source, _mode, _views, _shown, _updates, _stops, _explore, _analyze = _workspace(
+		source_fen=_PROMOTION_FEN
+	)
+	workspace.dispatch(BoardCommand("mode_analyze"))
+	result = workspace.dispatch(BoardCommand("move", uci))
+
+	assert result.accepted is True
+	assert workspace.analysis_modes.active_branch.board.piece_at(56).symbol() == piece_symbol
+
+
+@pytest.mark.parametrize(
+	"command",
+	[
+		"analysis_branch", "analysis_parent", "analysis_root", "analysis_undo", "analysis_redo",
+	],
+)
+def test_stale_coordinator_branch_is_unavailable_outside_analyze_mode(command: str) -> None:
+	workspace, _source, mode, _views, _shown, _updates, _stops, _explore, analysis = _workspace()
+	workspace.dispatch(BoardCommand("mode_analyze"))
+	branch = workspace.analysis_modes.active_branch
+	assert branch is not None
+	branch.push_notation("e4")
+	mode.set_mode(InteractionMode.VIEW, can_analyze=lambda: True, can_play=lambda: True)
+
+	result = workspace.dispatch(BoardCommand(command))
+
+	assert result.accepted is False
+	assert result.clear_input is False
+	assert "Analyze mode" in result.message
+	assert branch.current_node.san == "e4"
+	assert analysis == []
+
+
+def test_line_preview_runs_in_view_and_requires_explicit_analyze_insertion() -> None:
+	workspace, source, mode, _views, _shown, _updates, _stops, exploration, _analysis = _workspace()
+	line = type("Line", (), {"rank_path": (1,), "san_moves": ("e4",), "uci_moves": ("e2e4",)})()
+	result = workspace.dispatch(BoardCommand("analysis_line", "1|4"))
+	assert result.accepted is True
+	assert mode.mode is InteractionMode.VIEW
+	assert exploration == [("analysis_line", "1|4")]
+
+	workspace.analysis_modes.set_exploration_lines(
+		(line,), root_fen=source.fen, position_id=source.cursor_id
+	)
+	assert workspace.dispatch(BoardCommand("analysis_select_line", "1")).accepted
+	assert workspace.dispatch(BoardCommand("analysis_next_line")).message == "e4"
+	assert workspace.dispatch(BoardCommand("analysis_read_line")).message == "e4"
+	assert workspace.dispatch(BoardCommand("analysis_insert_line")).accepted is False
+	assert workspace.analysis_modes.active_branch is None
+
+	assert workspace.dispatch(BoardCommand("mode_analyze")).accepted
+	assert workspace.dispatch(BoardCommand("analysis_insert_line")).accepted
+	branch = workspace.analysis_modes.active_branch
+	assert branch.current_node.san == "e4"
+
+
+def test_analysis_eval_in_view_uses_source_fallback_instead_of_stale_branch() -> None:
+	workspace, _source, mode, _views, _shown, _updates, _stops, _explore, analysis = _workspace()
+	workspace.dispatch(BoardCommand("mode_analyze"))
+	branch = workspace.analysis_modes.active_branch
+	assert branch is not None
+	branch.push_notation("e4")
+	mode.set_mode(InteractionMode.VIEW, can_analyze=lambda: True, can_play=lambda: True)
+
+	result = workspace.dispatch(BoardCommand("analysis_eval"))
+
+	assert result.accepted is True
+	assert analysis == []
+	assert branch.current_node.san == "e4"
+
+
+def test_async_exploration_result_and_source_specific_fallback_keep_clear_policy() -> None:
+	accepted_pending = CommandResult(True, False)
+	exploration = []
+	workspace, _source, _mode, _views, _shown, _updates, _stop, _calls, analysis = _workspace(
+		start_exploration=lambda name, argument: exploration.append((name, argument)) or accepted_pending
+	)
+
+	result = workspace.dispatch(BoardCommand("analysis_line", "2|4"))
+	assert result is accepted_pending
+	assert exploration == [("analysis_line", "2|4")]
+
+	assert workspace.dispatch(BoardCommand("mode_analyze")).accepted
+	branch_result = workspace.dispatch(BoardCommand("analysis_eval"))
+	assert branch_result.accepted is True
+	assert analysis == [("evaluation", 1)]
+
+	workspace.dispatch(BoardCommand("mode_view"))
+	assert workspace.dispatch(BoardCommand("move", "e2e4")).clear_input is False
+
+
+def test_source_navigation_leaves_analyze_mode_before_running_source_callback() -> None:
+	order = []
+	workspace, _source, mode, views, _shown, _updates, stops, _explore, _analyze = _workspace(
+		fallback=lambda command: order.append((command.name, mode.mode)) or True
+	)
+	workspace.dispatch(BoardCommand("mode_analyze"))
+
+	result = workspace.dispatch(BoardCommand("previous_move"))
+
+	assert result.accepted is True
+	assert mode.mode is InteractionMode.VIEW
+	assert views
+	assert stops[-1] == "mode:view"
+	assert order == [("previous_move", InteractionMode.VIEW)]
+
+
+def test_source_identity_change_rejects_old_analysis_branch_before_engine_request() -> None:
+	workspace, source, mode, _views, _shown, _updates, _stop, _explore, analysis = _workspace()
+	workspace.dispatch(BoardCommand("mode_analyze"))
+	branch = workspace.analysis_modes.active_branch
+	assert branch is not None
+	position_id = branch.current_node_id
+	source.session_id = "session-2"
+
+	result = workspace.dispatch(BoardCommand("analysis_eval"))
+
+	assert result.accepted is False
+	assert "source session" in result.message.lower()
+	assert analysis == []
+	assert branch.current_node_id == position_id
+	assert mode.mode is InteractionMode.ANALYZE
+
+
+def test_live_source_advance_does_not_replace_frozen_analysis_branch() -> None:
+	workspace, source, _mode, _views, _shown, _updates, _stop, _explore, analysis = _workspace()
+	workspace.dispatch(BoardCommand("mode_analyze"))
+	branch = workspace.analysis_modes.active_branch
+	assert branch is not None
+	branch.push_notation("e4")
+	source.cursor_id = "spectator:live-13"
+	source.fen = "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1"
+
+	result = workspace.dispatch(BoardCommand("analysis_eval"))
+
+	assert result.accepted is True
+	assert analysis == [("evaluation", 1)]
+	assert workspace.analysis_modes.active_branch is branch
+	assert branch.current_node.san == "e4"
+
+
+def test_workspace_subscription_unsubscribe_is_idempotent() -> None:
+	workspace, *_rest = _workspace()
+	events = []
+	unsubscribe = workspace.subscribe(events.append)
+
+	unsubscribe()
+	unsubscribe()
+	workspace.dispatch(BoardCommand("analysis_read_line"))
+
+	assert events == []
+
+
+def test_close_stops_analysis_detaches_listeners_and_rejects_later_commands() -> None:
+	workspace, _source, _mode, _views, _shown, _updates, stops, _explore, _analyze = _workspace()
+	events = []
+	workspace.subscribe(events.append)
+	workspace.close()
+
+	result = workspace.dispatch(BoardCommand("mode_analyze"))
+
+	assert stops[-1] == "mode:view"
+	assert result.accepted is False
+	assert result.message == "Workspace is closed"
+	assert len(events) == 1
+	assert events[0].kind is WorkspaceEventKind.CLOSED
+	assert workspace.dispatch(BoardCommand("mode_view")).accepted is False
+	assert len(events) == 1

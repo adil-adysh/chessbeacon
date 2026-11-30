@@ -1,13 +1,16 @@
 import pytest
+from globalPlugins.accessibleLichess.accessible_lichess.application.commands import (
+	BoardCommand,
+	CommandExecution,
+	CommandResult,
+	execute_board_command,
+	parse_board_command,
+)
 from globalPlugins.accessibleLichess.accessible_lichess.chess_core.board import (
 	BoardState,
 	resolve_move_notation,
 )
-from globalPlugins.accessibleLichess.accessible_lichess.controller.commands import (
-	BoardCommand,
-	execute_board_command,
-	parse_board_command,
-)
+from globalPlugins.accessibleLichess.accessible_lichess.controller import commands as legacy_commands
 
 
 @pytest.mark.parametrize(
@@ -73,6 +76,7 @@ def test_parse_board_command_rejects_non_text_input() -> None:
 		("nextline 2>1(4)", BoardCommand("analysis_nextline", "2>1|4")),
 		("selectline 3", BoardCommand("analysis_select_line", "3")),
 		("readline", BoardCommand("analysis_read_line")),
+		("insertline", BoardCommand("analysis_insert_line")),
 		("branch", BoardCommand("analysis_branch")),
 		("branch 2", BoardCommand("analysis_branch", "2")),
 		("parent", BoardCommand("analysis_parent")),
@@ -109,6 +113,42 @@ def test_command_execution_calls_executor_once_and_allows_successful_input_to_cl
 	assert result.succeeded is True
 	assert result.error is None
 	assert calls == [BoardCommand("move", "nf3")]
+
+
+def test_controller_command_imports_are_compatibility_exports() -> None:
+	assert legacy_commands.BoardCommand is BoardCommand
+	assert legacy_commands.CommandResult is CommandResult
+	assert legacy_commands.CommandExecution is CommandExecution
+	assert legacy_commands.execute_board_command is execute_board_command
+	assert legacy_commands.parse_board_command is parse_board_command
+	legacy_result = CommandExecution(False, False, "denied")
+	assert legacy_result.succeeded is False
+	assert legacy_result.error == "denied"
+
+
+@pytest.mark.parametrize(
+	("outcome", "accepted", "clear_input", "message"),
+	[
+		(CommandResult(False, False, message="Engine analysis is denied."), False, False, "Engine analysis is denied."),
+		(CommandResult(True, False), True, False, None),
+		(CommandResult(True, True), True, True, None),
+	],
+)
+def test_command_execution_preserves_semantic_acceptance_and_clear_policy(
+	outcome: CommandResult,
+	accepted: bool,
+	clear_input: bool,
+	message: str | None,
+) -> None:
+	calls = []
+
+	result = execute_board_command("e2e4", lambda command: calls.append(command) or outcome)
+
+	assert result.accepted is accepted
+	assert result.clear_input is clear_input
+	assert result.message == message
+	assert result.succeeded is accepted
+	assert calls == [BoardCommand("move", "e2e4")]
 
 
 @pytest.mark.parametrize(

@@ -1,16 +1,17 @@
 from dataclasses import dataclass
 
 import pytest
-from globalPlugins.accessibleLichess.accessible_lichess.chess_core.board import BoardState
-from globalPlugins.accessibleLichess.accessible_lichess.controller.interaction_mode import (
-	InteractionMode,
-	InteractionModeState,
-)
-from globalPlugins.accessibleLichess.accessible_lichess.policies.capabilities import PolicyError
-from globalPlugins.accessibleLichess.accessible_lichess.ui.analysis_modes import (
+from globalPlugins.accessibleLichess.accessible_lichess.application.analysis_modes import (
 	AnalysisModeCoordinator,
 	ViewSnapshot,
 )
+from globalPlugins.accessibleLichess.accessible_lichess.application.interaction_mode import (
+	InteractionMode,
+	InteractionModeState,
+)
+from globalPlugins.accessibleLichess.accessible_lichess.chess_core.board import BoardState
+from globalPlugins.accessibleLichess.accessible_lichess.policies.capabilities import PolicyError
+from globalPlugins.accessibleLichess.accessible_lichess.ui import analysis_modes as legacy_analysis_modes
 
 _START_FEN = BoardState().fen
 _AFTER_E4_FEN = "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1"
@@ -38,7 +39,7 @@ def _coordinator(source, can_analyze=lambda: True, can_play=lambda: True, announ
 		show_branch=branches.append,
 		can_analyze=can_analyze,
 		can_play=can_play,
-		announce=announce or (lambda _message: None),
+		announce_mode=announce or (lambda _mode: None),
 	)
 	return coordinator, mode, views, branches
 
@@ -56,6 +57,23 @@ def test_pgn_view_analyze_view_restores_source_and_resumes_branch_cursor():
 	coordinator.set_mode(InteractionMode.ANALYZE)
 	assert coordinator.branch_for("session-1", "pgn:0", source.fen) is branch
 	assert branch.current_node.san == "e4"
+
+
+@pytest.mark.parametrize("position_id", ["pgn:12", "spectator:ply-12"])
+def test_view_restoration_retains_captured_cursor_focus_and_orientation(position_id: str) -> None:
+	source = FakeSource(_START_FEN, position_id, selected_square="b2", white_at_bottom=False)
+	coordinator, _mode, views, _displayed = _coordinator(source)
+
+	coordinator.set_mode(InteractionMode.ANALYZE)
+	source.fen = _AFTER_E4_FEN
+	source.position_id = "changed-cursor"
+	source.selected_square = "g7"
+	source.white_at_bottom = True
+	coordinator.set_mode(InteractionMode.VIEW)
+
+	assert views[-1] == ViewSnapshot(
+		"session-1", position_id, _START_FEN, "b2", False
+	)
 
 
 def test_entering_analysis_from_pv_starts_at_underlying_source_fen():
@@ -80,7 +98,39 @@ def test_reselecting_current_mode_announces_the_current_mode():
 
 	coordinator.set_mode(InteractionMode.VIEW)
 
-	assert spoken == ["View mode."]
+	assert spoken == [InteractionMode.VIEW]
+
+
+def test_ui_analysis_mode_imports_are_compatibility_exports() -> None:
+	assert legacy_analysis_modes.AnalysisModeCoordinator is AnalysisModeCoordinator
+	assert legacy_analysis_modes.ViewSnapshot is ViewSnapshot
+
+
+def test_reselecting_analyze_preserves_the_existing_branch_cursor() -> None:
+	source = FakeSource(_START_FEN, "pgn:stable")
+	coordinator, _mode, _views, _displayed = _coordinator(source)
+	coordinator.set_mode(InteractionMode.ANALYZE)
+	branch = coordinator.active_branch
+	branch.push_notation("e4")
+
+	coordinator.set_mode(InteractionMode.ANALYZE)
+
+	assert coordinator.active_branch is branch
+	assert branch.current_node.san == "e4"
+
+
+def test_denied_play_leaves_view_mode_and_source_unchanged() -> None:
+	source = FakeSource(_START_FEN, "pgn:readonly")
+	coordinator, mode, views, displayed = _coordinator(source, can_play=lambda: False)
+
+	with pytest.raises(PolicyError, match="Play"):
+		coordinator.set_mode(InteractionMode.PLAY)
+
+	assert mode.mode is InteractionMode.VIEW
+	assert source.fen == _START_FEN
+	assert source.position_id == "pgn:readonly"
+	assert views == []
+	assert displayed == []
 
 
 def test_reselecting_analyze_rechecks_policy_after_it_is_revoked():
@@ -130,7 +180,7 @@ def test_live_spectator_update_does_not_replace_an_open_analysis_branch():
 	assert branch.root_fen == _START_FEN
 
 
-def test_line_cursor_adds_engine_moves_to_branch_and_moves_back():
+def test_engine_line_viewer_steps_without_mutating_branch_and_survives_mode_switch():
 	source = FakeSource("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1", "pgn:root")
 	coordinator, _mode, _views, _displayed = _coordinator(source)
 	branch = coordinator.branch_for("session-1", source.position_id, source.fen)
@@ -139,14 +189,14 @@ def test_line_cursor_adds_engine_moves_to_branch_and_moves_back():
 	coordinator.set_exploration_lines((line,))
 	coordinator.select_line(2)
 	assert coordinator.next_line_move() == "d4"
-	assert branch.current_node.source == "engine"
+	assert branch.current_node.san is None
 	coordinator.set_mode(InteractionMode.VIEW)
 	coordinator.set_mode(InteractionMode.ANALYZE)
 	assert coordinator.active_branch is branch
 	assert coordinator.line_cursor == 1
 	assert coordinator.next_line_move() == "d5"
 	assert coordinator.previous_line_move() == "d5"
-	assert branch.current_node.san == "d4"
+	assert branch.current_node.san is None
 
 
 def test_selected_line_cannot_mutate_branch_after_policy_revocation():
@@ -183,7 +233,7 @@ def test_branch_change_can_clear_selected_engine_line_without_rewinding_cursor()
 
 	assert coordinator.selected_line is None
 	assert coordinator.next_line_move() is None
-	assert branch.current_node.san == "e4"
+	assert branch.current_node.san is None
 
 
 def test_source_navigation_to_new_position_clears_line_but_preserves_old_branch():
@@ -206,4 +256,18 @@ def test_source_navigation_to_new_position_clears_line_but_preserves_old_branch(
 	assert coordinator.active_branch.current_node.san is None
 	assert coordinator.selected_line is None
 	assert coordinator.next_line_move() is None
-	assert old_branch.current_node.san == "e4"
+	assert old_branch.current_node.san is None
+
+
+def test_engine_line_preview_is_available_in_view_without_entering_analyze():
+	source = FakeSource(_START_FEN, "pgn:root")
+	coordinator, mode, _views, _displayed = _coordinator(source)
+	line = type("Line", (), {"rank_path": (1,), "san_moves": ("e4",), "uci_moves": ("e2e4",)})()
+	coordinator.set_exploration_lines((line,))
+
+	assert coordinator.select_line(1) is line
+	assert coordinator.next_line_move() == "e4"
+	assert coordinator.line_cursor == 1
+	assert mode.mode is InteractionMode.VIEW
+	assert coordinator.active_branch is None
+	assert source.fen == _START_FEN

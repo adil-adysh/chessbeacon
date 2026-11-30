@@ -2,6 +2,7 @@ import importlib
 import time
 
 import pytest
+from globalPlugins.accessibleLichess.accessible_lichess.application.analysis_jobs import AnalysisJobManager
 from globalPlugins.accessibleLichess.accessible_lichess.chess_core.board import BoardState
 from globalPlugins.accessibleLichess.accessible_lichess.engine.models import (
 	AnalysisResult,
@@ -248,8 +249,7 @@ def test_policy_change_between_explicit_ranks_stops_later_searches() -> None:
 	)
 
 	assert len(engine.calls) == 1
-	assert results[0].lines == ()
-	assert "permission" in results[0].error.lower()
+	assert results == []
 
 
 def test_illegal_engine_variation_is_rejected_without_fabricating_moves() -> None:
@@ -304,7 +304,7 @@ def test_one_exploration_job_per_service_and_cancel_stops_search() -> None:
 
 	assert service.cancel(job_id)
 	assert engine.stopped == ["search-1"]
-	assert results[0].error == "cancelled"
+	assert results == []
 	assert not engine.active
 
 
@@ -324,6 +324,38 @@ def test_separate_orchestrators_cannot_overlap_on_shared_engine_service() -> Non
 			authorize=lambda: True, is_current=lambda _position_id: True, callback=lambda _result: None,
 		)
 	first.cancel()
+
+
+def test_shared_manager_suppresses_superseded_exploration_callback() -> None:
+	EngineExplorationService, ExplorationBudgets = _exploration_types()
+	engine = ScriptedEngineService([])
+	engine.block = True
+	manager = AnalysisJobManager()
+	service = EngineExplorationService(
+		engine,
+		job_manager=manager,
+		workspace_id="workspace-exploration",
+	)
+	results = []
+	job_id = service.explore_line(
+		BoardState().fen,
+		"source-position",
+		(1,),
+		1,
+		EngineOptions(),
+		budgets=ExplorationBudgets(),
+		authorize=lambda: True,
+		is_current=lambda _position_id: True,
+		callback=results.append,
+	)
+	manager.begin("workspace-other", "source-other", "source-position", "offlineAnalysis")
+	assert engine.stopped == ["search-1"]
+	assert not engine.active
+
+	engine.complete_blocked([_variation(1, ("e2e4",), ("e4",), 40)])
+
+	assert manager.status(job_id).cancelled is True
+	assert results == []
 
 
 def test_depth_limited_stage_is_cancelled_at_per_stage_deadline() -> None:

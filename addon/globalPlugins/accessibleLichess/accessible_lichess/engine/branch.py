@@ -25,6 +25,10 @@ class AnalysisNode:
 	evaluation: AnalysisResult | None = None
 	child_ids: tuple[str, ...] = ()
 
+	@property
+	def destination_square(self) -> str | None:
+		return self.uci[2:4] if self.uci is not None else None
+
 
 class AnalysisBranch:
 	"""An isolated chess tree rooted at one immutable source position."""
@@ -66,6 +70,16 @@ class AnalysisBranch:
 	@property
 	def current_node(self) -> AnalysisNode:
 		return self._nodes[self._current_node_id]
+
+	@property
+	def root_node(self) -> AnalysisNode:
+		return self._nodes[self._root_node_id]
+
+	def node(self, node_id: str) -> AnalysisNode:
+		try:
+			return self._nodes[node_id]
+		except KeyError as error:
+			raise ValueError("Unknown analysis branch node") from error
 
 	@property
 	def current_children(self) -> tuple[AnalysisNode, ...]:

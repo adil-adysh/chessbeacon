@@ -9,10 +9,25 @@ from globalPlugins.accessibleLichess.accessible_lichess.lichess.online_session i
 	OnlineGameSession,
 )
 from globalPlugins.accessibleLichess.accessible_lichess.lichess.streams import (
+	AccountConnectionState,
 	AccountEventKind,
 	AccountEventService,
 	OnlineGameStreamService,
+	apply_account_stream_state,
 	parse_account_event,
+)
+from globalPlugins.accessibleLichess.accessible_lichess.policies.capabilities import (
+	Capability,
+	GameContext,
+	PolicyAction,
+	PolicyReasonCode,
+)
+from globalPlugins.accessibleLichess.accessible_lichess.policies.service import (
+	PolicyRequest,
+	PolicyService,
+	decode_protected_account_marker,
+	encode_protected_account_marker,
+	protected_marker_revision_is_current,
 )
 
 
@@ -97,6 +112,76 @@ def test_game_lifecycle_invalidates_refresh_when_stream_publishes_before_ui_dequ
 	service.close()
 
 
+def test_stream_reconnect_invalidates_older_account_refresh_and_preserves_unknown_policy() -> None:
+	fence = AccountRefreshFence()
+	policy = PolicyService()
+	old_refresh = fence.begin()
+
+	apply_account_stream_state(
+		AccountConnectionState.RECONNECTING,
+		refresh_fence=fence,
+		policy_service=policy,
+	)
+	if fence.accepts(old_refresh):
+		policy.reconcile_active_competitive_games(())
+
+	decision = policy.evaluate(PolicyRequest(
+		action=PolicyAction.ENGINE_ANALYSIS,
+		context=GameContext.OFFLINE_ANALYSIS,
+		source_capabilities=frozenset({Capability.ENGINE_RECOMMENDATIONS}),
+	))
+	assert not fence.accepts(old_refresh)
+	assert decision.reason_code is PolicyReasonCode.ACCOUNT_ACTIVITY_UNKNOWN
+
+
+def test_disconnect_after_empty_reconcile_saves_unknown_before_restart() -> None:
+	policy = PolicyService()
+	policy.reconcile_active_competitive_games(())
+	saved_revision = policy.revision
+	assert encode_protected_account_marker(policy.account_activity) is None
+	assert protected_marker_revision_is_current(policy.account_activity, saved_revision)
+
+	apply_account_stream_state(
+		AccountConnectionState.CLOSED,
+		refresh_fence=AccountRefreshFence(),
+		policy_service=policy,
+	)
+	activity = policy.account_activity
+	assert not protected_marker_revision_is_current(activity, saved_revision)
+	marker = encode_protected_account_marker(activity)
+	assert marker is not None
+
+	restored_activity = decode_protected_account_marker(marker)
+	restored_policy = PolicyService()
+	restored_policy.restore_active_games(restored_activity.active_game_ids)
+	decision = restored_policy.evaluate(PolicyRequest(
+		action=PolicyAction.ENGINE_ANALYSIS,
+		context=GameContext.OFFLINE_ANALYSIS,
+		source_capabilities=frozenset({Capability.ENGINE_RECOMMENDATIONS}),
+	))
+	assert decision.reason_code is PolicyReasonCode.ACCOUNT_ACTIVITY_UNKNOWN
+
+
+@pytest.mark.parametrize(
+	"state",
+	[
+		AccountConnectionState.CONNECTING,
+		AccountConnectionState.CONNECTED,
+		AccountConnectionState.RECONNECTING,
+		AccountConnectionState.FAILED,
+		AccountConnectionState.CLOSED,
+	],
+)
+def test_account_stream_lifecycle_transitions_invalidate_inflight_refreshes(state) -> None:
+	fence = AccountRefreshFence()
+	policy = PolicyService()
+	token = fence.begin()
+
+	apply_account_stream_state(state, refresh_fence=fence, policy_service=policy)
+
+	assert not fence.accepts(token)
+
+
 def test_online_game_stream_runs_off_thread_and_publishes_server_snapshots() -> None:
 	started = threading.Event()
 
@@ -137,3 +222,29 @@ def test_online_game_stream_runs_off_thread_and_publishes_server_snapshots() -> 
 	assert first is not None and first.moves == ()
 	assert second is not None and second.moves == ("e2e4",)
 	assert client.response.closed is True
+
+
+def test_account_stream_reports_connectivity_changes_off_thread() -> None:
+	failed = threading.Event()
+	states = []
+
+	class FakeClient:
+		def open_stream(self, _path):
+			raise OSError("offline")
+
+	def on_state(state):
+		states.append(state)
+		if state is AccountConnectionState.FAILED:
+			failed.set()
+
+	service = AccountEventService(FakeClient(), reconnect_delay=0, max_reconnects=1, on_state_change=on_state)
+	service.start()
+	assert failed.wait(1)
+	service.close()
+
+	assert states == [
+		AccountConnectionState.CONNECTING,
+		AccountConnectionState.RECONNECTING,
+		AccountConnectionState.FAILED,
+		AccountConnectionState.CLOSED,
+	]
