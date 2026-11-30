@@ -12,6 +12,7 @@ from addon.globalPlugins.accessibleLichess.accessible_lichess.presentation.speec
 	SpeechCoordinator,
 	SpeechEvent,
 	format_exploration_line,
+	format_exploration_request,
 	format_exploration_summary,
 	format_interaction_mode,
 )
@@ -42,6 +43,8 @@ def test_mode_and_exploration_speech_is_concise_and_partial_is_explicit() -> Non
 	assert format_exploration_line(line) == (
 		"Line 2: d4. White advantage, 0.3 pawns. Depth 18. Partial. Engine returned 1 of 4 requested plies"
 	)
+	assert format_exploration_request((2, 1), 4) == "Exploring rank 2 then rank 1 for 4 plies."
+	assert format_exploration_request((), 8, line_count=4) == "Exploring up to 4 engine lines for 8 plies."
 
 
 def test_same_semantic_event_is_announced_once_per_session_revision() -> None:

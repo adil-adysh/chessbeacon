@@ -24,7 +24,7 @@ class FakeSource:
 	white_at_bottom: bool = True
 
 
-def _coordinator(source, can_analyze=lambda: True, can_play=lambda: True):
+def _coordinator(source, can_analyze=lambda: True, can_play=lambda: True, announce=None):
 	mode = InteractionModeState(InteractionMode.VIEW)
 	views = []
 	branches = []
@@ -38,7 +38,7 @@ def _coordinator(source, can_analyze=lambda: True, can_play=lambda: True):
 		show_branch=branches.append,
 		can_analyze=can_analyze,
 		can_play=can_play,
-		announce=lambda _message: None,
+		announce=announce or (lambda _message: None),
 	)
 	return coordinator, mode, views, branches
 
@@ -69,6 +69,31 @@ def test_disallowed_analyze_does_not_leave_view_mode():
 	coordinator, mode, _views, _displayed = _coordinator(FakeSource(_START_FEN, "online:live"), can_analyze=lambda: False)
 	with pytest.raises(PolicyError):
 		coordinator.set_mode(InteractionMode.ANALYZE)
+	assert mode.mode is InteractionMode.VIEW
+
+
+def test_reselecting_current_mode_announces_the_current_mode():
+	spoken = []
+	coordinator, _mode, _views, _displayed = _coordinator(
+		FakeSource(_START_FEN, "pgn:0"), announce=spoken.append
+	)
+
+	coordinator.set_mode(InteractionMode.VIEW)
+
+	assert spoken == ["View mode."]
+
+
+def test_reselecting_analyze_rechecks_policy_after_it_is_revoked():
+	allowed = True
+	coordinator, mode, _views, _displayed = _coordinator(
+		FakeSource(_START_FEN, "spectator:live"), can_analyze=lambda: allowed
+	)
+	coordinator.set_mode(InteractionMode.ANALYZE)
+	allowed = False
+
+	with pytest.raises(PolicyError):
+		coordinator.set_mode(InteractionMode.ANALYZE)
+
 	assert mode.mode is InteractionMode.VIEW
 
 
@@ -122,6 +147,26 @@ def test_line_cursor_adds_engine_moves_to_branch_and_moves_back():
 	assert coordinator.next_line_move() == "d5"
 	assert coordinator.previous_line_move() == "d5"
 	assert branch.current_node.san == "d4"
+
+
+def test_selected_line_cannot_mutate_branch_after_policy_revocation():
+	allowed = True
+	coordinator, mode, views, _displayed = _coordinator(
+		FakeSource(_START_FEN, "spectator:live"), can_analyze=lambda: allowed
+	)
+	coordinator.set_mode(InteractionMode.ANALYZE)
+	branch = coordinator.active_branch
+	line = type("Line", (), {"rank_path": (1,), "san_moves": ("e4",), "uci_moves": ("e2e4",)})()
+	coordinator.set_exploration_lines((line,))
+	coordinator.select_line(1)
+	allowed = False
+
+	with pytest.raises(PolicyError):
+		coordinator.next_line_move()
+
+	assert mode.mode is InteractionMode.VIEW
+	assert branch.current_node.san is None
+	assert views
 
 
 def test_branch_change_can_clear_selected_engine_line_without_rewinding_cursor():

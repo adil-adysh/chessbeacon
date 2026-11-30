@@ -120,6 +120,7 @@ from .accessible_lichess.presentation.speech import (
 	SpeechCoordinator,
 	SpeechEvent,
 	format_exploration_line,
+	format_exploration_request,
 	format_exploration_summary,
 )
 from .accessible_lichess.sessions.models import MoveRejected, SessionStatus
@@ -244,6 +245,7 @@ class ChessDialog(wx.Dialog):
 		self._analysis_square = self.controller.focused_square
 		self._analysis_move_origin: str | None = None
 		self._branch_analysis_search_id: str | None = None
+		self._branch_analysis_auto = False
 		self._selection_before_variation = self.controller.focused_square
 		self._on_destroy = on_destroy
 		self._on_menu = on_menu
@@ -302,10 +304,11 @@ class ChessDialog(wx.Dialog):
 			board_container,
 			label=(
 				"Arrows: move square. Space or Enter: select/move. O: square and piece. M: legal moves. F: flip. "
-				"Shift+A/D: previous/next PGN move. I: commands. Ctrl+O: open PGN. "
-				"Commands view, analyze, and play switch interaction modes. Analyze moves are hypothetical branches. "
-				"Use line <ranks>(<plies>), lines <count>(<plies>), selectline <rank>, and readline. "
-				"Use Engine analysis controls for local analysis and PV navigation. Escape: close."
+				"Shift+A/D and Page Up/Down: previous/next source history move. Ctrl+F: FEN. Ctrl+O: open PGN. "
+				"V/G: evaluation/best move. Shift+G applies the best move only in Analyze or eligible Play. "
+				"Z toggles analysis. Alt+Shift+A/D cycles candidates or steps a selected staged line. I: commands. "
+				"Commands view, analyze, and play switch modes. Analyze moves are hypothetical branches. "
+				"Use line <ranks>(<plies>), lines <count>(<plies>), selectline <rank>, and readline. Escape: close."
 			),
 		)
 		instructions.Wrap(720)
@@ -600,6 +603,8 @@ class ChessDialog(wx.Dialog):
 			self._announce(format_square(self._display_board, coordinate))
 			return
 		if self._analysis_branch is not None and self.controller.interaction_mode is InteractionMode.ANALYZE:
+			if not self._guard_analysis_mode():
+				return
 			self._analysis_square = coordinate
 			self._activate_analysis_square()
 			return
@@ -672,14 +677,10 @@ class ChessDialog(wx.Dialog):
 				self._announce_legal_moves(captures_only=action.name == "announce_legal_captures")
 			elif action.name == "flip":
 				self._flip_board()
-			elif action.name == "previous_move":
-				self._navigate_pgn(forward=False)
-			elif action.name == "next_move":
-				self._navigate_pgn(forward=True)
-			elif action.name == "previous_pgn":
-				self._navigate_pgn(forward=False)
-			elif action.name == "next_pgn":
-				self._navigate_pgn(forward=True)
+			elif action.name in {"previous_move", "previous_pgn", "next_move", "next_pgn"}:
+				self._execute_semantic_action(
+					"previous_move" if action.name in {"previous_move", "previous_pgn"} else "next_move"
+				)
 			elif action.name in {
 				"announce_clock", "analysis_eval", "analysis_best", "analysis_play_best",
 				"analysis_prev_line", "analysis_next_line", "toggle_engine_analysis",
@@ -746,6 +747,8 @@ class ChessDialog(wx.Dialog):
 		self._reset_ray_cycle()
 		if self._display_square != previous:
 			self.focus_selected_square()
+		else:
+			self._announce(f"Board edge. {self._square_accessible_name(previous)}")
 
 	def _activate_square(self) -> None:
 		if self.controller.mode is AppMode.ONLINE_GAME and not self.controller.is_live_online_position:
@@ -755,6 +758,8 @@ class ChessDialog(wx.Dialog):
 			self._announce("Engine variations are read only.")
 			return
 		if self._analysis_branch is not None and self.controller.interaction_mode is InteractionMode.ANALYZE:
+			if not self._guard_analysis_mode():
+				return
 			self._activate_analysis_square()
 			return
 		if self.controller.interaction_mode is InteractionMode.VIEW:
@@ -814,6 +819,8 @@ class ChessDialog(wx.Dialog):
 		self._reset_ray_cycle()
 
 	def _activate_analysis_square(self) -> None:
+		if not self._guard_analysis_mode():
+			return
 		branch = self._analysis_branch
 		if branch is None:
 			return
@@ -852,6 +859,7 @@ class ChessDialog(wx.Dialog):
 		try:
 			self.engine_exploration.cancel()
 			self._stop_branch_analysis()
+			self._leave_variation()
 			branch.push_notation(move.uci(), source="user")
 			self.analysis_modes.clear_exploration_lines()
 		except ValueError as error:
@@ -860,12 +868,18 @@ class ChessDialog(wx.Dialog):
 		self._analysis_move_origin = None
 		self._analysis_square = move.uci()[2:4]
 		self._render_all()
+		self._branch_position_changed()
 		self._announce(san, category=AnnouncementCategory.USER_REQUESTED)
 
 	def _render_all(self) -> None:
 		if self._variation_navigator is not None:
 			try:
-				self._variation_navigator.assert_current(self.controller.position_id)
+				position_id = (
+					self._analysis_branch.position_id
+					if self.controller.interaction_mode is InteractionMode.ANALYZE and self._analysis_branch is not None
+					else self.controller.position_id
+				)
+				self._variation_navigator.assert_current(position_id)
 			except StaleVariationError:
 				self._variation_navigator = None
 		board = self._display_board
@@ -1014,6 +1028,8 @@ class ChessDialog(wx.Dialog):
 			self.controller.select_square(coordinate)
 		self._reset_ray_cycle()
 		self.focus_selected_square()
+		if self._display_square == current_square:
+			self._announce_square()
 
 	def _announce_ray(self, *, diagonal: bool, reverse: bool) -> None:
 		if self._ray_square != self._display_square:
@@ -1079,14 +1095,18 @@ class ChessDialog(wx.Dialog):
 				self._announce("Engine variations are read only.")
 				return False
 			if self.controller.interaction_mode is InteractionMode.ANALYZE:
+				if not self._guard_analysis_mode():
+					return False
 				if self._analysis_branch is None:
 					self.analysis_modes.set_mode(InteractionMode.ANALYZE)
 				self.engine_exploration.cancel()
 				self._stop_branch_analysis()
+				self._leave_variation()
 				self._analysis_branch.push_notation(command.argument, source="user")
 				self.analysis_modes.clear_exploration_lines()
 				self._analysis_move_origin = None
 				self._render_all()
+				self._branch_position_changed()
 				self._announce(self._analysis_branch.current_node.san, category=AnnouncementCategory.USER_REQUESTED)
 				return True
 			if self.controller.mode is AppMode.PGN_REVIEW:
@@ -1145,6 +1165,8 @@ class ChessDialog(wx.Dialog):
 				"mode_play": InteractionMode.PLAY,
 			}[name]
 			try:
+				if mode is not InteractionMode.ANALYZE:
+					self._branch_analysis_auto = False
 				self.engine_controller.stop_analysis()
 				if mode is not InteractionMode.ANALYZE:
 					self.engine_exploration.cancel()
@@ -1160,6 +1182,7 @@ class ChessDialog(wx.Dialog):
 				line = self.analysis_modes.select_line(int(argument))
 				self._analysis_square = self.controller.focused_square
 				self._render_all()
+				self._branch_position_changed()
 				self._announce_line_summary(line)
 			except ValueError as error:
 				self._announce(str(error))
@@ -1178,17 +1201,20 @@ class ChessDialog(wx.Dialog):
 		elif name in ("analysis_parent", "analysis_root", "analysis_undo", "analysis_redo"):
 			self._navigate_analysis_branch(name, argument)
 		elif name == "analysis_back":
+			self._branch_analysis_auto = False
 			self.engine_exploration.cancel()
 			self.analysis_modes.set_mode(InteractionMode.VIEW)
 			self._render_all()
 		elif name == "previous_move":
 			if self.controller.interaction_mode is InteractionMode.ANALYZE:
+				self._branch_analysis_auto = False
 				self.engine_exploration.cancel()
 				self._stop_branch_analysis()
 				self.analysis_modes.set_mode(InteractionMode.VIEW)
 			self._navigate_pgn(forward=False)
 		elif name == "next_move":
 			if self.controller.interaction_mode is InteractionMode.ANALYZE:
+				self._branch_analysis_auto = False
 				self.engine_exploration.cancel()
 				self._stop_branch_analysis()
 				self.analysis_modes.set_mode(InteractionMode.VIEW)
@@ -1220,7 +1246,19 @@ class ChessDialog(wx.Dialog):
 		elif name == "return_live":
 			self._announce("Use live in the Watch Game workspace to return to the latest spectator position.")
 		elif name == "analysis_stop":
-			self.engine_exploration.cancel()
+			was_auto_running = self._branch_analysis_auto
+			self._branch_analysis_auto = False
+			exploration_stopped = self.engine_exploration.cancel()
+			if self.controller.interaction_mode is InteractionMode.ANALYZE and self._analysis_branch is not None:
+				was_running = was_auto_running or exploration_stopped or self._branch_analysis_search_id is not None
+				was_running = self.engine_controller.stop_analysis() or was_running
+				self._stop_branch_analysis()
+				self._announce(
+					"Stopped analysis of the current branch."
+					if was_running
+					else "No analysis is running for the current branch."
+				)
+				return
 			self._stop_branch_analysis()
 			self._stop_engine_analysis(None)
 
@@ -1228,6 +1266,8 @@ class ChessDialog(wx.Dialog):
 		try:
 			if self.controller.interaction_mode is not InteractionMode.ANALYZE:
 				self.analysis_modes.set_mode(InteractionMode.ANALYZE)
+			if not self._guard_analysis_mode():
+				return
 			branch = self.analysis_modes.active_branch
 			if branch is None:
 				raise ValueError("Analysis branch is unavailable")
@@ -1245,24 +1285,28 @@ class ChessDialog(wx.Dialog):
 			callback = lambda result: wx.CallAfter(self._apply_exploration_result, branch, result)
 			if name == "analysis_lines":
 				count = int(path_text)
+				request_speech = format_exploration_request((), plies, line_count=count)
 				self.engine_exploration.explore_lines(
 					branch.current_fen, branch.position_id, count, plies, self._engine_options(),
 					authorize=self._can_analyze_mode, is_current=is_current, callback=callback,
 				)
 			else:
 				rank_path = tuple(int(rank) for rank in path_text.split(">"))
+				request_speech = format_exploration_request(rank_path, plies)
 				self.engine_exploration.explore_line(
 					branch.current_fen, branch.position_id, rank_path, plies, self._engine_options(),
 					authorize=self._can_analyze_mode, is_current=is_current, callback=callback,
 				)
-			self._announce("Exploring engine lines.", category=AnnouncementCategory.APPLICATION_STATE)
+			self._announce(request_speech, category=AnnouncementCategory.APPLICATION_STATE)
 		except (PolicyError, ValueError, RuntimeError) as error:
 			self._announce(str(error))
 
 	def _analyze_branch_position(self, action: str, rank: int = 1) -> None:
 		branch = self._analysis_branch
-		if branch is None or not self._can_analyze_mode():
+		if branch is None:
 			self._announce("Analysis is not allowed for this source position.")
+			return
+		if not self._guard_analysis_mode():
 			return
 		self.engine_exploration.cancel()
 		self.engine_controller.stop_analysis()
@@ -1289,8 +1333,10 @@ class ChessDialog(wx.Dialog):
 			self._branch_analysis_search_id = None
 		if (
 			self._analysis_branch is not branch or branch.position_id != position_id
-			or self.controller.interaction_mode is not InteractionMode.ANALYZE or not self._can_analyze_mode()
+			or self.controller.interaction_mode is not InteractionMode.ANALYZE
 		):
+			return
+		if not self._guard_analysis_mode():
 			return
 		if result.status is AnalysisStatus.CANCELLED:
 			return
@@ -1298,6 +1344,22 @@ class ChessDialog(wx.Dialog):
 			self._announce(format_engine_error(result.error.code) if result.error else "Engine analysis failed.")
 			return
 		branch.associate_engine_result(result)
+		self._analysis_result = result
+		self.engine_results.Set([format_variation(variation, "standard") for variation in result.variations])
+		if result.variations:
+			self.engine_results.SetSelection(0)
+		if action == "play_best":
+			if not result.variations or not result.variations[0].uci_moves:
+				self._announce("No best move is available from the current analysis.")
+				return
+			move = branch.push_notation(result.variations[0].uci_moves[0], source="engine")
+			self.analysis_modes.clear_exploration_lines()
+			self._analysis_move_origin = None
+			self._analysis_square = move.uci[2:4]
+			self._render_all()
+			self._branch_position_changed()
+			self._announce(f"Applied {move.san} to the analysis branch.")
+			return
 		if action == "evaluation":
 			self._announce(format_evaluation(result.variations[0]) if result.variations else "Evaluation unavailable.")
 		else:
@@ -1326,12 +1388,47 @@ class ChessDialog(wx.Dialog):
 	def _announce_line_summary(self, line) -> None:
 		self._announce(format_exploration_line(line))
 
+	def _guard_analysis_mode(self) -> bool:
+		try:
+			self.analysis_modes.require_analyze()
+		except PolicyError as error:
+			self._branch_analysis_auto = False
+			self.engine_controller.stop_analysis()
+			self.engine_exploration.cancel()
+			self._stop_branch_analysis()
+			self._render_all()
+			self._announce(str(error))
+			return False
+		return True
+
+	def _branch_position_changed(self) -> None:
+		branch = self.analysis_modes.active_branch
+		result = branch.current_node.evaluation if branch is not None else None
+		self._analysis_result = result
+		if result is None:
+			self.engine_results.Clear()
+		else:
+			self.engine_results.Set([format_variation(variation, "standard") for variation in result.variations])
+			if result.variations:
+				self.engine_results.SetSelection(0)
+		if (
+			self._branch_analysis_auto
+			and self.controller.interaction_mode is InteractionMode.ANALYZE
+			and self._can_analyze_mode()
+		):
+			self._analyze_branch_position("evaluation")
+
 	def _navigate_analysis_branch(self, action: str, argument: str | None = None) -> None:
+		if not self._guard_analysis_mode():
+			return
 		branch = self.analysis_modes.active_branch
 		if branch is None:
 			self._announce("Enter Analyze mode first.")
 			return
 		try:
+			self.engine_exploration.cancel()
+			self._stop_branch_analysis()
+			self._leave_variation()
 			if action == "analysis_branch" or action == "analysis_redo" and argument:
 				children = branch.current_children
 				index = int(argument or "1") - 1
@@ -1355,6 +1452,7 @@ class ChessDialog(wx.Dialog):
 		self._analysis_move_origin = None
 		self._analysis_square = node.uci[2:4] if node.uci else self.controller.focused_square
 		self._render_all()
+		self._branch_position_changed()
 		self._announce(node.san or "Analysis branch root.")
 
 	def _announce_opponent(self) -> None:
@@ -3002,6 +3100,21 @@ class ChessDialog(wx.Dialog):
 			self._announce("Unable to start engine analysis. Check the engine path and settings.")
 
 	def _toggle_engine_analysis(self) -> None:
+		if self.controller.interaction_mode is InteractionMode.ANALYZE:
+			if self._branch_analysis_auto:
+				self._branch_analysis_auto = False
+				self._stop_branch_analysis()
+				self._announce("Stopped analysis of the current branch position.")
+			else:
+				if not self._guard_analysis_mode():
+					return
+				self._branch_analysis_auto = True
+				self._analyze_branch_position("evaluation")
+				if self._branch_analysis_search_id is None:
+					self._branch_analysis_auto = False
+					return
+				self._announce("Automatic analysis enabled for the current analysis branch.")
+			return
 		if self.engine_controller.auto_analysis_enabled:
 			self._stop_engine_analysis(None)
 		else:
@@ -3023,6 +3136,14 @@ class ChessDialog(wx.Dialog):
 		require_base_position: bool = True,
 		pending_action: str | None = None,
 	) -> AnalysisResult | None:
+		if self.controller.interaction_mode is InteractionMode.ANALYZE and self._analysis_branch is not None:
+			if not self._guard_analysis_mode():
+				return None
+			result = self._analysis_branch.current_node.evaluation
+			if result is None or result.status is not AnalysisStatus.COMPLETE:
+				self._announce("No current engine analysis is available for this analysis branch.")
+				return None
+			return result
 		try:
 			self.controller.require_capability(Capability.ENGINE_RECOMMENDATIONS)
 		except PolicyError:
@@ -3079,8 +3200,17 @@ class ChessDialog(wx.Dialog):
 		)
 
 	def _play_best_move(self) -> None:
+		if self.controller.interaction_mode is InteractionMode.ANALYZE:
+			self._analyze_branch_position("play_best")
+			return
+		if self.controller.interaction_mode is InteractionMode.VIEW:
+			self._announce("Switch to Analyze or Play mode before applying an engine move.")
+			return
 		if self.controller.mode is AppMode.PGN_REVIEW:
 			self._announce("Playing the best move is unavailable in an archived game. Start an analysis branch first.")
+			return
+		if self.controller.interaction_mode is not InteractionMode.PLAY:
+			self._announce("Switch to Analyze or Play mode before applying an engine move.")
 			return
 		result = self._current_engine_result(pending_action="play_best_move")
 		if result is None:
@@ -3094,15 +3224,27 @@ class ChessDialog(wx.Dialog):
 				return
 			self._step_variation_forward()
 			return
+		uci = result.variations[0].uci_moves[0]
+		if self.controller.mode is AppMode.ONLINE_GAME:
+			self._submit_online_move(uci)
+			return
 		try:
-			move = self.controller.play_notation(result.variations[0].uci_moves[0])
+			snapshot = self.game_controller.session.snapshot
+			if snapshot.status.value != "active":
+				self._announce("The offline game is not active.")
+				return
+			current_player = snapshot.white if snapshot.turn == "white" else snapshot.black
+			if current_player.kind.value != "human":
+				self._announce("It is the engine's turn.")
+				return
+			self.game_controller.request_move(uci)
+			self._announce(f"Submitted best move {result.variations[0].san_moves[0]}.")
 		except (PolicyError, ValueError):
 			self._announce("Playing the best move is unavailable in this position.")
-			return
-		self._render_move(move)
-		self._announce_move(move)
 
 	def _cycle_analysis_line(self, *, forward: bool) -> None:
+		if self.controller.interaction_mode is InteractionMode.ANALYZE and not self._guard_analysis_mode():
+			return
 		if (
 			self.controller.interaction_mode is InteractionMode.ANALYZE
 			and self.analysis_modes.selected_line is not None
@@ -3117,6 +3259,7 @@ class ChessDialog(wx.Dialog):
 				return
 			self._analysis_square = self.analysis_modes.active_branch.current_node.uci[2:4]
 			self._render_all()
+			self._branch_position_changed()
 			self._announce(move)
 			return
 		result = self._current_engine_result(require_base_position=False)
@@ -3169,7 +3312,13 @@ class ChessDialog(wx.Dialog):
 
 	def _select_engine_variation(self, _event: wx.CommandEvent) -> None:
 		result = self._analysis_result
-		if result is None or not self.engine_controller.is_result_current(result):
+		branch_result = (
+			self.controller.interaction_mode is InteractionMode.ANALYZE
+			and self._analysis_branch is not None
+			and result is self._analysis_branch.current_node.evaluation
+			and self._guard_analysis_mode()
+		)
+		if result is None or (not branch_result and not self.engine_controller.is_result_current(result)):
 			return
 		selection = self.engine_results.GetSelection()
 		if selection == wx.NOT_FOUND:
@@ -3177,7 +3326,7 @@ class ChessDialog(wx.Dialog):
 		try:
 			self._variation_navigator = VariationNavigator(result.fen, result.variations, result.position_id)
 			variation = self._variation_navigator.select_variation(result.variations[selection].rank)
-			self._selection_before_variation = self.controller.focused_square
+			self._selection_before_variation = self._display_square
 			self._variation_square = self._selection_before_variation
 			self._render_all()
 			self._announce(format_variation(variation, "detailed"))
@@ -3192,7 +3341,11 @@ class ChessDialog(wx.Dialog):
 			self._announce("Select an engine candidate first.")
 			return
 		try:
-			self._variation_navigator.assert_current(self.controller.position_id)
+			self._variation_navigator.assert_current(
+				self._analysis_branch.position_id
+				if self.controller.interaction_mode is InteractionMode.ANALYZE and self._analysis_branch is not None
+				else self.controller.position_id
+			)
 			move = self._variation_navigator.move_forward()
 			if move is None:
 				self._announce("End of this principal variation.")
@@ -3209,7 +3362,11 @@ class ChessDialog(wx.Dialog):
 			self._announce("Select an engine candidate first.")
 			return
 		try:
-			self._variation_navigator.assert_current(self.controller.position_id)
+			self._variation_navigator.assert_current(
+				self._analysis_branch.position_id
+				if self.controller.interaction_mode is InteractionMode.ANALYZE and self._analysis_branch is not None
+				else self.controller.position_id
+			)
 			move = self._variation_navigator.move_backward()
 			if move is None:
 				self._announce("At the start of this principal variation.")
@@ -3225,7 +3382,10 @@ class ChessDialog(wx.Dialog):
 		if self._variation_navigator is None:
 			return
 		self._variation_navigator = None
-		self.controller.select_square(self._selection_before_variation)
+		if self.controller.interaction_mode is InteractionMode.ANALYZE and self._analysis_branch is not None:
+			self._analysis_square = self._selection_before_variation
+		else:
+			self.controller.select_square(self._selection_before_variation)
 		self._render_all()
 		self._announce("Returned to the game position.")
 
@@ -3942,11 +4102,13 @@ class WatchGameDialog(wx.Dialog):
 		self._analysis_move_origin: str | None = None
 		self._view_snapshot_override: ViewSnapshot | None = None
 		self._branch_analysis_search_id: str | None = None
+		self._branch_analysis_auto = False
 		self._analysis_mode_state = InteractionModeState(InteractionMode.VIEW)
 		self._unsubscribe_cursor = self.cursor.subscribe_position_changes(self._on_view_position_changed)
 		self._analysis_result: AnalysisResult | None = None
 		self._pending_engine_action: str | None = None
 		self._variation_navigator: VariationNavigator | None = None
+		self._variation_from_branch = False
 		self._pgn_text: str | None = None
 		self._spectator_history: SpectatorHistory | None = None
 		self._time_control: str | None = None
@@ -3982,10 +4144,10 @@ class WatchGameDialog(wx.Dialog):
 			board_panel,
 			label=(
 				"Arrows: navigate. O: square. L: last move. C: last capture. M: legal moves. F: flip. "
-			"Shift+A/D: previous/next move. Home: return to the latest available live position. "
+			"Shift+A/D and Page Up/Down: previous/next move. Home: return to the latest available live position. "
 			"End: return to the latest confirmed PGN position. "
-			"Z: toggle local engine analysis. V/G: evaluation/best move; best N in commands speaks candidate N. "
-			"Alt+Shift+A/D: previous/next engine line. Shift+G cannot play a watched move. "
+			"T: clocks. Ctrl+F: FEN. Ctrl+O passes through. Z: toggle analysis. V/G: evaluation/best move. "
+			"Alt+Shift+A/D: candidates or selected line. In Analyze, Shift+G applies only to the branch. "
 			"I: commands. Escape: close. "
 				+ feed_instruction
 			),
@@ -4361,6 +4523,7 @@ class WatchGameDialog(wx.Dialog):
 			self._view_snapshot_override = None
 		self._pending_engine_action = None
 		self._variation_navigator = None
+		self._variation_from_branch = False
 		self._variation_root_fen = None
 		self._variation_root_position_id = None
 		self.engine_results.Clear()
@@ -4373,6 +4536,11 @@ class WatchGameDialog(wx.Dialog):
 	def _on_square_button(self, coordinate: str) -> None:
 		self._focus_square(coordinate)
 		if self._analysis_mode_state.mode is InteractionMode.ANALYZE:
+			if self._variation_navigator is not None:
+				self._announce("Engine variations are read only. Return to the branch position before making a move.")
+				return
+			if not self._guard_analysis_mode():
+				return
 			self._activate_analysis_square()
 			return
 		self._announce(
@@ -4382,6 +4550,11 @@ class WatchGameDialog(wx.Dialog):
 		)
 
 	def _activate_analysis_square(self) -> None:
+		if self._variation_navigator is not None:
+			self._announce("Engine variations are read only. Return to the branch position before making a move.")
+			return
+		if not self._guard_analysis_mode():
+			return
 		branch = self._analysis_branch
 		if branch is None:
 			return
@@ -4425,6 +4598,7 @@ class WatchGameDialog(wx.Dialog):
 		self._analysis_square = move.uci()[2:4]
 		self._focused_square = self._analysis_square
 		self._render_position()
+		self._branch_position_changed()
 		self._announce(san, category=AnnouncementCategory.USER_REQUESTED)
 
 	def _focus_square(self, coordinate: str) -> None:
@@ -4470,9 +4644,13 @@ class WatchGameDialog(wx.Dialog):
 			file_delta, rank_delta = deltas[action.argument]
 			if not self._white_at_bottom:
 				file_delta, rank_delta = -file_delta, -rank_delta
+			previous_square = self._focused_square
 			file_index = min(7, max(0, ord(self._focused_square[0]) - 97 + file_delta))
 			rank_index = min(7, max(0, int(self._focused_square[1]) - 1 + rank_delta))
-			self._focus_square(f"{chr(97 + file_index)}{rank_index + 1}")
+			target = f"{chr(97 + file_index)}{rank_index + 1}"
+			self._focus_square(target)
+			if target == previous_square:
+				self._announce(f"Board edge. {square_accessible_name(self._display_board, target)}")
 		elif action.name == "command_input":
 			self.command_input.SetFocus()
 			self.command_input.SetSelection(-1, -1)
@@ -4492,6 +4670,10 @@ class WatchGameDialog(wx.Dialog):
 			self._announce_legal_moves(captures_only=action.name == "announce_legal_captures")
 		elif action.name == "flip":
 			self._flip_board()
+		elif action.name == "announce_fen":
+			self._announce(f"FEN: {self._display_board.fen}")
+		elif action.name == "announce_clock":
+			self._announce_clock()
 		elif action.name in {"previous_move", "previous_pgn"}:
 			self._previous_move()
 		elif action.name in {"next_move", "next_pgn"}:
@@ -4506,9 +4688,17 @@ class WatchGameDialog(wx.Dialog):
 		elif action.name == "cycle_piece_reverse":
 			self._cycle_piece(action.argument, reverse=True)
 		elif action.name == "navigate_rank":
-			self._focus_square(self._focused_square[0] + action.argument)
+			previous = self._focused_square
+			target = self._focused_square[0] + action.argument
+			self._focus_square(target)
+			if target == previous:
+				self._announce(format_square(self._display_board, target))
 		elif action.name == "navigate_file":
-			self._focus_square(action.argument + self._focused_square[1])
+			previous = self._focused_square
+			target = action.argument + self._focused_square[1]
+			self._focus_square(target)
+			if target == previous:
+				self._announce(format_square(self._display_board, target))
 
 	def _on_command(self, _event: wx.CommandEvent) -> None:
 		result = execute_board_command(self.command_input.GetValue(), self._execute_command)
@@ -4532,6 +4722,11 @@ class WatchGameDialog(wx.Dialog):
 			return True
 		elif command.name == "move":
 			if self._analysis_mode_state.mode is InteractionMode.ANALYZE and self._analysis_branch is not None:
+				if not self._guard_analysis_mode():
+					return False
+				if self._variation_navigator is not None:
+					self._announce("Engine variations are read only. Return to the branch position before making a move.")
+					return False
 				self.engine_exploration.cancel()
 				self._stop_branch_analysis()
 				self._analysis_branch.push_notation(command.argument, source="user")
@@ -4539,6 +4734,7 @@ class WatchGameDialog(wx.Dialog):
 				self._analysis_move_origin = None
 				self._analysis_square = self._focused_square
 				self._render_position()
+				self._branch_position_changed()
 				self._announce(self._analysis_branch.current_node.san, category=AnnouncementCategory.USER_REQUESTED)
 				return True
 			raise ValueError("Moves cannot be submitted from Watch Game. Switch to Analyze mode for hypothetical moves.")
@@ -4551,6 +4747,8 @@ class WatchGameDialog(wx.Dialog):
 			mode = {"mode_view": InteractionMode.VIEW, "mode_analyze": InteractionMode.ANALYZE,
 				"mode_play": InteractionMode.PLAY}[name]
 			try:
+				if mode is not InteractionMode.ANALYZE:
+					self._branch_analysis_auto = False
 				self.engine_controller.stop_analysis()
 				if mode is not InteractionMode.ANALYZE:
 					self.engine_exploration.cancel()
@@ -4565,6 +4763,7 @@ class WatchGameDialog(wx.Dialog):
 				line = self.analysis_modes.select_line(int(argument))
 				self._focused_square = self._analysis_square
 				self._render_position()
+				self._branch_position_changed()
 				self._announce_line_summary(line)
 			except ValueError as error:
 				self._announce(str(error))
@@ -4585,6 +4784,7 @@ class WatchGameDialog(wx.Dialog):
 			self._stop_branch_analysis()
 			self._navigate_analysis_branch(name, argument)
 		elif name == "analysis_back":
+			self._branch_analysis_auto = False
 			self.engine_exploration.cancel()
 			self.analysis_modes.set_mode(InteractionMode.VIEW)
 			self._render_position()
@@ -4597,7 +4797,19 @@ class WatchGameDialog(wx.Dialog):
 		elif name == "latest_position":
 			self._latest_position()
 		elif name == "analysis_stop":
-			self.engine_exploration.cancel()
+			was_auto_running = self._branch_analysis_auto
+			self._branch_analysis_auto = False
+			exploration_stopped = self.engine_exploration.cancel()
+			if self._analysis_mode_state.mode is InteractionMode.ANALYZE and self._analysis_branch is not None:
+				was_running = was_auto_running or exploration_stopped or self._branch_analysis_search_id is not None
+				was_running = self.engine_controller.stop_analysis() or was_running
+				self._stop_branch_analysis()
+				self._announce(
+					"Stopped analysis of the current branch."
+					if was_running
+					else "No analysis is running for the current branch."
+				)
+				return
 			self._stop_branch_analysis()
 			self._stop_analysis()
 		elif name == "analysis_eval":
@@ -4611,7 +4823,10 @@ class WatchGameDialog(wx.Dialog):
 			else:
 				self._announce_best_move(int(argument) if argument else 1)
 		elif name == "analysis_play_best":
-			self._announce("Watched games are read only. Shift+G cannot play a move here.")
+			if self._analysis_mode_state.mode is InteractionMode.ANALYZE:
+				self._analyze_branch_position("play_best")
+			else:
+				self._announce("Watched game positions are read only. Switch to Analyze to apply a hypothetical engine move.")
 		elif name == "toggle_engine_analysis":
 			self._toggle_analysis()
 		elif name == "analysis_prev_line":
@@ -4623,6 +4838,8 @@ class WatchGameDialog(wx.Dialog):
 		try:
 			if self._analysis_mode_state.mode is not InteractionMode.ANALYZE:
 				self.analysis_modes.set_mode(InteractionMode.ANALYZE)
+			if not self._guard_analysis_mode():
+				return
 			branch = self.analysis_modes.active_branch
 			if branch is None:
 				raise ValueError("Analysis branch is unavailable")
@@ -4636,24 +4853,30 @@ class WatchGameDialog(wx.Dialog):
 			)
 			callback = lambda result: wx.CallAfter(self._apply_exploration_result, branch, result)
 			if name == "analysis_lines":
+				count = int(path_text)
+				request_speech = format_exploration_request((), plies, line_count=count)
 				self.engine_exploration.explore_lines(
-					branch.current_fen, branch.position_id, int(path_text), plies, self._engine_options(),
+					branch.current_fen, branch.position_id, count, plies, self._engine_options(),
 					authorize=self._can_analyze_mode, is_current=is_current, callback=callback,
 				)
 			else:
+				rank_path = tuple(int(rank) for rank in path_text.split(">"))
+				request_speech = format_exploration_request(rank_path, plies)
 				self.engine_exploration.explore_line(
-					branch.current_fen, branch.position_id, tuple(int(rank) for rank in path_text.split(">")),
+					branch.current_fen, branch.position_id, rank_path,
 					plies, self._engine_options(), authorize=self._can_analyze_mode,
 					is_current=is_current, callback=callback,
 				)
-			self._announce("Exploring engine lines.", category=AnnouncementCategory.APPLICATION_STATE)
+			self._announce(request_speech, category=AnnouncementCategory.APPLICATION_STATE)
 		except (PolicyError, ValueError, RuntimeError) as error:
 			self._announce(str(error))
 
 	def _analyze_branch_position(self, action: str, rank: int = 1) -> None:
 		branch = self._analysis_branch
-		if branch is None or not self._can_analyze_mode():
+		if branch is None:
 			self._announce("Analysis is not allowed for this source position.")
+			return
+		if not self._guard_analysis_mode():
 			return
 		self.engine_exploration.cancel()
 		self.engine_controller.stop_analysis()
@@ -4680,8 +4903,10 @@ class WatchGameDialog(wx.Dialog):
 			self._branch_analysis_search_id = None
 		if (
 			self._analysis_branch is not branch or branch.position_id != position_id
-			or self._analysis_mode_state.mode is not InteractionMode.ANALYZE or not self._can_analyze_mode()
+			or self._analysis_mode_state.mode is not InteractionMode.ANALYZE
 		):
+			return
+		if not self._guard_analysis_mode():
 			return
 		if result.status is AnalysisStatus.CANCELLED:
 			return
@@ -4689,6 +4914,23 @@ class WatchGameDialog(wx.Dialog):
 			self._announce(format_engine_error(result.error.code) if result.error else "Engine analysis failed.")
 			return
 		branch.associate_engine_result(result)
+		self._analysis_result = result
+		self.engine_results.Set([format_variation(variation, "standard") for variation in result.variations])
+		if result.variations:
+			self.engine_results.SetSelection(0)
+		if action == "play_best":
+			if not result.variations or not result.variations[0].uci_moves:
+				self._announce("No best move is available from the current analysis.")
+				return
+			move = branch.push_notation(result.variations[0].uci_moves[0], source="engine")
+			self.analysis_modes.clear_exploration_lines()
+			self._analysis_move_origin = None
+			self._analysis_square = move.uci[2:4]
+			self._focused_square = self._analysis_square
+			self._render_position()
+			self._branch_position_changed()
+			self._announce(f"Applied {move.san} to the analysis branch.")
+			return
 		if action == "evaluation":
 			self._announce(format_evaluation(result.variations[0]) if result.variations else "Evaluation unavailable.")
 		else:
@@ -4711,7 +4953,39 @@ class WatchGameDialog(wx.Dialog):
 	def _announce_line_summary(self, line) -> None:
 		self._announce(format_exploration_line(line))
 
+	def _guard_analysis_mode(self) -> bool:
+		try:
+			self.analysis_modes.require_analyze()
+		except PolicyError as error:
+			self._branch_analysis_auto = False
+			self.engine_controller.stop_analysis()
+			self.engine_exploration.cancel()
+			self._stop_branch_analysis()
+			self._render_position()
+			self._announce(str(error))
+			return False
+		return True
+
+	def _branch_position_changed(self) -> None:
+		branch = self.analysis_modes.active_branch
+		result = branch.current_node.evaluation if branch is not None else None
+		self._analysis_result = result
+		if result is None:
+			self.engine_results.Clear()
+		else:
+			self.engine_results.Set([format_variation(variation, "standard") for variation in result.variations])
+			if result.variations:
+				self.engine_results.SetSelection(0)
+		if (
+			self._branch_analysis_auto
+			and self._analysis_mode_state.mode is InteractionMode.ANALYZE
+			and self._can_analyze_mode()
+		):
+			self._analyze_branch_position("evaluation")
+
 	def _navigate_analysis_branch(self, action: str, argument: str | None = None) -> None:
+		if not self._guard_analysis_mode():
+			return
 		branch = self.analysis_modes.active_branch
 		if branch is None:
 			self._announce("Enter Analyze mode first.")
@@ -4719,6 +4993,7 @@ class WatchGameDialog(wx.Dialog):
 		try:
 			self.engine_exploration.cancel()
 			self._stop_branch_analysis()
+			self._leave_variation()
 			if action == "analysis_branch" or action == "analysis_redo" and argument:
 				children = branch.current_children
 				index = int(argument or "1") - 1
@@ -4738,6 +5013,7 @@ class WatchGameDialog(wx.Dialog):
 		self._analysis_square = node.uci[2:4] if node.uci else self._focused_square
 		self._focused_square = self._analysis_square
 		self._render_position()
+		self._branch_position_changed()
 		self._announce(node.san or "Analysis branch root.")
 
 	def _announce(
@@ -4764,6 +5040,7 @@ class WatchGameDialog(wx.Dialog):
 
 	def _previous_move(self) -> None:
 		if self._analysis_mode_state.mode is InteractionMode.ANALYZE:
+			self._branch_analysis_auto = False
 			self.engine_exploration.cancel()
 			self._stop_branch_analysis()
 			self.analysis_modes.set_mode(InteractionMode.VIEW)
@@ -4777,6 +5054,7 @@ class WatchGameDialog(wx.Dialog):
 
 	def _next_move(self) -> None:
 		if self._analysis_mode_state.mode is InteractionMode.ANALYZE:
+			self._branch_analysis_auto = False
 			self.engine_exploration.cancel()
 			self._stop_branch_analysis()
 			self.analysis_modes.set_mode(InteractionMode.VIEW)
@@ -4790,6 +5068,7 @@ class WatchGameDialog(wx.Dialog):
 
 	def _first_position(self) -> None:
 		if self._analysis_mode_state.mode is InteractionMode.ANALYZE:
+			self._branch_analysis_auto = False
 			self.engine_exploration.cancel()
 			self._stop_branch_analysis()
 			self.analysis_modes.set_mode(InteractionMode.VIEW)
@@ -4803,6 +5082,7 @@ class WatchGameDialog(wx.Dialog):
 
 	def _latest_position(self) -> None:
 		if self._analysis_mode_state.mode is InteractionMode.ANALYZE:
+			self._branch_analysis_auto = False
 			self.engine_exploration.cancel()
 			self._stop_branch_analysis()
 			self.analysis_modes.set_mode(InteractionMode.VIEW)
@@ -4816,6 +5096,7 @@ class WatchGameDialog(wx.Dialog):
 
 	def _return_live(self) -> None:
 		if self._analysis_mode_state.mode is InteractionMode.ANALYZE:
+			self._branch_analysis_auto = False
 			self.engine_exploration.cancel()
 			self._stop_branch_analysis()
 			self.analysis_modes.set_mode(InteractionMode.VIEW)
@@ -4883,6 +5164,17 @@ class WatchGameDialog(wx.Dialog):
 			self.board_grid.Add(self.square_buttons[square], 1, wx.EXPAND)
 		self.board_grid.Layout()
 		self._focus_square(self._focused_square)
+		self._announce("Board flipped. White at bottom." if self._white_at_bottom else "Board flipped. Black at bottom.")
+
+	def _announce_clock(self) -> None:
+		snapshot = self._last_snapshot
+		if snapshot is None or snapshot.white_centiseconds is None or snapshot.black_centiseconds is None:
+			self._announce("Clock information is unavailable for this position.")
+			return
+		self._announce(
+			f"White {self._format_clock(snapshot.white_centiseconds)}. "
+			f"Black {self._format_clock(snapshot.black_centiseconds)}."
+		)
 
 	def _cycle_piece(self, symbol: str, *, reverse: bool) -> None:
 		board = self._display_board.board
@@ -4926,6 +5218,21 @@ class WatchGameDialog(wx.Dialog):
 			self._announce("Unable to start engine analysis. Check the engine path and settings.")
 
 	def _toggle_analysis(self) -> None:
+		if self._analysis_mode_state.mode is InteractionMode.ANALYZE:
+			if self._branch_analysis_auto:
+				self._branch_analysis_auto = False
+				self._stop_branch_analysis()
+				self._announce("Stopped analysis of the current branch position.")
+			else:
+				if not self._guard_analysis_mode():
+					return
+				self._branch_analysis_auto = True
+				self._analyze_branch_position("evaluation")
+				if self._branch_analysis_search_id is None:
+					self._branch_analysis_auto = False
+					return
+				self._announce("Automatic analysis enabled for the current analysis branch.")
+			return
 		if self.engine_controller.auto_analysis_enabled:
 			self._stop_analysis()
 		else:
@@ -4938,6 +5245,14 @@ class WatchGameDialog(wx.Dialog):
 		self._announce("Stopping engine analysis." if stopped else "No engine analysis is running.")
 
 	def _current_result(self, *, pending_action: str | None = None) -> AnalysisResult | None:
+		if self._analysis_mode_state.mode is InteractionMode.ANALYZE and self._analysis_branch is not None:
+			if not self._guard_analysis_mode():
+				return None
+			result = self._analysis_branch.current_node.evaluation
+			if result is None or result.status is not AnalysisStatus.COMPLETE:
+				self._announce("No current engine analysis is available for this analysis branch.")
+				return None
+			return result
 		result = self._analysis_result
 		if result is None or result.status is not AnalysisStatus.COMPLETE or not self.engine_controller.is_result_current(result):
 			if pending_action and self.engine_controller.auto_analysis_enabled:
@@ -5005,11 +5320,18 @@ class WatchGameDialog(wx.Dialog):
 		selection = self.engine_results.GetSelection()
 		if result is None or selection == wx.NOT_FOUND:
 			return
+		branch_result = (
+			self._analysis_mode_state.mode is InteractionMode.ANALYZE
+			and self._analysis_branch is not None
+			and result is self._analysis_branch.current_node.evaluation
+		)
 		self._variation_navigator = VariationNavigator(result.fen, result.variations, result.position_id)
 		self._variation_navigator.select_variation(result.variations[selection].rank)
 		self._variation_root_fen = result.fen
 		self._variation_root_position_id = result.position_id
-		self._sync_variation_analysis_position()
+		self._variation_from_branch = branch_result
+		if not branch_result:
+			self._sync_variation_analysis_position()
 		self._render_position()
 		self._announce(format_variation(result.variations[selection], "detailed"))
 
@@ -5039,7 +5361,10 @@ class WatchGameDialog(wx.Dialog):
 
 	def _sync_variation_analysis_position(self, *, clear_results: bool = False) -> None:
 		navigator = self._variation_navigator
-		if navigator is None or self._variation_root_fen is None or self._variation_root_position_id is None:
+		if (
+			navigator is None or self._variation_from_branch
+			or self._variation_root_fen is None or self._variation_root_position_id is None
+		):
 			return
 		if navigator.current_ply == 0:
 			self.analysis_source.set_analysis_position(
@@ -5059,8 +5384,11 @@ class WatchGameDialog(wx.Dialog):
 
 	def _leave_variation(self) -> None:
 		if self._variation_navigator is not None:
+			variation_from_branch = self._variation_from_branch
 			self._variation_navigator = None
-			if self._variation_root_position_id == self.cursor.position_id:
+			if variation_from_branch:
+				self._variation_from_branch = False
+			elif self._variation_root_position_id == self.cursor.position_id:
 				self.analysis_source.set_analysis_position(None, None)
 			elif self._variation_root_fen is not None and self._variation_root_position_id is not None:
 				self.analysis_source.set_analysis_position(
@@ -5071,6 +5399,8 @@ class WatchGameDialog(wx.Dialog):
 			self._render_position()
 
 	def _cycle_variation(self, *, forward: bool) -> None:
+		if self._analysis_mode_state.mode is InteractionMode.ANALYZE and not self._guard_analysis_mode():
+			return
 		if self._analysis_mode_state.mode is InteractionMode.ANALYZE and self.analysis_modes.selected_line is not None:
 			branch = self.analysis_modes.active_branch
 			if branch is None:
@@ -5086,6 +5416,7 @@ class WatchGameDialog(wx.Dialog):
 			self._analysis_square = branch.current_node.uci[2:4]
 			self._focused_square = self._analysis_square
 			self._render_position()
+			self._branch_position_changed()
 			self._announce(move)
 			return
 		result = self._current_result()

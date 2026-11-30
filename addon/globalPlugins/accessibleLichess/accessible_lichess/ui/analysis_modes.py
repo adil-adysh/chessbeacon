@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from ..controller.interaction_mode import InteractionMode
 from ..engine.branch import AnalysisBranch
 from ..engine.models import ExplorationLineResult, ExplorationResult
+from ..policies.capabilities import PolicyError
 from ..presentation.speech import format_interaction_mode
 
 
@@ -67,6 +68,18 @@ class AnalysisModeCoordinator:
 	def line_cursor(self) -> int:
 		return self._line_cursor
 
+	def require_analyze(self) -> None:
+		"""Recheck policy before any branch mutation or engine result is applied."""
+		if self._can_analyze():
+			return
+		if self.mode_state.mode is InteractionMode.ANALYZE:
+			self.mode_state.set_mode(
+				InteractionMode.VIEW, can_analyze=self._can_analyze, can_play=self._can_play
+			)
+			self.restore_view()
+			self._active_branch = None
+		raise PolicyError("Analyze mode is not available for this source")
+
 	def branch_for(self, source_session_id: str, source_position_id: str, root_fen: str) -> AnalysisBranch:
 		key = (source_session_id, source_position_id)
 		branch = self._branches.get(key)
@@ -77,6 +90,8 @@ class AnalysisModeCoordinator:
 
 	def set_mode(self, mode: InteractionMode | str) -> None:
 		mode = InteractionMode(mode)
+		if mode is InteractionMode.ANALYZE:
+			self.require_analyze()
 		if self.mode_state.mode is mode:
 			if mode is InteractionMode.ANALYZE:
 				fen, position_id = self._get_source_position()
@@ -88,6 +103,7 @@ class AnalysisModeCoordinator:
 					self._view_snapshot = self._get_view_snapshot()
 					self._activate_branch(self.branch_for(self.source_session_id, position_id, fen))
 				self._show_branch_callback(self._active_branch)
+			self._announce(format_interaction_mode(mode))
 			return
 		if mode is InteractionMode.ANALYZE:
 			fen, position_id = self._get_source_position()
@@ -140,6 +156,7 @@ class AnalysisModeCoordinator:
 		self._lines_branch = None
 
 	def select_line(self, rank: int) -> ExplorationLineResult:
+		self.require_analyze()
 		if not isinstance(rank, int) or rank < 1:
 			raise ValueError("Select a line that is available in the latest exploration result")
 		if self._active_branch is None:
@@ -159,6 +176,7 @@ class AnalysisModeCoordinator:
 		return self._selected_line
 
 	def next_line_move(self) -> str | None:
+		self.require_analyze()
 		if self._selected_line is None or self._active_branch is None:
 			return None
 		if self._line_cursor >= len(self._selected_line.san_moves):
@@ -170,6 +188,7 @@ class AnalysisModeCoordinator:
 		return move
 
 	def previous_line_move(self) -> str | None:
+		self.require_analyze()
 		if self._selected_line is None or self._active_branch is None or self._line_cursor <= 0:
 			return None
 		move = self._selected_line.san_moves[self._line_cursor - 1]

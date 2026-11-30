@@ -1,7 +1,52 @@
+import pytest
 from globalPlugins.accessibleLichess.accessible_lichess.controller.keyboard import (
 	KeyGesture,
 	map_board_gesture,
 )
+
+
+@pytest.mark.parametrize(
+	("gesture", "action", "argument"),
+	[
+		(KeyGesture("UP"), "move_focus", "up"),
+		(KeyGesture("DOWN"), "move_focus", "down"),
+		(KeyGesture("LEFT"), "move_focus", "left"),
+		(KeyGesture("RIGHT"), "move_focus", "right"),
+		(KeyGesture("SPACE"), "activate", None),
+		(KeyGesture("ENTER"), "activate", None),
+		(KeyGesture("ESCAPE"), "escape", None),
+		(KeyGesture("F"), "flip", None),
+		(KeyGesture("O"), "announce_square", None),
+		(KeyGesture("C"), "announce_capture", None),
+		(KeyGesture("L"), "announce_last_move", None),
+		(KeyGesture("T"), "announce_clock", None),
+		(KeyGesture("I"), "command_input", None),
+		(KeyGesture("M"), "announce_legal_moves", None),
+		(KeyGesture("M", shift=True), "announce_legal_captures", None),
+		(KeyGesture("V"), "analysis_eval", None),
+		(KeyGesture("G"), "analysis_best", None),
+		(KeyGesture("G", shift=True), "analysis_play_best", None),
+		(KeyGesture("A", shift=True), "previous_move", None),
+		(KeyGesture("D", shift=True), "next_move", None),
+		(KeyGesture("PAGEUP"), "previous_move", None),
+		(KeyGesture("PAGEDOWN"), "next_move", None),
+		(KeyGesture("3"), "navigate_rank", "3"),
+		(KeyGesture("#", shift=True), "navigate_file", "3"),
+		(KeyGesture("X"), "diagonal_ray", None),
+		(KeyGesture("X", shift=True), "reverse_diagonal_ray", None),
+		(KeyGesture("X", alt=True), "rank_file_ray", None),
+		(KeyGesture("X", alt=True, shift=True), "reverse_ray", None),
+		(KeyGesture("N"), "cycle_piece", "n"),
+		(KeyGesture("N", shift=True), "cycle_piece_reverse", "n"),
+		(KeyGesture("Z"), "toggle_engine_analysis", None),
+		(KeyGesture("F", control=True), "announce_fen", None),
+		(KeyGesture("O", control=True), "open_pgn", None),
+	],
+)
+def test_each_documented_board_shortcut_maps_to_its_semantic_action(gesture, action, argument):
+	actual = map_board_gesture(gesture, board_focused=True, command_focused=False)
+	assert actual is not None
+	assert (actual.name, actual.argument) == (action, argument)
 
 
 def test_space_and_enter_share_one_activation_action() -> None:
@@ -19,6 +64,8 @@ def test_lichess_board_commands_and_supported_shortcuts_map_once() -> None:
 	assert map_board_gesture(KeyGesture("F"), board_focused=True, command_focused=False).name == "flip"
 	assert map_board_gesture(KeyGesture("O"), board_focused=True, command_focused=False).name == "announce_square"
 	assert map_board_gesture(KeyGesture("A", shift=True), board_focused=True, command_focused=False).name == "previous_move"
+	assert map_board_gesture(KeyGesture("PAGEUP"), board_focused=True, command_focused=False).name == "previous_move"
+	assert map_board_gesture(KeyGesture("PAGEDOWN"), board_focused=True, command_focused=False).name == "next_move"
 	assert map_board_gesture(KeyGesture("X", alt=True, shift=True), board_focused=True, command_focused=False).name == "reverse_ray"
 	assert map_board_gesture(KeyGesture("!", shift=True), board_focused=True, command_focused=False).argument == "1"
 
@@ -78,3 +125,12 @@ def test_spectator_home_and_end_return_to_live_and_latest_pgn_positions() -> Non
 		KeyGesture("HOME"), board_focused=True, command_focused=True, spectator_mode=True
 	) is None
 	assert map_board_gesture(KeyGesture("HOME"), board_focused=True, command_focused=False) is None
+
+
+def test_spectator_does_not_consume_ctrl_o_for_an_unavailable_pgn_picker() -> None:
+	assert map_board_gesture(
+		KeyGesture("O", control=True), board_focused=True, command_focused=False, spectator_mode=True
+	) is None
+	assert map_board_gesture(
+		KeyGesture("F", control=True), board_focused=True, command_focused=False, spectator_mode=True
+	).name == "announce_fen"

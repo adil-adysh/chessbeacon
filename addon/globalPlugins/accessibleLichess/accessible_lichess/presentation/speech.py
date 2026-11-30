@@ -110,6 +110,21 @@ def format_exploration_summary(result: ExplorationResult) -> str:
 	return f"{status} with {count} line{'s' if count != 1 else ''}."
 
 
+def format_exploration_request(
+	rank_path: tuple[int, ...], requested_plies: int, *, line_count: int | None = None
+) -> str:
+	if requested_plies < 1:
+		raise ValueError("Requested exploration length must be positive")
+	if line_count is not None:
+		if line_count < 1:
+			raise ValueError("Requested line count must be positive")
+		return f"Exploring up to {line_count} engine lines for {requested_plies} plies."
+	if not rank_path or any(rank < 1 for rank in rank_path):
+		raise ValueError("Exploration rank path must contain positive ranks")
+	path = " then ".join(f"rank {rank}" for rank in rank_path)
+	return f"Exploring {path} for {requested_plies} plies."
+
+
 def format_exploration_line(line: ExplorationLineResult) -> str:
 	rank = line.rank_path[0] if line.rank_path else 1
 	move = line.san_moves[0] if line.san_moves else "no move"
