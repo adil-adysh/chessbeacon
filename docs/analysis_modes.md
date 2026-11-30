@@ -11,6 +11,7 @@ ChessBeacon separates the interaction mode from the source activity (offline boa
 Type `view`, `analyze` or `play` in the board command field. View is always available. Analyze requires the same capability guard as engine search; this includes a spectator position only when the user's account has no active competitive game. A spectator never has Play permission. An active Lichess game may switch between Play and read-only View while the authenticated session and server stream remain active.
 
 Entering Analyze while stepping through a displayed engine PV starts the branch at the PV's original source position. Returning to Analyze at the same source session and position resumes the in-memory branch tree and cursor. Changing the source position creates or resumes a different branch. Branches live for the app session; they are not written into PGN or the underlying game.
+`prev` and `next` continue to navigate the source PGN or online history. From Analyze they first return to View, move the source-history cursor, and a later Analyze opens that position's own branch. The earlier position's branch remains saved for when the user returns to it.
 
 Use `undo`, `redo`, `parent`, `root` and `back` to navigate a branch. `branch` reads the SAN moves available as child variations; `branch N` selects a child. `redo N` selects the Nth child when the current node has several continuations. `back` leaves Analyze and restores the saved source-view position, focus square and board orientation.
 

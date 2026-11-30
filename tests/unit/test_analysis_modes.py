@@ -115,6 +115,10 @@ def test_line_cursor_adds_engine_moves_to_branch_and_moves_back():
 	coordinator.select_line(2)
 	assert coordinator.next_line_move() == "d4"
 	assert branch.current_node.source == "engine"
+	coordinator.set_mode(InteractionMode.VIEW)
+	coordinator.set_mode(InteractionMode.ANALYZE)
+	assert coordinator.active_branch is branch
+	assert coordinator.line_cursor == 1
 	assert coordinator.next_line_move() == "d5"
 	assert coordinator.previous_line_move() == "d5"
 	assert branch.current_node.san == "d4"
@@ -135,3 +139,26 @@ def test_branch_change_can_clear_selected_engine_line_without_rewinding_cursor()
 	assert coordinator.selected_line is None
 	assert coordinator.next_line_move() is None
 	assert branch.current_node.san == "e4"
+
+
+def test_source_navigation_to_new_position_clears_line_but_preserves_old_branch():
+	source = FakeSource(_START_FEN, "pgn:0")
+	coordinator, _mode, _views, _displayed = _coordinator(source)
+	coordinator.set_mode(InteractionMode.ANALYZE)
+	old_branch = coordinator.active_branch
+	line = type("Line", (), {"rank_path": (1,), "san_moves": ("e4", "e5"), "uci_moves": ("e2e4", "e7e5")})()
+	coordinator.set_exploration_lines((line,))
+	coordinator.select_line(1)
+	assert coordinator.next_line_move() == "e4"
+
+	coordinator.set_mode(InteractionMode.VIEW)
+	source.fen = _AFTER_E4_FEN
+	source.position_id = "pgn:1"
+	coordinator.set_mode(InteractionMode.ANALYZE)
+
+	assert coordinator.active_branch is not old_branch
+	assert coordinator.active_branch.root_fen == _AFTER_E4_FEN
+	assert coordinator.active_branch.current_node.san is None
+	assert coordinator.selected_line is None
+	assert coordinator.next_line_move() is None
+	assert old_branch.current_node.san == "e4"

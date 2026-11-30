@@ -49,6 +49,7 @@ class AnalysisModeCoordinator:
 		self._view_snapshot: ViewSnapshot | None = None
 		self._active_branch: AnalysisBranch | None = None
 		self._lines: tuple[ExplorationLineResult, ...] = ()
+		self._lines_branch: AnalysisBranch | None = None
 		self._selected_line: ExplorationLineResult | None = None
 		self._line_cursor = 0
 		self._line_root_node_id: str | None = None
@@ -85,8 +86,7 @@ class AnalysisModeCoordinator:
 					or self._active_branch.root_fen != fen
 				):
 					self._view_snapshot = self._get_view_snapshot()
-					self._active_branch = self.branch_for(self.source_session_id, position_id, fen)
-					self._line_root_node_id = self._active_branch.current_node_id
+					self._activate_branch(self.branch_for(self.source_session_id, position_id, fen))
 				self._show_branch_callback(self._active_branch)
 			return
 		if mode is InteractionMode.ANALYZE:
@@ -95,8 +95,7 @@ class AnalysisModeCoordinator:
 			self.mode_state.set_mode(
 				mode, can_analyze=self._can_analyze, can_play=self._can_play
 			)
-			self._active_branch = self.branch_for(self.source_session_id, position_id, fen)
-			self._line_root_node_id = self._active_branch.current_node_id
+			self._activate_branch(self.branch_for(self.source_session_id, position_id, fen))
 			self._show_branch_callback(self._active_branch)
 		elif mode is InteractionMode.VIEW:
 			self.mode_state.set_mode(mode, can_analyze=self._can_analyze, can_play=self._can_play)
@@ -107,6 +106,12 @@ class AnalysisModeCoordinator:
 			self.restore_view()
 			self._active_branch = None
 		self._announce(format_interaction_mode(mode))
+
+	def _activate_branch(self, branch: AnalysisBranch) -> None:
+		self._active_branch = branch
+		if self._lines_branch is not branch:
+			self.clear_exploration_lines()
+		self._line_root_node_id = branch.current_node_id
 
 	def restore_view(self) -> ViewSnapshot | None:
 		if self._view_snapshot is not None:
@@ -124,6 +129,7 @@ class AnalysisModeCoordinator:
 			self._lines_base_node_id = self._active_branch.current_node_id if self._active_branch else None
 		self._selected_line = None
 		self._line_cursor = 0
+		self._lines_branch = self._active_branch
 
 	def clear_exploration_lines(self) -> None:
 		self._lines = ()
@@ -131,6 +137,7 @@ class AnalysisModeCoordinator:
 		self._line_cursor = 0
 		self._line_root_node_id = None
 		self._lines_base_node_id = None
+		self._lines_branch = None
 
 	def select_line(self, rank: int) -> ExplorationLineResult:
 		if not isinstance(rank, int) or rank < 1:
