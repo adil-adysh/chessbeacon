@@ -63,6 +63,61 @@ class PositionRef:
 			raise ValueError("Position revision must be nonnegative")
 
 
+class WorkspaceOperation(str, Enum):
+	BOARD_NAVIGATION = "boardNavigation"
+	HISTORY_NAVIGATION = "historyNavigation"
+	HYPOTHETICAL_EDITING = "hypotheticalEditing"
+	ENGINE_ANALYSIS = "engineAnalysis"
+	REAL_MOVE = "realMove"
+
+
+@dataclass(frozen=True)
+class WorkspaceAvailability:
+	"""Immutable presentation projection; command execution must still recheck authorization."""
+
+	workspace_id: str
+	source_position: PositionRef
+	policy_revision: int
+	mode: InteractionMode
+	enabled_operations: frozenset[WorkspaceOperation]
+	denial_reasons: tuple[tuple[WorkspaceOperation, str], ...] = ()
+
+	def __post_init__(self) -> None:
+		if not self.workspace_id.strip():
+			raise ValueError("Workspace identity must not be empty")
+		if self.policy_revision < 0:
+			raise ValueError("Policy revision must be nonnegative")
+		object.__setattr__(self, "mode", InteractionMode(self.mode))
+		object.__setattr__(
+			self,
+			"enabled_operations",
+			frozenset(WorkspaceOperation(operation) for operation in self.enabled_operations),
+		)
+		object.__setattr__(
+			self,
+			"denial_reasons",
+			tuple((WorkspaceOperation(operation), str(reason)) for operation, reason in self.denial_reasons),
+		)
+
+	@property
+	def source_identity(self) -> SourceIdentity:
+		return self.source_position.source_id
+
+	@property
+	def source_position_id(self) -> str:
+		return self.source_position.cursor_id
+
+	@property
+	def source_revision(self) -> int:
+		return self.source_position.revision
+
+	def is_enabled(self, operation: WorkspaceOperation) -> bool:
+		return WorkspaceOperation(operation) in self.enabled_operations
+
+	def denial_reason(self, operation: WorkspaceOperation) -> str | None:
+		return dict(self.denial_reasons).get(WorkspaceOperation(operation))
+
+
 class DisplayKind(str, Enum):
 	SOURCE = "source"
 	ANALYSIS_BRANCH = "analysis_branch"

@@ -27,6 +27,7 @@ from ..application.workspace import (
 	DisplayPosition,
 	PositionRef,
 	SourceIdentity,
+	WorkspaceOperation,
 	WorkspaceSnapshot,
 	WorkspaceSourceBinding,
 )
@@ -881,6 +882,7 @@ class WatchGameDialog(wx.Dialog):
 		control_layout.Add(self.status_info, 0, wx.ALL | wx.EXPAND, 5)
 		analysis = wx.StaticBoxSizer(wx.VERTICAL, controls, label="Engine analysis of viewed position")
 		analysis_buttons = wx.BoxSizer(wx.HORIZONTAL)
+		self._engine_analysis_controls = []
 		for label, name, callback in (
 			("Analyze current position", "Enable automatic analysis of the viewed position", "toggle_engine_analysis"),
 			("Stop analysis", "Disable automatic analysis of the viewed position", "analysis_stop"),
@@ -888,12 +890,15 @@ class WatchGameDialog(wx.Dialog):
 			button = wx.Button(analysis.GetStaticBox(), label=label)
 			button.SetName(name)
 			button.Bind(wx.EVT_BUTTON, lambda _event, action=callback: self._execute_semantic_action(action))
+			if callback == "toggle_engine_analysis":
+				self._engine_analysis_controls.append(button)
 			analysis_buttons.Add(button, 0, wx.RIGHT | wx.BOTTOM, 4)
 		self.engine_toggle_button = wx.Button(analysis.GetStaticBox(), label="Toggle local engine (Z)")
 		self.engine_toggle_button.SetName("Toggle automatic local engine analysis")
 		self.engine_toggle_button.Bind(
 			wx.EVT_BUTTON, lambda _event: self._execute_semantic_action("toggle_engine_analysis")
 		)
+		self._engine_analysis_controls.append(self.engine_toggle_button)
 		analysis_buttons.Add(self.engine_toggle_button, 0, wx.RIGHT | wx.BOTTOM, 4)
 		analysis.Add(analysis_buttons, 0, wx.ALL, 5)
 		self.analysis_status = wx.StaticText(analysis.GetStaticBox(), label="Engine analysis is not running")
@@ -972,6 +977,7 @@ class WatchGameDialog(wx.Dialog):
 			stop_analysis=self._stop_workspace_analysis,
 			format_line_summary=format_exploration_line,
 			fallback=self._execute_source_semantic_action,
+			policy_revision=lambda: self.analysis_source.policy_service.revision,
 			diagnostic_sink=self.analysis_job_manager.diagnostic_sink,
 		)
 		self._timer.Start(100)
@@ -1202,6 +1208,18 @@ class WatchGameDialog(wx.Dialog):
 			elif square in self._square_accessibility:
 				self._square_accessibility[square].name = name
 		self.position_info.SetLabel(view_text)
+		self._update_workspace_availability_controls()
+
+	def _update_workspace_availability_controls(self) -> None:
+		if not hasattr(self, "workspace_session"):
+			return
+		availability = self.workspace_session.availability()
+		allowed = availability.is_enabled(WorkspaceOperation.ENGINE_ANALYSIS)
+		reason = availability.denial_reason(WorkspaceOperation.ENGINE_ANALYSIS)
+		for control in getattr(self, "_engine_analysis_controls", ()):
+			control.Enable(allowed)
+			if reason:
+				control.SetName(f"{control.GetLabel()}; unavailable: {reason}")
 
 	def _mode_source_position(self) -> tuple[str, str]:
 		if self._variation_navigator is not None and self._variation_root_fen and self._variation_root_position_id:

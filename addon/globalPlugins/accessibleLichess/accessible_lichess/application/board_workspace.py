@@ -12,8 +12,10 @@ from .position_sources import HistoryNavigator, MoveSubmitter, PositionReader
 from .workspace import (
 	DisplayKind,
 	PositionRef,
+	WorkspaceAvailability,
 	WorkspaceEvent,
 	WorkspaceEventKind,
+	WorkspaceOperation,
 	WorkspaceSnapshot,
 	WorkspaceSourceBinding,
 )
@@ -44,6 +46,7 @@ class BoardWorkspaceSession:
 		history_navigator: HistoryNavigator | None = None,
 		on_source_position_changed: Callable[[BoardCommand, PositionRef, bool], None] | None = None,
 		move_submitter: MoveSubmitter | None = None,
+		policy_revision: Callable[[], int] | None = None,
 		diagnostic_sink: DiagnosticSink | None = None,
 	):
 		if not workspace_id.strip():
@@ -64,6 +67,7 @@ class BoardWorkspaceSession:
 		self._history_navigator = history_navigator
 		self._on_source_position_changed = on_source_position_changed
 		self._move_submitter = move_submitter
+		self._policy_revision = policy_revision or (lambda: 0)
 		if (history_navigator is not None or move_submitter is not None) and position_reader is None:
 			raise ValueError("Source operations require a position reader")
 		self._diagnostic_sink = diagnostic_sink
@@ -142,6 +146,43 @@ class BoardWorkspaceSession:
 				display = replace(display, position=position)
 			snapshot = replace(snapshot, source_position=position, display_position=display)
 		return snapshot
+
+	def availability(self) -> WorkspaceAvailability:
+		"""Project current affordances for UI rendering; this snapshot does not authorize actions."""
+		snapshot = self.snapshot()
+		position = snapshot.source_position
+		operations = {WorkspaceOperation.BOARD_NAVIGATION}
+		denials: dict[WorkspaceOperation, str] = {}
+		reader = self._position_reader
+		if reader is not None and Capability.SOURCE_HISTORY_NAVIGATION in reader.capabilities:
+			history = self._history_navigator.history_state if self._history_navigator is not None else None
+			if history is None or history.available:
+				operations.add(WorkspaceOperation.HISTORY_NAVIGATION)
+		can_edit, edit_reason, can_engine, engine_reason = self.analysis_modes.availability_permissions()
+		if can_edit:
+			operations.add(WorkspaceOperation.HYPOTHETICAL_EDITING)
+		else:
+			denials[WorkspaceOperation.HYPOTHETICAL_EDITING] = edit_reason or "contextRestricted"
+		if can_engine:
+			operations.add(WorkspaceOperation.ENGINE_ANALYSIS)
+		else:
+			denials[WorkspaceOperation.ENGINE_ANALYSIS] = engine_reason or "contextRestricted"
+		if self.analysis_modes.mode_state.mode is not InteractionMode.PLAY:
+			denials[WorkspaceOperation.REAL_MOVE] = "interactionModeRestricted"
+		elif reader is None or self._move_submitter is None or Capability.MOVE_SUBMISSION not in reader.capabilities:
+			denials[WorkspaceOperation.REAL_MOVE] = "sourceCapabilityUnavailable"
+		elif not reader.move_writable or snapshot.display_position.kind is not DisplayKind.SOURCE:
+			denials[WorkspaceOperation.REAL_MOVE] = "positionNotWritable"
+		else:
+			operations.add(WorkspaceOperation.REAL_MOVE)
+		return WorkspaceAvailability(
+			self.workspace_id,
+			position,
+			self._policy_revision(),
+			snapshot.mode,
+			frozenset(operations),
+			tuple(denials.items()),
+		)
 
 	def set_position_source(
 		self,

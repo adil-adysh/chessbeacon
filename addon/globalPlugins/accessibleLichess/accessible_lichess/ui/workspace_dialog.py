@@ -36,6 +36,7 @@ from ..application.workspace import (
 	DisplayPosition,
 	PositionRef,
 	SourceIdentity,
+	WorkspaceOperation,
 	WorkspaceSnapshot,
 	WorkspaceSourceBinding,
 )
@@ -411,6 +412,7 @@ class ChessDialog(wx.Dialog):
 			fallback=self._execute_source_semantic_action,
 			position_reader=self._position_source,
 			move_submitter=self._position_source,
+			policy_revision=lambda: self.controller.policy_service.revision,
 			diagnostic_sink=self._diagnostic_sink,
 		)
 		if self.controller.interaction_mode is InteractionMode.ANALYZE:
@@ -1057,6 +1059,7 @@ class ChessDialog(wx.Dialog):
 			self._announce(result.message, category=AnnouncementCategory.USER_REQUESTED)
 
 	def _render_all(self) -> None:
+		self._update_workspace_availability_controls()
 		if self._variation_navigator is not None:
 			try:
 				position_id = (
@@ -1070,6 +1073,17 @@ class ChessDialog(wx.Dialog):
 		board = self._display_board
 		self.view.update_squares({square: self._square_accessible_name(square) for square in self.square_buttons})
 		self.view.update_summary(summary_announcement(board))
+
+	def _update_workspace_availability_controls(self) -> None:
+		if not hasattr(self, "workspace_session"):
+			return
+		availability = self.workspace_session.availability()
+		allowed = availability.is_enabled(WorkspaceOperation.ENGINE_ANALYSIS)
+		reason = availability.denial_reason(WorkspaceOperation.ENGINE_ANALYSIS)
+		for control in getattr(self, "_engine_analysis_controls", ()):
+			control.Enable(allowed)
+			if reason:
+				control.SetName(f"{control.GetLabel()}; unavailable: {reason}")
 
 	def _render_move(self, move) -> None:
 		self.view.update_squares({square: self._square_accessible_name(square) for square in move.changed_squares})
@@ -2382,6 +2396,7 @@ class ChessDialog(wx.Dialog):
 		return True
 
 	def _build_engine_controls(self, parent: wx.Window, layout: wx.BoxSizer) -> None:
+		self._engine_analysis_controls = []
 		section = wx.StaticBoxSizer(wx.VERTICAL, parent, label="Engine analysis")
 		box = section.GetStaticBox()
 		settings = config.conf[_ENGINE_CONFIG_SECTION]
@@ -2427,10 +2442,13 @@ class ChessDialog(wx.Dialog):
 			button = wx.Button(box, label=label)
 			button.SetName(name)
 			button.Bind(wx.EVT_BUTTON, handler)
+			if label == "Analyze current position":
+				self._engine_analysis_controls.append(button)
 			buttons.Add(button, 0, wx.RIGHT, 6)
 		self.engine_toggle_button = wx.Button(box, label="Toggle local engine (Z)")
 		self.engine_toggle_button.SetName("Toggle automatic local engine analysis")
 		self.engine_toggle_button.Bind(wx.EVT_BUTTON, lambda _event: self._toggle_engine_analysis())
+		self._engine_analysis_controls.append(self.engine_toggle_button)
 		buttons.Add(self.engine_toggle_button, 0, wx.RIGHT, 6)
 		section.Add(buttons, 0, wx.ALL, 5)
 		self.engine_status = wx.StaticText(box, label="Engine not configured")

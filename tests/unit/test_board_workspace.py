@@ -31,6 +31,7 @@ from globalPlugins.accessibleLichess.accessible_lichess.application.workspace im
 	WorkspaceSnapshot,
 	WorkspaceSourceBinding,
 )
+from globalPlugins.accessibleLichess.accessible_lichess.chess_core.pgn import PGNReview
 from globalPlugins.accessibleLichess.accessible_lichess.offline.game_settings import (
 	GameSettings,
 	OpponentKind,
@@ -39,6 +40,8 @@ from globalPlugins.accessibleLichess.accessible_lichess.offline.game_settings im
 from globalPlugins.accessibleLichess.accessible_lichess.policies.capabilities import (
 	Capability,
 	GameContext,
+	PolicyError,
+	PolicyReasonCode,
 )
 from globalPlugins.accessibleLichess.accessible_lichess.sessions.offline import OfflineGameSession
 
@@ -59,7 +62,8 @@ class FakeSource:
 def _workspace(
 	*, can_analyze=lambda: True, can_play=lambda: True, start_exploration=None, fallback=None,
 	source_fen: str = _START_FEN, diagnostic_sink=None, position_reader=None, history_navigator=None,
-	on_source_position_changed=None, move_submitter=None,
+	on_source_position_changed=None, move_submitter=None, can_use_engine=None,
+	engine_denial=None, analyze_denial=None, policy_revision=None,
 ):
 	source = FakeSource(fen=source_fen)
 	mode = InteractionModeState()
@@ -90,6 +94,9 @@ def _workspace(
 		restore_view=views.append,
 		show_branch=shown.append,
 		can_analyze=can_analyze,
+		can_use_engine=can_use_engine,
+		engine_denial=engine_denial,
+		analyze_denial=analyze_denial,
 		can_play=can_play,
 		get_source_session_id=lambda: (
 			current_source_position().source_id.source_id
@@ -139,6 +146,7 @@ def _workspace(
 		history_navigator=history_navigator,
 		on_source_position_changed=on_source_position_changed,
 		move_submitter=move_submitter,
+		policy_revision=policy_revision,
 		diagnostic_sink=diagnostic_sink,
 	)
 	workspace_holder.append(workspace)
@@ -768,3 +776,117 @@ def test_close_stops_analysis_detaches_listeners_and_rejects_later_commands() ->
 	assert events[0].kind is WorkspaceEventKind.CLOSED
 	assert workspace.dispatch(BoardCommand("mode_view")).accepted is False
 	assert len(events) == 1
+
+def test_availability_keeps_navigation_and_history_separate_from_engine_and_branch_access() -> None:
+	from globalPlugins.accessibleLichess.accessible_lichess.application.workspace import WorkspaceOperation
+
+	class Reader:
+		current_position = PositionRef(SourceIdentity("session-1"), "source:0", _START_FEN)
+		source_identity = current_position.source_id
+		policy_context = GameContext.ACTIVE_COMPETITIVE_GAME
+		capabilities = frozenset({Capability.BOARD_INSPECTION, Capability.SOURCE_HISTORY_NAVIGATION})
+		play_ready = False
+		move_writable = False
+		default_mode_intent = InteractionMode.VIEW
+
+		def subscribe_position_changes(self, _listener):
+			return lambda: None
+
+	class History:
+		history_state = HistoryState(0, 1)
+
+	the_workspace, _source, _mode, *_ = _workspace(
+		can_analyze=lambda: False,
+		can_play=lambda: False,
+		position_reader=Reader(),
+		history_navigator=History(),
+	)
+	the_workspace.set_position_source(
+		WorkspaceSourceBinding(Reader(), History(), default_mode_intent=InteractionMode.VIEW)
+	)
+
+	availability = the_workspace.availability()
+
+	assert availability.is_enabled(WorkspaceOperation.BOARD_NAVIGATION)
+	assert availability.is_enabled(WorkspaceOperation.HISTORY_NAVIGATION)
+	assert not availability.is_enabled(WorkspaceOperation.ENGINE_ANALYSIS)
+	assert not availability.is_enabled(WorkspaceOperation.HYPOTHETICAL_EDITING)
+	assert availability.denial_reason(WorkspaceOperation.ENGINE_ANALYSIS)
+
+
+def test_availability_requires_play_mode_and_writable_source_for_real_moves() -> None:
+	from globalPlugins.accessibleLichess.accessible_lichess.application.workspace import WorkspaceOperation
+
+	game = OfflineGameSession(GameSettings(player_color=PlayerColor.WHITE, opponent=OpponentKind.HUMAN))
+	reader = OfflineGamePositionSource(game, interaction_mode=lambda: InteractionMode.VIEW)
+	workspace, *_ = _workspace(position_reader=reader, move_submitter=reader)
+	workspace.set_position_source(
+		WorkspaceSourceBinding(reader, move_submitter=reader, default_mode_intent=InteractionMode.PLAY, play_ready=True)
+	)
+	workspace.dispatch(BoardCommand("mode_view"))
+
+	availability = workspace.availability()
+	assert not availability.is_enabled(WorkspaceOperation.REAL_MOVE)
+	assert availability.denial_reason(WorkspaceOperation.REAL_MOVE) == "interactionModeRestricted"
+
+
+def test_paused_engine_game_is_play_ready_but_does_not_project_real_move_writability() -> None:
+	from globalPlugins.accessibleLichess.accessible_lichess.application.workspace import WorkspaceOperation
+	from globalPlugins.accessibleLichess.accessible_lichess.engine.models import EngineOptions
+	from globalPlugins.accessibleLichess.accessible_lichess.sessions.models import SessionAction
+
+	game = OfflineGameSession(
+		GameSettings(OpponentKind.ENGINE, PlayerColor.WHITE, engine_options=EngineOptions(path="engine.exe"))
+	)
+	game.perform_action(SessionAction.PAUSE)
+	reader = OfflineGamePositionSource(game)
+	workspace, *_ = _workspace(position_reader=reader, move_submitter=reader)
+	workspace.set_position_source(
+		WorkspaceSourceBinding(
+			reader,
+			move_submitter=reader,
+			default_mode_intent=InteractionMode.PLAY,
+			play_ready=True,
+		)
+	)
+
+	availability = workspace.availability()
+
+	assert reader.play_ready is True
+	assert reader.move_writable is False
+	assert not availability.is_enabled(WorkspaceOperation.REAL_MOVE)
+	assert availability.denial_reason(WorkspaceOperation.REAL_MOVE) == "positionNotWritable"
+
+
+@pytest.mark.parametrize(
+	("reason", "expected"),
+	[
+		(PolicyReasonCode.ACCOUNT_ACTIVE_COMPETITIVE_GAME, "accountActiveCompetitiveGame"),
+		(PolicyReasonCode.ACCOUNT_ACTIVITY_UNKNOWN, "accountActivityUnknown"),
+	],
+)
+def test_availability_refreshes_account_policy_and_revision_without_mutating_workspace(reason, expected) -> None:
+	from globalPlugins.accessibleLichess.accessible_lichess.application.workspace import WorkspaceOperation
+
+	state = {"revision": 3, "allowed": True, "reason": reason}
+	reader = PGNReviewPositionSource(PGNReview.from_text('[Event "Policy"]\n\n1. e4 e5 *\n'))
+	workspace, *_ = _workspace(
+		can_analyze=lambda: state["allowed"],
+		can_use_engine=lambda: state["allowed"],
+		analyze_denial=lambda: PolicyError("restricted", state["reason"]),
+		engine_denial=lambda: PolicyError("restricted", state["reason"]),
+		position_reader=reader,
+		policy_revision=lambda: state["revision"],
+	)
+	workspace.set_position_source(
+		WorkspaceSourceBinding(reader, default_mode_intent=reader.default_mode_intent)
+	)
+	initial_revision = workspace.snapshot().revision
+	state.update(revision=4, allowed=False)
+
+	availability = workspace.availability()
+
+	assert availability.policy_revision == 4
+	assert availability.denial_reason(WorkspaceOperation.ENGINE_ANALYSIS) == expected
+	assert availability.denial_reason(WorkspaceOperation.HYPOTHETICAL_EDITING) == expected
+	assert workspace.snapshot().revision == initial_revision

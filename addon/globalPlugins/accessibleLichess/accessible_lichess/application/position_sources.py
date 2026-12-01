@@ -78,6 +78,9 @@ class PositionReader(Protocol):
 	def play_ready(self) -> bool: ...
 
 	@property
+	def move_writable(self) -> bool: ...
+
+	@property
 	def current_position(self) -> PositionRef: ...
 
 	def subscribe_position_changes(self, listener: PositionListener) -> Unsubscribe: ...
@@ -207,6 +210,13 @@ class OfflineGamePositionSource:
 		)
 
 	@property
+	def move_writable(self) -> bool:
+		return (
+			Capability.MOVE_SUBMISSION in self.capabilities
+			and self._session.snapshot.status is SessionStatus.ACTIVE
+		)
+
+	@property
 	def default_mode_intent(self) -> InteractionMode:
 		return (
 			InteractionMode.ANALYZE
@@ -307,6 +317,10 @@ class PGNReviewPositionSource:
 
 	@property
 	def play_ready(self) -> bool:
+		return False
+
+	@property
+	def move_writable(self) -> bool:
 		return False
 
 	@property
@@ -422,6 +436,11 @@ class OnlineGamePositionSource:
 
 	@property
 	def play_ready(self) -> bool:
+		with self._lock:
+			return self._viewed_ply is None and self._snapshot.status == "started"
+
+	@property
+	def move_writable(self) -> bool:
 		with self._lock:
 			return self._viewed_ply is None and self._snapshot.status == "started"
 
@@ -598,6 +617,10 @@ class SpectatorPositionSource:
 
 	@property
 	def play_ready(self) -> bool:
+		return False
+
+	@property
+	def move_writable(self) -> bool:
 		return False
 
 	@property

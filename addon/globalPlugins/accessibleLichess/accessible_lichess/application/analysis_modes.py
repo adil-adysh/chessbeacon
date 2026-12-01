@@ -203,6 +203,23 @@ class AnalysisModeCoordinator:
 		"""Return a fresh policy result for the source currently being installed by the workspace host."""
 		return self._can_analyze()
 
+	def availability_permissions(self) -> tuple[bool, str | None, bool, str | None]:
+		"""Return fresh presentation decisions without reconciling or mutating workspace state."""
+		can_edit = self._can_analyze()
+		edit_reason = None if can_edit else self._denial_error(
+			self._analyze_denial, "contextRestricted"
+		).reason_code
+		can_use_engine = self._can_use_engine()
+		engine_reason = None if can_use_engine else self._denial_error(
+			self._engine_denial, "contextRestricted"
+		).reason_code
+		return (
+			can_edit,
+			edit_reason.value if edit_reason is not None else (None if can_edit else "contextRestricted"),
+			can_use_engine,
+			engine_reason.value if engine_reason is not None else (None if can_use_engine else "contextRestricted"),
+		)
+
 	def clear_engine_results(self) -> None:
 		"""Discard engine-derived state while retaining source positions and user branches."""
 		self.analysis_workspace.clear_engine_results()

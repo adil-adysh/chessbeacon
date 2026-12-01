@@ -127,3 +127,27 @@ def test_workspace_source_binding_rejects_play_readiness_without_a_move_owner() 
 		workspace_contracts.WorkspaceSourceBinding(
 			object(), default_mode_intent=InteractionMode.PLAY, play_ready=True
 		)
+
+def test_workspace_availability_contract_is_immutable_and_records_stable_denials() -> None:
+	from globalPlugins.accessibleLichess.accessible_lichess.application.workspace import (
+		WorkspaceAvailability,
+		WorkspaceOperation,
+	)
+
+	source = _source_position()
+	availability = WorkspaceAvailability(
+		workspace_id="workspace-1",
+		source_position=source,
+		policy_revision=4,
+		mode=InteractionMode.VIEW,
+		enabled_operations=frozenset({WorkspaceOperation.BOARD_NAVIGATION}),
+		denial_reasons=((WorkspaceOperation.ENGINE_ANALYSIS, "accountActivityUnknown"),),
+	)
+
+	assert availability.source_identity == source.source_id
+	assert availability.source_position_id == source.cursor_id
+	assert availability.source_revision == source.revision
+	assert availability.is_enabled(WorkspaceOperation.BOARD_NAVIGATION)
+	assert availability.denial_reason(WorkspaceOperation.ENGINE_ANALYSIS) == "accountActivityUnknown"
+	with pytest.raises(FrozenInstanceError):
+		availability.policy_revision = 5
