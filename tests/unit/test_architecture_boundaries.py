@@ -131,6 +131,21 @@ def test_import_cycle_detection_finds_internal_cycle() -> None:
 	assert cycles == [("accessible_lichess.application.first", "accessible_lichess.application.second")]
 
 
+def test_import_cycle_detection_ignores_type_checking_only_edges() -> None:
+	cycles = find_import_cycles(
+		{
+			f"{PACKAGE}/application/source.py": (
+				"from typing import TYPE_CHECKING\n"
+				"if TYPE_CHECKING:\n"
+				"\tfrom . import workspace\n"
+			),
+			f"{PACKAGE}/application/workspace.py": "from . import source\n",
+		}
+	)
+
+	assert cycles == []
+
+
 def test_vendor_change_paths_are_rejected() -> None:
 	violations = check_vendor_paths(
 		[

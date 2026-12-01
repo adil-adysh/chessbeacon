@@ -11,6 +11,7 @@ from globalPlugins.accessibleLichess.accessible_lichess.application.board_worksp
 from globalPlugins.accessibleLichess.accessible_lichess.application.commands import (
 	BoardCommand,
 	CommandResult,
+	execute_board_command,
 )
 from globalPlugins.accessibleLichess.accessible_lichess.application.diagnostics import DiagnosticKind
 from globalPlugins.accessibleLichess.accessible_lichess.application.interaction_mode import (
@@ -32,6 +33,8 @@ from globalPlugins.accessibleLichess.accessible_lichess.application.workspace im
 	WorkspaceSourceBinding,
 )
 from globalPlugins.accessibleLichess.accessible_lichess.chess_core.pgn import PGNReview
+from globalPlugins.accessibleLichess.accessible_lichess.engine.models import EngineOptions, OpponentMoveResult
+from globalPlugins.accessibleLichess.accessible_lichess.engine.opponent import EngineOpponentController
 from globalPlugins.accessibleLichess.accessible_lichess.offline.game_settings import (
 	GameSettings,
 	OpponentKind,
@@ -856,6 +859,116 @@ def test_paused_engine_game_is_play_ready_but_does_not_project_real_move_writabi
 	assert reader.move_writable is False
 	assert not availability.is_enabled(WorkspaceOperation.REAL_MOVE)
 	assert availability.denial_reason(WorkspaceOperation.REAL_MOVE) == "positionNotWritable"
+
+
+def test_play_offline_engine_game_routes_e4_through_owner_and_starts_engine_reply_without_mode_command() -> None:
+	settings = GameSettings(
+		OpponentKind.ENGINE,
+		PlayerColor.WHITE,
+		engine_options=EngineOptions(path="engine.exe"),
+	)
+	game = OfflineGameSession(settings)
+	mode_holder = {}
+	reader = OfflineGamePositionSource(game, interaction_mode=lambda: mode_holder["mode"].mode)
+
+	class FakeOpponentService:
+		def __init__(self):
+			self.requests = []
+
+		def start_opponent_move(self, fen, options, difficulty, *, session_id, position_revision, callback):
+			request_id = "engine-reply-1"
+			self.requests.append((session_id, position_revision, callback, request_id))
+			return request_id
+
+		def stop_analysis(self):
+			return True
+
+	service = FakeOpponentService()
+	opponent = EngineOpponentController(game, service)
+	workspace, _source, mode, *_ = _workspace(position_reader=reader, move_submitter=reader)
+	mode_holder["mode"] = mode
+	workspace.set_position_source(
+		WorkspaceSourceBinding(
+			reader,
+			move_submitter=reader,
+			default_mode_intent=InteractionMode.PLAY,
+			play_ready=True,
+		)
+	)
+
+	result = workspace.dispatch(BoardCommand("move", "e4"))
+	assert result.accepted is True
+	assert mode.mode is InteractionMode.PLAY
+	assert game.snapshot.move_uci == ("e2e4",)
+	assert len(service.requests) == 1
+	session_id, position_revision, callback, request_id = service.requests[0]
+	callback(
+		OpponentMoveResult(
+			session_id=session_id,
+			request_id=request_id,
+			position_revision=position_revision,
+			uci="e7e5",
+			effective_strength="test",
+		)
+	)
+	assert game.snapshot.move_uci == ("e2e4", "e7e5")
+
+	opponent.close()
+	reader.close()
+	game.close()
+
+
+@pytest.mark.parametrize("notation", ["e4", "e2e4"])
+def test_typed_san_and_square_activation_uci_share_the_play_move_owner(notation: str) -> None:
+	game = OfflineGameSession(GameSettings(OpponentKind.HUMAN, PlayerColor.WHITE))
+	mode_holder = {}
+	reader = OfflineGamePositionSource(game, interaction_mode=lambda: mode_holder["mode"].mode)
+	workspace, _source, mode, *_ = _workspace(position_reader=reader, move_submitter=reader)
+	mode_holder["mode"] = mode
+	workspace.set_position_source(
+		WorkspaceSourceBinding(
+			reader,
+			move_submitter=reader,
+			default_mode_intent=InteractionMode.PLAY,
+			play_ready=True,
+		)
+	)
+	result = execute_board_command(notation, workspace.dispatch)
+
+	assert result.accepted is True
+	assert game.snapshot.move_uci == ("e2e4",)
+	assert mode.mode is InteractionMode.PLAY
+
+	reader.close()
+	game.close()
+
+
+def test_real_move_owner_rejects_view_mode_and_stale_source_revision() -> None:
+	game = OfflineGameSession(GameSettings(OpponentKind.HUMAN, PlayerColor.WHITE))
+	mode_holder = {}
+	reader = OfflineGamePositionSource(game, interaction_mode=lambda: mode_holder["mode"].mode)
+	workspace, _source, mode, *_ = _workspace(position_reader=reader, move_submitter=reader)
+	mode_holder["mode"] = mode
+	workspace.set_position_source(
+		WorkspaceSourceBinding(
+			reader,
+			move_submitter=reader,
+			default_mode_intent=InteractionMode.PLAY,
+			play_ready=True,
+		)
+	)
+	old_position = reader.current_position
+	workspace.dispatch(BoardCommand("mode_view"))
+	with pytest.raises(ValueError, match="Play mode"):
+		workspace.submit_real_move("e2e4")
+	workspace.dispatch(BoardCommand("mode_play"))
+	game.request_move("e2e4", game.snapshot.position_revision, actor="human")
+	with pytest.raises(ValueError, match="Position changed"):
+		workspace.submit_real_move("d7d5", expected_position=old_position)
+
+	assert game.snapshot.move_uci == ("e2e4",)
+	reader.close()
+	game.close()
 
 
 @pytest.mark.parametrize(

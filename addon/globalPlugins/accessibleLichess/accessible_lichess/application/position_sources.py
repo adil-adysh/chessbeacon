@@ -104,6 +104,9 @@ class HistoryNavigator(Protocol):
 
 @runtime_checkable
 class MoveSubmitter(Protocol):
+	@property
+	def requires_worker(self) -> bool: ...
+
 	def submit_move(self, uci: str, expected_position: PositionRef) -> str: ...
 
 
@@ -169,6 +172,10 @@ class OfflineGamePositionSource:
 	@property
 	def source_identity(self) -> SourceIdentity:
 		return self._identity
+
+	@property
+	def requires_worker(self) -> bool:
+		return False
 
 	@property
 	def policy_context(self) -> GameContext:
@@ -425,6 +432,10 @@ class OnlineGamePositionSource:
 	@property
 	def source_identity(self) -> SourceIdentity:
 		return self._identity
+
+	@property
+	def requires_worker(self) -> bool:
+		return True
 
 	@property
 	def policy_context(self) -> GameContext:

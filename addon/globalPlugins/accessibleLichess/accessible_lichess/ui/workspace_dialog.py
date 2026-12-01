@@ -1010,9 +1010,15 @@ class ChessDialog(wx.Dialog):
 			self._submit_online_move(uci)
 			return
 		try:
-			self._submit_offline_real_move(origin + coordinate + (promotion or ""))
+			result = self.workspace_session.dispatch(
+				BoardCommand("move", origin + coordinate + (promotion or ""))
+			)
 		except (PolicyError, RuntimeError, ValueError) as error:
 			self._announce(str(error))
+			return
+		if result.message:
+			self._announce(result.message)
+		if not result.accepted:
 			return
 		self._reset_ray_cycle()
 

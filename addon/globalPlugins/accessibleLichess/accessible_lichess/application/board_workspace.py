@@ -2,6 +2,7 @@ from collections.abc import Callable
 from dataclasses import replace
 from uuid import uuid4
 
+from ..chess_core.board import BoardState, resolve_move_notation
 from ..engine.branch import AnalysisNode
 from ..policies.capabilities import Capability, GameContext, PolicyError
 from .analysis_modes import AnalysisModeCoordinator
@@ -220,7 +221,7 @@ class BoardWorkspaceSession:
 		self._revision += 1
 		self._publish(WorkspaceEvent(self.snapshot(), WorkspaceEventKind.STATE_CHANGED))
 
-	def submit_real_move(self, uci: str) -> str:
+	def submit_real_move(self, uci: str, *, expected_position: PositionRef | None = None) -> str:
 		"""Submit a real move through the active source owner from the current display position."""
 		if self._closed:
 			raise RuntimeError("Workspace is closed")
@@ -229,6 +230,8 @@ class BoardWorkspaceSession:
 		if self._position_reader is None or self._move_submitter is None:
 			raise ValueError("The active source does not accept real moves")
 		snapshot = self.snapshot()
+		if expected_position is not None and expected_position != snapshot.source_position:
+			raise ValueError("Position changed before the move was submitted")
 		if snapshot.display_position.kind is not DisplayKind.SOURCE:
 			raise ValueError("Real moves can be submitted only from the source position")
 		return self._move_submitter.submit_move(uci, snapshot.source_position)
@@ -340,6 +343,20 @@ class BoardWorkspaceSession:
 
 	def _dispatch_common(self, command: BoardCommand) -> CommandResult | None:
 		name = command.name
+		if (
+			name == "move"
+			and self.analysis_modes.mode_state.mode is InteractionMode.PLAY
+			and self._move_submitter is not None
+			and not getattr(self._move_submitter, "requires_worker", False)
+		):
+			if command.argument is None:
+				return CommandResult(False, False, "Move notation is required.")
+			expected_position = self.snapshot().source_position
+			board = BoardState(expected_position.fen).board
+			move = resolve_move_notation(board, command.argument)
+			san = board.san(move)
+			self.submit_real_move(move.uci(), expected_position=expected_position)
+			return CommandResult(True, True, san)
 		if name in {"move", "analysis_engine_move"} and self.analysis_modes.mode_state.mode is InteractionMode.ANALYZE:
 			branch = self.analysis_modes.active_branch
 			if branch is None:

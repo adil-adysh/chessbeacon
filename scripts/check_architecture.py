@@ -182,20 +182,38 @@ def _is_concrete_network_client(module_name: str) -> bool:
 	return _is_under(local_name, _CONCRETE_NETWORK_MODULES)
 
 
-def _import_targets(source: str, module_name: str) -> list[tuple[int, str]]:
+def _import_targets(
+	source: str, module_name: str, *, runtime_only: bool = False
+) -> list[tuple[int, str]]:
 	tree = ast.parse(source)
 	targets: list[tuple[int, str]] = []
-	for node in ast.walk(tree):
-		if isinstance(node, ast.Import):
-			targets.extend((node.lineno, alias.name) for alias in node.names)
-		elif isinstance(node, ast.ImportFrom):
-			base = _resolve_import(module_name, node.level, node.module)
-			for alias in node.names:
-				if alias.name == "*":
-					targets.append((node.lineno, base))
-				else:
-					targets.append((node.lineno, f"{base}.{alias.name}" if base else alias.name))
+
+	def visit(node: ast.AST, type_checking_only: bool = False) -> None:
+		if isinstance(node, ast.If) and _is_type_checking_test(node.test):
+			type_checking_only = True
+		if not (runtime_only and type_checking_only):
+			if isinstance(node, ast.Import):
+				targets.extend((node.lineno, alias.name) for alias in node.names)
+			elif isinstance(node, ast.ImportFrom):
+				base = _resolve_import(module_name, node.level, node.module)
+				for alias in node.names:
+					if alias.name == "*":
+						targets.append((node.lineno, base))
+					else:
+						targets.append((node.lineno, f"{base}.{alias.name}" if base else alias.name))
+		for child in ast.iter_child_nodes(node):
+			visit(child, type_checking_only)
+
+	visit(tree)
 	return targets
+
+
+def _is_type_checking_test(test: ast.expr) -> bool:
+	return (
+		isinstance(test, ast.Name) and test.id == "TYPE_CHECKING"
+	) or (
+		isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING"
+	)
 
 
 def _is_domain_path(path: str) -> bool:
@@ -354,7 +372,7 @@ def find_import_cycles(sources: Mapping[str, str]) -> list[tuple[str, ...]]:
 			continue
 		source_node = _local_module_name(module_name.removesuffix(".__init__"))
 		try:
-			imports = _import_targets(source, module_name)
+			imports = _import_targets(source, module_name, runtime_only=True)
 		except SyntaxError:
 			continue
 		for _line, target in imports:
