@@ -177,9 +177,9 @@ class FakeWorkspace:
 		self.activity: Activity | None = None
 		self.events: list[str] = []
 
-	def show(self) -> None:
+	def show(self, *, focus_after_show: bool = True) -> None:
 		self.visible = True
-		self.events.append("show")
+		self.events.append("show" if focus_after_show else "show:no_focus")
 
 	def hide(self) -> None:
 		self.visible = False
@@ -238,10 +238,19 @@ def test_opening_offline_activity_opens_new_game_dialog_before_board_focus() -> 
 
 	assert workspace.events == [
 		"activity:offline",
-		"show",
+		"show:no_focus",
 		"new_game_dialog",
 		"focus",
 	]
+
+
+def test_continuing_offline_activity_does_not_open_new_game_setup() -> None:
+	coordinator = ApplicationCoordinator(NavigationModel(), FakeMenu(), FakeWorkspace())
+	workspace = coordinator.workspace
+
+	coordinator.open_activity(Activity.OFFLINE, setup_new_game=False)
+
+	assert workspace.events == ["activity:offline", "show", "focus"]
 
 
 @pytest.mark.parametrize(

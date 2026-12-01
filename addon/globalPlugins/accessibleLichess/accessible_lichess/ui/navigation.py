@@ -335,7 +335,7 @@ class MenuSurface(Protocol):
 
 
 class WorkspaceSurface(Protocol):
-	def show(self) -> None: ...
+	def show(self, *, focus_after_show: bool = True) -> None: ...
 
 	def hide(self) -> None: ...
 
@@ -364,7 +364,7 @@ class ApplicationCoordinator:
 		self.menu.show()
 		self.menu.focus()
 
-	def open_activity(self, activity: Activity) -> None:
+	def open_activity(self, activity: Activity, *, setup_new_game: bool = True) -> None:
 		if activity is Activity.MAIN_MENU:
 			self.show_menu()
 			return
@@ -373,8 +373,9 @@ class ApplicationCoordinator:
 		self.navigation.open(activity)
 		self.menu.hide()
 		self.workspace.show_activity(activity)
-		self.workspace.show()
-		if activity is Activity.OFFLINE:
+		open_setup = activity is Activity.OFFLINE and setup_new_game
+		self.workspace.show(focus_after_show=not open_setup)
+		if open_setup:
 			self.workspace.open_new_game_dialog()
 		self.workspace.focus()
 

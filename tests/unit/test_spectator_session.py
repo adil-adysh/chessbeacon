@@ -20,8 +20,10 @@ PGN = '[Event "Test"]\n[White "Alice"]\n[Black "Bob"]\n\n1. e4 e5 *\n'
 
 def test_historical_cursor_stays_put_while_live_position_advances() -> None:
 	cursor = SpectatorCursor("abcd1234")
+	assert cursor.position_available is False
 	cursor.load_pgn(PGN, expected_fen=AFTER_E5)
 	cursor.update_live(_snapshot(AFTER_E5, 2))
+	assert cursor.position_available is True
 	assert cursor.previous_move() is True
 	assert cursor.view.fen == AFTER_E4
 	cursor.update_live(_snapshot(AFTER_E5, 2, revision=7))

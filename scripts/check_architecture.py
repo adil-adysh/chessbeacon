@@ -189,8 +189,13 @@ def _import_targets(
 	targets: list[tuple[int, str]] = []
 
 	def visit(node: ast.AST, type_checking_only: bool = False) -> None:
-		if isinstance(node, ast.If) and _is_type_checking_test(node.test):
-			type_checking_only = True
+		if runtime_only and isinstance(node, ast.If) and _is_type_checking_test(node.test):
+			visit(node.test, type_checking_only)
+			for child in node.body:
+				visit(child, True)
+			for child in node.orelse:
+				visit(child, type_checking_only)
+			return
 		if not (runtime_only and type_checking_only):
 			if isinstance(node, ast.Import):
 				targets.extend((node.lineno, alias.name) for alias in node.names)
@@ -506,6 +511,70 @@ def check_source_boundaries(sources: Mapping[str, str]) -> list[ArchitectureViol
 	return violations
 
 
+def check_workspace_contracts(sources: Mapping[str, str]) -> list[ArchitectureViolation]:
+	"""Keep source binding and protected real-move ownership at application boundaries."""
+	workspace_path = "addon/globalPlugins/accessibleLichess/accessible_lichess/application/workspace.py"
+	board_path = "addon/globalPlugins/accessibleLichess/accessible_lichess/application/board_workspace.py"
+	ui_path = "addon/globalPlugins/accessibleLichess/accessible_lichess/ui/workspace_dialog.py"
+	violations: list[ArchitectureViolation] = []
+	workspace_tree = ast.parse(sources.get(workspace_path, ""))
+	workspace_types = {
+		node.name for node in workspace_tree.body if isinstance(node, ast.ClassDef)
+	}
+	if not {"WorkspaceSourceBinding", "WorkspaceAvailability"} <= workspace_types:
+		violations.append(ArchitectureViolation(
+			"workspace-contract", workspace_path,
+			"Workspace source binding and availability must remain explicit application contracts.",
+		))
+
+	board_tree = ast.parse(sources.get(board_path, ""))
+	board_class = next(
+		(node for node in board_tree.body if isinstance(node, ast.ClassDef) and node.name == "BoardWorkspaceSession"),
+		None,
+	)
+	methods = {
+		node.name: node for node in board_class.body if isinstance(node, ast.FunctionDef)
+	} if board_class is not None else {}
+	owner_calls = [
+		node for node in ast.walk(methods.get("submit_real_move", ast.Module(body=[], type_ignores=[])))
+		if isinstance(node, ast.Call)
+		and isinstance(node.func, ast.Attribute)
+		and node.func.attr == "submit_move"
+	]
+	if not {"set_position_source", "availability", "dispatch", "submit_real_move"} <= methods.keys() or not owner_calls:
+		violations.append(ArchitectureViolation(
+			"workspace-move-owner", board_path,
+			"Protected workspace moves must dispatch through the installed MoveSubmitter owner.",
+		))
+
+	ui_tree = ast.parse(sources.get(ui_path, ""))
+	ui_class = next(
+		(node for node in ui_tree.body if isinstance(node, ast.ClassDef) and node.name == "ChessDialog"),
+		None,
+	)
+	activation = next(
+		(node for node in ui_class.body if isinstance(node, ast.FunctionDef) and node.name == "_activate_square"),
+		None,
+	) if ui_class is not None else None
+	activation_calls = [
+		node.func.attr for node in ast.walk(activation or ast.Module(body=[], type_ignores=[]))
+		if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+	]
+	if "dispatch" not in activation_calls or any(
+		name in {"submit_real_move", "_submit_offline_real_move"} for name in activation_calls
+	):
+		violations.append(ArchitectureViolation(
+			"ui-move-dispatch", ui_path,
+			"Board square activation must use the workspace dispatcher and must not submit moves directly.",
+		))
+	if "capability_allowed" in sources.get(ui_path, ""):
+		violations.append(ArchitectureViolation(
+			"ui-policy-grant", ui_path,
+			"UI code must not implement capability policy decisions.",
+		))
+	return violations
+
+
 def check_vendor_paths(paths: Iterable[str | Path]) -> list[ArchitectureViolation]:
 	vendor_prefix = "addon/globalPlugins/accessibleLichess/accessible_lichess/vendor/chess/"
 	return [
@@ -594,6 +663,7 @@ def main(argv: list[str] | None = None) -> int:
 	args = parser.parse_args(argv)
 	repo_root = Path(__file__).resolve().parents[1]
 	violations = check_source_boundaries(_runtime_sources(repo_root))
+	violations.extend(check_workspace_contracts(_runtime_sources(repo_root)))
 	violations.extend(check_package_identity(repo_root))
 	try:
 		violations.extend(check_vendor_changes(repo_root, args.base_ref or None))

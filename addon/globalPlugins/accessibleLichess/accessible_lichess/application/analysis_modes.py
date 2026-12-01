@@ -237,14 +237,23 @@ class AnalysisModeCoordinator:
 		return PolicyError(fallback)
 
 	def replace_source(self, mode: InteractionMode | str) -> None:
-		"""Bind the already-installed source to a freshly resolved default mode."""
+		"""Bind the installed source; a last-moment revocation falls back safely to View."""
 		mode = InteractionMode(mode)
-		self.validate_mode(mode)
+		if (
+			mode is InteractionMode.ANALYZE and not self._can_analyze()
+			or mode is InteractionMode.PLAY and not self._can_play()
+		):
+			mode = InteractionMode.VIEW
 		previous_mode = self.mode_state.mode
 		self.clear_exploration_lines()
 		self._active_branch = None
 		self._view_snapshot = None
-		self.mode_state.set_mode(mode, can_analyze=self._can_analyze, can_play=self._can_play)
+		try:
+			self.mode_state.set_mode(mode, can_analyze=self._can_analyze, can_play=self._can_play)
+		except PolicyError:
+			# A concurrent policy change after the check must not leave the new reader half-installed.
+			mode = InteractionMode.VIEW
+			self.mode_state.set_mode(mode, can_analyze=self._can_analyze, can_play=self._can_play)
 		if mode is InteractionMode.ANALYZE:
 			fen, position_id = self._get_source_position()
 			self._view_snapshot = self._get_view_snapshot()

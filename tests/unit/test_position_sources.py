@@ -331,13 +331,16 @@ def test_online_adapter_preserves_server_revision_live_follow_and_request_identi
 	changes = []
 	source.subscribe_position_changes(changes.append)
 	initial = source.current_position
+	assert source.move_writable is True
 
 	request_id = source.submit_move("e2e4", initial)
 	assert request_id == session.pending_move.request_id
+	assert source.move_writable is False
 	assert source.current_position == initial
 	assert source.default_mode_intent is InteractionMode.PLAY
 	assert source.play_ready is True
 	session.apply_event({"type": "gameState", "moves": "e2e4", "wtime": 299000, "btime": 300000, "status": "started"})
+	assert source.move_writable is False  # The server-confirmed turn belongs to the opponent.
 	assert source.current_position.fen == AFTER_E4
 	assert source.current_position.revision == session.snapshot.revision
 	assert changes[-1] == source.current_position
@@ -360,6 +363,11 @@ def test_online_adapter_preserves_server_revision_live_follow_and_request_identi
 	assert source.history_state.following_live is True
 	assert source.default_mode_intent is InteractionMode.PLAY
 	assert source.current_position.fen == AFTER_E5
+	assert source.move_writable is True
+	session.mark_reconnecting()
+	assert source.move_writable is False
+	assert source.play_ready is False
+	assert source.default_mode_intent is InteractionMode.VIEW
 	source.close()
 
 

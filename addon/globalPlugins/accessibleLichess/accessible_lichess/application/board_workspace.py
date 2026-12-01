@@ -156,16 +156,25 @@ class BoardWorkspaceSession:
 		denials: dict[WorkspaceOperation, str] = {}
 		reader = self._position_reader
 		if reader is not None and Capability.SOURCE_HISTORY_NAVIGATION in reader.capabilities:
-			history = self._history_navigator.history_state if self._history_navigator is not None else None
-			if history is None or history.available:
+			if self._history_navigator is None:
+				denials[WorkspaceOperation.HISTORY_NAVIGATION] = "sourceCapabilityUnavailable"
+			elif self._history_navigator.history_state.available:
 				operations.add(WorkspaceOperation.HISTORY_NAVIGATION)
+			else:
+				denials[WorkspaceOperation.HISTORY_NAVIGATION] = "sourceHistoryUnavailable"
+		elif reader is not None:
+			denials[WorkspaceOperation.HISTORY_NAVIGATION] = "sourceCapabilityUnavailable"
 		can_edit, edit_reason, can_engine, engine_reason = self.analysis_modes.availability_permissions()
-		if can_edit:
+		if can_edit and snapshot.mode is InteractionMode.ANALYZE:
 			operations.add(WorkspaceOperation.HYPOTHETICAL_EDITING)
+		elif snapshot.mode is not InteractionMode.ANALYZE:
+			denials[WorkspaceOperation.HYPOTHETICAL_EDITING] = "interactionModeRestricted"
 		else:
 			denials[WorkspaceOperation.HYPOTHETICAL_EDITING] = edit_reason or "contextRestricted"
-		if can_engine:
+		if can_engine and snapshot.mode is not InteractionMode.PLAY:
 			operations.add(WorkspaceOperation.ENGINE_ANALYSIS)
+		elif snapshot.mode is InteractionMode.PLAY:
+			denials[WorkspaceOperation.ENGINE_ANALYSIS] = "interactionModeRestricted"
 		else:
 			denials[WorkspaceOperation.ENGINE_ANALYSIS] = engine_reason or "contextRestricted"
 		if self.analysis_modes.mode_state.mode is not InteractionMode.PLAY:
@@ -291,9 +300,14 @@ class BoardWorkspaceSession:
 		if is_online_source:
 			following_live = self._history_navigator.history_state.following_live
 			mode = self.analysis_modes.mode_state.mode
-			if mode is InteractionMode.PLAY and not following_live:
+			if mode is InteractionMode.PLAY and (not following_live or not self._position_reader.play_ready):
 				self._change_mode(InteractionMode.VIEW)
-			elif mode is InteractionMode.VIEW and following_live and command.name == "return_live":
+			elif (
+				mode is InteractionMode.VIEW
+				and following_live
+				and command.name == "return_live"
+				and self._position_reader.play_ready
+			):
 				self._change_mode(InteractionMode.PLAY)
 		if self.analysis_modes.mode_state.mode is InteractionMode.ANALYZE:
 			try:
@@ -354,9 +368,15 @@ class BoardWorkspaceSession:
 			expected_position = self.snapshot().source_position
 			board = BoardState(expected_position.fen).board
 			move = resolve_move_notation(board, command.argument)
-			san = board.san(move)
-			self.submit_real_move(move.uci(), expected_position=expected_position)
-			return CommandResult(True, True, san)
+			request_id = self.submit_real_move(move.uci(), expected_position=expected_position)
+			move_was_accepted = getattr(self._position_reader, "move_was_accepted", None)
+			if callable(move_was_accepted) and move_was_accepted(request_id) is False:
+				return CommandResult(False, False)
+			if self.snapshot().source_position == expected_position:
+				# An unchanged source means this owner did not apply the request.
+				return CommandResult(False, False)
+			# The owning session event announces the accepted move; avoid duplicate SAN speech.
+			return CommandResult(True, True)
 		if name in {"move", "analysis_engine_move"} and self.analysis_modes.mode_state.mode is InteractionMode.ANALYZE:
 			branch = self.analysis_modes.active_branch
 			if branch is None:

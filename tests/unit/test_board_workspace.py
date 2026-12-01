@@ -512,6 +512,7 @@ def test_online_history_is_view_only_and_return_live_restores_play() -> None:
 		def __init__(self):
 			self.index = 2
 			self.following_live = True
+			self.synchronized = True
 			self.identity = SourceIdentity("lichess:online:game")
 
 		@property
@@ -524,7 +525,7 @@ def test_online_history_is_view_only_and_return_live_restores_play() -> None:
 
 		@property
 		def play_ready(self):
-			return self.following_live
+			return self.following_live and self.synchronized
 
 		@property
 		def current_position(self):
@@ -567,7 +568,7 @@ def test_online_history_is_view_only_and_return_live_restores_play() -> None:
 
 	source = OnlineHistory()
 	workspace, _controller_source, mode, *_ = _workspace(
-		can_play=lambda: True,
+		can_play=lambda: source.play_ready,
 		position_reader=source,
 		history_navigator=source,
 	)
@@ -588,8 +589,10 @@ def test_online_history_is_view_only_and_return_live_restores_play() -> None:
 
 	assert workspace.dispatch(BoardCommand("previous_move")).accepted
 	assert mode.mode is InteractionMode.VIEW
+	source.synchronized = False
 	assert workspace.dispatch(BoardCommand("return_live")).accepted
-	assert mode.mode is InteractionMode.PLAY
+	assert mode.mode is InteractionMode.VIEW
+	assert not workspace.dispatch(BoardCommand("mode_play")).accepted
 
 
 def test_workspace_source_replacement_leaves_analyze_and_uses_new_adapter_snapshot() -> None:
@@ -661,6 +664,34 @@ def test_rejected_source_replacement_preserves_current_source_mode_branch_and_wo
 	assert len(stop_calls) == stop_count
 	first.close()
 	second.close()
+
+
+def test_policy_revoked_during_source_preflight_finishes_consistently_in_view() -> None:
+	game = OfflineGameSession(GameSettings(OpponentKind.HUMAN, PlayerColor.WHITE))
+	mode_holder = {}
+	policy = {"can_play": True}
+	reader = OfflineGamePositionSource(game, interaction_mode=lambda: mode_holder["mode"].mode)
+	workspace, _source, mode, *_ = _workspace(
+		can_play=lambda: policy["can_play"],
+		position_reader=reader,
+		move_submitter=reader,
+	)
+	mode_holder["mode"] = mode
+	workspace._before_branch_change = lambda: policy.update(can_play=False)
+	workspace.set_position_source(
+		WorkspaceSourceBinding(
+			reader,
+			move_submitter=reader,
+			default_mode_intent=InteractionMode.PLAY,
+			play_ready=True,
+		)
+	)
+
+	assert workspace.snapshot().source_position.source_id == reader.source_identity
+	assert mode.mode is InteractionMode.VIEW
+	assert workspace.analysis_modes.active_branch is None
+	reader.close()
+	game.close()
 
 
 def test_workspace_real_move_uses_the_source_move_owner_only_in_play_mode() -> None:
@@ -817,6 +848,27 @@ def test_availability_keeps_navigation_and_history_separate_from_engine_and_bran
 	assert availability.denial_reason(WorkspaceOperation.ENGINE_ANALYSIS)
 
 
+def test_availability_requires_history_owner_and_analyze_mode_for_branch_edits() -> None:
+	from globalPlugins.accessibleLichess.accessible_lichess.application.workspace import WorkspaceOperation
+
+	reader = PGNReviewPositionSource(PGNReview.from_text('[Event "Availability"]\n\n1. e4 *\n'))
+	workspace, *_ = _workspace(position_reader=reader)
+	workspace.set_position_source(
+		WorkspaceSourceBinding(reader, default_mode_intent=reader.default_mode_intent)
+	)
+	availability = workspace.availability()
+	assert not availability.is_enabled(WorkspaceOperation.HISTORY_NAVIGATION)
+	assert availability.denial_reason(WorkspaceOperation.HISTORY_NAVIGATION) == "sourceCapabilityUnavailable"
+	assert availability.is_enabled(WorkspaceOperation.HYPOTHETICAL_EDITING)
+
+	workspace.dispatch(BoardCommand("mode_view"))
+	availability = workspace.availability()
+	assert not availability.is_enabled(WorkspaceOperation.HYPOTHETICAL_EDITING)
+	assert availability.denial_reason(WorkspaceOperation.HYPOTHETICAL_EDITING) == "interactionModeRestricted"
+	assert availability.is_enabled(WorkspaceOperation.ENGINE_ANALYSIS)
+	reader.close()
+
+
 def test_availability_requires_play_mode_and_writable_source_for_real_moves() -> None:
 	from globalPlugins.accessibleLichess.accessible_lichess.application.workspace import WorkspaceOperation
 
@@ -862,6 +914,8 @@ def test_paused_engine_game_is_play_ready_but_does_not_project_real_move_writabi
 
 
 def test_play_offline_engine_game_routes_e4_through_owner_and_starts_engine_reply_without_mode_command() -> None:
+	from globalPlugins.accessibleLichess.accessible_lichess.application.workspace import WorkspaceOperation
+
 	settings = GameSettings(
 		OpponentKind.ENGINE,
 		PlayerColor.WHITE,
@@ -898,8 +952,12 @@ def test_play_offline_engine_game_routes_e4_through_owner_and_starts_engine_repl
 
 	result = workspace.dispatch(BoardCommand("move", "e4"))
 	assert result.accepted is True
+	assert result.clear_input is True
+	assert result.message is None
 	assert mode.mode is InteractionMode.PLAY
 	assert game.snapshot.move_uci == ("e2e4",)
+	assert reader.move_writable is False
+	assert not workspace.availability().is_enabled(WorkspaceOperation.REAL_MOVE)
 	assert len(service.requests) == 1
 	session_id, position_revision, callback, request_id = service.requests[0]
 	callback(
@@ -912,8 +970,44 @@ def test_play_offline_engine_game_routes_e4_through_owner_and_starts_engine_repl
 		)
 	)
 	assert game.snapshot.move_uci == ("e2e4", "e7e5")
+	assert reader.move_writable is True
+	assert workspace.availability().is_enabled(WorkspaceOperation.REAL_MOVE)
 
 	opponent.close()
+	reader.close()
+	game.close()
+
+
+def test_rejected_move_stays_rejected_when_engine_position_changes_during_submission() -> None:
+	game = OfflineGameSession(
+		GameSettings(OpponentKind.ENGINE, PlayerColor.BLACK, engine_options=EngineOptions(path="engine.exe"))
+	)
+	mode_holder = {}
+	reader = OfflineGamePositionSource(game, interaction_mode=lambda: mode_holder["mode"].mode)
+	workspace, _source, mode, *_ = _workspace(position_reader=reader, move_submitter=reader)
+	mode_holder["mode"] = mode
+	workspace.set_position_source(
+		WorkspaceSourceBinding(
+			reader,
+			move_submitter=reader,
+			default_mode_intent=InteractionMode.PLAY,
+			play_ready=True,
+		)
+	)
+	original_request_move = game.request_move
+
+	def engine_moves_before_human_request(uci, expected_revision, actor):
+		if actor.value == "human":
+			original_request_move("e2e4", expected_revision, actor=type(actor).ENGINE)
+		return original_request_move(uci, expected_revision, actor=actor)
+
+	game.request_move = engine_moves_before_human_request
+
+	result = workspace.dispatch(BoardCommand("move", "d4"))
+
+	assert result.accepted is False
+	assert result.clear_input is False
+	assert game.snapshot.move_uci == ("e2e4",)
 	reader.close()
 	game.close()
 
@@ -937,8 +1031,37 @@ def test_typed_san_and_square_activation_uci_share_the_play_move_owner(notation:
 
 	assert result.accepted is True
 	assert game.snapshot.move_uci == ("e2e4",)
+	assert reader.move_writable is True
 	assert mode.mode is InteractionMode.PLAY
 
+	reader.close()
+	game.close()
+
+
+def test_engine_turn_rejection_keeps_typed_move_and_does_not_report_success() -> None:
+	game = OfflineGameSession(
+		GameSettings(OpponentKind.ENGINE, PlayerColor.BLACK, engine_options=EngineOptions(path="engine.exe"))
+	)
+	mode_holder = {}
+	reader = OfflineGamePositionSource(game, interaction_mode=lambda: mode_holder["mode"].mode)
+	workspace, _source, mode, *_ = _workspace(position_reader=reader, move_submitter=reader)
+	mode_holder["mode"] = mode
+	workspace.set_position_source(
+		WorkspaceSourceBinding(
+			reader,
+			move_submitter=reader,
+			default_mode_intent=InteractionMode.PLAY,
+			play_ready=True,
+		)
+	)
+
+	result = execute_board_command("e4", workspace.dispatch)
+
+	assert result.accepted is False
+	assert result.clear_input is False
+	assert result.message is None
+	assert game.snapshot.move_uci == ()
+	assert mode.mode is InteractionMode.PLAY
 	reader.close()
 	game.close()
 

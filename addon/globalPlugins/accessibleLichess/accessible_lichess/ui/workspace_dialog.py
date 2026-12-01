@@ -673,7 +673,9 @@ class ChessDialog(wx.Dialog):
 		if self.controller.mode is AppMode.ONLINE_GAME:
 			snapshot = self._game_session.snapshot if self._game_session is not None else None
 			return (
-				self.controller.is_live_online_position
+				self._position_source is not None
+				and self._position_source.play_ready
+				and self.controller.is_live_online_position
 				and snapshot is not None
 				and snapshot.status == "started"
 			)
@@ -725,12 +727,13 @@ class ChessDialog(wx.Dialog):
 	def focus_selected_square(self) -> None:
 		self.view.focus_square(self._display_square)
 
-	def show(self) -> None:
+	def show(self, *, focus_after_show: bool = True) -> None:
 		self.Show()
 		self.Raise()
 		self._speech.set_foreground_session(self._speech_session_id)
 		# wx may restore notebook focus after Show; reapply the activity's intended focus afterward.
-		wx.CallAfter(self.focus)
+		if focus_after_show:
+			wx.CallAfter(self.focus)
 
 	def hide(self) -> None:
 		self._remember_current_focus()
@@ -1088,8 +1091,10 @@ class ChessDialog(wx.Dialog):
 		reason = availability.denial_reason(WorkspaceOperation.ENGINE_ANALYSIS)
 		for control in getattr(self, "_engine_analysis_controls", ()):
 			control.Enable(allowed)
-			if reason:
-				control.SetName(f"{control.GetLabel()}; unavailable: {reason}")
+			name = self._engine_analysis_control_names[control]
+			control.SetName(name if allowed else f"{name}; unavailable: {reason or 'policyRestricted'}")
+		if hasattr(self, "engine_results"):
+			self.engine_results.Enable(allowed)
 
 	def _render_move(self, move) -> None:
 		self.view.update_squares({square: self._square_accessible_name(square) for square in move.changed_squares})
@@ -1601,6 +1606,7 @@ class ChessDialog(wx.Dialog):
 				str(self._source_capability_denial(Capability.HYPOTHETICAL_BRANCH_EDITING)),
 				category=AnnouncementCategory.APPLICATION_STATE,
 			)
+		self._update_workspace_availability_controls()
 
 	def _apply_branch_analysis(
 		self, ticket, branch, position_id, root_fen, action, rank, policy_revision, result: AnalysisResult
@@ -2403,6 +2409,7 @@ class ChessDialog(wx.Dialog):
 
 	def _build_engine_controls(self, parent: wx.Window, layout: wx.BoxSizer) -> None:
 		self._engine_analysis_controls = []
+		self._engine_analysis_control_names = {}
 		section = wx.StaticBoxSizer(wx.VERTICAL, parent, label="Engine analysis")
 		box = section.GetStaticBox()
 		settings = config.conf[_ENGINE_CONFIG_SECTION]
@@ -2450,11 +2457,13 @@ class ChessDialog(wx.Dialog):
 			button.Bind(wx.EVT_BUTTON, handler)
 			if label == "Analyze current position":
 				self._engine_analysis_controls.append(button)
+				self._engine_analysis_control_names[button] = name
 			buttons.Add(button, 0, wx.RIGHT, 6)
 		self.engine_toggle_button = wx.Button(box, label="Toggle local engine (Z)")
 		self.engine_toggle_button.SetName("Toggle automatic local engine analysis")
 		self.engine_toggle_button.Bind(wx.EVT_BUTTON, lambda _event: self._toggle_engine_analysis())
 		self._engine_analysis_controls.append(self.engine_toggle_button)
+		self._engine_analysis_control_names[self.engine_toggle_button] = "Toggle automatic local engine analysis"
 		buttons.Add(self.engine_toggle_button, 0, wx.RIGHT, 6)
 		section.Add(buttons, 0, wx.ALL, 5)
 		self.engine_status = wx.StaticText(box, label="Engine not configured")

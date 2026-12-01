@@ -1,7 +1,10 @@
+from pathlib import Path
+
 from scripts.check_architecture import (
 	check_package_identity,
 	check_source_boundaries,
 	check_vendor_paths,
+	check_workspace_contracts,
 	find_import_cycles,
 )
 
@@ -144,6 +147,34 @@ def test_import_cycle_detection_ignores_type_checking_only_edges() -> None:
 	)
 
 	assert cycles == []
+
+
+def test_import_cycle_detection_keeps_runtime_else_edge_of_type_checking_guard() -> None:
+	cycles = find_import_cycles(
+		{
+			f"{PACKAGE}/application/source.py": (
+				"from typing import TYPE_CHECKING\n"
+				"if TYPE_CHECKING:\n"
+				"\tpass\n"
+			"else:\n"
+			"\tfrom . import workspace\n"
+			),
+			f"{PACKAGE}/application/workspace.py": "from . import source\n",
+		}
+	)
+
+	assert cycles == [("accessible_lichess.application.source", "accessible_lichess.application.workspace")]
+
+
+def test_workspace_contracts_keep_square_activation_and_real_move_owner_routed() -> None:
+	paths = [
+		f"{PACKAGE}/application/workspace.py",
+		f"{PACKAGE}/application/board_workspace.py",
+		f"{PACKAGE}/ui/workspace_dialog.py",
+	]
+	sources = {path: Path(path).read_text(encoding="utf-8") for path in paths}
+
+	assert check_workspace_contracts(sources) == []
 
 
 def test_vendor_change_paths_are_rejected() -> None:
