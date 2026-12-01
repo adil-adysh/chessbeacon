@@ -343,6 +343,8 @@ class WorkspaceSurface(Protocol):
 
 	def show_activity(self, activity: Activity) -> None: ...
 
+	def open_new_game_dialog(self) -> None: ...
+
 
 class ApplicationCoordinator:
 	"""Switch visible surfaces while leaving game and worker ownership untouched."""
@@ -372,6 +374,8 @@ class ApplicationCoordinator:
 		self.menu.hide()
 		self.workspace.show_activity(activity)
 		self.workspace.show()
+		if activity is Activity.OFFLINE:
+			self.workspace.open_new_game_dialog()
 		self.workspace.focus()
 
 	def back(self) -> Activity:

@@ -2044,6 +2044,10 @@ class ChessDialog(wx.Dialog):
 		if settings is not None:
 			self._confirm_replace(lambda: self._install_session(OfflineGameSession(settings), dirty=True))
 
+	def open_new_game_dialog(self) -> None:
+		"""Open the existing setup dialog when Play Offline is selected from the main menu."""
+		self._new_game()
+
 	def _collect_game_settings(self, *, title: str = "New offline game") -> GameSettings | None:
 		defaults = config.conf[_GAME_CONFIG_SECTION]
 		dialog = wx.Dialog(self, title=title, size=(520, 500))
