@@ -69,3 +69,24 @@ def test_controller_interaction_mode_is_the_application_contract() -> None:
 	assert compatibility.InteractionMode is application.InteractionMode
 	assert compatibility.InteractionModeState is application.InteractionModeState
 	assert compatibility.historical_position_blocks_real_move is application.historical_position_blocks_real_move
+
+
+@pytest.mark.parametrize(
+	("intent", "can_play", "can_analyze", "expected"),
+	[
+		("play", True, False, "play"),
+		("play", False, False, "view"),
+		("analyze", True, True, "analyze"),
+		("analyze", True, False, "view"),
+		("view", True, True, "view"),
+	],
+)
+def test_activity_default_mode_resolves_from_intent_and_capabilities(intent, can_play, can_analyze, expected):
+	module = importlib.import_module(
+		"globalPlugins.accessibleLichess.accessible_lichess.application.interaction_mode"
+	)
+	assert module.resolve_default_mode(
+		intent,
+		can_play=can_play,
+		can_analyze=can_analyze,
+	).value == expected

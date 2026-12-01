@@ -275,6 +275,8 @@ class PolicyService:
 		capability = request.capability
 		if action in _ENGINE_ACTIONS:
 			capability = Capability.ENGINE_RECOMMENDATIONS
+		elif action is PolicyAction.HYPOTHETICAL_BRANCH_EDITING:
+			capability = Capability.HYPOTHETICAL_BRANCH_EDITING
 		elif action is PolicyAction.REAL_MOVE_SUBMISSION:
 			capability = Capability.MOVE_SUBMISSION
 
@@ -287,6 +289,17 @@ class PolicyService:
 			if not request.authorization_fresh:
 				return self._deny(PolicyReasonCode.AUTHORIZATION_STALE)
 			return self._allow()
+
+		if capability is Capability.HYPOTHETICAL_BRANCH_EDITING:
+			if request.context is GameContext.CORRESPONDENCE_GAME:
+				return self._deny(PolicyReasonCode.CORRESPONDENCE_RESTRICTED)
+			if request.context is GameContext.ACTIVE_COMPETITIVE_GAME:
+				return self._deny(PolicyReasonCode.CONTEXT_RESTRICTED)
+			if request.context is GameContext.LIVE_SPECTATOR:
+				if self._active_game_ids:
+					return self._deny(PolicyReasonCode.ACCOUNT_ACTIVE_COMPETITIVE_GAME)
+				if self._account_relevant and not self._account_authoritative:
+					return self._deny(PolicyReasonCode.ACCOUNT_ACTIVITY_UNKNOWN)
 
 		if action in _ENGINE_ACTIONS or capability in _ASSISTANCE_CAPABILITIES:
 			if not request.authorization_fresh:

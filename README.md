@@ -20,6 +20,8 @@ PGN review remains read-only and supports previous/next move navigation. Local e
 
 The persistent board workspace has separate Offline, Online, Review & Analyze, and Settings pages. Watch Live is a separate main-menu flow, so tournament browsing does not duplicate controls on the ordinary board. Online pages begin with account controls; when connected, focus starts at **Refresh games**, otherwise at **Connect account**. Disconnect is blocked during an active game. See [docs/ui_navigation.md](docs/ui_navigation.md) for navigation, focus, account, and session details.
 
+Opening a local game selects Play automatically. PGN and eligible spectator positions open in Analyze without requiring a mode command; hypothetical moves use an independent branch and do not require an installed engine. Online games switch to Play after their first server-authoritative position arrives. Engine assistance remains a separate permission from board navigation and hypothetical branch editing.
+
 ## Development
 
 Requires Python 3.11 or newer for development. `python-chess` 1.11.2 is bundled with its license because NVDA does not install Python package dependencies when an add-on is installed. The library itself supports Python 3.8 and newer.

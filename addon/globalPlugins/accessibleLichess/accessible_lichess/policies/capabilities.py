@@ -13,6 +13,9 @@ class GameContext(str, Enum):
 
 
 class Capability(str, Enum):
+	BOARD_INSPECTION = "boardInspection"
+	SOURCE_HISTORY_NAVIGATION = "sourceHistoryNavigation"
+	HYPOTHETICAL_BRANCH_EDITING = "hypotheticalBranchEditing"
 	ENGINE_RECOMMENDATIONS = "engineRecommendations"
 	AI_MOVE_SUGGESTIONS = "aiMoveSuggestions"
 	EXTERNAL_EVALUATIONS = "externalEvaluations"
@@ -21,6 +24,7 @@ class Capability(str, Enum):
 
 class PolicyAction(str, Enum):
 	CAPABILITY_ACCESS = "capabilityAccess"
+	HYPOTHETICAL_BRANCH_EDITING = "hypotheticalBranchEditing"
 	ENGINE_ANALYSIS = "engineAnalysis"
 	ANALYSIS_MUTATION = "analysisMutation"
 	ENGINE_RESULT_PRESENTATION = "engineResultPresentation"
@@ -46,6 +50,8 @@ class PolicyError(PermissionError):
 
 
 def capability_allowed(context: GameContext, capability: Capability) -> bool:
+	if capability is Capability.HYPOTHETICAL_BRANCH_EDITING:
+		return context not in {GameContext.ACTIVE_COMPETITIVE_GAME, GameContext.CORRESPONDENCE_GAME}
 	if context in {GameContext.ACTIVE_COMPETITIVE_GAME, GameContext.CORRESPONDENCE_GAME}:
 		return capability not in {
 			Capability.ENGINE_RECOMMENDATIONS,

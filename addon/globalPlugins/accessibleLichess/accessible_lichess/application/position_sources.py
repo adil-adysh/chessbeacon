@@ -59,6 +59,12 @@ class PositionReader(Protocol):
 	def source_identity(self) -> SourceIdentity: ...
 
 	@property
+	def policy_context(self) -> GameContext: ...
+
+	@property
+	def capabilities(self) -> frozenset[Capability]: ...
+
+	@property
 	def current_position(self) -> PositionRef: ...
 
 	def subscribe_position_changes(self, listener: PositionListener) -> Unsubscribe: ...
@@ -147,6 +153,36 @@ class OfflineGamePositionSource:
 		return self._identity
 
 	@property
+	def policy_context(self) -> GameContext:
+		snapshot = self._session.snapshot
+		if snapshot.status is SessionStatus.COMPLETED:
+			return GameContext.COMPLETED_GAME_REVIEW
+		if getattr(getattr(self._session, "settings", None), "analysis_only", False):
+			return GameContext.OFFLINE_ANALYSIS
+		if (
+			snapshot.status in (SessionStatus.PAUSED, SessionStatus.ENGINE_ERROR)
+			and PlayerKind.ENGINE in (snapshot.white.kind, snapshot.black.kind)
+		):
+			return GameContext.OFFLINE_ANALYSIS
+		return GameContext.ACTIVE_COMPETITIVE_GAME
+
+	@property
+	def capabilities(self) -> frozenset[Capability]:
+		capabilities = {
+			Capability.BOARD_INSPECTION,
+			Capability.HYPOTHETICAL_BRANCH_EDITING,
+		}
+		snapshot = self._session.snapshot
+		if (
+			getattr(getattr(self._session, "settings", None), "analysis_only", False)
+			or PlayerKind.ENGINE in (snapshot.white.kind, snapshot.black.kind)
+		):
+			capabilities.add(Capability.ENGINE_RECOMMENDATIONS)
+		if not getattr(getattr(self._session, "settings", None), "analysis_only", False):
+			capabilities.add(Capability.MOVE_SUBMISSION)
+		return frozenset(capabilities)
+
+	@property
 	def current_position(self) -> PositionRef:
 		snapshot = self._session.snapshot
 		if snapshot.session_id != self._session_id:
@@ -171,8 +207,8 @@ class OfflineGamePositionSource:
 		policy_service.require(
 			PolicyRequest(
 				action=PolicyAction.REAL_MOVE_SUBMISSION,
-				context=GameContext.OFFLINE_ANALYSIS,
-				source_capabilities=frozenset({Capability.MOVE_SUBMISSION}),
+				context=self.policy_context,
+				source_capabilities=self.capabilities,
 				position_writable=snapshot.status is SessionStatus.ACTIVE,
 				authorization_fresh=expected_position == self.current_position,
 			)
@@ -217,6 +253,21 @@ class PGNReviewPositionSource:
 	@property
 	def source_identity(self) -> SourceIdentity:
 		return self._identity
+
+	@property
+	def policy_context(self) -> GameContext:
+		return GameContext.COMPLETED_GAME_REVIEW
+
+	@property
+	def capabilities(self) -> frozenset[Capability]:
+		return frozenset(
+			{
+				Capability.BOARD_INSPECTION,
+				Capability.SOURCE_HISTORY_NAVIGATION,
+				Capability.HYPOTHETICAL_BRANCH_EDITING,
+				Capability.ENGINE_RECOMMENDATIONS,
+			}
+		)
 
 	@property
 	def current_position(self) -> PositionRef:
@@ -301,6 +352,20 @@ class OnlineGamePositionSource:
 	@property
 	def source_identity(self) -> SourceIdentity:
 		return self._identity
+
+	@property
+	def policy_context(self) -> GameContext:
+		return GameContext.ACTIVE_COMPETITIVE_GAME
+
+	@property
+	def capabilities(self) -> frozenset[Capability]:
+		return frozenset(
+			{
+				Capability.BOARD_INSPECTION,
+				Capability.SOURCE_HISTORY_NAVIGATION,
+				Capability.MOVE_SUBMISSION,
+			}
+		)
 
 	@property
 	def current_position(self) -> PositionRef:
@@ -446,6 +511,21 @@ class SpectatorPositionSource:
 	@property
 	def source_identity(self) -> SourceIdentity:
 		return self._identity
+
+	@property
+	def policy_context(self) -> GameContext:
+		return GameContext.LIVE_SPECTATOR
+
+	@property
+	def capabilities(self) -> frozenset[Capability]:
+		return frozenset(
+			{
+				Capability.BOARD_INSPECTION,
+				Capability.SOURCE_HISTORY_NAVIGATION,
+				Capability.HYPOTHETICAL_BRANCH_EDITING,
+				Capability.ENGINE_RECOMMENDATIONS,
+			}
+		)
 
 	@property
 	def current_position(self) -> PositionRef:

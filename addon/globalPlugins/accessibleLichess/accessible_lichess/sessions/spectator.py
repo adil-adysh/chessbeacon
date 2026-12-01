@@ -272,6 +272,14 @@ class SpectatorAnalysisPositionSource:
 	"""Engine position adapter that also consults the user's account activity guard."""
 
 	context = GameContext.LIVE_SPECTATOR
+	capabilities = frozenset(
+		{
+			Capability.BOARD_INSPECTION,
+			Capability.SOURCE_HISTORY_NAVIGATION,
+			Capability.HYPOTHETICAL_BRANCH_EDITING,
+			Capability.ENGINE_RECOMMENDATIONS,
+		}
+	)
 
 	def __init__(self, cursor: SpectatorCursor, account_guard):
 		self._cursor = cursor
@@ -347,7 +355,7 @@ class SpectatorAnalysisPositionSource:
 			PolicyRequest(
 				action=PolicyAction.CAPABILITY_ACCESS,
 				context=self.context,
-				source_capabilities=frozenset({Capability.ENGINE_RECOMMENDATIONS}),
+				source_capabilities=self.capabilities,
 				capability=capability,
 			)
 		)

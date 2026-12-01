@@ -4,6 +4,12 @@ from ..application.interaction_mode import (
 	InteractionMode,
 	InteractionModeState,
 	historical_position_blocks_real_move,
+	resolve_default_mode,
 )
 
-__all__ = ["InteractionMode", "InteractionModeState", "historical_position_blocks_real_move"]
+__all__ = [
+	"InteractionMode",
+	"InteractionModeState",
+	"historical_position_blocks_real_move",
+	"resolve_default_mode",
+]

@@ -25,7 +25,9 @@ class FakeSource:
 	white_at_bottom: bool = True
 
 
-def _coordinator(source, can_analyze=lambda: True, can_play=lambda: True, announce=None):
+def _coordinator(
+	source, can_analyze=lambda: True, can_use_engine=None, can_play=lambda: True, announce=None
+):
 	mode = InteractionModeState(InteractionMode.VIEW)
 	views = []
 	branches = []
@@ -38,6 +40,7 @@ def _coordinator(source, can_analyze=lambda: True, can_play=lambda: True, announ
 		restore_view=views.append,
 		show_branch=branches.append,
 		can_analyze=can_analyze,
+		can_use_engine=can_use_engine,
 		can_play=can_play,
 		announce_mode=announce or (lambda _mode: None),
 	)
@@ -88,6 +91,27 @@ def test_disallowed_analyze_does_not_leave_view_mode():
 	with pytest.raises(PolicyError):
 		coordinator.set_mode(InteractionMode.ANALYZE)
 	assert mode.mode is InteractionMode.VIEW
+
+
+def test_hypothetical_branch_can_be_edited_without_engine_access():
+	coordinator, mode, _views, displayed = _coordinator(
+		FakeSource(_START_FEN, "pgn:0"),
+		can_analyze=lambda: True,
+		can_use_engine=lambda: False,
+	)
+
+	coordinator.set_mode(InteractionMode.ANALYZE)
+	branch = coordinator.active_branch
+	assert branch is not None
+	result = coordinator.analysis_workspace.apply_move(branch, "e4")
+
+	assert result.san == "e4"
+	assert displayed[-1] is branch
+	assert mode.mode is InteractionMode.ANALYZE
+	with pytest.raises(PolicyError):
+		coordinator.require_engine_access()
+	assert mode.mode is InteractionMode.ANALYZE
+	assert coordinator.active_branch is branch
 
 
 def test_reselecting_current_mode_announces_the_current_mode():

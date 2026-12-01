@@ -26,18 +26,27 @@ class AnalysisWorkspace:
 	def branch_for(self, source_position_id: str, root_fen: str) -> AnalysisBranch:
 		if not source_position_id:
 			raise ValueError("Source position identity must not be empty")
-		key = (self.source_session_id, source_position_id)
+		return self.branch_for_source(self.source_session_id, source_position_id, root_fen)
+
+	def branch_for_source(
+		self,
+		source_session_id: str,
+		source_position_id: str,
+		root_fen: str,
+	) -> AnalysisBranch:
+		if not source_session_id or not source_position_id:
+			raise ValueError("Source identity and position identity must not be empty")
+		key = (source_session_id, source_position_id)
 		branch = self._branches.get(key)
 		if branch is None:
-			branch = AnalysisBranch(self.source_session_id, source_position_id, root_fen)
+			branch = AnalysisBranch(source_session_id, source_position_id, root_fen)
 		elif branch.root_fen != root_fen:
 			raise ValueError("Source position identity was reused with a different FEN")
 		return self._branches.setdefault(key, branch)
 
 	def owns_branch(self, branch: AnalysisBranch) -> bool:
 		return (
-			branch.source_session_id == self.source_session_id
-			and self._branches.get((branch.source_session_id, branch.source_position_id)) is branch
+			self._branches.get((branch.source_session_id, branch.source_position_id)) is branch
 		)
 
 	def apply_move(self, branch: AnalysisBranch, notation: str) -> AnalysisNode:

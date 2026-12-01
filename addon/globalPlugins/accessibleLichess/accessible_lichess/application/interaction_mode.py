@@ -17,6 +17,21 @@ def historical_position_blocks_real_move(mode: InteractionMode | str, is_histori
 	return bool(is_historical) and InteractionMode(mode) is not InteractionMode.ANALYZE
 
 
+def resolve_default_mode(
+	intent: InteractionMode | str,
+	*,
+	can_play: bool,
+	can_analyze: bool,
+) -> InteractionMode:
+	"""Resolve an activity's preferred mode against its current source capabilities."""
+	intent = InteractionMode(intent)
+	if intent is InteractionMode.PLAY:
+		return InteractionMode.PLAY if can_play else InteractionMode.VIEW
+	if intent is InteractionMode.ANALYZE:
+		return InteractionMode.ANALYZE if can_analyze else InteractionMode.VIEW
+	return InteractionMode.VIEW
+
+
 class InteractionModeState:
 	"""Tracks interaction mode separately from the source game and its capabilities."""
 
