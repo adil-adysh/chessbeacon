@@ -12,7 +12,11 @@ from globalPlugins.accessibleLichess.accessible_lichess.offline.game_settings im
 	OpponentKind,
 	PlayerColor,
 )
-from globalPlugins.accessibleLichess.accessible_lichess.policies.capabilities import Capability, PolicyError
+from globalPlugins.accessibleLichess.accessible_lichess.policies.capabilities import (
+	Capability,
+	GameContext,
+	PolicyError,
+)
 from globalPlugins.accessibleLichess.accessible_lichess.sessions.offline import OfflineGameSession
 
 
@@ -41,7 +45,7 @@ class FakeService:
 
 def test_game_controller_renders_only_accepted_session_revision():
 	session = OfflineGameSession(GameSettings(OpponentKind.HUMAN, PlayerColor.WHITE))
-	board = ChessController()
+	board = ChessController(GameContext.ACTIVE_COMPETITIVE_GAME)
 	game = OfflineGameController(session, board)
 	changes = []
 	game.subscribe_position_changes(lambda: changes.append(game.position_id))
@@ -54,9 +58,22 @@ def test_game_controller_renders_only_accepted_session_revision():
 	game.close()
 
 
-def test_real_offline_move_remains_available_while_account_activity_is_unknown():
+def test_game_controller_rejects_human_move_when_interaction_mode_is_not_play():
 	session = OfflineGameSession(GameSettings(OpponentKind.HUMAN, PlayerColor.WHITE))
 	board = ChessController()
+	game = OfflineGameController(session, board)
+
+	with pytest.raises(PolicyError, match="Play mode") as error:
+		game.request_move("e2e4")
+
+	assert error.value.reason_code.value == "interactionModeRestricted"
+	assert session.snapshot.move_uci == ()
+	game.close()
+
+
+def test_real_offline_move_remains_available_while_account_activity_is_unknown():
+	session = OfflineGameSession(GameSettings(OpponentKind.HUMAN, PlayerColor.WHITE))
+	board = ChessController(GameContext.ACTIVE_COMPETITIVE_GAME)
 	board.policy_service.mark_account_activity_unknown()
 	game = OfflineGameController(session, board)
 
@@ -82,7 +99,7 @@ def test_engine_position_snapshot_is_atomic_for_offline_game_controller():
 
 def test_offline_session_render_cannot_replace_board_during_active_account_game():
 	session = OfflineGameSession(GameSettings(OpponentKind.HUMAN, PlayerColor.WHITE, analysis_only=True))
-	board = ChessController()
+	board = ChessController(GameContext.ACTIVE_COMPETITIVE_GAME)
 	game = OfflineGameController(session, board)
 	board.begin_online_game("game-1")
 	online_fen = board.fen
@@ -97,7 +114,7 @@ def test_offline_session_render_cannot_replace_board_during_active_account_game(
 
 def test_rejected_move_preserves_board_focus_and_move_origin():
 	session = OfflineGameSession(GameSettings(OpponentKind.HUMAN, PlayerColor.WHITE))
-	board = ChessController()
+	board = ChessController(GameContext.ACTIVE_COMPETITIVE_GAME)
 	game = OfflineGameController(session, board)
 	board.select_move_origin("e2")
 	before = board.fen
@@ -124,7 +141,7 @@ def test_session_replacement_unsubscribes_old_events_and_closes_engine_request()
 	old_session = OfflineGameSession(settings)
 	service = FakeService()
 	old_engine = EngineOpponentController(old_session, service)
-	board = ChessController()
+	board = ChessController(GameContext.ACTIVE_COMPETITIVE_GAME)
 	game = OfflineGameController(old_session, board, old_engine)
 	game.request_move("e2e4")
 	assert len(service.requests) == 1

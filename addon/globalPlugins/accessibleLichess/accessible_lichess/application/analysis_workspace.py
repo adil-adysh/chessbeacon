@@ -81,6 +81,11 @@ class AnalysisWorkspace:
 		self._require_owned(branch)
 		branch.associate_engine_result(result)
 
+	def clear_engine_results(self) -> None:
+		"""Invalidate stored recommendations in every branch without removing user moves."""
+		for branch in self._branches.values():
+			branch.clear_engine_results()
+
 	def insert_engine_line(
 		self,
 		branch: AnalysisBranch,

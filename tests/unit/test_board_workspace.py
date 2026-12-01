@@ -552,6 +552,11 @@ def test_online_history_is_view_only_and_return_live_restores_play() -> None:
 	workspace.set_position_source(source, source, None, default_mode=InteractionMode.PLAY)
 	assert mode.mode is InteractionMode.PLAY
 
+	result = workspace.dispatch(BoardCommand("return_live"))
+	assert result.accepted is True
+	assert result.message == "Following the latest live position."
+	assert mode.mode is InteractionMode.PLAY
+
 	assert workspace.dispatch(BoardCommand("previous_move")).accepted
 	assert mode.mode is InteractionMode.VIEW
 	assert workspace.dispatch(BoardCommand("return_live")).accepted
@@ -618,7 +623,11 @@ def test_workspace_real_move_uses_the_source_move_owner_only_in_play_mode() -> N
 	session = OfflineGameSession(
 		GameSettings(OpponentKind.HUMAN, PlayerColor.WHITE), session_id="workspace-move"
 	)
-	source = OfflineGamePositionSource(session, source_id="session-1")
+	source = OfflineGamePositionSource(
+		session,
+		source_id="session-1",
+		interaction_mode=lambda: InteractionMode.PLAY,
+	)
 	workspace, _controller_source, mode, *_ = _workspace(
 		position_reader=source,
 		move_submitter=source,

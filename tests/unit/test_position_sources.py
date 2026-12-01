@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import pytest
+from globalPlugins.accessibleLichess.accessible_lichess.application.interaction_mode import InteractionMode
 from globalPlugins.accessibleLichess.accessible_lichess.application.position_sources import (
 	HistoryNavigator,
 	MoveSubmitter,
@@ -122,7 +123,9 @@ def test_offline_adapter_delegates_moves_and_rejects_stale_position_refs() -> No
 		session_id="offline-1",
 		policy_service=policy,
 	)
-	source = OfflineGamePositionSource(session, policy_service=policy)
+	source = OfflineGamePositionSource(
+		session, policy_service=policy, interaction_mode=lambda: InteractionMode.PLAY
+	)
 	changes = []
 	source.subscribe_position_changes(changes.append)
 	before = source.current_position
@@ -140,6 +143,19 @@ def test_offline_adapter_delegates_moves_and_rejects_stale_position_refs() -> No
 	with pytest.raises(PolicyError) as error:
 		source.submit_move("e7e5", before)
 	assert error.value.reason_code is PolicyReasonCode.AUTHORIZATION_STALE
+	source.close()
+	session.close()
+
+
+def test_offline_adapter_rejects_real_moves_outside_play_mode() -> None:
+	session = OfflineGameSession(GameSettings(OpponentKind.HUMAN, PlayerColor.WHITE))
+	source = OfflineGamePositionSource(session)
+
+	with pytest.raises(PolicyError, match="Play mode") as error:
+		source.submit_move("e2e4", source.current_position)
+	assert error.value.reason_code is PolicyReasonCode.INTERACTION_MODE_RESTRICTED
+
+	assert session.snapshot.move_uci == ()
 	source.close()
 	session.close()
 
@@ -181,7 +197,9 @@ def test_human_vs_human_source_never_grants_engine_recommendations_including_aft
 	session = OfflineGameSession(
 		GameSettings(OpponentKind.HUMAN, PlayerColor.WHITE), policy_service=policy
 	)
-	source = OfflineGamePositionSource(session, policy_service=policy)
+	source = OfflineGamePositionSource(
+		session, policy_service=policy, interaction_mode=lambda: InteractionMode.PLAY
+	)
 	session.perform_action(SessionAction.PAUSE)
 	assert Capability.ENGINE_RECOMMENDATIONS not in source.capabilities
 	session.perform_action(SessionAction.RESIGN)
@@ -236,7 +254,9 @@ def test_offline_adapter_checks_shared_policy_before_delegating_read_only_move(m
 	session = OfflineGameSession(
 		GameSettings(OpponentKind.HUMAN, PlayerColor.WHITE), policy_service=policy
 	)
-	source = OfflineGamePositionSource(session, policy_service=policy)
+	source = OfflineGamePositionSource(
+		session, policy_service=policy, interaction_mode=lambda: InteractionMode.PLAY
+	)
 	position = source.current_position
 	session.perform_action(SessionAction.RESIGN)
 	monkeypatch.setattr(
@@ -258,7 +278,9 @@ def test_online_adapter_preserves_server_revision_live_follow_and_request_identi
 	api = FakeAPI()
 	session = OnlineGameSession(api, "me")
 	session.apply_event(game_full())
-	source = OnlineGamePositionSource(session, game_id="game-1")
+	source = OnlineGamePositionSource(
+		session, game_id="game-1", interaction_mode=lambda: InteractionMode.PLAY
+	)
 	changes = []
 	source.subscribe_position_changes(changes.append)
 	initial = source.current_position
@@ -287,10 +309,28 @@ def test_online_adapter_preserves_server_revision_live_follow_and_request_identi
 	source.close()
 
 
+def test_online_adapter_rejects_real_moves_outside_play_mode() -> None:
+	session = OnlineGameSession(FakeAPI(), "me")
+	session.apply_event(game_full())
+	source = OnlineGamePositionSource(session, game_id="game-1")
+
+	with pytest.raises(PolicyError, match="Play mode") as error:
+		source.submit_move("e2e4", source.current_position)
+	assert error.value.reason_code is PolicyReasonCode.INTERACTION_MODE_RESTRICTED
+
+	assert session.pending_move is None
+	source.close()
+
+
 def test_online_adapter_can_bind_workspace_identity_without_changing_server_request_ownership() -> None:
 	session = OnlineGameSession(FakeAPI(), "me")
 	session.apply_event(game_full())
-	source = OnlineGamePositionSource(session, game_id="game-1", source_id="workspace-1")
+	source = OnlineGamePositionSource(
+		session,
+		game_id="game-1",
+		source_id="workspace-1",
+		interaction_mode=lambda: InteractionMode.PLAY,
+	)
 
 	assert source.source_identity.source_id == "workspace-1"
 	assert source.current_position.source_id == source.source_identity

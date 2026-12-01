@@ -116,3 +116,49 @@ def test_engine_evaluation_attachment_requires_the_exact_branch_position() -> No
 	branch.push_notation("e4")
 	with pytest.raises(ValueError, match="does not match"):
 		workspace.attach_evaluation(branch, result)
+
+
+def test_policy_invalidation_clears_engine_results_from_every_branch_node() -> None:
+	workspace = AnalysisWorkspace("session-1")
+	first = workspace.branch_for("position-1", START)
+	result = AnalysisResult(
+		START,
+		"search-root",
+		first.position_id,
+		12,
+		100,
+		1000,
+		(Variation(1, 25, None, (), (), 12),),
+		AnalysisStatus.COMPLETE,
+	)
+	workspace.attach_evaluation(first, result)
+	child = workspace.apply_move(first, "e4")
+	child_result = AnalysisResult(
+		child.fen,
+		"search-child",
+		child.position_id,
+		12,
+		100,
+		1000,
+		(Variation(1, 10, None, (), (), 12),),
+		AnalysisStatus.COMPLETE,
+	)
+	workspace.attach_evaluation(first, child_result)
+	second = workspace.branch_for("position-2", START)
+	second_result = AnalysisResult(
+		START,
+		"search-second",
+		second.position_id,
+		12,
+		100,
+		1000,
+		(Variation(1, 5, None, (), (), 12),),
+		AnalysisStatus.COMPLETE,
+	)
+	workspace.attach_evaluation(second, second_result)
+
+	workspace.clear_engine_results()
+
+	assert first.root_node.evaluation is None
+	assert first.node(child.node_id).evaluation is None
+	assert second.root_node.evaluation is None

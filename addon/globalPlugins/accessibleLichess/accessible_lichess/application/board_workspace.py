@@ -188,6 +188,8 @@ class BoardWorkspaceSession:
 		if self._position_reader is None:
 			return CommandResult(False, False, "The source position reader is unavailable.")
 		history = self._history_navigator.history_state
+		if command.name == "return_live" and history.live_available and history.following_live:
+			return CommandResult(True, True, "Following the latest live position.")
 		can_navigate = {
 			"previous_move": history.can_previous,
 			"next_move": history.can_next,

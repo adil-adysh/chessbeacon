@@ -117,6 +117,7 @@ _EXPLANATIONS = {
 	),
 	PolicyReasonCode.POSITION_NOT_WRITABLE: "The current position does not accept moves.",
 	PolicyReasonCode.AUTHORIZATION_STALE: "The source authorization is no longer current.",
+	PolicyReasonCode.INTERACTION_MODE_RESTRICTED: "Real moves can be submitted only in Play mode.",
 }
 
 

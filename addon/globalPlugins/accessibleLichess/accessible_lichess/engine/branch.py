@@ -191,5 +191,11 @@ class AnalysisBranch:
 			raise ValueError("Engine result does not match the current analysis branch position")
 		self._nodes[self._current_node_id] = replace(self.current_node, evaluation=result)
 
+	def clear_engine_results(self) -> None:
+		"""Remove cached recommendations while preserving the user's analysis tree."""
+		for node_id, node in tuple(self._nodes.items()):
+			if node.evaluation is not None:
+				self._nodes[node_id] = replace(node, evaluation=None)
+
 	def _make_position_id(self, node_id: str) -> str:
 		return f"{self._branch_id}:{node_id}"

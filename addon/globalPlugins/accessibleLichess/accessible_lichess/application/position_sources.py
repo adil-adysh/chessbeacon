@@ -12,11 +12,18 @@ import chess
 from ..chess_core.pgn import PGNReview
 from ..lichess.models import OnlineGameSnapshot
 from ..lichess.online_session import OnlineGameSession
-from ..policies.capabilities import Capability, GameContext, PolicyAction
+from ..policies.capabilities import (
+	Capability,
+	GameContext,
+	PolicyAction,
+	PolicyError,
+	PolicyReasonCode,
+)
 from ..policies.service import PolicyRequest, PolicyService
 from ..sessions.base import GameSession
 from ..sessions.models import PlayerKind, PositionChanged, SessionStatus
 from ..sessions.spectator import SpectatorCursor
+from .interaction_mode import InteractionMode
 from .workspace import PositionRef, SourceIdentity
 
 PositionListener = Callable[[PositionRef], None]
@@ -133,8 +140,10 @@ class OfflineGamePositionSource:
 		*,
 		policy_service: PolicyService | None = None,
 		source_id: str | None = None,
+		interaction_mode: Callable[[], InteractionMode] | None = None,
 	):
 		self._session = session
+		self._interaction_mode = interaction_mode
 		session_policy = getattr(session, "policy_service", None)
 		self._policy_service = policy_service or session_policy or PolicyService()
 		bind_policy_service = getattr(session, "bind_policy_service", None)
@@ -200,6 +209,7 @@ class OfflineGamePositionSource:
 	def submit_move(self, uci: str, expected_position: PositionRef) -> str:
 		if self._closed:
 			raise ValueError("Position source is closed")
+		self._require_play_mode()
 		if expected_position.source_id != self._identity:
 			raise ValueError("Move position reference belongs to another source")
 		snapshot = self._session.snapshot
@@ -214,6 +224,16 @@ class OfflineGamePositionSource:
 			)
 		)
 		return self._session.request_move(uci, expected_position.revision, actor=PlayerKind.HUMAN)
+
+	def _require_play_mode(self) -> None:
+		if (
+			self._interaction_mode is None
+			or InteractionMode(self._interaction_mode()) is not InteractionMode.PLAY
+		):
+			raise PolicyError(
+				"Real moves can be submitted only in Play mode.",
+				PolicyReasonCode.INTERACTION_MODE_RESTRICTED,
+			)
 
 	def close(self) -> None:
 		with self._lock:
@@ -331,13 +351,21 @@ class PGNReviewPositionSource:
 class OnlineGamePositionSource:
 	"""Reads confirmed online history while preserving server ownership and live-follow."""
 
-	def __init__(self, session: OnlineGameSession, *, game_id: str, source_id: str | None = None):
+	def __init__(
+		self,
+		session: OnlineGameSession,
+		*,
+		game_id: str,
+		source_id: str | None = None,
+		interaction_mode: Callable[[], InteractionMode] | None = None,
+	):
 		if not game_id:
 			raise ValueError("game_id must not be empty")
 		snapshot = session.snapshot
 		if snapshot is None or snapshot.game_id != game_id:
 			raise ValueError("Online session does not contain the requested game")
 		self._session = session
+		self._interaction_mode = interaction_mode
 		self._game_id = game_id
 		self._identity = SourceIdentity(source_id or f"lichess:online:{game_id}")
 		self._lock = RLock()
@@ -392,6 +420,14 @@ class OnlineGamePositionSource:
 		return self._listeners.subscribe(listener)
 
 	def submit_move(self, uci: str, expected_position: PositionRef) -> str:
+		if (
+			self._interaction_mode is None
+			or InteractionMode(self._interaction_mode()) is not InteractionMode.PLAY
+		):
+			raise PolicyError(
+				"Real moves can be submitted only in Play mode.",
+				PolicyReasonCode.INTERACTION_MODE_RESTRICTED,
+			)
 		if expected_position.source_id != self._identity or expected_position != self.current_position:
 			raise ValueError("Move position reference is stale")
 		with self._lock:

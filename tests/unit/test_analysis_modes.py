@@ -10,6 +10,11 @@ from globalPlugins.accessibleLichess.accessible_lichess.application.interaction_
 	InteractionModeState,
 )
 from globalPlugins.accessibleLichess.accessible_lichess.chess_core.board import BoardState
+from globalPlugins.accessibleLichess.accessible_lichess.engine.models import (
+	AnalysisResult,
+	AnalysisStatus,
+	Variation,
+)
 from globalPlugins.accessibleLichess.accessible_lichess.policies.capabilities import PolicyError
 from globalPlugins.accessibleLichess.accessible_lichess.ui import analysis_modes as legacy_analysis_modes
 
@@ -26,7 +31,8 @@ class FakeSource:
 
 
 def _coordinator(
-	source, can_analyze=lambda: True, can_use_engine=None, can_play=lambda: True, announce=None
+	source, can_analyze=lambda: True, can_use_engine=None, can_play=lambda: True, announce=None,
+	analyze_denial=None, engine_denial=None,
 ):
 	mode = InteractionModeState(InteractionMode.VIEW)
 	views = []
@@ -41,6 +47,8 @@ def _coordinator(
 		show_branch=branches.append,
 		can_analyze=can_analyze,
 		can_use_engine=can_use_engine,
+		analyze_denial=analyze_denial,
+		engine_denial=engine_denial,
 		can_play=can_play,
 		announce_mode=announce or (lambda _mode: None),
 	)
@@ -91,6 +99,122 @@ def test_disallowed_analyze_does_not_leave_view_mode():
 	with pytest.raises(PolicyError):
 		coordinator.set_mode(InteractionMode.ANALYZE)
 	assert mode.mode is InteractionMode.VIEW
+
+
+def test_analyze_denial_preserves_the_policy_reason() -> None:
+	coordinator, _mode, _views, _displayed = _coordinator(
+		FakeSource(_START_FEN, "spectator:live"),
+		can_analyze=lambda: False,
+		analyze_denial=lambda: PolicyError("Engine assistance is disabled while your account has an active competitive game."),
+	)
+
+	with pytest.raises(PolicyError, match="active competitive game"):
+		coordinator.validate_mode(InteractionMode.ANALYZE)
+
+
+def test_engine_denial_preserves_the_policy_reason() -> None:
+	coordinator, _mode, _views, _displayed = _coordinator(
+		FakeSource(_START_FEN, "spectator:live"),
+		can_use_engine=lambda: False,
+		engine_denial=lambda: PolicyError("Account activity is unknown."),
+	)
+
+	with pytest.raises(PolicyError, match="activity is unknown"):
+		coordinator.require_engine_access()
+
+
+def test_engine_result_invalidation_preserves_branches_but_clears_their_evaluations() -> None:
+	source = FakeSource(_START_FEN, "spectator:live")
+	coordinator, _mode, _views, _displayed = _coordinator(source)
+	coordinator.set_mode(InteractionMode.ANALYZE)
+	branch = coordinator.active_branch
+	assert branch is not None
+	coordinator.analysis_workspace.apply_move(branch, "e4")
+	branch.push_notation("e5")
+	line = type("Line", (), {
+		"rank_path": (1,), "san_moves": ("Nf3",), "uci_moves": ("g1f3",)
+	})()
+	coordinator.set_exploration_lines((line,))
+	coordinator.select_line(1)
+
+	coordinator.clear_engine_results()
+
+	assert coordinator.active_branch is branch
+	assert tuple(node.san for node in branch.history) == (None, "e4", "e5")
+	assert branch.current_node.evaluation is None
+	assert coordinator.selected_line is None
+
+
+def test_authorization_reconciliation_revokes_modes_and_results_but_preserves_branch_moves() -> None:
+	authorization = {"analyze": True, "engine": True}
+	source = FakeSource(_START_FEN, "practice:position")
+	coordinator, mode, views, _displayed = _coordinator(
+		source,
+		can_analyze=lambda: authorization["analyze"],
+		can_use_engine=lambda: authorization["engine"],
+	)
+	coordinator.set_mode(InteractionMode.ANALYZE)
+	branch = coordinator.active_branch
+	assert branch is not None
+	root_result = AnalysisResult(
+		branch.current_fen,
+		"root-search",
+		branch.position_id,
+		10,
+		100,
+		1000,
+		(Variation(1, 20, None, (), (), 10),),
+		AnalysisStatus.COMPLETE,
+	)
+	coordinator.analysis_workspace.attach_evaluation(branch, root_result)
+	coordinator.analysis_workspace.apply_move(branch, "e4")
+	child_result = AnalysisResult(
+		branch.current_fen,
+		"child-search",
+		branch.position_id,
+		10,
+		100,
+		1000,
+		(Variation(1, 12, None, (), (), 10),),
+		AnalysisStatus.COMPLETE,
+	)
+	coordinator.analysis_workspace.attach_evaluation(branch, child_result)
+	authorization.update(analyze=False, engine=False)
+
+	state = coordinator.reconcile_authorizations()
+
+	assert state.hypothetical_editing_allowed is False
+	assert state.engine_recommendations_allowed is False
+	assert state.mode is InteractionMode.VIEW
+	assert mode.mode is InteractionMode.VIEW
+	assert views
+	assert tuple(node.san for node in branch.history) == (None, "e4")
+	assert branch.root_node.evaluation is None
+	assert branch.current_node.evaluation is None
+
+
+def test_engine_revocation_keeps_hypothetical_editing_available() -> None:
+	authorization = {"analyze": True, "engine": True}
+	source = FakeSource(_START_FEN, "practice:position")
+	coordinator, mode, _views, _displayed = _coordinator(
+		source,
+		can_analyze=lambda: authorization["analyze"],
+		can_use_engine=lambda: authorization["engine"],
+	)
+	coordinator.set_mode(InteractionMode.ANALYZE)
+	branch = coordinator.active_branch
+	assert branch is not None
+	coordinator.analysis_workspace.apply_move(branch, "e4")
+	authorization["engine"] = False
+
+	state = coordinator.reconcile_authorizations()
+
+	assert state.hypothetical_editing_allowed is True
+	assert state.engine_recommendations_allowed is False
+	assert state.mode is InteractionMode.ANALYZE
+	assert mode.mode is InteractionMode.ANALYZE
+	assert coordinator.active_branch is branch
+	assert branch.current_node.san == "e4"
 
 
 def test_hypothetical_branch_can_be_edited_without_engine_access():

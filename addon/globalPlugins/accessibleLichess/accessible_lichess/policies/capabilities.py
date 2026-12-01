@@ -39,6 +39,7 @@ class PolicyReasonCode(str, Enum):
 	ACCOUNT_ACTIVITY_UNKNOWN = "accountActivityUnknown"
 	POSITION_NOT_WRITABLE = "positionNotWritable"
 	AUTHORIZATION_STALE = "authorizationStale"
+	INTERACTION_MODE_RESTRICTED = "interactionModeRestricted"
 
 
 class PolicyError(PermissionError):

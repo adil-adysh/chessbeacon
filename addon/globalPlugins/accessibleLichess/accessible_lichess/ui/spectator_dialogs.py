@@ -944,6 +944,10 @@ class WatchGameDialog(wx.Dialog):
 			show_engine_line=self._show_engine_line,
 			can_analyze=self._can_edit_hypothetical,
 			can_use_engine=self._can_analyze_mode,
+			analyze_denial=lambda: self._source_capability_denial(
+				Capability.HYPOTHETICAL_BRANCH_EDITING
+			),
+			engine_denial=lambda: self._source_capability_denial(Capability.ENGINE_RECOMMENDATIONS),
 			can_play=lambda: False,
 			get_source_session_id=lambda: (
 				self.position_source.source_identity.source_id
@@ -1276,6 +1280,7 @@ class WatchGameDialog(wx.Dialog):
 		self._analysis_square = self._focused_square
 		self._variation_navigator = None
 		self._render_position()
+		self._branch_position_changed()
 
 	def _show_engine_line(self, viewer: EngineLineViewer) -> None:
 		if not self._can_analyze_mode():
@@ -1304,6 +1309,13 @@ class WatchGameDialog(wx.Dialog):
 			return True
 		except PolicyError:
 			return False
+
+	def _source_capability_denial(self, capability: Capability) -> PolicyError:
+		try:
+			self.analysis_source.require_capability(capability)
+		except PolicyError as error:
+			return error
+		return PolicyError(f"{capability.value} is not available for this source.")
 
 	@staticmethod
 	def _clock_text(snapshot: SpectatorSnapshot) -> str:
@@ -1708,8 +1720,27 @@ class WatchGameDialog(wx.Dialog):
 	def _cancel_policy_bound_searches(self) -> None:
 		if self._closing:
 			return
+		was_analyzing = self._analysis_mode_state.mode is InteractionMode.ANALYZE
 		self.engine_exploration.cancel()
 		self._stop_branch_analysis()
+		authorization = self.analysis_modes.reconcile_authorizations()
+		engine_allowed = authorization.engine_recommendations_allowed
+		analyze_allowed = authorization.hypothetical_editing_allowed
+		if not engine_allowed:
+			self._analysis_result = None
+			self.engine_results.Clear()
+			self._leave_variation()
+			try:
+				self.analysis_source.require_capability(Capability.ENGINE_RECOMMENDATIONS)
+			except PolicyError as error:
+				self.analysis_status.SetLabel(str(error))
+		if was_analyzing and not analyze_allowed:
+			self._announce(
+				str(self._source_capability_denial(Capability.HYPOTHETICAL_BRANCH_EDITING)),
+				category=AnnouncementCategory.APPLICATION_STATE,
+				event_id="spectator-analysis-policy-revoked",
+				revision=self._account_guard.policy_service.revision,
+			)
 
 	def _apply_branch_analysis(
 		self, ticket, branch, position_id, root_fen, action, rank, policy_revision, result: AnalysisResult
@@ -1886,7 +1917,7 @@ class WatchGameDialog(wx.Dialog):
 
 	def _branch_position_changed(self) -> None:
 		branch = self.analysis_modes.active_branch
-		result = branch.current_node.evaluation if branch is not None else None
+		result = branch.current_node.evaluation if branch is not None and self._can_analyze_mode() else None
 		self._analysis_result = result
 		if result is None:
 			self.engine_results.Clear()
