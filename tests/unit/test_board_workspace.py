@@ -913,7 +913,10 @@ def test_paused_engine_game_is_play_ready_but_does_not_project_real_move_writabi
 	assert availability.denial_reason(WorkspaceOperation.REAL_MOVE) == "positionNotWritable"
 
 
-def test_play_offline_engine_game_routes_e4_through_owner_and_starts_engine_reply_without_mode_command() -> None:
+@pytest.mark.parametrize("notation", ["e4", "e2e4"])
+def test_play_offline_engine_game_accepts_user_move_and_starts_engine_reply_without_mode_command(
+	notation: str,
+) -> None:
 	from globalPlugins.accessibleLichess.accessible_lichess.application.workspace import WorkspaceOperation
 
 	settings = GameSettings(
@@ -950,7 +953,7 @@ def test_play_offline_engine_game_routes_e4_through_owner_and_starts_engine_repl
 		)
 	)
 
-	result = workspace.dispatch(BoardCommand("move", "e4"))
+	result = workspace.dispatch(BoardCommand("move", notation))
 	assert result.accepted is True
 	assert result.clear_input is True
 	assert result.message is None
