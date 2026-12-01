@@ -192,6 +192,15 @@ class OfflineGamePositionSource:
 		return frozenset(capabilities)
 
 	@property
+	def play_ready(self) -> bool:
+		"""Whether this incoming offline source can enter Play, independent of prior UI state."""
+		snapshot = self._session.snapshot
+		return (
+			Capability.MOVE_SUBMISSION in self.capabilities
+			and snapshot.status in {SessionStatus.ACTIVE, SessionStatus.PAUSED, SessionStatus.ENGINE_ERROR}
+		)
+
+	@property
 	def current_position(self) -> PositionRef:
 		snapshot = self._session.snapshot
 		if snapshot.session_id != self._session_id:

@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import pytest
-from globalPlugins.accessibleLichess.accessible_lichess.application.interaction_mode import InteractionMode
+from globalPlugins.accessibleLichess.accessible_lichess.application.interaction_mode import (
+	InteractionMode,
+	resolve_default_mode,
+)
 from globalPlugins.accessibleLichess.accessible_lichess.application.position_sources import (
 	HistoryNavigator,
 	MoveSubmitter,
@@ -156,6 +159,40 @@ def test_offline_adapter_rejects_real_moves_outside_play_mode() -> None:
 	assert error.value.reason_code is PolicyReasonCode.INTERACTION_MODE_RESTRICTED
 
 	assert session.snapshot.move_uci == ()
+	source.close()
+	session.close()
+
+
+def test_active_engine_game_resolves_to_play_from_incoming_source_readiness():
+	session = OfflineGameSession(GameSettings(
+		OpponentKind.ENGINE,
+		PlayerColor.WHITE,
+		engine_options=EngineOptions(path="engine.exe"),
+	))
+	source = OfflineGamePositionSource(session)
+
+	assert source.play_ready is True
+	assert resolve_default_mode(
+		InteractionMode.PLAY,
+		can_play=source.play_ready,
+		can_analyze=False,
+	) is InteractionMode.PLAY
+
+	source.close()
+	session.close()
+
+
+def test_paused_engine_game_remains_play_ready_for_automatic_resume():
+	session = OfflineGameSession(GameSettings(
+		OpponentKind.ENGINE,
+		PlayerColor.WHITE,
+		engine_options=EngineOptions(path="engine.exe"),
+	))
+	source = OfflineGamePositionSource(session)
+	session.perform_action(SessionAction.PAUSE)
+
+	assert source.play_ready is True
+
 	source.close()
 	session.close()
 

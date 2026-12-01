@@ -520,7 +520,7 @@ class ChessDialog(wx.Dialog):
 				intent = InteractionMode.ANALYZE
 			default_mode = resolve_default_mode(
 				intent,
-				can_play=self._can_play_mode(),
+				can_play=(source.play_ready if isinstance(source, OfflineGamePositionSource) else self._can_play_mode()),
 				can_analyze=self._can_edit_hypothetical(),
 			)
 		try:
@@ -677,6 +677,8 @@ class ChessDialog(wx.Dialog):
 		)
 
 	def _can_play_mode(self) -> bool:
+		if isinstance(self._position_source, OfflineGamePositionSource):
+			return self._position_source.play_ready
 		if self.controller.mode is AppMode.ONLINE_GAME:
 			snapshot = self._game_session.snapshot if self._game_session is not None else None
 			return (
