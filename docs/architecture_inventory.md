@@ -1,5 +1,69 @@
 # ChessBeacon Architecture Inventory
 
+## Follow-up audit — 2026-12-01, based on `370ecacc71c630d7061d1846cc4e12272a220dbb`
+
+This follow-up supersedes the earlier checkout/PR baseline below for the hardening work in this branch. `origin/main` was fetched and matched the specified commit. The audit branch is `codex/post-merge-architecture-hardening`; the starting worktree was clean, active worktrees were inspected, and no open GitHub PRs were returned. Baseline on that commit: 697 pytest tests passed, Ruff passed, application Pyright reported 0 issues, the architecture checker passed against `origin/main`, SCons built the add-on, and package validation passed. The earlier audit entries remain as historical records.
+
+### Verified findings and outcome
+
+| Finding | Severity | Evidence and caller | State owner | Existing/new regression evidence | Expected behavior and current outcome |
+| --- | --- | --- | --- | --- | --- |
+| F1: production workspace bypassed the source adapter ports | Medium, architectural | Before this change, `ChessDialog` supplied controller snapshot/fallback callbacks to `BoardWorkspaceSession`; the adapter classes were only tested independently. Source navigation came from controller-specific code or `SpectatorCursor`. | `OfflineGameSession`, shared `PGNReview`, `OnlineGameSession`, and `SpectatorCursor` remain authoritative; adapters now supply workspace position/history/move ports. | `test_workspace_navigates_pgn_through_source_adapter_and_publishes_its_position`, `test_workspace_source_replacement_leaves_analyze_and_uses_new_adapter_snapshot`, adapter identity/move tests, and spectator/broadcast source tests. | **Resolved in composition.** PGN, offline and online adapters are bound by `ChessDialog`; spectator and official broadcast adapters are bound lazily after their cursor has a confirmed position. Workspace snapshots read the adapter reference and real moves delegate through the adapter to the session owner. |
+| F2: common branch/exploration analysis orchestration duplicated in both wx dialogs | High, policy/result lifecycle | Both dialogs previously registered tickets, buffered callbacks before search IDs, stopped jobs, checked ticket/source/policy identity and delegated exploration using parallel implementations. | `AnalysisJobManager` owns shared job identity; `EngineService` owns engine scheduling/process; `EngineExplorationService` owns staged exploration; new `AnalysisOrchestrator` owns common workspace request lifecycle. Source/mode policy queries and presentation remain in each dialog. | `test_analysis_orchestrator.py` covers callback buffering, cancel/late callback rejection, source/policy-bound acceptance and routing to the existing exploration service. Existing analysis-job, engine-controller and exploration suites cover cross-workspace conflicts and staged cleanup. | **Common lifecycle extracted.** Both dialogs use the wx-free orchestrator for direct branch search start/cancel/result acceptance and exploration dispatch/job identity validation. `wx.CallAfter` remains at the UI boundary; policy authority and schedulers were not duplicated. |
+| F3: source-history navigation leaves Analyze before boundary success is known | Low, documented behavior | `BoardWorkspaceSession.dispatch()` changes to View before `_navigate_source()`; this behavior was already named by `test_source_navigation_leaves_analyze_mode_before_running_source_callback`. | `BoardWorkspaceSession` owns mode/navigation dispatch; each source adapter owns its cursor bounds. | New `test_source_history_boundary_failure_still_leaves_analyze_for_view` covers first/last PGN boundaries. Adapter suites cover spectator and online cursor limits and read-only historical move rejection. | **Contract retained and clarified.** A failed first/last navigation reports its boundary and leaves the workspace in View. Native speech/focus timing remains unverified. |
+| F4: live updates may invalidate a pinned position or engine preview | Medium, user-visible state retention | Trace confirmed `SpectatorCursor.update_live()` notifies source listeners for every snapshot but only notifies viewed-position listeners when the viewed position changes. `_on_view_position_changed()` clears origin-bound engine preview; pinned updates do not call it. | `SpectatorSession` owns confirmed live state; `SpectatorCursor` owns viewed history/follow mode; `EngineLineViewer` owns temporary preview; `AnalysisBranch` owns hypothetical branch. | New tests cover followed-live notification, pinned source stability, Return to Live, and independent branch stability; existing tests cover pinned cursor and temporary variation source tracking. | **No product fix was needed.** Pinned live updates do not move the view or branch; a followed-live position change and explicit cursor navigation notify consumers and invalidate origin-bound preview. Focus and speech behavior still requires NVDA acceptance. |
+| F5: native NVDA acceptance for unified modes and updated adapter flows | High, accessibility acceptance | Headless pytest and package checks cannot establish native speech, focus, accessible names or key interception. Current checklist records these scenarios as Not run. | NVDA/wx presentation adapters and dialogs own native accessibility behavior. | `docs/nvda_accessibility_test_checklist.md`, section “Unified modes and branch exploration — current implementation”, including the added post-merge cases. | **Outstanding.** No running NVDA installation was available for this pass. The checklist names the exact manual cases still required. |
+
+Exact current entry points and callers:
+
+| Finding | File and line range | Caller / path |
+| --- | --- | --- |
+| F1 | `application/board_workspace.py:141-207`; `ui/workspace_dialog.py:440-497`; `ui/spectator_dialogs.py:1110-1123` | `ChessDialog` and `WatchGameDialog` bind source ports; board history commands reach `BoardWorkspaceSession._navigate_source()`. |
+| F2 | `application/analysis_orchestrator.py:20-220`; `ui/workspace_dialog.py:1347-1660`; `ui/spectator_dialogs.py:1531-1844` | Both wx dialogs capture source/mode/policy state, delegate request lifecycle, then marshal result callbacks through `wx.CallAfter`. |
+| F3 | `application/board_workspace.py:67-90,178-207`; `docs/analysis_modes.md` | `BoardWorkspaceSession.dispatch()` switches to View before invoking its history navigator. |
+| F4 | `sessions/spectator.py:155-174,333-341`; `ui/spectator_dialogs.py:1285-1306` | The stream timer applies snapshots; `SpectatorCursor` notifies the view listener only when the selected position changes. |
+| F5 | `docs/nvda_accessibility_test_checklist.md:176-180` | Manual NVDA installation and a human operator are required to validate native speech, focus, accessible names and keyboard routing. |
+
+### Dependency and state ownership after the change
+
+Before, source selection and parts of search identity were composed separately inside each wx dialog:
+
+```mermaid
+flowchart LR
+  UI[Workspace and spectator wx dialogs] --> CTRL[Controller or spectator cursor]
+  UI --> ADAPTERS[Position adapters, mostly isolated]
+  UI --> JOBS[AnalysisJobManager]
+  UI --> ENGINE[EngineService and EngineExplorationService]
+```
+
+After, source and analysis application contracts have production callers while wx remains responsible for rendering and thread marshalling:
+
+```mermaid
+flowchart LR
+  UI[Workspace and spectator wx dialogs] --> WS[BoardWorkspaceSession]
+  WS --> PORTS[PositionReader / HistoryNavigator / MoveSubmitter]
+  PORTS --> OWNERS[PGN, offline, online and spectator owners]
+  UI --> ORCH[AnalysisOrchestrator]
+  ORCH --> JOBS[AnalysisJobManager]
+  ORCH --> ENGINE[EngineService / EngineExplorationService]
+  UI -->|wx.CallAfter| UI
+```
+
+| State | Owner after hardening | UI/application relationship |
+| --- | --- | --- |
+| Confirmed offline and online games | Their owning game sessions | Adapters read snapshots and delegate validated real moves. |
+| PGN review cursor | Shared `PGNReview` in the main dialog | `PGNReviewPositionSource` exposes the same cursor used by the controller, avoiding a second production cursor. |
+| Spectator live snapshot and viewed cursor | `SpectatorSession` and `SpectatorCursor` | Arena/broadcast adapters expose current viewed reference and history operations; live state remains independently authoritative. |
+| Workspace source/display references and mode commands | `BoardWorkspaceSession` | Immutable snapshots combine source reference with source, branch or preview display position. |
+| Search/job identity | `AnalysisJobManager` and `AnalysisOrchestrator` | The orchestrator owns each dialog's direct search ticket/search ID and delegates cancellation/acceptance; manager remains cross-workspace authority. |
+| UCI process and staged MultiPV exploration | `EngineService` and `EngineExplorationService` | Existing services retain scheduling, cleanup and resource ownership. |
+| Policy/account activity | `PolicyService` | Dialogs inject current authorization decisions; no policy state moved into the orchestrator. |
+| Branch and temporary engine line | `AnalysisWorkspace` / `AnalysisBranch` and `EngineLineViewer` | Live updates do not mutate a copied branch; a preview is tied to its captured source origin. |
+
+### Verification and remaining acceptance
+
+On this branch, `python -m pytest -q` passed (**714 passed**); `python -m ruff check addon/globalPlugins/accessibleLichess tests scripts` passed; `python -m pyright addon/globalPlugins/accessibleLichess/accessible_lichess/application` reported 0 errors, warnings or information; `python scripts/check_architecture.py --base-ref origin/main` passed; `scons` built `accessibleLichess-0.1.0.nvda-addon`; `python scripts/validate_addon_package.py` validated that archive; and `git diff --check` passed. Native NVDA checks still required: open/reopen and mode focus/speech; both board orientations; PGN and spectator history boundaries; followed/pinned live updates while a branch or PV is visible; online historical move rejection and command confirmation; keyboard-field key interception; cancellation and unload cleanup. No live authenticated gameplay was used.
+
 ## Scope and baseline
 
 Inspected the current open PR #10 head, `f5606ee5dbf81834629bc1480b1be0c47d65df88`, on 2026-11-30. PR #10 is open and its latest GitHub build check passes. The audit fixes from PR #1 are already merged into `main` and are ancestors of this head; there is no separate audit change set to replay. The repository checkout supplied with the task remains clean and unchanged; refactoring work is isolated on `codex/production-architecture-refactor`.

@@ -94,6 +94,16 @@ def test_pgn_adapter_is_read_only_and_uses_an_isolated_cursor() -> None:
 	assert source.return_to_live() is False
 
 
+def test_pgn_adapter_can_share_the_controller_review_cursor_when_composed_in_a_workspace() -> None:
+	review = PGNReview.from_text(PGN)
+	source = PGNReviewPositionSource(review, source_id="workspace-1", fork_review=False)
+
+	assert source.next_position() is True
+	assert review.index == 1
+	assert source.current_position.source_id.source_id == "workspace-1"
+	source.close()
+
+
 def test_offline_adapter_delegates_moves_and_rejects_stale_position_refs() -> None:
 	policy = PolicyService()
 	session = OfflineGameSession(
@@ -121,6 +131,30 @@ def test_offline_adapter_delegates_moves_and_rejects_stale_position_refs() -> No
 	assert error.value.reason_code is PolicyReasonCode.AUTHORIZATION_STALE
 	source.close()
 	session.close()
+
+
+def test_offline_adapter_can_bind_the_active_workspace_source_identity() -> None:
+	session = OfflineGameSession(GameSettings(OpponentKind.HUMAN, PlayerColor.WHITE), session_id="offline-identity")
+	source = OfflineGamePositionSource(session, source_id="workspace-1")
+
+	assert source.source_identity.source_id == "workspace-1"
+	assert source.current_position.source_id == source.source_identity
+	source.close()
+	session.close()
+
+
+def test_offline_source_cursor_identity_is_scoped_to_the_underlying_session() -> None:
+	first_session = OfflineGameSession(GameSettings(OpponentKind.HUMAN, PlayerColor.WHITE))
+	second_session = OfflineGameSession(GameSettings(OpponentKind.HUMAN, PlayerColor.WHITE))
+	first = OfflineGamePositionSource(first_session, source_id="workspace-1")
+	second = OfflineGamePositionSource(second_session, source_id="workspace-1")
+
+	assert first.current_position.source_id == second.current_position.source_id
+	assert first.current_position.cursor_id != second.current_position.cursor_id
+	first.close()
+	second.close()
+	first_session.close()
+	second_session.close()
 
 
 def test_offline_adapter_checks_shared_policy_before_delegating_read_only_move(monkeypatch) -> None:
@@ -179,6 +213,34 @@ def test_online_adapter_preserves_server_revision_live_follow_and_request_identi
 	source.close()
 
 
+def test_online_adapter_can_bind_workspace_identity_without_changing_server_request_ownership() -> None:
+	session = OnlineGameSession(FakeAPI(), "me")
+	session.apply_event(game_full())
+	source = OnlineGamePositionSource(session, game_id="game-1", source_id="workspace-1")
+
+	assert source.source_identity.source_id == "workspace-1"
+	assert source.current_position.source_id == source.source_identity
+	request_id = source.submit_move("e2e4", source.current_position)
+	assert request_id == session.pending_move.request_id
+	source.close()
+
+
+def test_online_cursor_identity_is_scoped_to_the_owning_game() -> None:
+	first_session = OnlineGameSession(FakeAPI(), "me")
+	second_session = OnlineGameSession(FakeAPI(), "me")
+	first_session.apply_event(game_full())
+	second_game = game_full()
+	second_game["id"] = "game-2"
+	second_session.apply_event(second_game)
+	first = OnlineGamePositionSource(first_session, game_id="game-1", source_id="workspace-1")
+	second = OnlineGamePositionSource(second_session, game_id="game-2", source_id="workspace-1")
+
+	assert first.current_position.source_id == second.current_position.source_id
+	assert first.current_position.cursor_id != second.current_position.cursor_id
+	first.close()
+	second.close()
+
+
 @pytest.mark.parametrize(
 	"source_type,namespace",
 	[(SpectatorPositionSource, "arena"), (OfficialBroadcastPositionSource, "broadcast")],
@@ -211,4 +273,14 @@ def test_spectator_and_broadcast_adapters_share_navigation_but_not_move_submissi
 	unsubscribe()
 	cursor.previous_move()
 	assert len(changes) == 3
+	source.close()
+
+
+def test_spectator_source_can_use_workspace_identity_for_workspace_snapshot_consistency() -> None:
+	cursor = SpectatorCursor("abcd1234")
+	cursor.update_live(spectator_snapshot(START, 0, 1))
+	source = SpectatorPositionSource(cursor, source_id="workspace-1")
+
+	assert source.source_identity.source_id == "workspace-1"
+	assert source.current_position.source_id == source.source_identity
 	source.close()

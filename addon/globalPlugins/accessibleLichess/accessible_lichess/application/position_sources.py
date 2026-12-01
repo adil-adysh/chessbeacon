@@ -121,7 +121,13 @@ class _PositionListeners:
 class OfflineGamePositionSource:
 	"""Reads an offline session and delegates real moves to its authoritative owner."""
 
-	def __init__(self, session: GameSession, *, policy_service: PolicyService | None = None):
+	def __init__(
+		self,
+		session: GameSession,
+		*,
+		policy_service: PolicyService | None = None,
+		source_id: str | None = None,
+	):
 		self._session = session
 		session_policy = getattr(session, "policy_service", None)
 		self._policy_service = policy_service or session_policy or PolicyService()
@@ -129,7 +135,7 @@ class OfflineGamePositionSource:
 		if callable(bind_policy_service) and session_policy is not self._policy_service:
 			bind_policy_service(self._policy_service)
 		self._session_id = session.snapshot.session_id
-		self._identity = SourceIdentity(f"offline:{self._session_id}")
+		self._identity = SourceIdentity(source_id or f"offline:{self._session_id}")
 		self._lock = RLock()
 		self._listeners = _PositionListeners()
 		self._closed = False
@@ -147,7 +153,7 @@ class OfflineGamePositionSource:
 			raise ValueError("Offline session identity changed")
 		return PositionRef(
 			self._identity,
-			f"revision:{snapshot.position_revision}",
+			f"offline:{self._session_id}:revision:{snapshot.position_revision}",
 			snapshot.fen,
 			snapshot.position_revision,
 		)
@@ -197,12 +203,13 @@ class OfflineGamePositionSource:
 
 
 class PGNReviewPositionSource:
-	"""Read-only navigation over a private cursor for one imported PGN mainline."""
+	"""Read-only navigation over one imported PGN mainline cursor."""
 
-	def __init__(self, review: PGNReview, *, source_id: str | None = None):
-		self._review = review.fork()
+	def __init__(self, review: PGNReview, *, source_id: str | None = None, fork_review: bool = True):
+		self._review = review.fork() if fork_review else review
 		identity = f"pgn:{uuid.uuid4().hex}" if source_id is None else source_id
 		self._identity = SourceIdentity(identity)
+		self._cursor_identity = uuid.uuid4().hex
 		self._listeners = _PositionListeners()
 		self._closed = False
 		self._last_published = self.current_position
@@ -213,7 +220,11 @@ class PGNReviewPositionSource:
 
 	@property
 	def current_position(self) -> PositionRef:
-		return PositionRef(self._identity, f"ply:{self._review.index}", self._review.fen)
+		return PositionRef(
+			self._identity,
+			f"{self._cursor_identity}:ply:{self._review.index}",
+			self._review.fen,
+		)
 
 	@property
 	def history_state(self) -> HistoryState:
@@ -269,7 +280,7 @@ class PGNReviewPositionSource:
 class OnlineGamePositionSource:
 	"""Reads confirmed online history while preserving server ownership and live-follow."""
 
-	def __init__(self, session: OnlineGameSession, *, game_id: str):
+	def __init__(self, session: OnlineGameSession, *, game_id: str, source_id: str | None = None):
 		if not game_id:
 			raise ValueError("game_id must not be empty")
 		snapshot = session.snapshot
@@ -277,7 +288,7 @@ class OnlineGamePositionSource:
 			raise ValueError("Online session does not contain the requested game")
 		self._session = session
 		self._game_id = game_id
-		self._identity = SourceIdentity(f"lichess:online:{game_id}")
+		self._identity = SourceIdentity(source_id or f"lichess:online:{game_id}")
 		self._lock = RLock()
 		self._snapshot = snapshot
 		self._fens = self._history_fens(snapshot)
@@ -296,7 +307,11 @@ class OnlineGamePositionSource:
 		with self._lock:
 			index = len(self._fens) - 1 if self._viewed_ply is None else self._viewed_ply
 			fen = self._fens[index]
-			cursor_id = f"live:{index}:{fen}" if self._viewed_ply is None else f"ply:{index}:{fen}"
+			cursor_id = (
+				f"online:{self._game_id}:live:{index}:{fen}"
+				if self._viewed_ply is None
+				else f"online:{self._game_id}:ply:{index}:{fen}"
+			)
 			return PositionRef(self._identity, cursor_id, fen, self._snapshot.revision)
 
 	@property
@@ -418,9 +433,9 @@ class OnlineGamePositionSource:
 class SpectatorPositionSource:
 	"""Read-only history and live-follow adapter for an Arena spectator cursor."""
 
-	def __init__(self, cursor: SpectatorCursor):
+	def __init__(self, cursor: SpectatorCursor, *, source_id: str | None = None):
 		self._cursor = cursor
-		self._identity = SourceIdentity(f"lichess:arena:{cursor.game_id}")
+		self._identity = SourceIdentity(source_id or f"lichess:arena:{cursor.game_id}")
 		self._lock = RLock()
 		self._listeners = _PositionListeners()
 		self._closed = False
@@ -502,7 +517,7 @@ class SpectatorPositionSource:
 class OfficialBroadcastPositionSource(SpectatorPositionSource):
 	"""Read-only broadcast game source using the spectator cursor implementation."""
 
-	def __init__(self, cursor: SpectatorCursor):
-		super().__init__(cursor)
-		self._identity = SourceIdentity(f"lichess:broadcast:{cursor.game_id}")
+	def __init__(self, cursor: SpectatorCursor, *, source_id: str | None = None):
+		super().__init__(cursor, source_id=source_id)
+		self._identity = SourceIdentity(source_id or f"lichess:broadcast:{cursor.game_id}")
 		self._last_published = self.current_position

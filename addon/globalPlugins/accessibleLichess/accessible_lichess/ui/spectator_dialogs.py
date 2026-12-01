@@ -11,14 +11,17 @@ import wx
 
 from ..application.analysis_jobs import (
 	AnalysisJobManager,
-	AnalysisJobTicket,
-	analysis_result_matches_ticket,
 )
 from ..application.analysis_modes import AnalysisModeCoordinator, ViewSnapshot
+from ..application.analysis_orchestrator import AnalysisOrchestrator, AnalysisResultDisposition
 from ..application.board_workspace import BoardWorkspaceSession
 from ..application.commands import BoardCommand, CommandResult, execute_board_command
 from ..application.engine_line_viewer import EngineLineViewer
 from ..application.interaction_mode import InteractionMode, InteractionModeState
+from ..application.position_sources import (
+	OfficialBroadcastPositionSource,
+	SpectatorPositionSource,
+)
 from ..application.workspace import (
 	DisplayKind,
 	DisplayPosition,
@@ -739,6 +742,7 @@ class WatchGameDialog(wx.Dialog):
 		self._client = None if self._broadcast_mode else LichessSpectator()
 		self.session = SpectatorSession(game_id)
 		self.cursor = SpectatorCursor(game_id)
+		self.position_source: SpectatorPositionSource | None = None
 		self.stream = (
 			None
 			if self._broadcast_mode
@@ -757,6 +761,12 @@ class WatchGameDialog(wx.Dialog):
 			job_manager=self.analysis_job_manager,
 			workspace_id=self._analysis_job_workspace_id,
 		)
+		self.analysis_orchestrator = AnalysisOrchestrator(
+			self.analysis_job_manager,
+			self._analysis_job_workspace_id,
+			engine_service,
+			self.engine_exploration,
+		)
 		initial_view = SpectatorBoardViewState()
 		self._focused_square = initial_view.focused_square
 		self._white_at_bottom = initial_view.white_at_bottom
@@ -764,12 +774,6 @@ class WatchGameDialog(wx.Dialog):
 		self._analysis_square = initial_view.analysis_square
 		self._analysis_move_origin: str | None = None
 		self._view_snapshot_override: ViewSnapshot | None = None
-		self._branch_analysis_search_id: str | None = None
-		self._branch_analysis_ticket: AnalysisJobTicket | None = None
-		self._branch_analysis_lock = threading.RLock()
-		self._unsubscribe_analysis_jobs = self.analysis_job_manager.subscribe_invalidations(
-			self._on_analysis_job_invalidated
-		)
 		self._branch_analysis_auto = False
 		self._analysis_mode_state = InteractionModeState(InteractionMode.VIEW)
 		self._unsubscribe_policy_revision = self._account_guard.policy_service.subscribe_revision_changes(
@@ -785,6 +789,7 @@ class WatchGameDialog(wx.Dialog):
 		self._time_control: str | None = None
 		self._last_snapshot: SpectatorSnapshot | None = None
 		self._last_connection: SpectatorConnectionState | None = None
+
 		self._save_revision = 0
 		self._connection_revision = 0
 		self._closing = False
@@ -999,6 +1004,7 @@ class WatchGameDialog(wx.Dialog):
 		self.cursor.update_live(snapshot)
 		history = SpectatorHistory(game.fens, game.uci_moves, None)
 		self.cursor.load_history(history, expected_fen=game.fen)
+		self._ensure_position_source()
 		self._spectator_history = history
 		self._pgn_text = game.pgn
 		self._last_snapshot = snapshot
@@ -1039,6 +1045,7 @@ class WatchGameDialog(wx.Dialog):
 				and self._variation_navigator is None
 			)
 			self.cursor.update_live(snapshot)
+			self._ensure_position_source()
 			self._last_snapshot = snapshot
 			self._reconcile_export_history()
 			self._render_position()
@@ -1099,6 +1106,17 @@ class WatchGameDialog(wx.Dialog):
 	def _player_label(player, color: str) -> str:
 		name = player.name or player.username or color
 		return f"{color} {name}" + (f", rating {player.rating}" if player.rating is not None else "")
+
+	def _ensure_position_source(self) -> None:
+		if self.position_source is not None:
+			return
+		source_type = OfficialBroadcastPositionSource if self._broadcast_mode else SpectatorPositionSource
+		self.position_source = source_type(self.cursor)
+		self.workspace_session.set_position_source(
+			self.position_source,
+			self.position_source,
+			self._on_workspace_source_position_changed,
+		)
 
 	def _render_position(self) -> None:
 		try:
@@ -1259,6 +1277,10 @@ class WatchGameDialog(wx.Dialog):
 		seconds = centiseconds // 100
 		minutes, seconds = divmod(seconds, 60)
 		return f"{minutes}:{seconds:02d}"
+
+	@property
+	def _branch_analysis_search_id(self) -> str | None:
+		return self.analysis_orchestrator.active_search_id
 
 	def _on_view_position_changed(self) -> None:
 		if self._closing or not hasattr(self, "engine_results"):
@@ -1491,6 +1513,21 @@ class WatchGameDialog(wx.Dialog):
 			return True
 		return False
 
+	def _on_workspace_source_position_changed(
+		self, command: BoardCommand, _position: PositionRef, was_following_live: bool
+	) -> None:
+		self._view_snapshot_override = None
+		self._leave_variation()
+		self._render_position()
+		if command.name == "return_live":
+			self._announce(
+				"Following the latest available position."
+				if was_following_live
+				else "Returned to live position."
+			)
+		else:
+			self._announce_view()
+
 	def _start_branch_exploration(self, name: str, argument: str | None) -> bool:
 		try:
 			if self._analysis_mode_state.mode not in {InteractionMode.VIEW, InteractionMode.ANALYZE}:
@@ -1543,22 +1580,34 @@ class WatchGameDialog(wx.Dialog):
 			if name == "analysis_lines":
 				count = int(path_text)
 				request_speech = format_exploration_request((), plies, line_count=count)
-				self.engine_exploration.explore_lines(
-					root_fen, position_id, count, plies, self._engine_options(),
-					authorize=self._can_analyze_mode, is_current=is_current, callback=callback,
+				self.analysis_orchestrator.start_exploration(
+					root_fen,
+					position_id,
+					self._engine_options,
 					source_identity=source_identity,
 					authorization_context=authorization_context,
 					policy_revision=policy_revision,
+					requested_plies=plies,
+					line_count=count,
+					authorize=self._can_analyze_mode,
+					is_current=is_current,
+					callback=callback,
 				)
 			else:
 				rank_path = tuple(int(rank) for rank in path_text.split(">"))
 				request_speech = format_exploration_request(rank_path, plies)
-				self.engine_exploration.explore_line(
-					root_fen, position_id, rank_path,
-					plies, self._engine_options(), authorize=self._can_analyze_mode,
-					is_current=is_current, callback=callback, source_identity=source_identity,
+				self.analysis_orchestrator.start_exploration(
+					root_fen,
+					position_id,
+					self._engine_options,
+					source_identity=source_identity,
 					authorization_context=authorization_context,
 					policy_revision=policy_revision,
+					requested_plies=plies,
+					rank_path=rank_path,
+					authorize=self._can_analyze_mode,
+					is_current=is_current,
+					callback=callback,
 				)
 			self._announce(request_speech, category=AnnouncementCategory.APPLICATION_STATE)
 			return True
@@ -1583,86 +1632,32 @@ class WatchGameDialog(wx.Dialog):
 		policy_revision = self._account_guard.policy_service.revision
 		source_identity = branch.source_session_id
 		try:
-			ticket = self.analysis_job_manager.begin(
-				self._analysis_job_workspace_id,
-				source_identity,
-				position_id,
-				self.analysis_source.context,
-				policy_revision=policy_revision,
-			)
-		except (ValueError, RuntimeError) as error:
-			self._announce(str(error))
-			return False
-		with self._branch_analysis_lock:
-			self._branch_analysis_ticket = ticket
-		pending_results: list[AnalysisResult] = []
-		registered_search_id: list[str | None] = [None]
-
-		def deliver(result: AnalysisResult) -> None:
-			with self._branch_analysis_lock:
-				if self._branch_analysis_ticket != ticket:
-					return
-				if registered_search_id[0] is None:
-					pending_results.append(result)
-					return
-				if result.search_id != registered_search_id[0]:
-					return
-			wx.CallAfter(
-				self._apply_branch_analysis,
-				ticket,
-				branch,
-				position_id,
+			self.analysis_orchestrator.start_branch_analysis(
 				root_fen,
-				action,
-				rank,
-				policy_revision,
-				result,
+				position_id,
+				self._engine_options,
+				source_identity=source_identity,
+				authorization_context=self.analysis_source.context,
+				policy_revision=policy_revision,
+				deliver=lambda ticket, result: wx.CallAfter(
+					self._apply_branch_analysis,
+					ticket,
+					branch,
+					position_id,
+					root_fen,
+					action,
+					rank,
+					policy_revision,
+					result,
+				),
 			)
-
-		try:
-			search_id = self._engine_service.start_analysis(
-				root_fen, self._engine_options, position_id=position_id,
-				callback=deliver,
-			)
-			with self._branch_analysis_lock:
-				if self._branch_analysis_ticket == ticket:
-					self._branch_analysis_search_id = search_id
-					registered_search_id[0] = search_id
-					ready_results = tuple(pending_results)
-				else:
-					ready_results = ()
-				search_is_current = self._branch_analysis_ticket == ticket
-			if not search_is_current:
-				self._engine_service.stop_analysis(search_id)
-			else:
-				for result in ready_results:
-					deliver(result)
 			return True
 		except (PolicyError, ValueError, RuntimeError) as error:
-			self.analysis_job_manager.cancel(ticket)
 			self._announce(str(error))
 			return False
 
 	def _stop_branch_analysis(self) -> None:
-		with self._branch_analysis_lock:
-			search_id = self._branch_analysis_search_id
-			ticket = self._branch_analysis_ticket
-			self._branch_analysis_search_id = None
-			self._branch_analysis_ticket = None
-		if ticket is not None:
-			self.analysis_job_manager.cancel(ticket)
-		if search_id is not None:
-			self._engine_service.stop_analysis(search_id)
-
-	def _on_analysis_job_invalidated(self, ticket: AnalysisJobTicket) -> None:
-		with self._branch_analysis_lock:
-			if self._branch_analysis_ticket != ticket:
-				return
-			search_id = self._branch_analysis_search_id
-			self._branch_analysis_ticket = None
-			self._branch_analysis_search_id = None
-		if search_id is not None:
-			self._engine_service.stop_analysis(search_id)
+		self.analysis_orchestrator.cancel()
 
 	def _on_policy_revision_changed(self, _revision: int) -> None:
 		if not self._closing:
@@ -1677,20 +1672,7 @@ class WatchGameDialog(wx.Dialog):
 	def _apply_branch_analysis(
 		self, ticket, branch, position_id, root_fen, action, rank, policy_revision, result: AnalysisResult
 	) -> None:
-		with self._branch_analysis_lock:
-			if self._branch_analysis_ticket != ticket or self._branch_analysis_search_id != result.search_id:
-				return
-		source_current = analysis_result_matches_ticket(
-			self.analysis_job_manager,
-			ticket,
-			result_position_id=result.position_id,
-			result_fen=result.fen,
-			expected_fen=root_fen,
-			expected_position_id=position_id,
-			current_source_identity=branch.source_session_id,
-			authorization_context=self.analysis_source.context,
-			policy_revision=self._account_guard.policy_service.revision,
-		) and (
+		source_current = (
 			self._analysis_branch is branch
 			and branch.position_id == position_id
 			and branch.current_fen == root_fen
@@ -1710,19 +1692,19 @@ class WatchGameDialog(wx.Dialog):
 			and decision.policy_revision == policy_revision == ticket.policy_revision
 			and ticket.authorization_context == self.analysis_source.context.value
 		)
-		if not self.analysis_job_manager.accept_result(
+		disposition = self.analysis_orchestrator.accepts_result(
 			ticket,
+			result,
+			expected_fen=root_fen,
+			expected_position_id=position_id,
+			current_source_identity=branch.source_session_id,
+			authorization_context=self.analysis_source.context,
+			policy_revision=self._account_guard.policy_service.revision,
 			authorized=authorized,
 			source_current=source_current,
-			successful=result.status is AnalysisStatus.COMPLETE,
-			engine_cancelled=result.status is AnalysisStatus.CANCELLED,
-		):
+		)
+		if disposition is AnalysisResultDisposition.REJECTED:
 			return
-		with self._branch_analysis_lock:
-			if self._branch_analysis_ticket != ticket:
-				return
-			self._branch_analysis_ticket = None
-			self._branch_analysis_search_id = None
 		if (
 			self._closing or self._analysis_branch is not branch or branch.position_id != position_id
 			or self._analysis_mode_state.mode is not InteractionMode.ANALYZE
@@ -1731,7 +1713,7 @@ class WatchGameDialog(wx.Dialog):
 			return
 		if not self._guard_analysis_mode():
 			return
-		if result.status is AnalysisStatus.CANCELLED:
+		if disposition is AnalysisResultDisposition.CANCELLED:
 			return
 		if result.status is not AnalysisStatus.COMPLETE:
 			self._announce(format_engine_error(result.error.code) if result.error else "Engine analysis failed.")
@@ -1770,22 +1752,18 @@ class WatchGameDialog(wx.Dialog):
 		authorization_context: GameContext,
 		result: ExplorationResult,
 	) -> None:
-		job_state = self.analysis_job_manager.status(result.job_id)
 		source_identity_is_current = (
 			branch.source_session_id == source_identity
 			if branch is not None
 			else self.analysis_source.source_identity == source_identity
 		)
-		job_is_current = (
-			job_state is not None
-			and not job_state.cancelled
-			and self.analysis_job_manager.is_current(job_state.ticket)
-			and job_state.completion.value != "pending"
-			and job_state.ticket.workspace_id == self._analysis_job_workspace_id
-			and job_state.ticket.source_identity == source_identity
-			and job_state.ticket.source_position_id == position_id
-			and job_state.ticket.authorization_context == authorization_context.value
-			and job_state.ticket.policy_revision == policy_revision
+		job_is_current = self.analysis_orchestrator.exploration_job_is_current(
+			result.job_id,
+			source_identity=source_identity,
+			position_id=position_id,
+			authorization_context=authorization_context,
+			policy_revision=policy_revision,
+			current=source_identity_is_current,
 		)
 		if (
 			self._closing or not job_is_current or not source_identity_is_current
@@ -2327,13 +2305,15 @@ class WatchGameDialog(wx.Dialog):
 			self.workspace_session.close()
 			self.analysis_job_manager.cancel_workspace(self._analysis_job_workspace_id)
 			self._closing = True
-			self._unsubscribe_analysis_jobs()
+			self.analysis_orchestrator.close()
 			self._unsubscribe_policy_revision()
 			self._speech.invalidate_session(self._speech_session_id)
 			if self._speech.foreground_session == self._speech_session_id:
 				self._speech.set_foreground_session(None)
 			self._timer.Stop()
 			self._unsubscribe_cursor()
+			if self.position_source is not None:
+				self.position_source.close()
 			self.engine_exploration.close()
 			self._stop_branch_analysis()
 			self.engine_controller.release()

@@ -1,4 +1,5 @@
 from collections.abc import Callable
+from dataclasses import replace
 from uuid import uuid4
 
 from ..engine.branch import AnalysisNode
@@ -7,7 +8,8 @@ from .analysis_modes import AnalysisModeCoordinator
 from .commands import BoardCommand, CommandResult
 from .diagnostics import DiagnosticEvent, DiagnosticKind, DiagnosticSink, record_diagnostic
 from .interaction_mode import InteractionMode
-from .workspace import DisplayKind, WorkspaceEvent, WorkspaceEventKind, WorkspaceSnapshot
+from .position_sources import HistoryNavigator, MoveSubmitter, PositionReader
+from .workspace import DisplayKind, PositionRef, WorkspaceEvent, WorkspaceEventKind, WorkspaceSnapshot
 
 _CommandOutcome = bool | CommandResult
 _WorkspaceListener = Callable[[WorkspaceEvent], None]
@@ -31,6 +33,10 @@ class BoardWorkspaceSession:
 		stop_analysis: Callable[[], _CommandOutcome],
 		format_line_summary: Callable[[object], str],
 		fallback: Callable[[BoardCommand], _CommandOutcome],
+		position_reader: PositionReader | None = None,
+		history_navigator: HistoryNavigator | None = None,
+		on_source_position_changed: Callable[[BoardCommand, PositionRef, bool], None] | None = None,
+		move_submitter: MoveSubmitter | None = None,
 		diagnostic_sink: DiagnosticSink | None = None,
 	):
 		if not workspace_id.strip():
@@ -47,6 +53,12 @@ class BoardWorkspaceSession:
 		self._stop_analysis = stop_analysis
 		self._format_line_summary = format_line_summary
 		self._fallback = fallback
+		self._position_reader = position_reader
+		self._history_navigator = history_navigator
+		self._on_source_position_changed = on_source_position_changed
+		self._move_submitter = move_submitter
+		if (history_navigator is not None or move_submitter is not None) and position_reader is None:
+			raise ValueError("Source operations require a position reader")
 		self._diagnostic_sink = diagnostic_sink
 		self._revision = 0
 		self._listeners: list[_WorkspaceListener] = []
@@ -72,12 +84,12 @@ class BoardWorkspaceSession:
 		try:
 			result = self._dispatch_common(command)
 			if result is None:
-				if (
-					command.name in {"previous_move", "next_move", "first_position", "return_live", "latest_position"}
-					and self.analysis_modes.mode_state.mode is InteractionMode.ANALYZE
-				):
-					self._change_mode(InteractionMode.VIEW)
-				result = self._as_result(self._fallback(command))
+				if command.name in {"previous_move", "next_move", "first_position", "return_live", "latest_position"}:
+					if self.analysis_modes.mode_state.mode is InteractionMode.ANALYZE:
+						self._change_mode(InteractionMode.VIEW)
+					result = self._navigate_source(command)
+				if result is None:
+					result = self._as_result(self._fallback(command))
 		except PolicyError as error:
 			reason_code = error.reason_code.value if error.reason_code is not None else None
 			result = CommandResult(False, False, str(error))
@@ -118,7 +130,80 @@ class BoardWorkspaceSession:
 		snapshot = self._snapshot_provider(self._revision)
 		if snapshot.workspace_id != self.workspace_id or snapshot.revision != self._revision:
 			raise ValueError("Snapshot provider returned a different workspace identity or revision")
+		if self._position_reader is not None:
+			position = self._position_reader.current_position
+			display = snapshot.display_position
+			if display.kind is DisplayKind.SOURCE:
+				display = replace(display, position=position)
+			snapshot = replace(snapshot, source_position=position, display_position=display)
 		return snapshot
+
+	def set_position_source(
+		self,
+		position_reader: PositionReader | None,
+		history_navigator: HistoryNavigator | None,
+		on_position_changed: Callable[[BoardCommand, PositionRef, bool], None] | None,
+		move_submitter: MoveSubmitter | None = None,
+	) -> None:
+		"""Replace the active source ports and invalidate view-bound analysis state."""
+		if self._closed:
+			raise RuntimeError("Workspace is closed")
+		if position_reader is None and (history_navigator is not None or move_submitter is not None):
+			raise ValueError("Source operations require a position reader")
+		if self.analysis_modes.mode_state.mode is InteractionMode.ANALYZE:
+			self._change_mode(InteractionMode.VIEW)
+		else:
+			self._before_mode_change(InteractionMode.VIEW)
+			self.analysis_modes.clear_exploration_lines()
+		self._position_reader = position_reader
+		self._history_navigator = history_navigator
+		self._on_source_position_changed = on_position_changed
+		self._move_submitter = move_submitter
+		self._revision += 1
+		self._publish(WorkspaceEvent(self.snapshot(), WorkspaceEventKind.STATE_CHANGED))
+
+	def submit_real_move(self, uci: str) -> str:
+		"""Submit a real move through the active source owner from the current display position."""
+		if self._closed:
+			raise RuntimeError("Workspace is closed")
+		if self.analysis_modes.mode_state.mode is not InteractionMode.PLAY:
+			raise ValueError("Real moves can be submitted only in Play mode")
+		if self._position_reader is None or self._move_submitter is None:
+			raise ValueError("The active source does not accept real moves")
+		snapshot = self.snapshot()
+		if snapshot.display_position.kind is not DisplayKind.SOURCE:
+			raise ValueError("Real moves can be submitted only from the source position")
+		return self._move_submitter.submit_move(uci, snapshot.source_position)
+
+	def _navigate_source(self, command: BoardCommand) -> CommandResult | None:
+		if self._history_navigator is None:
+			return None
+		method_name = {
+			"previous_move": "previous_position",
+			"next_move": "next_position",
+			"first_position": "first_position",
+			"latest_position": "latest_position",
+			"return_live": "return_to_live",
+		}.get(command.name)
+		if method_name is None:
+			return None
+		was_following_live = self._history_navigator.history_state.following_live
+		moved = getattr(self._history_navigator, method_name)()
+		if not moved:
+			message = {
+				"previous_move": "At the beginning of game history.",
+				"next_move": "At the end of game history.",
+				"first_position": "The first history position is unavailable.",
+				"latest_position": "The latest history position is unavailable.",
+				"return_live": "The latest live position is unavailable.",
+			}[command.name]
+			return CommandResult(False, False, message)
+		if self._position_reader is None:
+			return CommandResult(False, False, "The source position reader is unavailable.")
+		position = self._position_reader.current_position
+		if self._on_source_position_changed is not None:
+			self._on_source_position_changed(command, position, was_following_live)
+		return CommandResult(True, True)
 
 	def subscribe(self, listener: _WorkspaceListener) -> Callable[[], None]:
 		"""Subscribe to command and lifecycle events; return an idempotent unsubscribe action."""

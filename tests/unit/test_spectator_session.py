@@ -43,6 +43,46 @@ def test_return_to_live_selects_newest_position_and_full_move_number() -> None:
 	assert cursor.view.side_to_move == "white"
 
 
+def test_live_updates_notify_viewed_source_only_while_following_or_on_return_to_live() -> None:
+	cursor = SpectatorCursor("abcd1234")
+	cursor.load_pgn(PGN, expected_fen=AFTER_E5)
+	cursor.update_live(_snapshot(AFTER_E4, 1))
+	source = SpectatorAnalysisPositionSource(cursor, ChessController())
+	changed = []
+	source.subscribe_position_changes(lambda: changed.append(source.engine_position_snapshot()))
+
+	cursor.update_live(_snapshot(AFTER_E5, 2, revision=2))
+	assert changed == [(AFTER_E5, source.position_id)]
+	changed.clear()
+	cursor.previous_move()
+	changed.clear()
+	pinned = source.engine_position_snapshot()
+	cursor.update_live(_snapshot(AFTER_E5, 2, revision=3))
+	assert cursor.view.fen == AFTER_E4
+	assert source.engine_position_snapshot() == pinned
+	assert changed == []
+
+	cursor.return_to_live()
+	assert cursor.view.fen == AFTER_E5
+	assert changed == [(AFTER_E5, source.position_id)]
+	source.close()
+
+
+def test_pinned_live_update_does_not_change_an_independent_analysis_branch() -> None:
+	from globalPlugins.accessibleLichess.accessible_lichess.engine.branch import AnalysisBranch
+
+	cursor = SpectatorCursor("abcd1234")
+	cursor.load_pgn(PGN, expected_fen=AFTER_E5)
+	cursor.update_live(_snapshot(AFTER_E5, 2))
+	branch = AnalysisBranch("lichess:game:abcd1234", cursor.position_id, cursor.view.fen)
+	branch_position = (branch.current_fen, branch.current_node_id)
+	cursor.previous_move()
+	cursor.update_live(_snapshot(AFTER_E5, 2, revision=4))
+
+	assert (branch.current_fen, branch.current_node_id) == branch_position
+	assert cursor.view.fen == AFTER_E4
+
+
 def test_missing_or_mismatched_pgn_does_not_create_guessed_history() -> None:
 	cursor = SpectatorCursor("abcd1234")
 	cursor.update_live(_snapshot(AFTER_E5, 2))
@@ -123,6 +163,7 @@ def test_spectator_analysis_checks_account_guard_and_tracks_only_viewed_position
 
 def test_spectator_analysis_can_target_a_temporary_variation_position() -> None:
 	cursor = SpectatorCursor("abcd1234")
+	cursor.load_pgn(PGN, expected_fen=AFTER_E5)
 	cursor.update_live(_snapshot(AFTER_E5, 2))
 	source = SpectatorAnalysisPositionSource(cursor, ChessController())
 	changes = []
@@ -131,8 +172,15 @@ def test_spectator_analysis_can_target_a_temporary_variation_position() -> None:
 	source.set_analysis_position(AFTER_E4, variation_id)
 	assert source.engine_position_snapshot() == (AFTER_E4, variation_id)
 	assert changes == [variation_id]
+	changes.clear()
+	cursor.update_live(_snapshot(AFTER_E5, 2, revision=2))
+	assert source.engine_position_snapshot() == (AFTER_E4, variation_id)
+	assert changes == []
+	assert cursor.previous_move() is True
+	assert source.engine_position_snapshot() == (AFTER_E4, cursor.position_id)
+	assert changes == [cursor.position_id]
 	source.set_analysis_position(None, None)
-	assert source.engine_position_snapshot() == (AFTER_E5, cursor.position_id)
+	assert source.engine_position_snapshot() == (AFTER_E4, cursor.position_id)
 	source.close()
 
 

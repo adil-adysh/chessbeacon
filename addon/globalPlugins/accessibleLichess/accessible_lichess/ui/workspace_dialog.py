@@ -14,15 +14,20 @@ import wx
 
 from ..application.analysis_jobs import (
 	AnalysisJobManager,
-	AnalysisJobTicket,
-	analysis_result_matches_ticket,
 )
 from ..application.analysis_modes import AnalysisModeCoordinator, ViewSnapshot
+from ..application.analysis_orchestrator import AnalysisOrchestrator, AnalysisResultDisposition
 from ..application.board_workspace import BoardWorkspaceSession
 from ..application.commands import BoardCommand, CommandResult, execute_board_command
 from ..application.diagnostics import DiagnosticSink
 from ..application.engine_line_viewer import EngineLineViewer
 from ..application.interaction_mode import InteractionMode, historical_position_blocks_real_move
+from ..application.position_sources import (
+	MoveSubmitter,
+	OfflineGamePositionSource,
+	OnlineGamePositionSource,
+	PGNReviewPositionSource,
+)
 from ..application.workspace import (
 	DisplayKind,
 	DisplayPosition,
@@ -31,6 +36,7 @@ from ..application.workspace import (
 	WorkspaceSnapshot,
 )
 from ..chess_core.board import BoardState, resolve_move_notation
+from ..chess_core.pgn import PGNReview
 from ..controller.controller import AppMode, ChessController
 from ..controller.game_controller import OfflineGameController
 from ..controller.keyboard import KeyGesture, map_board_gesture
@@ -172,6 +178,12 @@ class ChessDialog(wx.Dialog):
 			job_manager=self.analysis_job_manager,
 			workspace_id=self._analysis_job_workspace_id,
 		)
+		self.analysis_orchestrator = AnalysisOrchestrator(
+			self.analysis_job_manager,
+			self._analysis_job_workspace_id,
+			self.engine_service,
+			self.engine_exploration,
+		)
 		self._engine_shutdown = False
 		self._dirty = False
 		self._clock_warnings = ClockWarningTracker()
@@ -188,12 +200,6 @@ class ChessDialog(wx.Dialog):
 		self._analysis_branch: AnalysisBranch | None = None
 		self._analysis_square = self.controller.focused_square
 		self._analysis_move_origin: str | None = None
-		self._branch_analysis_search_id: str | None = None
-		self._branch_analysis_ticket: AnalysisJobTicket | None = None
-		self._branch_analysis_lock = threading.RLock()
-		self._unsubscribe_analysis_jobs = self.analysis_job_manager.subscribe_invalidations(
-			self._on_analysis_job_invalidated
-		)
 		self._branch_analysis_auto = False
 		self._unsubscribe_policy_revision = self.controller.policy_service.subscribe_revision_changes(
 			self._on_policy_revision_changed
@@ -206,6 +212,12 @@ class ChessDialog(wx.Dialog):
 		self._focus_policy = FocusPolicy()
 		self._speech = speech or SpeechCoordinator()
 		self._speech_session_id = f"workspace-{uuid4().hex}"
+		self._position_source: OfflineGamePositionSource | OnlineGamePositionSource | PGNReviewPositionSource | None = (
+			OfflineGamePositionSource(
+				self.session,
+				policy_service=self.controller.policy_service,
+			)
+		)
 		self._ray_indexes = {True: 0, False: 0}
 		self._ray_square = self.controller.focused_square
 		self._online_closed = False
@@ -386,6 +398,8 @@ class ChessDialog(wx.Dialog):
 			stop_analysis=self._stop_workspace_analysis,
 			format_line_summary=format_exploration_line,
 			fallback=self._execute_source_semantic_action,
+			position_reader=self._position_source,
+			move_submitter=self._position_source,
 			diagnostic_sink=self._diagnostic_sink,
 		)
 		if self.controller.interaction_mode is InteractionMode.ANALYZE:
@@ -405,6 +419,10 @@ class ChessDialog(wx.Dialog):
 		if active_game_id:
 			self.online_status.SetLabel("A prior online game may still be active. Connect to Lichess to restore its state.")
 
+	@property
+	def _branch_analysis_search_id(self) -> str | None:
+		return self.analysis_orchestrator.active_search_id
+
 	def _square_accessible_name(self, coordinate: str) -> str:
 		return square_accessible_name(
 			self._display_board,
@@ -422,6 +440,9 @@ class ChessDialog(wx.Dialog):
 	def _mode_source_position(self) -> tuple[str, str]:
 		if self._variation_navigator is not None and self._variation_root_fen and self._variation_root_position_id:
 			return self._variation_root_fen, self._variation_root_position_id
+		if self._position_source is not None:
+			position = self._position_source.current_position
+			return position.fen, position.cursor_id
 		return self.controller.fen, self.controller.position_id
 
 	def _capture_view_snapshot(self) -> ViewSnapshot:
@@ -453,6 +474,77 @@ class ChessDialog(wx.Dialog):
 			DisplayPosition(display, self._display_square, self.controller.white_at_bottom, display_kind),
 			self.controller.interaction_mode,
 		)
+
+	def _bind_position_source(
+		self,
+		source: OfflineGamePositionSource | OnlineGamePositionSource | PGNReviewPositionSource | None,
+		history_navigator=None,
+	) -> None:
+		previous = self._position_source
+		self._position_source = source
+		if source is None:
+			self.workspace_session.set_position_source(None, None, None)
+			if previous is not None:
+				previous.close()
+			return
+		self.workspace_session.set_position_source(
+			source,
+		history_navigator,
+			self._on_workspace_source_position_changed,
+		source if isinstance(source, MoveSubmitter) else None,
+		)
+		if previous is not None and previous is not source:
+			previous.close()
+
+	def _on_workspace_source_position_changed(
+		self, command: BoardCommand, position: PositionRef, _was_following_live: bool
+	) -> None:
+		if isinstance(self._position_source, PGNReviewPositionSource):
+			index = self._position_source.history_state.current_index
+			moves = self.controller.get_move_history()
+			self.controller.navigate_move_history(index)
+			if command.name == "previous_move" and index < len(moves):
+				self.controller.select_square(moves[index].from_square)
+			elif command.name == "next_move" and index > 0:
+				self.controller.select_square(moves[index - 1].to_square)
+			self._reset_ray_cycle()
+			self._render_all()
+			self.focus_selected_square()
+			if command.name == "previous_move" and index < len(moves):
+				move = moves[index]
+				move_number = (index + 2) // 2
+				self._announce(format_history_move(move_number, move))
+			elif command.name == "next_move" and index > 0:
+				move = moves[index - 1]
+				move_number = (index + 1) // 2
+				self._announce(format_history_move(move_number, move))
+			else:
+				self._announce("Starting position." if index == 0 else "Latest position in game history.")
+		elif isinstance(self._position_source, OnlineGamePositionSource):
+			move = None
+			if command.name == "previous_move":
+				move = self.controller.previous_move()
+			elif command.name == "next_move":
+				move = self.controller.next_move()
+			elif command.name == "first_position":
+				while self.controller.previous_move() is not None:
+					pass
+			elif command.name in {"latest_position", "return_live"}:
+				while self.controller.next_move() is not None:
+					pass
+			self._reset_ray_cycle()
+			self._render_all()
+			self.focus_selected_square()
+			if move is not None:
+				index = self._position_source.history_state.current_index
+				move_number = (index + 1) // 2 if command.name == "next_move" else (index + 2) // 2
+				self._announce(format_history_move(move_number, move))
+			elif command.name == "return_live":
+				self._announce("Returned to the latest confirmed online position.")
+			else:
+				self._announce("Online game history position changed.")
+		else:
+			self._render_all()
 
 	def _before_workspace_mode_change(self, mode: InteractionMode) -> None:
 		self.engine_controller.stop_analysis()
@@ -1106,6 +1198,7 @@ class ChessDialog(wx.Dialog):
 			"previous_move", "next_move", "analysis_eval", "analysis_best",
 			"analysis_prev_line", "analysis_next_line", "announce_clock", "announce_last_move",
 			"announce_opponent", "return_live", "analysis_stop", "mode_view", "mode_analyze", "mode_play",
+			"first_position", "latest_position",
 			"analysis_line", "analysis_lines", "analysis_nextline", "analysis_select_line",
 			"analysis_read_line", "analysis_insert_line", "analysis_branch", "analysis_parent", "analysis_root", "analysis_back",
 			"analysis_undo", "analysis_redo",
@@ -1193,6 +1286,14 @@ class ChessDialog(wx.Dialog):
 		if self.controller.mode is AppMode.ONLINE_GAME:
 			accepted = self._submit_online_move(move.uci(), command.argument)
 			return CommandResult(accepted=accepted, clear_input=False)
+		if isinstance(self._position_source, OfflineGamePositionSource):
+			try:
+				self.workspace_session.submit_real_move(move.uci())
+			except (PolicyError, RuntimeError, ValueError) as error:
+				self._announce(str(error))
+				return False
+			self._reset_ray_cycle()
+			return True
 		snapshot = self.game_controller.session.snapshot
 		if snapshot.status.value != "active":
 			self._announce("The offline game is not active.")
@@ -1290,20 +1391,34 @@ class ChessDialog(wx.Dialog):
 			if name == "analysis_lines":
 				count = int(path_text)
 				request_speech = format_exploration_request((), plies, line_count=count)
-				self.engine_exploration.explore_lines(
-					root_fen, position_id, count, plies, self._engine_options(),
-					authorize=self._can_analyze_mode, is_current=is_current, callback=callback,
+				self.analysis_orchestrator.start_exploration(
+					root_fen,
+					position_id,
+					self._engine_options(),
 					source_identity=source_identity,
-					authorization_context=authorization_context, policy_revision=policy_revision,
+					authorization_context=authorization_context,
+					policy_revision=policy_revision,
+					requested_plies=plies,
+					line_count=count,
+					authorize=self._can_analyze_mode,
+					is_current=is_current,
+					callback=callback,
 				)
 			else:
 				rank_path = tuple(int(rank) for rank in path_text.split(">"))
 				request_speech = format_exploration_request(rank_path, plies)
-				self.engine_exploration.explore_line(
-					root_fen, position_id, rank_path, plies, self._engine_options(),
-					authorize=self._can_analyze_mode, is_current=is_current, callback=callback,
+				self.analysis_orchestrator.start_exploration(
+					root_fen,
+					position_id,
+					self._engine_options(),
 					source_identity=source_identity,
-					authorization_context=authorization_context, policy_revision=policy_revision,
+					authorization_context=authorization_context,
+					policy_revision=policy_revision,
+					requested_plies=plies,
+					rank_path=rank_path,
+					authorize=self._can_analyze_mode,
+					is_current=is_current,
+					callback=callback,
 				)
 			self._announce(request_speech, category=AnnouncementCategory.APPLICATION_STATE)
 			return True
@@ -1328,86 +1443,32 @@ class ChessDialog(wx.Dialog):
 		policy_revision = self.controller.policy_service.revision
 		source_identity = branch.source_session_id
 		try:
-			ticket = self.analysis_job_manager.begin(
-				self._analysis_job_workspace_id,
-				source_identity,
-				position_id,
-				self.controller.context,
-				policy_revision=policy_revision,
-			)
-		except (ValueError, RuntimeError) as error:
-			self._announce(str(error))
-			return False
-		with self._branch_analysis_lock:
-			self._branch_analysis_ticket = ticket
-		pending_results: list[AnalysisResult] = []
-		registered_search_id: list[str | None] = [None]
-
-		def deliver(result: AnalysisResult) -> None:
-			with self._branch_analysis_lock:
-				if self._branch_analysis_ticket != ticket:
-					return
-				if registered_search_id[0] is None:
-					pending_results.append(result)
-					return
-				if result.search_id != registered_search_id[0]:
-					return
-			wx.CallAfter(
-				self._apply_branch_analysis,
-				ticket,
-				branch,
-				position_id,
+			self.analysis_orchestrator.start_branch_analysis(
 				root_fen,
-				action,
-				rank,
-				policy_revision,
-				result,
+				position_id,
+				self._engine_options(),
+				source_identity=source_identity,
+				authorization_context=self.controller.context,
+				policy_revision=policy_revision,
+				deliver=lambda ticket, result: wx.CallAfter(
+					self._apply_branch_analysis,
+					ticket,
+					branch,
+					position_id,
+					root_fen,
+					action,
+					rank,
+					policy_revision,
+					result,
+				),
 			)
-
-		try:
-			search_id = self.engine_service.start_analysis(
-				root_fen, self._engine_options(), position_id=position_id,
-				callback=deliver,
-			)
-			with self._branch_analysis_lock:
-				search_is_current = self._branch_analysis_ticket == ticket
-				if search_is_current:
-					self._branch_analysis_search_id = search_id
-					registered_search_id[0] = search_id
-					ready_results = tuple(pending_results)
-				else:
-					ready_results = ()
-			if not search_is_current:
-				self.engine_service.stop_analysis(search_id)
-			else:
-				for result in ready_results:
-					deliver(result)
 			return True
 		except (PolicyError, ValueError, RuntimeError) as error:
-			self.analysis_job_manager.cancel(ticket)
 			self._announce(str(error))
 			return False
 
 	def _stop_branch_analysis(self) -> None:
-		with self._branch_analysis_lock:
-			search_id = self._branch_analysis_search_id
-			ticket = self._branch_analysis_ticket
-			self._branch_analysis_search_id = None
-			self._branch_analysis_ticket = None
-		if ticket is not None:
-			self.analysis_job_manager.cancel(ticket)
-		if search_id is not None:
-			self.engine_service.stop_analysis(search_id)
-
-	def _on_analysis_job_invalidated(self, ticket: AnalysisJobTicket) -> None:
-		with self._branch_analysis_lock:
-			if self._branch_analysis_ticket != ticket:
-				return
-			search_id = self._branch_analysis_search_id
-			self._branch_analysis_ticket = None
-			self._branch_analysis_search_id = None
-		if search_id is not None:
-			self.engine_service.stop_analysis(search_id)
+		self.analysis_orchestrator.cancel()
 
 	def _on_policy_revision_changed(self, _revision: int) -> None:
 		if not self._engine_shutdown:
@@ -1422,23 +1483,7 @@ class ChessDialog(wx.Dialog):
 	def _apply_branch_analysis(
 		self, ticket, branch, position_id, root_fen, action, rank, policy_revision, result: AnalysisResult
 	) -> None:
-		with self._branch_analysis_lock:
-			if self._branch_analysis_ticket != ticket:
-				return
-		with self._branch_analysis_lock:
-			if result.search_id != self._branch_analysis_search_id:
-				return
-		source_current = analysis_result_matches_ticket(
-			self.analysis_job_manager,
-			ticket,
-			result_position_id=result.position_id,
-			result_fen=result.fen,
-			expected_fen=root_fen,
-			expected_position_id=position_id,
-			current_source_identity=branch.source_session_id,
-			authorization_context=self.controller.context,
-			policy_revision=self.controller.policy_service.revision,
-		) and (
+		source_current = (
 			self._analysis_branch is branch
 			and branch.position_id == position_id
 			and branch.current_fen == root_fen
@@ -1458,19 +1503,19 @@ class ChessDialog(wx.Dialog):
 			and decision.policy_revision == policy_revision == ticket.policy_revision
 			and ticket.authorization_context == self.controller.context.value
 		)
-		if not self.analysis_job_manager.accept_result(
+		disposition = self.analysis_orchestrator.accepts_result(
 			ticket,
+			result,
+			expected_fen=root_fen,
+			expected_position_id=position_id,
+			current_source_identity=branch.source_session_id,
+			authorization_context=self.controller.context,
+			policy_revision=self.controller.policy_service.revision,
 			authorized=authorized,
 			source_current=source_current,
-			successful=result.status is AnalysisStatus.COMPLETE,
-			engine_cancelled=result.status is AnalysisStatus.CANCELLED,
-		):
+		)
+		if disposition is AnalysisResultDisposition.REJECTED:
 			return
-		with self._branch_analysis_lock:
-			if self._branch_analysis_ticket != ticket:
-				return
-			self._branch_analysis_ticket = None
-			self._branch_analysis_search_id = None
 		if (
 			self._engine_shutdown or self._analysis_branch is not branch or branch.position_id != position_id
 			or self.controller.interaction_mode is not InteractionMode.ANALYZE
@@ -1479,7 +1524,7 @@ class ChessDialog(wx.Dialog):
 			return
 		if not self._guard_analysis_mode():
 			return
-		if result.status is AnalysisStatus.CANCELLED:
+		if disposition is AnalysisResultDisposition.CANCELLED:
 			return
 		if result.status is not AnalysisStatus.COMPLETE:
 			self._announce(format_engine_error(result.error.code) if result.error else "Engine analysis failed.")
@@ -1521,22 +1566,18 @@ class ChessDialog(wx.Dialog):
 		authorization_context: GameContext,
 		result: ExplorationResult,
 	) -> None:
-		job_state = self.analysis_job_manager.status(result.job_id)
 		source_identity_is_current = (
 			branch.source_session_id == source_identity
 			if branch is not None
 			else self._analysis_job_source_identity() == source_identity
 		)
-		job_is_current = (
-			job_state is not None
-			and not job_state.cancelled
-			and self.analysis_job_manager.is_current(job_state.ticket)
-			and job_state.completion.value != "pending"
-			and job_state.ticket.workspace_id == self._analysis_job_workspace_id
-			and job_state.ticket.source_identity == source_identity
-			and job_state.ticket.source_position_id == position_id
-			and job_state.ticket.authorization_context == authorization_context.value
-			and job_state.ticket.policy_revision == policy_revision
+		job_is_current = self.analysis_orchestrator.exploration_job_is_current(
+			result.job_id,
+			source_identity=source_identity,
+			position_id=position_id,
+			authorization_context=authorization_context,
+			policy_revision=policy_revision,
+			current=source_identity_is_current,
 		)
 		if (
 			self._engine_shutdown or not job_is_current or not source_identity_is_current
@@ -1977,6 +2018,12 @@ class ChessDialog(wx.Dialog):
 		engine_controller = EngineOpponentController(session, self.engine_service) if session.settings.opponent is OpponentKind.ENGINE else None
 		self.game_controller.replace_session(session, engine_controller)
 		self.session = session
+		self._bind_position_source(
+			OfflineGamePositionSource(
+				session,
+				policy_service=self.controller.policy_service,
+			)
+		)
 		self.engine_opponent_controller = engine_controller
 		self._dirty = dirty
 		self._last_announced_moves = session.snapshot.move_uci
@@ -2115,6 +2162,11 @@ class ChessDialog(wx.Dialog):
 			except (PolicyError, ValueError) as error:
 				self._announce(f"Could not open PGN review. {error}")
 				return
+			pgn_source = PGNReviewPositionSource(
+				game.review,
+				fork_review=False,
+			)
+			self._bind_position_source(pgn_source, pgn_source)
 			self._render_all()
 			self._update_game_controls()
 			self.focus_selected_square()
@@ -2145,6 +2197,12 @@ class ChessDialog(wx.Dialog):
 		except PolicyError as error:
 			self._announce(str(error))
 			return
+		self._bind_position_source(
+			OfflineGamePositionSource(
+				self.session,
+				policy_service=self.controller.policy_service,
+			)
+		)
 		self._render_all()
 		self._update_game_controls()
 		self.focus_selected_square()
@@ -2682,7 +2740,12 @@ class ChessDialog(wx.Dialog):
 			return False
 		if command_text is not None:
 			self._pending_command_move = (None, command_text)
-		started = self._run_online_action(lambda: session.submit_move(uci), None)
+		source = self._position_source
+		if isinstance(source, OnlineGamePositionSource):
+			position = source.current_position
+			started = self._run_online_action(lambda: source.submit_move(uci, position), None)
+		else:
+			started = self._run_online_action(lambda: session.submit_move(uci), None)
 		if not started and command_text is not None:
 			self._pending_command_move = None
 		return started
@@ -2838,10 +2901,16 @@ class ChessDialog(wx.Dialog):
 		if self._online_closed:
 			return
 		try:
-			self.controller.load_pgn(pgn)
+			review = PGNReview.from_text(pgn)
+			self.controller.load_review(review)
 		except ValueError as error:
 			self._announce(f"Could not open imported game. {error}")
 			return
+		pgn_source = PGNReviewPositionSource(
+			review,
+			fork_review=False,
+		)
+		self._bind_position_source(pgn_source, pgn_source)
 		self._render_all()
 		self._announce("Completed game imported for offline review.")
 
@@ -2881,6 +2950,7 @@ class ChessDialog(wx.Dialog):
 		except ValueError as error:
 			self._announce(str(error))
 			return
+		self._bind_position_source(None)
 		try:
 			self._persist_active_game_marker()
 		except OSError:
@@ -2972,6 +3042,12 @@ class ChessDialog(wx.Dialog):
 				break
 			if not self.controller.apply_online_snapshot(snapshot):
 				continue
+			if self._game_session is not None and not isinstance(self._position_source, OnlineGamePositionSource):
+				online_source = OnlineGamePositionSource(
+					self._game_session,
+					game_id=snapshot.game_id,
+				)
+				self._bind_position_source(online_source, online_source)
 			previous = self._last_online_snapshot
 			self._last_online_snapshot = snapshot
 			self._render_all()
@@ -3646,9 +3722,12 @@ class ChessDialog(wx.Dialog):
 		if self._engine_shutdown:
 			return
 		self.workspace_session.close()
+		if self._position_source is not None:
+			self._position_source.close()
+			self._position_source = None
 		self._engine_shutdown = True
 		self.analysis_job_manager.close()
-		self._unsubscribe_analysis_jobs()
+		self.analysis_orchestrator.close()
 		self._unsubscribe_policy_revision()
 		self._speech.invalidate_session(self._speech_session_id)
 		if self._clock_timer.IsRunning():

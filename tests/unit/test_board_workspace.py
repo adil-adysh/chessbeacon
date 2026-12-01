@@ -17,6 +17,10 @@ from globalPlugins.accessibleLichess.accessible_lichess.application.interaction_
 	InteractionMode,
 	InteractionModeState,
 )
+from globalPlugins.accessibleLichess.accessible_lichess.application.position_sources import (
+	OfflineGamePositionSource,
+	PGNReviewPositionSource,
+)
 from globalPlugins.accessibleLichess.accessible_lichess.application.workspace import (
 	DisplayKind,
 	DisplayPosition,
@@ -25,6 +29,12 @@ from globalPlugins.accessibleLichess.accessible_lichess.application.workspace im
 	WorkspaceEventKind,
 	WorkspaceSnapshot,
 )
+from globalPlugins.accessibleLichess.accessible_lichess.offline.game_settings import (
+	GameSettings,
+	OpponentKind,
+	PlayerColor,
+)
+from globalPlugins.accessibleLichess.accessible_lichess.sessions.offline import OfflineGameSession
 
 _START_FEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
 _PROMOTION_FEN = "7k/P7/8/8/8/8/8/7K w - - 0 1"
@@ -42,7 +52,8 @@ class FakeSource:
 
 def _workspace(
 	*, can_analyze=lambda: True, can_play=lambda: True, start_exploration=None, fallback=None,
-	source_fen: str = _START_FEN, diagnostic_sink=None,
+	source_fen: str = _START_FEN, diagnostic_sink=None, position_reader=None, history_navigator=None,
+	on_source_position_changed=None, move_submitter=None,
 ):
 	source = FakeSource(fen=source_fen)
 	mode = InteractionModeState()
@@ -97,6 +108,10 @@ def _workspace(
 		stop_analysis=lambda: stop_calls.append("stop") or True,
 		format_line_summary=lambda line: f"line {line.rank_path[0]}: {line.san_moves[0]}",
 		fallback=fallback or (lambda _command: CommandResult(True, False)),
+		position_reader=position_reader,
+		history_navigator=history_navigator,
+		on_source_position_changed=on_source_position_changed,
+		move_submitter=move_submitter,
 		diagnostic_sink=diagnostic_sink,
 	)
 	return workspace, source, mode, views, shown, branch_updates, stop_calls, exploration_calls, analysis_calls
@@ -370,6 +385,95 @@ def test_source_navigation_leaves_analyze_mode_before_running_source_callback() 
 	assert views
 	assert stops[-1] == "mode:view"
 	assert order == [("previous_move", InteractionMode.VIEW)]
+
+
+def test_workspace_navigates_pgn_through_source_adapter_and_publishes_its_position() -> None:
+	from globalPlugins.accessibleLichess.accessible_lichess.chess_core.pgn import PGNReview
+
+	review = PGNReview.from_text('[Event "Test"]\n\n1. e4 e5 *\n')
+	source = PGNReviewPositionSource(review, source_id="session-1")
+	initial = source.current_position
+	changed = []
+	workspace, _controller_source, mode, *_ = _workspace(
+		fallback=lambda _command: pytest.fail("source navigation bypassed the adapter"),
+		position_reader=source,
+		history_navigator=source,
+		on_source_position_changed=lambda _command, position, _following_live: changed.append(position),
+	)
+	workspace.dispatch(BoardCommand("mode_analyze"))
+
+	result = workspace.dispatch(BoardCommand("next_move"))
+
+	assert result.accepted is True
+	assert mode.mode is InteractionMode.VIEW
+	assert source.current_position.source_id == initial.source_id
+	assert source.current_position.cursor_id != initial.cursor_id
+	assert changed == [source.current_position]
+	assert workspace.snapshot().source_position == source.current_position
+	assert workspace.snapshot().display_position.position == source.current_position
+	assert review.index == 0
+	source.close()
+
+
+def test_workspace_source_replacement_leaves_analyze_and_uses_new_adapter_snapshot() -> None:
+	from globalPlugins.accessibleLichess.accessible_lichess.chess_core.pgn import PGNReview
+
+	first = PGNReviewPositionSource(PGNReview.from_text('[Event "First"]\n\n1. e4 *\n'), source_id="session-1")
+	second = PGNReviewPositionSource(PGNReview.from_text('[Event "Second"]\n\n1. d4 *\n'), source_id="session-1")
+	workspace, _controller_source, mode, *_ = _workspace()
+	workspace.set_position_source(first, first, lambda _command, _position, _following: None)
+	workspace.dispatch(BoardCommand("mode_analyze"))
+
+	workspace.set_position_source(second, second, lambda _command, _position, _following: None)
+
+	assert mode.mode is InteractionMode.VIEW
+	assert workspace.snapshot().source_position == second.current_position
+	assert workspace.snapshot().source_position.cursor_id == second.current_position.cursor_id
+	first.close()
+	second.close()
+
+
+def test_workspace_real_move_uses_the_source_move_owner_only_in_play_mode() -> None:
+	session = OfflineGameSession(
+		GameSettings(OpponentKind.HUMAN, PlayerColor.WHITE), session_id="workspace-move"
+	)
+	source = OfflineGamePositionSource(session, source_id="session-1")
+	workspace, _controller_source, mode, *_ = _workspace(
+		position_reader=source,
+		move_submitter=source,
+	)
+
+	with pytest.raises(ValueError, match="Play"):
+		workspace.submit_real_move("e2e4")
+	workspace.dispatch(BoardCommand("mode_play"))
+	request_id = workspace.submit_real_move("e2e4")
+
+	assert mode.mode is InteractionMode.PLAY
+	assert request_id
+	assert session.snapshot.move_uci == ("e2e4",)
+	source.close()
+	session.close()
+
+
+@pytest.mark.parametrize("command_name", ["previous_move", "next_move"])
+def test_source_history_boundary_failure_still_leaves_analyze_for_view(command_name: str) -> None:
+	from globalPlugins.accessibleLichess.accessible_lichess.chess_core.pgn import PGNReview
+
+	review = PGNReview.from_text('[Event "Boundary"]\n\n1. e4 *\n')
+	if command_name == "next_move":
+		review.seek(1)
+	reader = PGNReviewPositionSource(review, source_id="session-1")
+	workspace, _controller_source, mode, *_ = _workspace(
+		position_reader=reader,
+		history_navigator=reader,
+	)
+	workspace.dispatch(BoardCommand("mode_analyze"))
+
+	result = workspace.dispatch(BoardCommand(command_name))
+
+	assert result.accepted is False
+	assert mode.mode is InteractionMode.VIEW
+	reader.close()
 
 
 def test_source_identity_change_rejects_old_analysis_branch_before_engine_request() -> None:
