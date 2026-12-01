@@ -29,6 +29,7 @@ from globalPlugins.accessibleLichess.accessible_lichess.application.workspace im
 	SourceIdentity,
 	WorkspaceEventKind,
 	WorkspaceSnapshot,
+	WorkspaceSourceBinding,
 )
 from globalPlugins.accessibleLichess.accessible_lichess.offline.game_settings import (
 	GameSettings,
@@ -38,7 +39,6 @@ from globalPlugins.accessibleLichess.accessible_lichess.offline.game_settings im
 from globalPlugins.accessibleLichess.accessible_lichess.policies.capabilities import (
 	Capability,
 	GameContext,
-	PolicyError,
 )
 from globalPlugins.accessibleLichess.accessible_lichess.sessions.offline import OfflineGameSession
 
@@ -508,6 +508,14 @@ def test_online_history_is_view_only_and_return_live_restores_play() -> None:
 			return self.identity
 
 		@property
+		def default_mode_intent(self):
+			return InteractionMode.PLAY if self.play_ready else InteractionMode.VIEW
+
+		@property
+		def play_ready(self):
+			return self.following_live
+
+		@property
 		def current_position(self):
 			return PositionRef(self.identity, "live" if self.following_live else f"ply:{self.index}", _START_FEN)
 
@@ -521,6 +529,9 @@ def test_online_history_is_view_only_and_return_live_restores_play() -> None:
 			self.index -= 1
 			self.following_live = False
 			return True
+
+		def submit_move(self, _uci, _expected_position):
+			return "request-1"
 
 		def return_to_live(self):
 			self.index = 2
@@ -549,7 +560,14 @@ def test_online_history_is_view_only_and_return_live_restores_play() -> None:
 		position_reader=source,
 		history_navigator=source,
 	)
-	workspace.set_position_source(source, source, None, default_mode=InteractionMode.PLAY)
+	workspace.set_position_source(
+		WorkspaceSourceBinding(
+			source, source, source,
+			default_mode_intent=source.default_mode_intent,
+			play_ready=source.play_ready,
+		),
+		on_position_changed=None,
+	)
 	assert mode.mode is InteractionMode.PLAY
 
 	result = workspace.dispatch(BoardCommand("return_live"))
@@ -569,9 +587,13 @@ def test_workspace_source_replacement_leaves_analyze_and_uses_new_adapter_snapsh
 	first = PGNReviewPositionSource(PGNReview.from_text('[Event "First"]\n\n1. e4 *\n'), source_id="session-1")
 	second = PGNReviewPositionSource(PGNReview.from_text('[Event "Second"]\n\n1. d4 *\n'), source_id="session-1")
 	workspace, _controller_source, mode, *_ = _workspace(position_reader=first, history_navigator=first)
-	workspace.set_position_source(first, first, lambda _command, _position, _following: None)
 	workspace.set_position_source(
-		second, second, lambda _command, _position, _following: None, default_mode=InteractionMode.ANALYZE
+		WorkspaceSourceBinding(first, first, default_mode_intent=first.default_mode_intent),
+		on_position_changed=lambda _command, _position, _following: None,
+	)
+	workspace.set_position_source(
+		WorkspaceSourceBinding(second, second, default_mode_intent=second.default_mode_intent),
+		on_position_changed=lambda _command, _position, _following: None,
 	)
 
 	assert mode.mode is InteractionMode.ANALYZE
@@ -592,9 +614,13 @@ def test_rejected_source_replacement_preserves_current_source_mode_branch_and_wo
 		position_reader=first,
 		history_navigator=first,
 	)
-	workspace.set_position_source(first, first, lambda _command, _position, _following: None)
 	workspace.set_position_source(
-		first, first, lambda _command, _position, _following: None, default_mode=InteractionMode.ANALYZE
+		WorkspaceSourceBinding(first, first, default_mode_intent=first.default_mode_intent),
+		on_position_changed=lambda _command, _position, _following: None,
+	)
+	workspace.set_position_source(
+		WorkspaceSourceBinding(first, first, default_mode_intent=first.default_mode_intent),
+		on_position_changed=lambda _command, _position, _following: None,
 	)
 	branch = workspace.analysis_modes.active_branch
 	assert branch is not None
@@ -604,9 +630,16 @@ def test_rejected_source_replacement_preserves_current_source_mode_branch_and_wo
 	stop_count = len(stop_calls)
 	allowed = False
 
-	with pytest.raises(PolicyError, match="Analyze"):
+	with pytest.raises(ValueError, match="readiness changed"):
 		workspace.set_position_source(
-			second, second, lambda _command, _position, _following: None, default_mode=InteractionMode.ANALYZE
+			WorkspaceSourceBinding(
+				second,
+				second,
+				object(),
+				default_mode_intent=second.default_mode_intent,
+				play_ready=True,
+			),
+			on_position_changed=lambda _command, _position, _following: None,
 		)
 
 	assert mode.mode is InteractionMode.ANALYZE

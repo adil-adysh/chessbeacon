@@ -1,6 +1,7 @@
 from dataclasses import FrozenInstanceError
 
 import pytest
+from globalPlugins.accessibleLichess.accessible_lichess.application import workspace as workspace_contracts
 from globalPlugins.accessibleLichess.accessible_lichess.application.interaction_mode import InteractionMode
 from globalPlugins.accessibleLichess.accessible_lichess.application.workspace import (
 	DisplayKind,
@@ -86,4 +87,43 @@ def test_workspace_snapshot_rejects_a_display_from_another_source() -> None:
 			"workspace-1", 1, _source_position(),
 			DisplayPosition(other_source, "e4", True),
 			InteractionMode.VIEW,
+		)
+
+
+def test_workspace_source_binding_keeps_source_ports_and_intent_immutable() -> None:
+	class Reader:
+		pass
+
+	class Navigator:
+		pass
+
+	class Submitter:
+		pass
+
+	reader = Reader()
+	navigator = Navigator()
+	submitter = Submitter()
+	binding_type = getattr(workspace_contracts, "WorkspaceSourceBinding", None)
+	assert binding_type is not None
+	binding = binding_type(
+		reader,
+		navigator,
+		submitter,
+		default_mode_intent=InteractionMode.PLAY,
+		play_ready=True,
+	)
+
+	assert binding.reader is reader
+	assert binding.history_navigator is navigator
+	assert binding.move_submitter is submitter
+	assert binding.default_mode_intent is InteractionMode.PLAY
+	assert binding.play_ready is True
+	with pytest.raises(FrozenInstanceError):
+		binding.play_ready = False
+
+
+def test_workspace_source_binding_rejects_play_readiness_without_a_move_owner() -> None:
+	with pytest.raises(ValueError, match="move submitter"):
+		workspace_contracts.WorkspaceSourceBinding(
+			object(), default_mode_intent=InteractionMode.PLAY, play_ready=True
 		)

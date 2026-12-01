@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
-from ..application.interaction_mode import InteractionMode
+from ..application.interaction_mode import InteractionMode, resolve_default_mode
 from ..engine.branch import AnalysisBranch
 from ..engine.models import ExplorationLineResult, ExplorationResult, Variation
 from ..policies.capabilities import PolicyError
@@ -70,6 +70,16 @@ class AnalysisModeCoordinator:
 		self._engine_line_viewer: EngineLineViewer | None = None
 		self._engine_line_origin_branch: AnalysisBranch | None = None
 		self._engine_line_base_node_id: str | None = None
+
+	@staticmethod
+	def resolve_source_mode(
+		intent: InteractionMode | str,
+		*,
+		play_ready: bool,
+		can_analyze: bool,
+	) -> InteractionMode:
+		"""Resolve an incoming source's default mode without changing current workspace state."""
+		return resolve_default_mode(intent, can_play=play_ready, can_analyze=can_analyze)
 
 	@property
 	def active_branch(self) -> AnalysisBranch | None:
@@ -188,6 +198,10 @@ class AnalysisModeCoordinator:
 			)
 		if mode is InteractionMode.PLAY and not self._can_play():
 			raise PolicyError("Play mode requires a writable game session")
+
+	def can_analyze_current_source(self) -> bool:
+		"""Return a fresh policy result for the source currently being installed by the workspace host."""
+		return self._can_analyze()
 
 	def clear_engine_results(self) -> None:
 		"""Discard engine-derived state while retaining source positions and user branches."""

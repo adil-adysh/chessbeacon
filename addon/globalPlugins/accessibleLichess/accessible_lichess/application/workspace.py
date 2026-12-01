@@ -1,9 +1,37 @@
+from __future__ import annotations
+
 from dataclasses import dataclass
 from enum import Enum
+from typing import TYPE_CHECKING
 
 from ..chess_core.board import parse_square
 from .commands import CommandResult
 from .interaction_mode import InteractionMode
+
+if TYPE_CHECKING:
+	from .position_sources import HistoryNavigator, MoveSubmitter, PositionReader
+
+
+@dataclass(frozen=True)
+class WorkspaceSourceBinding:
+	"""Immutable set of source operations and default-mode intent installed as one workspace source."""
+
+	reader: PositionReader | None
+	history_navigator: HistoryNavigator | None = None
+	move_submitter: MoveSubmitter | None = None
+	default_mode_intent: InteractionMode = InteractionMode.VIEW
+	play_ready: bool = False
+
+	def __post_init__(self) -> None:
+		object.__setattr__(self, "default_mode_intent", InteractionMode(self.default_mode_intent))
+		if not isinstance(self.play_ready, bool):
+			raise TypeError("Play readiness must be true or false")
+		if self.reader is None and (self.history_navigator is not None or self.move_submitter is not None):
+			raise ValueError("Source operations require a position reader")
+		if self.play_ready and self.move_submitter is None:
+			raise ValueError("Play readiness requires a move submitter")
+		if self.reader is None and (self.default_mode_intent is not InteractionMode.VIEW or self.play_ready):
+			raise ValueError("An empty source binding must use View mode and be not play ready")
 
 
 @dataclass(frozen=True)

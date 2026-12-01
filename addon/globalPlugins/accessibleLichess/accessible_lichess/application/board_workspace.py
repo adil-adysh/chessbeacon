@@ -9,7 +9,14 @@ from .commands import BoardCommand, CommandResult
 from .diagnostics import DiagnosticEvent, DiagnosticKind, DiagnosticSink, record_diagnostic
 from .interaction_mode import InteractionMode
 from .position_sources import HistoryNavigator, MoveSubmitter, PositionReader
-from .workspace import DisplayKind, PositionRef, WorkspaceEvent, WorkspaceEventKind, WorkspaceSnapshot
+from .workspace import (
+	DisplayKind,
+	PositionRef,
+	WorkspaceEvent,
+	WorkspaceEventKind,
+	WorkspaceSnapshot,
+	WorkspaceSourceBinding,
+)
 
 _CommandOutcome = bool | CommandResult
 _WorkspaceListener = Callable[[WorkspaceEvent], None]
@@ -138,24 +145,36 @@ class BoardWorkspaceSession:
 
 	def set_position_source(
 		self,
-		position_reader: PositionReader | None,
-		history_navigator: HistoryNavigator | None,
-		on_position_changed: Callable[[BoardCommand, PositionRef, bool], None] | None,
-		move_submitter: MoveSubmitter | None = None,
-		default_mode: InteractionMode = InteractionMode.VIEW,
+		binding: WorkspaceSourceBinding,
+		*,
+		on_position_changed: Callable[[BoardCommand, PositionRef, bool], None] | None = None,
 	) -> None:
-		"""Replace the active source ports after validating its resolved default mode."""
+		"""Replace all source ports transactionally after validating identity, readiness and mode."""
 		if self._closed:
 			raise RuntimeError("Workspace is closed")
-		if position_reader is None and (history_navigator is not None or move_submitter is not None):
-			raise ValueError("Source operations require a position reader")
+		if not isinstance(binding, WorkspaceSourceBinding):
+			raise TypeError("binding must be a WorkspaceSourceBinding")
+		position_reader = binding.reader
+		if position_reader is not None:
+			position = position_reader.current_position
+			if position.source_id != position_reader.source_identity:
+				raise ValueError("Source position identity does not match its reader")
+			if position_reader.default_mode_intent is not binding.default_mode_intent:
+				raise ValueError("Source default mode intent changed before binding")
+			if position_reader.play_ready is not binding.play_ready:
+				raise ValueError("Source play readiness changed before binding")
+		default_mode = AnalysisModeCoordinator.resolve_source_mode(
+			binding.default_mode_intent,
+			play_ready=binding.play_ready,
+			can_analyze=self.analysis_modes.can_analyze_current_source(),
+		)
 		self.analysis_modes.validate_mode(default_mode)
 		self._before_branch_change()
 		self._before_mode_change(default_mode)
 		self._position_reader = position_reader
-		self._history_navigator = history_navigator
+		self._history_navigator = binding.history_navigator
 		self._on_source_position_changed = on_position_changed
-		self._move_submitter = move_submitter
+		self._move_submitter = binding.move_submitter
 		self.analysis_modes.replace_source(default_mode)
 		self._revision += 1
 		self._publish(WorkspaceEvent(self.snapshot(), WorkspaceEventKind.STATE_CHANGED))

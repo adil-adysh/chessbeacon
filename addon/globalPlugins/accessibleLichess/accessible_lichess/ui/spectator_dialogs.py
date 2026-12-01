@@ -17,7 +17,7 @@ from ..application.analysis_orchestrator import AnalysisOrchestrator, AnalysisRe
 from ..application.board_workspace import BoardWorkspaceSession
 from ..application.commands import BoardCommand, CommandResult, execute_board_command
 from ..application.engine_line_viewer import EngineLineViewer
-from ..application.interaction_mode import InteractionMode, InteractionModeState, resolve_default_mode
+from ..application.interaction_mode import InteractionMode, InteractionModeState
 from ..application.position_sources import (
 	OfficialBroadcastPositionSource,
 	SpectatorPositionSource,
@@ -28,6 +28,7 @@ from ..application.workspace import (
 	PositionRef,
 	SourceIdentity,
 	WorkspaceSnapshot,
+	WorkspaceSourceBinding,
 )
 from ..chess_core.board import BoardState
 from ..controller.controller import ChessController
@@ -1123,18 +1124,16 @@ class WatchGameDialog(wx.Dialog):
 			return
 		source_type = OfficialBroadcastPositionSource if self._broadcast_mode else SpectatorPositionSource
 		self.position_source = source_type(self.cursor)
-		analysis_allowed = self._can_edit_hypothetical()
-		default_mode = resolve_default_mode(
-			InteractionMode.ANALYZE,
-			can_play=False,
-			can_analyze=analysis_allowed,
-		)
 		self.workspace_session.set_position_source(
-			self.position_source,
-			self.position_source,
-			self._on_workspace_source_position_changed,
-			default_mode=default_mode,
+			WorkspaceSourceBinding(
+				self.position_source,
+				history_navigator=self.position_source,
+				default_mode_intent=self.position_source.default_mode_intent,
+				play_ready=self.position_source.play_ready,
+			),
+			on_position_changed=self._on_workspace_source_position_changed,
 		)
+		analysis_allowed = self._analysis_mode_state.mode is InteractionMode.ANALYZE
 		if not analysis_allowed and not self._analysis_denial_announced:
 			self._analysis_denial_announced = True
 			try:

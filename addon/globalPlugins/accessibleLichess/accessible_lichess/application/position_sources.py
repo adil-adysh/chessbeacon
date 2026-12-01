@@ -72,6 +72,12 @@ class PositionReader(Protocol):
 	def capabilities(self) -> frozenset[Capability]: ...
 
 	@property
+	def default_mode_intent(self) -> InteractionMode: ...
+
+	@property
+	def play_ready(self) -> bool: ...
+
+	@property
 	def current_position(self) -> PositionRef: ...
 
 	def subscribe_position_changes(self, listener: PositionListener) -> Unsubscribe: ...
@@ -201,6 +207,14 @@ class OfflineGamePositionSource:
 		)
 
 	@property
+	def default_mode_intent(self) -> InteractionMode:
+		return (
+			InteractionMode.ANALYZE
+			if getattr(getattr(self._session, "settings", None), "analysis_only", False)
+			else InteractionMode.PLAY
+		)
+
+	@property
 	def current_position(self) -> PositionRef:
 		snapshot = self._session.snapshot
 		if snapshot.session_id != self._session_id:
@@ -286,6 +300,14 @@ class PGNReviewPositionSource:
 	@property
 	def policy_context(self) -> GameContext:
 		return GameContext.COMPLETED_GAME_REVIEW
+
+	@property
+	def default_mode_intent(self) -> InteractionMode:
+		return InteractionMode.ANALYZE
+
+	@property
+	def play_ready(self) -> bool:
+		return False
 
 	@property
 	def capabilities(self) -> frozenset[Capability]:
@@ -393,6 +415,15 @@ class OnlineGamePositionSource:
 	@property
 	def policy_context(self) -> GameContext:
 		return GameContext.ACTIVE_COMPETITIVE_GAME
+
+	@property
+	def default_mode_intent(self) -> InteractionMode:
+		return InteractionMode.PLAY if self.play_ready else InteractionMode.VIEW
+
+	@property
+	def play_ready(self) -> bool:
+		with self._lock:
+			return self._viewed_ply is None and self._snapshot.status == "started"
 
 	@property
 	def capabilities(self) -> frozenset[Capability]:
@@ -560,6 +591,14 @@ class SpectatorPositionSource:
 	@property
 	def policy_context(self) -> GameContext:
 		return GameContext.LIVE_SPECTATOR
+
+	@property
+	def default_mode_intent(self) -> InteractionMode:
+		return InteractionMode.ANALYZE
+
+	@property
+	def play_ready(self) -> bool:
+		return False
 
 	@property
 	def capabilities(self) -> frozenset[Capability]:

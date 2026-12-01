@@ -24,7 +24,6 @@ from ..application.engine_line_viewer import EngineLineViewer
 from ..application.interaction_mode import (
 	InteractionMode,
 	historical_position_blocks_real_move,
-	resolve_default_mode,
 )
 from ..application.position_sources import (
 	MoveSubmitter,
@@ -38,6 +37,7 @@ from ..application.workspace import (
 	PositionRef,
 	SourceIdentity,
 	WorkspaceSnapshot,
+	WorkspaceSourceBinding,
 )
 from ..chess_core.board import BoardState, resolve_move_notation
 from ..chess_core.pgn import PGNReview
@@ -495,41 +495,30 @@ class ChessDialog(wx.Dialog):
 		self,
 		source: OfflineGamePositionSource | OnlineGamePositionSource | PGNReviewPositionSource | None,
 		history_navigator=None,
-		*,
-		default_mode: InteractionMode | None = None,
 	) -> None:
 		previous = self._position_source
 		self._position_source = source
 		if source is None:
-			self.workspace_session.set_position_source(None, None, None, default_mode=InteractionMode.VIEW)
+			self.workspace_session.set_position_source(
+				WorkspaceSourceBinding(None),
+				on_position_changed=None,
+			)
 			self._analysis_result = None
 			self.engine_results.Clear()
 			if previous is not None:
 				previous.close()
 			return
-		if default_mode is None:
-			if isinstance(source, OfflineGamePositionSource):
-				intent = (
-					InteractionMode.ANALYZE
-					if source.session.settings.analysis_only
-					else InteractionMode.PLAY
-				)
-			elif isinstance(source, OnlineGamePositionSource):
-				intent = InteractionMode.PLAY
-			else:
-				intent = InteractionMode.ANALYZE
-			default_mode = resolve_default_mode(
-				intent,
-				can_play=(source.play_ready if isinstance(source, OfflineGamePositionSource) else self._can_play_mode()),
-				can_analyze=self._can_edit_hypothetical(),
-			)
 		try:
-			self.workspace_session.set_position_source(
+			binding = WorkspaceSourceBinding(
 				source,
-				history_navigator,
-				self._on_workspace_source_position_changed,
-				source if isinstance(source, MoveSubmitter) else None,
-				default_mode,
+				history_navigator=history_navigator,
+				move_submitter=source if isinstance(source, MoveSubmitter) else None,
+				default_mode_intent=source.default_mode_intent,
+				play_ready=source.play_ready,
+			)
+			self.workspace_session.set_position_source(
+				binding,
+				on_position_changed=self._on_workspace_source_position_changed,
 			)
 		except (PolicyError, RuntimeError, ValueError):
 			self._position_source = previous
