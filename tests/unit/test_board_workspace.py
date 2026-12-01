@@ -18,6 +18,7 @@ from globalPlugins.accessibleLichess.accessible_lichess.application.interaction_
 	InteractionModeState,
 )
 from globalPlugins.accessibleLichess.accessible_lichess.application.position_sources import (
+	HistoryState,
 	OfflineGamePositionSource,
 	PGNReviewPositionSource,
 )
@@ -33,6 +34,11 @@ from globalPlugins.accessibleLichess.accessible_lichess.offline.game_settings im
 	GameSettings,
 	OpponentKind,
 	PlayerColor,
+)
+from globalPlugins.accessibleLichess.accessible_lichess.policies.capabilities import (
+	Capability,
+	GameContext,
+	PolicyError,
 )
 from globalPlugins.accessibleLichess.accessible_lichess.sessions.offline import OfflineGameSession
 
@@ -64,10 +70,20 @@ def _workspace(
 	exploration_calls = []
 	analysis_calls = []
 	mode_messages = []
+	workspace_holder = []
+
+	def current_source_position():
+		reader = workspace_holder[0]._position_reader if workspace_holder else position_reader
+		return reader.current_position if reader is not None else None
+
 	coordinator = AnalysisModeCoordinator(
 		"session-1",
 		mode,
-		get_source_position=lambda: (source.fen, source.cursor_id),
+		get_source_position=lambda: (
+			(current_source_position().fen, current_source_position().cursor_id)
+			if current_source_position() is not None
+			else (source.fen, source.cursor_id)
+		),
 		get_view_snapshot=lambda: ViewSnapshot(
 			"session-1", source.cursor_id, source.fen, source.focused_square, source.white_at_bottom
 		),
@@ -75,20 +91,31 @@ def _workspace(
 		show_branch=shown.append,
 		can_analyze=can_analyze,
 		can_play=can_play,
+		get_source_session_id=lambda: (
+			current_source_position().source_id.source_id
+			if current_source_position() is not None
+			else source.session_id
+		),
 		announce_mode=mode_messages.append,
 	)
 
 	def get_snapshot(revision: int) -> WorkspaceSnapshot:
 		branch = coordinator.active_branch
+		reader_position = current_source_position()
+		source_position = (
+			PositionRef(SourceIdentity(source.session_id), source.cursor_id, source.fen, source.revision)
+			if reader_position is None
+			else reader_position
+		)
 		if mode.mode is InteractionMode.ANALYZE and branch is not None:
-			position = PositionRef(SourceIdentity(source.session_id), branch.current_node.position_id, branch.current_fen)
+			position = PositionRef(source_position.source_id, branch.current_node.position_id, branch.current_fen)
 			kind = DisplayKind.ANALYSIS_BRANCH
 		else:
-			position = PositionRef(SourceIdentity(source.session_id), source.cursor_id, source.fen, source.revision)
+			position = source_position
 			kind = DisplayKind.SOURCE
 		return WorkspaceSnapshot(
 			"workspace-1", revision,
-			PositionRef(SourceIdentity(source.session_id), source.cursor_id, source.fen, source.revision),
+			source_position,
 			DisplayPosition(position, source.focused_square, source.white_at_bottom, kind),
 			mode.mode,
 		)
@@ -114,6 +141,7 @@ def _workspace(
 		move_submitter=move_submitter,
 		diagnostic_sink=diagnostic_sink,
 	)
+	workspace_holder.append(workspace)
 	return workspace, source, mode, views, shown, branch_updates, stop_calls, exploration_calls, analysis_calls
 
 
@@ -161,6 +189,23 @@ def test_analysis_move_without_notation_is_rejected_without_changing_branch() ->
 	assert branch.position_id == position_id
 
 	workspace.close()
+
+
+def test_illegal_analysis_move_does_not_cancel_current_branch_work() -> None:
+	workspace, _source, mode, _views, _shown, _updates, stop_calls, *_ = _workspace()
+	workspace.dispatch(BoardCommand("mode_analyze"))
+	branch = workspace.analysis_modes.active_branch
+	assert branch is not None
+	branch_node_id = branch.current_node_id
+	stop_calls_before = tuple(stop_calls)
+
+	result = workspace.dispatch(BoardCommand("move", "e2e5"))
+
+	assert not result.accepted
+	assert mode.mode is InteractionMode.ANALYZE
+	assert workspace.analysis_modes.active_branch is branch
+	assert branch.current_node_id == branch_node_id
+	assert tuple(stop_calls) == stop_calls_before
 
 
 def test_failing_diagnostic_sink_does_not_change_command_outcome() -> None:
@@ -371,9 +416,9 @@ def test_async_exploration_result_and_source_specific_fallback_keep_clear_policy
 	assert workspace.dispatch(BoardCommand("move", "e2e4")).clear_input is False
 
 
-def test_source_navigation_leaves_analyze_mode_before_running_source_callback() -> None:
+def test_unadapted_source_command_does_not_switch_analyze_mode() -> None:
 	order = []
-	workspace, _source, mode, views, _shown, _updates, stops, _explore, _analyze = _workspace(
+	workspace, _source, mode, views, _shown, _updates, _stops, _explore, _analyze = _workspace(
 		fallback=lambda command: order.append((command.name, mode.mode)) or True
 	)
 	workspace.dispatch(BoardCommand("mode_analyze"))
@@ -381,20 +426,19 @@ def test_source_navigation_leaves_analyze_mode_before_running_source_callback() 
 	result = workspace.dispatch(BoardCommand("previous_move"))
 
 	assert result.accepted is True
-	assert mode.mode is InteractionMode.VIEW
-	assert views
-	assert stops[-1] == "mode:view"
-	assert order == [("previous_move", InteractionMode.VIEW)]
+	assert mode.mode is InteractionMode.ANALYZE
+	assert not views
+	assert order == [("previous_move", InteractionMode.ANALYZE)]
 
 
 def test_workspace_navigates_pgn_through_source_adapter_and_publishes_its_position() -> None:
 	from globalPlugins.accessibleLichess.accessible_lichess.chess_core.pgn import PGNReview
 
 	review = PGNReview.from_text('[Event "Test"]\n\n1. e4 e5 *\n')
-	source = PGNReviewPositionSource(review, source_id="session-1")
+	source = PGNReviewPositionSource(review, source_id="pgn:actual-source")
 	initial = source.current_position
 	changed = []
-	workspace, _controller_source, mode, *_ = _workspace(
+	workspace, _controller_source, mode, _views, _shown, _updates, _stop_calls, *_ = _workspace(
 		fallback=lambda _command: pytest.fail("source navigation bypassed the adapter"),
 		position_reader=source,
 		history_navigator=source,
@@ -405,14 +449,118 @@ def test_workspace_navigates_pgn_through_source_adapter_and_publishes_its_positi
 	result = workspace.dispatch(BoardCommand("next_move"))
 
 	assert result.accepted is True
-	assert mode.mode is InteractionMode.VIEW
+	assert mode.mode is InteractionMode.ANALYZE
 	assert source.current_position.source_id == initial.source_id
 	assert source.current_position.cursor_id != initial.cursor_id
 	assert changed == [source.current_position]
 	assert workspace.snapshot().source_position == source.current_position
-	assert workspace.snapshot().display_position.position == source.current_position
+	assert workspace.snapshot().display_position.kind is DisplayKind.ANALYSIS_BRANCH
+	assert workspace.snapshot().display_position.position.fen == source.current_position.fen
+	assert workspace.analysis_modes.active_branch is not None
+	assert workspace.analysis_modes.active_branch.source_position_id == source.current_position.cursor_id
+	assert workspace.analysis_modes.active_branch.source_session_id == "pgn:actual-source"
+	assert workspace.dispatch(BoardCommand("move", "e7e5")).accepted
 	assert review.index == 0
 	source.close()
+
+
+def test_source_navigation_restores_the_existing_branch_for_each_pgn_position() -> None:
+	from globalPlugins.accessibleLichess.accessible_lichess.chess_core.pgn import PGNReview
+
+	source = PGNReviewPositionSource(PGNReview.from_text('[Event "Branches"]\n\n1. e4 e5 *\n'), source_id="session-1")
+	workspace, _controller_source, mode, *_ = _workspace(
+		position_reader=source,
+		history_navigator=source,
+	)
+	workspace.dispatch(BoardCommand("mode_analyze"))
+	initial_branch = workspace.analysis_modes.active_branch
+	assert initial_branch is not None
+	workspace.dispatch(BoardCommand("move", "e2e4"))
+	initial_node_id = initial_branch.current_node_id
+
+	assert workspace.dispatch(BoardCommand("next_move")).accepted
+	first_move_branch = workspace.analysis_modes.active_branch
+	assert first_move_branch is not None and first_move_branch is not initial_branch
+	workspace.dispatch(BoardCommand("move", "e7e5"))
+	first_move_node_id = first_move_branch.current_node_id
+	assert workspace.dispatch(BoardCommand("next_move")).accepted
+	assert workspace.dispatch(BoardCommand("previous_move")).accepted
+
+	assert mode.mode is InteractionMode.ANALYZE
+	assert workspace.analysis_modes.active_branch is first_move_branch
+	assert first_move_branch.current_node_id == first_move_node_id
+	assert initial_branch.current_node_id == initial_node_id
+	source.close()
+
+
+def test_online_history_is_view_only_and_return_live_restores_play() -> None:
+	class OnlineHistory:
+		policy_context = GameContext.ACTIVE_COMPETITIVE_GAME
+		capabilities = frozenset({Capability.BOARD_INSPECTION, Capability.SOURCE_HISTORY_NAVIGATION, Capability.MOVE_SUBMISSION})
+
+		def __init__(self):
+			self.index = 2
+			self.following_live = True
+			self.identity = SourceIdentity("lichess:online:game")
+
+		@property
+		def source_identity(self):
+			return self.identity
+
+		@property
+		def current_position(self):
+			return PositionRef(self.identity, "live" if self.following_live else f"ply:{self.index}", _START_FEN)
+
+		@property
+		def history_state(self):
+			return HistoryState(self.index, 2, following_live=self.following_live, live_available=True)
+
+		def previous_position(self):
+			if self.index == 0:
+				return False
+			self.index -= 1
+			self.following_live = False
+			return True
+
+		def return_to_live(self):
+			self.index = 2
+			self.following_live = True
+			return True
+
+		def next_position(self):
+			if self.index >= 2:
+				return False
+			self.index += 1
+			return True
+
+		def first_position(self):
+			self.index = 0
+			self.following_live = False
+			return True
+
+		def latest_position(self):
+			self.index = 2
+			self.following_live = False
+			return True
+
+	source = OnlineHistory()
+	workspace, _controller_source, mode, *_ = _workspace(
+		can_play=lambda: True,
+		position_reader=source,
+		history_navigator=source,
+	)
+	workspace.set_position_source(source, source, None, default_mode=InteractionMode.PLAY)
+	assert mode.mode is InteractionMode.PLAY
+
+	result = workspace.dispatch(BoardCommand("return_live"))
+	assert result.accepted is True
+	assert result.message == "Following the latest live position."
+	assert mode.mode is InteractionMode.PLAY
+
+	assert workspace.dispatch(BoardCommand("previous_move")).accepted
+	assert mode.mode is InteractionMode.VIEW
+	assert workspace.dispatch(BoardCommand("return_live")).accepted
+	assert mode.mode is InteractionMode.PLAY
 
 
 def test_workspace_source_replacement_leaves_analyze_and_uses_new_adapter_snapshot() -> None:
@@ -420,15 +568,53 @@ def test_workspace_source_replacement_leaves_analyze_and_uses_new_adapter_snapsh
 
 	first = PGNReviewPositionSource(PGNReview.from_text('[Event "First"]\n\n1. e4 *\n'), source_id="session-1")
 	second = PGNReviewPositionSource(PGNReview.from_text('[Event "Second"]\n\n1. d4 *\n'), source_id="session-1")
-	workspace, _controller_source, mode, *_ = _workspace()
+	workspace, _controller_source, mode, *_ = _workspace(position_reader=first, history_navigator=first)
 	workspace.set_position_source(first, first, lambda _command, _position, _following: None)
-	workspace.dispatch(BoardCommand("mode_analyze"))
+	workspace.set_position_source(
+		second, second, lambda _command, _position, _following: None, default_mode=InteractionMode.ANALYZE
+	)
 
-	workspace.set_position_source(second, second, lambda _command, _position, _following: None)
-
-	assert mode.mode is InteractionMode.VIEW
+	assert mode.mode is InteractionMode.ANALYZE
 	assert workspace.snapshot().source_position == second.current_position
 	assert workspace.snapshot().source_position.cursor_id == second.current_position.cursor_id
+	first.close()
+	second.close()
+
+
+def test_rejected_source_replacement_preserves_current_source_mode_branch_and_work() -> None:
+	from globalPlugins.accessibleLichess.accessible_lichess.chess_core.pgn import PGNReview
+
+	allowed = True
+	first = PGNReviewPositionSource(PGNReview.from_text('[Event "First"]\n\n1. e4 *\n'), source_id="session-1")
+	second = PGNReviewPositionSource(PGNReview.from_text('[Event "Second"]\n\n1. d4 *\n'), source_id="session-1")
+	workspace, _controller_source, mode, _views, _shown, _updates, stop_calls, *_ = _workspace(
+		can_analyze=lambda: allowed,
+		position_reader=first,
+		history_navigator=first,
+	)
+	workspace.set_position_source(first, first, lambda _command, _position, _following: None)
+	workspace.set_position_source(
+		first, first, lambda _command, _position, _following: None, default_mode=InteractionMode.ANALYZE
+	)
+	branch = workspace.analysis_modes.active_branch
+	assert branch is not None
+	workspace.dispatch(BoardCommand("move", "e2e4"))
+	branch_node_id = branch.current_node_id
+	source_position = workspace.snapshot().source_position
+	stop_count = len(stop_calls)
+	allowed = False
+
+	with pytest.raises(PolicyError, match="Analyze"):
+		workspace.set_position_source(
+			second, second, lambda _command, _position, _following: None, default_mode=InteractionMode.ANALYZE
+		)
+
+	assert mode.mode is InteractionMode.ANALYZE
+	assert workspace.analysis_modes.active_branch is branch
+	assert branch.current_node_id == branch_node_id
+	assert workspace.snapshot().source_position == source_position
+	assert workspace._position_reader is first
+	assert len(stop_calls) == stop_count
 	first.close()
 	second.close()
 
@@ -437,7 +623,11 @@ def test_workspace_real_move_uses_the_source_move_owner_only_in_play_mode() -> N
 	session = OfflineGameSession(
 		GameSettings(OpponentKind.HUMAN, PlayerColor.WHITE), session_id="workspace-move"
 	)
-	source = OfflineGamePositionSource(session, source_id="session-1")
+	source = OfflineGamePositionSource(
+		session,
+		source_id="session-1",
+		interaction_mode=lambda: InteractionMode.PLAY,
+	)
 	workspace, _controller_source, mode, *_ = _workspace(
 		position_reader=source,
 		move_submitter=source,
@@ -456,23 +646,31 @@ def test_workspace_real_move_uses_the_source_move_owner_only_in_play_mode() -> N
 
 
 @pytest.mark.parametrize("command_name", ["previous_move", "next_move"])
-def test_source_history_boundary_failure_still_leaves_analyze_for_view(command_name: str) -> None:
+def test_source_history_boundary_failure_preserves_analyze_branch_and_pending_work(command_name: str) -> None:
 	from globalPlugins.accessibleLichess.accessible_lichess.chess_core.pgn import PGNReview
 
 	review = PGNReview.from_text('[Event "Boundary"]\n\n1. e4 *\n')
 	if command_name == "next_move":
 		review.seek(1)
 	reader = PGNReviewPositionSource(review, source_id="session-1")
-	workspace, _controller_source, mode, *_ = _workspace(
+	workspace, _controller_source, mode, _views, _shown, _updates, stop_calls, *_ = _workspace(
 		position_reader=reader,
 		history_navigator=reader,
 	)
 	workspace.dispatch(BoardCommand("mode_analyze"))
+	branch = workspace.analysis_modes.active_branch
+	assert branch is not None
+	workspace.dispatch(BoardCommand("move", "e2e4" if command_name == "previous_move" else "e7e5"))
+	branch_id = branch.current_node_id
+	stop_calls_before = tuple(stop_calls)
 
 	result = workspace.dispatch(BoardCommand(command_name))
 
 	assert result.accepted is False
-	assert mode.mode is InteractionMode.VIEW
+	assert mode.mode is InteractionMode.ANALYZE
+	assert workspace.analysis_modes.active_branch is branch
+	assert branch.current_node_id == branch_id
+	assert tuple(stop_calls) == stop_calls_before
 	reader.close()
 
 

@@ -2,7 +2,14 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
-from ..policies.capabilities import Capability, GameContext, PolicyAction, PolicyError
+from ..application.interaction_mode import InteractionMode
+from ..policies.capabilities import (
+	Capability,
+	GameContext,
+	PolicyAction,
+	PolicyError,
+	PolicyReasonCode,
+)
 from ..policies.service import PolicyRequest
 from ..sessions.base import GameSession
 from ..sessions.models import (
@@ -146,6 +153,11 @@ class OfflineGameController:
 	def request_move(self, uci: str, actor: PlayerKind = PlayerKind.HUMAN) -> str:
 		if self._closed:
 			raise ValueError("Game controller is closed")
+		if PlayerKind(actor) is PlayerKind.HUMAN and self._board_controller.interaction_mode is not InteractionMode.PLAY:
+			raise PolicyError(
+				"Real moves can be submitted only in Play mode.",
+				PolicyReasonCode.INTERACTION_MODE_RESTRICTED,
+			)
 		snapshot = self._session.snapshot
 		self.policy_service.require(
 			PolicyRequest(

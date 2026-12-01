@@ -92,9 +92,9 @@ class ChessController:
 		if mode is InteractionMode.ANALYZE:
 			self._policy_service.require(
 				PolicyRequest(
-					action=PolicyAction.ANALYSIS_MUTATION,
+					action=PolicyAction.HYPOTHETICAL_BRANCH_EDITING,
 					context=self._context,
-					source_capabilities=frozenset({Capability.ENGINE_RECOMMENDATIONS}),
+					source_capabilities=frozenset({Capability.HYPOTHETICAL_BRANCH_EDITING}),
 				)
 			)
 		if mode is InteractionMode.VIEW:
@@ -630,7 +630,12 @@ class ChessController:
 			PolicyRequest(
 				action=PolicyAction.CAPABILITY_ACCESS,
 				context=self._context,
-				source_capabilities=frozenset({Capability.ENGINE_RECOMMENDATIONS}),
+				source_capabilities=frozenset({
+					Capability.ENGINE_RECOMMENDATIONS,
+					Capability.HYPOTHETICAL_BRANCH_EDITING,
+					Capability.BOARD_INSPECTION,
+					Capability.SOURCE_HISTORY_NAVIGATION,
+				}),
 				capability=capability,
 			)
 		).allowed
@@ -641,7 +646,12 @@ class ChessController:
 			PolicyRequest(
 				action=PolicyAction.CAPABILITY_ACCESS,
 				context=self._context,
-				source_capabilities=frozenset({Capability.ENGINE_RECOMMENDATIONS}),
+				source_capabilities=frozenset({
+					Capability.ENGINE_RECOMMENDATIONS,
+					Capability.HYPOTHETICAL_BRANCH_EDITING,
+					Capability.BOARD_INSPECTION,
+					Capability.SOURCE_HISTORY_NAVIGATION,
+				}),
 				capability=capability,
 			)
 		)

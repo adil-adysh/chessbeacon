@@ -12,11 +12,18 @@ import chess
 from ..chess_core.pgn import PGNReview
 from ..lichess.models import OnlineGameSnapshot
 from ..lichess.online_session import OnlineGameSession
-from ..policies.capabilities import Capability, GameContext, PolicyAction
+from ..policies.capabilities import (
+	Capability,
+	GameContext,
+	PolicyAction,
+	PolicyError,
+	PolicyReasonCode,
+)
 from ..policies.service import PolicyRequest, PolicyService
 from ..sessions.base import GameSession
 from ..sessions.models import PlayerKind, PositionChanged, SessionStatus
 from ..sessions.spectator import SpectatorCursor
+from .interaction_mode import InteractionMode
 from .workspace import PositionRef, SourceIdentity
 
 PositionListener = Callable[[PositionRef], None]
@@ -57,6 +64,12 @@ class HistoryState:
 class PositionReader(Protocol):
 	@property
 	def source_identity(self) -> SourceIdentity: ...
+
+	@property
+	def policy_context(self) -> GameContext: ...
+
+	@property
+	def capabilities(self) -> frozenset[Capability]: ...
 
 	@property
 	def current_position(self) -> PositionRef: ...
@@ -127,8 +140,10 @@ class OfflineGamePositionSource:
 		*,
 		policy_service: PolicyService | None = None,
 		source_id: str | None = None,
+		interaction_mode: Callable[[], InteractionMode] | None = None,
 	):
 		self._session = session
+		self._interaction_mode = interaction_mode
 		session_policy = getattr(session, "policy_service", None)
 		self._policy_service = policy_service or session_policy or PolicyService()
 		bind_policy_service = getattr(session, "bind_policy_service", None)
@@ -145,6 +160,45 @@ class OfflineGamePositionSource:
 	@property
 	def source_identity(self) -> SourceIdentity:
 		return self._identity
+
+	@property
+	def policy_context(self) -> GameContext:
+		snapshot = self._session.snapshot
+		if snapshot.status is SessionStatus.COMPLETED:
+			return GameContext.COMPLETED_GAME_REVIEW
+		if getattr(getattr(self._session, "settings", None), "analysis_only", False):
+			return GameContext.OFFLINE_ANALYSIS
+		if (
+			snapshot.status in (SessionStatus.PAUSED, SessionStatus.ENGINE_ERROR)
+			and PlayerKind.ENGINE in (snapshot.white.kind, snapshot.black.kind)
+		):
+			return GameContext.OFFLINE_ANALYSIS
+		return GameContext.ACTIVE_COMPETITIVE_GAME
+
+	@property
+	def capabilities(self) -> frozenset[Capability]:
+		capabilities = {
+			Capability.BOARD_INSPECTION,
+			Capability.HYPOTHETICAL_BRANCH_EDITING,
+		}
+		snapshot = self._session.snapshot
+		if (
+			getattr(getattr(self._session, "settings", None), "analysis_only", False)
+			or PlayerKind.ENGINE in (snapshot.white.kind, snapshot.black.kind)
+		):
+			capabilities.add(Capability.ENGINE_RECOMMENDATIONS)
+		if not getattr(getattr(self._session, "settings", None), "analysis_only", False):
+			capabilities.add(Capability.MOVE_SUBMISSION)
+		return frozenset(capabilities)
+
+	@property
+	def play_ready(self) -> bool:
+		"""Whether this incoming offline source can enter Play, independent of prior UI state."""
+		snapshot = self._session.snapshot
+		return (
+			Capability.MOVE_SUBMISSION in self.capabilities
+			and snapshot.status in {SessionStatus.ACTIVE, SessionStatus.PAUSED, SessionStatus.ENGINE_ERROR}
+		)
 
 	@property
 	def current_position(self) -> PositionRef:
@@ -164,6 +218,7 @@ class OfflineGamePositionSource:
 	def submit_move(self, uci: str, expected_position: PositionRef) -> str:
 		if self._closed:
 			raise ValueError("Position source is closed")
+		self._require_play_mode()
 		if expected_position.source_id != self._identity:
 			raise ValueError("Move position reference belongs to another source")
 		snapshot = self._session.snapshot
@@ -171,13 +226,23 @@ class OfflineGamePositionSource:
 		policy_service.require(
 			PolicyRequest(
 				action=PolicyAction.REAL_MOVE_SUBMISSION,
-				context=GameContext.OFFLINE_ANALYSIS,
-				source_capabilities=frozenset({Capability.MOVE_SUBMISSION}),
+				context=self.policy_context,
+				source_capabilities=self.capabilities,
 				position_writable=snapshot.status is SessionStatus.ACTIVE,
 				authorization_fresh=expected_position == self.current_position,
 			)
 		)
 		return self._session.request_move(uci, expected_position.revision, actor=PlayerKind.HUMAN)
+
+	def _require_play_mode(self) -> None:
+		if (
+			self._interaction_mode is None
+			or InteractionMode(self._interaction_mode()) is not InteractionMode.PLAY
+		):
+			raise PolicyError(
+				"Real moves can be submitted only in Play mode.",
+				PolicyReasonCode.INTERACTION_MODE_RESTRICTED,
+			)
 
 	def close(self) -> None:
 		with self._lock:
@@ -217,6 +282,21 @@ class PGNReviewPositionSource:
 	@property
 	def source_identity(self) -> SourceIdentity:
 		return self._identity
+
+	@property
+	def policy_context(self) -> GameContext:
+		return GameContext.COMPLETED_GAME_REVIEW
+
+	@property
+	def capabilities(self) -> frozenset[Capability]:
+		return frozenset(
+			{
+				Capability.BOARD_INSPECTION,
+				Capability.SOURCE_HISTORY_NAVIGATION,
+				Capability.HYPOTHETICAL_BRANCH_EDITING,
+				Capability.ENGINE_RECOMMENDATIONS,
+			}
+		)
 
 	@property
 	def current_position(self) -> PositionRef:
@@ -280,13 +360,21 @@ class PGNReviewPositionSource:
 class OnlineGamePositionSource:
 	"""Reads confirmed online history while preserving server ownership and live-follow."""
 
-	def __init__(self, session: OnlineGameSession, *, game_id: str, source_id: str | None = None):
+	def __init__(
+		self,
+		session: OnlineGameSession,
+		*,
+		game_id: str,
+		source_id: str | None = None,
+		interaction_mode: Callable[[], InteractionMode] | None = None,
+	):
 		if not game_id:
 			raise ValueError("game_id must not be empty")
 		snapshot = session.snapshot
 		if snapshot is None or snapshot.game_id != game_id:
 			raise ValueError("Online session does not contain the requested game")
 		self._session = session
+		self._interaction_mode = interaction_mode
 		self._game_id = game_id
 		self._identity = SourceIdentity(source_id or f"lichess:online:{game_id}")
 		self._lock = RLock()
@@ -301,6 +389,20 @@ class OnlineGamePositionSource:
 	@property
 	def source_identity(self) -> SourceIdentity:
 		return self._identity
+
+	@property
+	def policy_context(self) -> GameContext:
+		return GameContext.ACTIVE_COMPETITIVE_GAME
+
+	@property
+	def capabilities(self) -> frozenset[Capability]:
+		return frozenset(
+			{
+				Capability.BOARD_INSPECTION,
+				Capability.SOURCE_HISTORY_NAVIGATION,
+				Capability.MOVE_SUBMISSION,
+			}
+		)
 
 	@property
 	def current_position(self) -> PositionRef:
@@ -327,6 +429,14 @@ class OnlineGamePositionSource:
 		return self._listeners.subscribe(listener)
 
 	def submit_move(self, uci: str, expected_position: PositionRef) -> str:
+		if (
+			self._interaction_mode is None
+			or InteractionMode(self._interaction_mode()) is not InteractionMode.PLAY
+		):
+			raise PolicyError(
+				"Real moves can be submitted only in Play mode.",
+				PolicyReasonCode.INTERACTION_MODE_RESTRICTED,
+			)
 		if expected_position.source_id != self._identity or expected_position != self.current_position:
 			raise ValueError("Move position reference is stale")
 		with self._lock:
@@ -446,6 +556,21 @@ class SpectatorPositionSource:
 	@property
 	def source_identity(self) -> SourceIdentity:
 		return self._identity
+
+	@property
+	def policy_context(self) -> GameContext:
+		return GameContext.LIVE_SPECTATOR
+
+	@property
+	def capabilities(self) -> frozenset[Capability]:
+		return frozenset(
+			{
+				Capability.BOARD_INSPECTION,
+				Capability.SOURCE_HISTORY_NAVIGATION,
+				Capability.HYPOTHETICAL_BRANCH_EDITING,
+				Capability.ENGINE_RECOMMENDATIONS,
+			}
+		)
 
 	@property
 	def current_position(self) -> PositionRef:

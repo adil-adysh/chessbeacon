@@ -17,7 +17,7 @@ from ..application.analysis_orchestrator import AnalysisOrchestrator, AnalysisRe
 from ..application.board_workspace import BoardWorkspaceSession
 from ..application.commands import BoardCommand, CommandResult, execute_board_command
 from ..application.engine_line_viewer import EngineLineViewer
-from ..application.interaction_mode import InteractionMode, InteractionModeState
+from ..application.interaction_mode import InteractionMode, InteractionModeState, resolve_default_mode
 from ..application.position_sources import (
 	OfficialBroadcastPositionSource,
 	SpectatorPositionSource,
@@ -63,7 +63,7 @@ from ..lichess.spectator_stream import (
 	SpectatorStreamService,
 )
 from ..lichess.tournament_watch import LichessTournamentClient, TournamentDiscoveryService, TournamentGame
-from ..policies.capabilities import Capability, GameContext, PolicyAction, PolicyError
+from ..policies.capabilities import Capability, GameContext, PolicyAction, PolicyError, PolicyReasonCode
 from ..policies.service import PolicyRequest
 from ..presentation.announcements import (
 	format_coordinate_move,
@@ -743,6 +743,7 @@ class WatchGameDialog(wx.Dialog):
 		self.session = SpectatorSession(game_id)
 		self.cursor = SpectatorCursor(game_id)
 		self.position_source: SpectatorPositionSource | None = None
+		self._analysis_denial_announced = False
 		self.stream = (
 			None
 			if self._broadcast_mode
@@ -941,8 +942,18 @@ class WatchGameDialog(wx.Dialog):
 			restore_view=self._restore_view_snapshot,
 			show_branch=self._show_analysis_branch,
 			show_engine_line=self._show_engine_line,
-			can_analyze=self._can_analyze_mode,
+			can_analyze=self._can_edit_hypothetical,
+			can_use_engine=self._can_analyze_mode,
+			analyze_denial=lambda: self._source_capability_denial(
+				Capability.HYPOTHETICAL_BRANCH_EDITING
+			),
+			engine_denial=lambda: self._source_capability_denial(Capability.ENGINE_RECOMMENDATIONS),
 			can_play=lambda: False,
+			get_source_session_id=lambda: (
+				self.position_source.source_identity.source_id
+				if self.position_source is not None
+				else self._speech_session_id
+			),
 			announce_mode=lambda mode: self._announce(
 				format_interaction_mode(mode), category=AnnouncementCategory.APPLICATION_STATE
 			),
@@ -1112,11 +1123,35 @@ class WatchGameDialog(wx.Dialog):
 			return
 		source_type = OfficialBroadcastPositionSource if self._broadcast_mode else SpectatorPositionSource
 		self.position_source = source_type(self.cursor)
+		analysis_allowed = self._can_edit_hypothetical()
+		default_mode = resolve_default_mode(
+			InteractionMode.ANALYZE,
+			can_play=False,
+			can_analyze=analysis_allowed,
+		)
 		self.workspace_session.set_position_source(
 			self.position_source,
 			self.position_source,
 			self._on_workspace_source_position_changed,
+			default_mode=default_mode,
 		)
+		if not analysis_allowed and not self._analysis_denial_announced:
+			self._analysis_denial_announced = True
+			try:
+				self.analysis_source.require_capability(Capability.HYPOTHETICAL_BRANCH_EDITING)
+			except PolicyError as error:
+				if error.reason_code is PolicyReasonCode.ACCOUNT_ACTIVE_COMPETITIVE_GAME:
+					message = "Analyze mode is unavailable while your account has an active competitive game. View mode."
+				elif error.reason_code is PolicyReasonCode.ACCOUNT_ACTIVITY_UNKNOWN:
+					message = "Analyze mode is unavailable until Lichess account activity is confirmed. View mode."
+				else:
+					message = f"Analyze mode is unavailable for this spectator source. View mode. {error}"
+				self.status_info.SetLabel(message)
+				self._announce(
+					message,
+					category=AnnouncementCategory.APPLICATION_STATE,
+					event_id="spectator-analysis-unavailable",
+				)
 
 	def _render_position(self) -> None:
 		try:
@@ -1185,7 +1220,11 @@ class WatchGameDialog(wx.Dialog):
 
 	def _workspace_snapshot(self, revision: int) -> WorkspaceSnapshot:
 		source_fen, source_cursor = self._mode_source_position()
-		source_id = SourceIdentity(self._speech_session_id)
+		source_id = SourceIdentity(
+			self.position_source.source_identity.source_id
+			if self.position_source is not None
+			else self._speech_session_id
+		)
 		source = PositionRef(source_id, source_cursor, source_fen)
 		if self._variation_navigator is not None:
 			variation = self._variation_navigator.selected_variation
@@ -1241,6 +1280,7 @@ class WatchGameDialog(wx.Dialog):
 		self._analysis_square = self._focused_square
 		self._variation_navigator = None
 		self._render_position()
+		self._branch_position_changed()
 
 	def _show_engine_line(self, viewer: EngineLineViewer) -> None:
 		if not self._can_analyze_mode():
@@ -1262,6 +1302,20 @@ class WatchGameDialog(wx.Dialog):
 			return True
 		except PolicyError:
 			return False
+
+	def _can_edit_hypothetical(self) -> bool:
+		try:
+			self.analysis_source.require_capability(Capability.HYPOTHETICAL_BRANCH_EDITING)
+			return True
+		except PolicyError:
+			return False
+
+	def _source_capability_denial(self, capability: Capability) -> PolicyError:
+		try:
+			self.analysis_source.require_capability(capability)
+		except PolicyError as error:
+			return error
+		return PolicyError(f"{capability.value} is not available for this source.")
 
 	@staticmethod
 	def _clock_text(snapshot: SpectatorSnapshot) -> str:
@@ -1308,7 +1362,7 @@ class WatchGameDialog(wx.Dialog):
 			if self._variation_navigator is not None:
 				self._announce("Engine variations are read only. Return to the branch position before making a move.")
 				return
-			if not self._guard_analysis_mode():
+			if not self._guard_hypothetical_mode():
 				return
 			self._activate_analysis_square()
 			return
@@ -1322,7 +1376,7 @@ class WatchGameDialog(wx.Dialog):
 		if self._variation_navigator is not None:
 			self._announce("Engine variations are read only. Return to the branch position before making a move.")
 			return
-		if not self._guard_analysis_mode():
+		if not self._guard_hypothetical_mode():
 			return
 		branch = self._analysis_branch
 		if branch is None:
@@ -1666,8 +1720,27 @@ class WatchGameDialog(wx.Dialog):
 	def _cancel_policy_bound_searches(self) -> None:
 		if self._closing:
 			return
+		was_analyzing = self._analysis_mode_state.mode is InteractionMode.ANALYZE
 		self.engine_exploration.cancel()
 		self._stop_branch_analysis()
+		authorization = self.analysis_modes.reconcile_authorizations()
+		engine_allowed = authorization.engine_recommendations_allowed
+		analyze_allowed = authorization.hypothetical_editing_allowed
+		if not engine_allowed:
+			self._analysis_result = None
+			self.engine_results.Clear()
+			self._leave_variation()
+			try:
+				self.analysis_source.require_capability(Capability.ENGINE_RECOMMENDATIONS)
+			except PolicyError as error:
+				self.analysis_status.SetLabel(str(error))
+		if was_analyzing and not analyze_allowed:
+			self._announce(
+				str(self._source_capability_denial(Capability.HYPOTHETICAL_BRANCH_EDITING)),
+				category=AnnouncementCategory.APPLICATION_STATE,
+				event_id="spectator-analysis-policy-revoked",
+				revision=self._account_guard.policy_service.revision,
+			)
 
 	def _apply_branch_analysis(
 		self, ticket, branch, position_id, root_fen, action, rank, policy_revision, result: AnalysisResult
@@ -1824,9 +1897,27 @@ class WatchGameDialog(wx.Dialog):
 			return False
 		return True
 
+	def _guard_hypothetical_mode(self) -> bool:
+		try:
+			self.analysis_modes.require_analyze()
+		except PolicyError as error:
+			self._branch_analysis_auto = False
+			self.engine_controller.stop_analysis()
+			self.engine_exploration.cancel()
+			self._stop_branch_analysis()
+			self._variation_navigator = None
+			self._variation_from_branch = False
+			self._variation_root_fen = None
+			self._variation_root_position_id = None
+			self.analysis_source.set_analysis_position(None, None)
+			self._render_position()
+			self._announce(str(error))
+			return False
+		return True
+
 	def _branch_position_changed(self) -> None:
 		branch = self.analysis_modes.active_branch
-		result = branch.current_node.evaluation if branch is not None else None
+		result = branch.current_node.evaluation if branch is not None and self._can_analyze_mode() else None
 		self._analysis_result = result
 		if result is None:
 			self.engine_results.Clear()

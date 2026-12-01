@@ -20,6 +20,13 @@ class ViewSnapshot:
 	white_at_bottom: bool
 
 
+@dataclass(frozen=True)
+class AnalysisAuthorizationState:
+	hypothetical_editing_allowed: bool
+	engine_recommendations_allowed: bool
+	mode: InteractionMode
+
+
 class AnalysisModeCoordinator:
 	"""Coordinate View/Analyze/Play while composing independent persistent and temporary owners."""
 
@@ -33,13 +40,18 @@ class AnalysisModeCoordinator:
 		restore_view: Callable[[ViewSnapshot], None],
 		show_branch: Callable[[AnalysisBranch], None],
 		can_analyze: Callable[[], bool],
+		can_use_engine: Callable[[], bool] | None = None,
+		analyze_denial: Callable[[], PolicyError] | None = None,
+		engine_denial: Callable[[], PolicyError] | None = None,
 		can_play: Callable[[], bool],
 		announce_mode: Callable[[InteractionMode], None],
 		show_engine_line: Callable[[EngineLineViewer], None] | None = None,
+		get_source_session_id: Callable[[], str] | None = None,
 	):
 		if not source_session_id:
 			raise ValueError("Source session identity must not be empty")
 		self.source_session_id = source_session_id
+		self._get_source_session_id = get_source_session_id or (lambda: self.source_session_id)
 		self.mode_state = mode_state
 		self._get_source_position = get_source_position
 		self._get_view_snapshot = get_view_snapshot
@@ -47,6 +59,9 @@ class AnalysisModeCoordinator:
 		self._show_branch_callback = show_branch
 		self._show_engine_line_callback = show_engine_line or (lambda _viewer: None)
 		self._can_analyze = can_analyze
+		self._can_use_engine = can_use_engine or can_analyze
+		self._analyze_denial = analyze_denial
+		self._engine_denial = engine_denial
 		self._can_play = can_play
 		self._announce_mode = announce_mode
 		self.analysis_workspace = AnalysisWorkspace(source_session_id)
@@ -75,6 +90,26 @@ class AnalysisModeCoordinator:
 	def owns_branch(self, branch: AnalysisBranch) -> bool:
 		return self.analysis_workspace.owns_branch(branch)
 
+	def reconcile_authorizations(self) -> AnalysisAuthorizationState:
+		"""Apply current source policy to mode and cached engine-derived state."""
+		hypothetical_allowed = self._can_analyze()
+		engine_allowed = self._can_use_engine()
+		if not engine_allowed:
+			self.clear_engine_results()
+		if not hypothetical_allowed and self.mode_state.mode is InteractionMode.ANALYZE:
+			self.mode_state.set_mode(
+				InteractionMode.VIEW,
+				can_analyze=self._can_analyze,
+				can_play=self._can_play,
+			)
+			self.restore_view()
+			self._active_branch = None
+		return AnalysisAuthorizationState(
+			hypothetical_editing_allowed=hypothetical_allowed,
+			engine_recommendations_allowed=engine_allowed,
+			mode=self.mode_state.mode,
+		)
+
 	@property
 	def selected_line(self) -> Variation | ExplorationLineResult | None:
 		return self._engine_line_viewer.selected_line if self._engine_line_viewer else None
@@ -85,50 +120,42 @@ class AnalysisModeCoordinator:
 
 	def require_engine_access(self) -> None:
 		"""Recheck engine policy without requiring persistent Analyze mode."""
-		if self._can_analyze():
+		if self._can_use_engine():
 			return
-		if self.mode_state.mode is InteractionMode.ANALYZE:
-			self.mode_state.set_mode(
-				InteractionMode.VIEW,
-				can_analyze=self._can_analyze,
-				can_play=self._can_play,
-			)
-			self.restore_view()
-			self._active_branch = None
-		self.clear_exploration_lines()
-		raise PolicyError("Engine analysis is not available for this source")
+		self.reconcile_authorizations()
+		raise self._denial_error(
+			self._engine_denial,
+			"Engine analysis is not available for this source",
+		)
 
 	def require_analyze(self) -> None:
 		"""Recheck policy before any persistent branch mutation or result attachment."""
 		if self._can_analyze():
 			return
-		if self.mode_state.mode is InteractionMode.ANALYZE:
-			self.mode_state.set_mode(
-				InteractionMode.VIEW,
-				can_analyze=self._can_analyze,
-				can_play=self._can_play,
-			)
-			self.restore_view()
-			self._active_branch = None
-		self.clear_exploration_lines()
-		raise PolicyError("Analyze mode is not available for this source")
+		self.reconcile_authorizations()
+		raise self._denial_error(
+			self._analyze_denial,
+			"Analyze mode is not available for this source",
+		)
 
 	def branch_for(self, source_session_id: str, source_position_id: str, root_fen: str) -> AnalysisBranch:
-		if source_session_id != self.source_session_id:
+		if source_session_id != self._get_source_session_id():
 			raise ValueError("Analysis branch source session does not match this workspace")
-		return self.analysis_workspace.branch_for(source_position_id, root_fen)
+		return self.analysis_workspace.branch_for_source(source_session_id, source_position_id, root_fen)
 
 	def set_mode(self, mode: InteractionMode | str) -> None:
 		mode = InteractionMode(mode)
 		if mode is InteractionMode.ANALYZE:
 			self.require_analyze()
+		elif mode is InteractionMode.PLAY and not self._can_play():
+			raise PolicyError("Play mode requires a writable game session")
 		if self.mode_state.mode is mode:
 			if mode is InteractionMode.ANALYZE:
 				fen, position_id = self._get_source_position()
 				branch = self._active_branch
 				if branch is None or branch.source_position_id != position_id or branch.root_fen != fen:
 					self._view_snapshot = self._get_view_snapshot()
-					branch = self.branch_for(self.source_session_id, position_id, fen)
+					branch = self.branch_for(self._get_source_session_id(), position_id, fen)
 					self._activate_branch(branch)
 				self._show_branch_callback(branch)
 			self._announce_mode(mode)
@@ -137,7 +164,7 @@ class AnalysisModeCoordinator:
 			fen, position_id = self._get_source_position()
 			self._view_snapshot = self._get_view_snapshot()
 			self.mode_state.set_mode(mode, can_analyze=self._can_analyze, can_play=self._can_play)
-			branch = self.branch_for(self.source_session_id, position_id, fen)
+			branch = self.branch_for(self._get_source_session_id(), position_id, fen)
 			self._activate_branch(branch)
 			self._show_branch_callback(branch)
 		elif mode is InteractionMode.VIEW:
@@ -150,6 +177,60 @@ class AnalysisModeCoordinator:
 			self._active_branch = None
 			self.clear_exploration_lines()
 		self._announce_mode(mode)
+
+	def validate_mode(self, mode: InteractionMode | str) -> None:
+		"""Check a transition without changing mode, branch, focus or pending work."""
+		mode = InteractionMode(mode)
+		if mode is InteractionMode.ANALYZE and not self._can_analyze():
+			raise self._denial_error(
+				self._analyze_denial,
+				"Analyze mode is not available for this source",
+			)
+		if mode is InteractionMode.PLAY and not self._can_play():
+			raise PolicyError("Play mode requires a writable game session")
+
+	def clear_engine_results(self) -> None:
+		"""Discard engine-derived state while retaining source positions and user branches."""
+		self.analysis_workspace.clear_engine_results()
+		self.clear_exploration_lines()
+
+	@staticmethod
+	def _denial_error(
+		provider: Callable[[], PolicyError] | None,
+		fallback: str,
+	) -> PolicyError:
+		if provider is not None:
+			error = provider()
+			if isinstance(error, PolicyError):
+				return error
+		return PolicyError(fallback)
+
+	def replace_source(self, mode: InteractionMode | str) -> None:
+		"""Bind the already-installed source to a freshly resolved default mode."""
+		mode = InteractionMode(mode)
+		self.validate_mode(mode)
+		previous_mode = self.mode_state.mode
+		self.clear_exploration_lines()
+		self._active_branch = None
+		self._view_snapshot = None
+		self.mode_state.set_mode(mode, can_analyze=self._can_analyze, can_play=self._can_play)
+		if mode is InteractionMode.ANALYZE:
+			fen, position_id = self._get_source_position()
+			self._view_snapshot = self._get_view_snapshot()
+			branch = self.branch_for(self._get_source_session_id(), position_id, fen)
+			self._activate_branch(branch)
+			self._show_branch_callback(branch)
+		if mode is not previous_mode:
+			self._announce_mode(mode)
+
+	def activate_source_position(self) -> AnalysisBranch:
+		"""Activate the persistent branch belonging to the displayed source position."""
+		self.require_analyze()
+		fen, position_id = self._get_source_position()
+		branch = self.branch_for(self._get_source_session_id(), position_id, fen)
+		self._activate_branch(branch)
+		self._show_branch_callback(branch)
+		return branch
 
 	def _activate_branch(self, branch: AnalysisBranch) -> None:
 		self._active_branch = branch

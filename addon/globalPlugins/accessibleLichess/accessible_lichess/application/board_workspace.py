@@ -3,7 +3,7 @@ from dataclasses import replace
 from uuid import uuid4
 
 from ..engine.branch import AnalysisNode
-from ..policies.capabilities import PolicyError
+from ..policies.capabilities import Capability, GameContext, PolicyError
 from .analysis_modes import AnalysisModeCoordinator
 from .commands import BoardCommand, CommandResult
 from .diagnostics import DiagnosticEvent, DiagnosticKind, DiagnosticSink, record_diagnostic
@@ -85,8 +85,6 @@ class BoardWorkspaceSession:
 			result = self._dispatch_common(command)
 			if result is None:
 				if command.name in {"previous_move", "next_move", "first_position", "return_live", "latest_position"}:
-					if self.analysis_modes.mode_state.mode is InteractionMode.ANALYZE:
-						self._change_mode(InteractionMode.VIEW)
 					result = self._navigate_source(command)
 				if result is None:
 					result = self._as_result(self._fallback(command))
@@ -144,21 +142,21 @@ class BoardWorkspaceSession:
 		history_navigator: HistoryNavigator | None,
 		on_position_changed: Callable[[BoardCommand, PositionRef, bool], None] | None,
 		move_submitter: MoveSubmitter | None = None,
+		default_mode: InteractionMode = InteractionMode.VIEW,
 	) -> None:
-		"""Replace the active source ports and invalidate view-bound analysis state."""
+		"""Replace the active source ports after validating its resolved default mode."""
 		if self._closed:
 			raise RuntimeError("Workspace is closed")
 		if position_reader is None and (history_navigator is not None or move_submitter is not None):
 			raise ValueError("Source operations require a position reader")
-		if self.analysis_modes.mode_state.mode is InteractionMode.ANALYZE:
-			self._change_mode(InteractionMode.VIEW)
-		else:
-			self._before_mode_change(InteractionMode.VIEW)
-			self.analysis_modes.clear_exploration_lines()
+		self.analysis_modes.validate_mode(default_mode)
+		self._before_branch_change()
+		self._before_mode_change(default_mode)
 		self._position_reader = position_reader
 		self._history_navigator = history_navigator
 		self._on_source_position_changed = on_position_changed
 		self._move_submitter = move_submitter
+		self.analysis_modes.replace_source(default_mode)
 		self._revision += 1
 		self._publish(WorkspaceEvent(self.snapshot(), WorkspaceEventKind.STATE_CHANGED))
 
@@ -187,7 +185,28 @@ class BoardWorkspaceSession:
 		}.get(command.name)
 		if method_name is None:
 			return None
-		was_following_live = self._history_navigator.history_state.following_live
+		if self._position_reader is None:
+			return CommandResult(False, False, "The source position reader is unavailable.")
+		history = self._history_navigator.history_state
+		if command.name == "return_live" and history.live_available and history.following_live:
+			return CommandResult(True, True, "Following the latest live position.")
+		can_navigate = {
+			"previous_move": history.can_previous,
+			"next_move": history.can_next,
+			"first_position": history.available and history.current_index > 0,
+			"latest_position": history.available and history.current_index < history.last_index,
+			"return_live": history.can_return_to_live,
+		}[command.name]
+		if not can_navigate:
+			message = {
+				"previous_move": "At the beginning of game history.",
+				"next_move": "At the end of game history.",
+				"first_position": "The first history position is unavailable.",
+				"latest_position": "The latest history position is unavailable.",
+				"return_live": "The latest live position is unavailable.",
+			}[command.name]
+			return CommandResult(False, False, message)
+		was_following_live = history.following_live
 		moved = getattr(self._history_navigator, method_name)()
 		if not moved:
 			message = {
@@ -198,11 +217,27 @@ class BoardWorkspaceSession:
 				"return_live": "The latest live position is unavailable.",
 			}[command.name]
 			return CommandResult(False, False, message)
-		if self._position_reader is None:
-			return CommandResult(False, False, "The source position reader is unavailable.")
+		self._before_branch_change()
 		position = self._position_reader.current_position
 		if self._on_source_position_changed is not None:
 			self._on_source_position_changed(command, position, was_following_live)
+		is_online_source = (
+			self._position_reader.policy_context is GameContext.ACTIVE_COMPETITIVE_GAME
+			and Capability.MOVE_SUBMISSION in self._position_reader.capabilities
+		)
+		if is_online_source:
+			following_live = self._history_navigator.history_state.following_live
+			mode = self.analysis_modes.mode_state.mode
+			if mode is InteractionMode.PLAY and not following_live:
+				self._change_mode(InteractionMode.VIEW)
+			elif mode is InteractionMode.VIEW and following_live and command.name == "return_live":
+				self._change_mode(InteractionMode.PLAY)
+		if self.analysis_modes.mode_state.mode is InteractionMode.ANALYZE:
+			try:
+				self.analysis_modes.activate_source_position()
+			except PolicyError:
+				if self.analysis_modes.mode_state.mode is InteractionMode.ANALYZE:
+					self._change_mode(InteractionMode.VIEW)
 		return CommandResult(True, True)
 
 	def subscribe(self, listener: _WorkspaceListener) -> Callable[[], None]:
@@ -255,11 +290,11 @@ class BoardWorkspaceSession:
 				return CommandResult(False, False, "Move notation is required.")
 			self._require_valid_branch_context()
 			self.analysis_modes.require_analyze()
-			self._before_branch_change()
 			if name == "analysis_engine_move":
 				node = self.analysis_modes.analysis_workspace.apply_engine_move(branch, command.argument)
 			else:
 				node = self.analysis_modes.analysis_workspace.apply_move(branch, command.argument)
+			self._before_branch_change()
 			self.analysis_modes.clear_exploration_lines()
 			self._on_branch_position_changed(node)
 			return CommandResult(True, True, node.san)
@@ -392,6 +427,7 @@ class BoardWorkspaceSession:
 		return None
 
 	def _change_mode(self, mode: InteractionMode) -> None:
+		self.analysis_modes.validate_mode(mode)
 		self._before_mode_change(mode)
 		self.analysis_modes.set_mode(mode)
 

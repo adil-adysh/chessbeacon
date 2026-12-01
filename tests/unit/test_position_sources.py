@@ -1,6 +1,10 @@
 from __future__ import annotations
 
 import pytest
+from globalPlugins.accessibleLichess.accessible_lichess.application.interaction_mode import (
+	InteractionMode,
+	resolve_default_mode,
+)
 from globalPlugins.accessibleLichess.accessible_lichess.application.position_sources import (
 	HistoryNavigator,
 	MoveSubmitter,
@@ -12,6 +16,7 @@ from globalPlugins.accessibleLichess.accessible_lichess.application.position_sou
 	SpectatorPositionSource,
 )
 from globalPlugins.accessibleLichess.accessible_lichess.chess_core.pgn import PGNReview
+from globalPlugins.accessibleLichess.accessible_lichess.engine.models import EngineOptions
 from globalPlugins.accessibleLichess.accessible_lichess.lichess.online_session import OnlineGameSession
 from globalPlugins.accessibleLichess.accessible_lichess.lichess.spectator import SpectatorPlayer
 from globalPlugins.accessibleLichess.accessible_lichess.lichess.spectator_stream import SpectatorSnapshot
@@ -21,10 +26,13 @@ from globalPlugins.accessibleLichess.accessible_lichess.offline.game_settings im
 	PlayerColor,
 )
 from globalPlugins.accessibleLichess.accessible_lichess.policies.capabilities import (
+	Capability,
+	GameContext,
+	PolicyAction,
 	PolicyError,
 	PolicyReasonCode,
 )
-from globalPlugins.accessibleLichess.accessible_lichess.policies.service import PolicyService
+from globalPlugins.accessibleLichess.accessible_lichess.policies.service import PolicyRequest, PolicyService
 from globalPlugins.accessibleLichess.accessible_lichess.sessions.models import SessionAction
 from globalPlugins.accessibleLichess.accessible_lichess.sessions.offline import OfflineGameSession
 from globalPlugins.accessibleLichess.accessible_lichess.sessions.spectator import SpectatorCursor
@@ -75,6 +83,13 @@ def test_pgn_adapter_is_read_only_and_uses_an_isolated_cursor() -> None:
 	assert isinstance(source, PositionReader)
 	assert isinstance(source, HistoryNavigator)
 	assert not isinstance(source, MoveSubmitter)
+	assert source.policy_context is GameContext.COMPLETED_GAME_REVIEW
+	assert source.capabilities == frozenset({
+		Capability.BOARD_INSPECTION,
+		Capability.SOURCE_HISTORY_NAVIGATION,
+		Capability.HYPOTHETICAL_BRANCH_EDITING,
+		Capability.ENGINE_RECOMMENDATIONS,
+	})
 	assert source.source_identity == initial.source_id
 	assert source.next_position() is True
 	assert source.source_identity == source.current_position.source_id
@@ -111,7 +126,9 @@ def test_offline_adapter_delegates_moves_and_rejects_stale_position_refs() -> No
 		session_id="offline-1",
 		policy_service=policy,
 	)
-	source = OfflineGamePositionSource(session, policy_service=policy)
+	source = OfflineGamePositionSource(
+		session, policy_service=policy, interaction_mode=lambda: InteractionMode.PLAY
+	)
 	changes = []
 	source.subscribe_position_changes(changes.append)
 	before = source.current_position
@@ -133,12 +150,124 @@ def test_offline_adapter_delegates_moves_and_rejects_stale_position_refs() -> No
 	session.close()
 
 
+def test_offline_adapter_rejects_real_moves_outside_play_mode() -> None:
+	session = OfflineGameSession(GameSettings(OpponentKind.HUMAN, PlayerColor.WHITE))
+	source = OfflineGamePositionSource(session)
+
+	with pytest.raises(PolicyError, match="Play mode") as error:
+		source.submit_move("e2e4", source.current_position)
+	assert error.value.reason_code is PolicyReasonCode.INTERACTION_MODE_RESTRICTED
+
+	assert session.snapshot.move_uci == ()
+	source.close()
+	session.close()
+
+
+def test_active_engine_game_resolves_to_play_from_incoming_source_readiness():
+	session = OfflineGameSession(GameSettings(
+		OpponentKind.ENGINE,
+		PlayerColor.WHITE,
+		engine_options=EngineOptions(path="engine.exe"),
+	))
+	source = OfflineGamePositionSource(session)
+
+	assert source.play_ready is True
+	assert resolve_default_mode(
+		InteractionMode.PLAY,
+		can_play=source.play_ready,
+		can_analyze=False,
+	) is InteractionMode.PLAY
+
+	source.close()
+	session.close()
+
+
+def test_paused_engine_game_remains_play_ready_for_automatic_resume():
+	session = OfflineGameSession(GameSettings(
+		OpponentKind.ENGINE,
+		PlayerColor.WHITE,
+		engine_options=EngineOptions(path="engine.exe"),
+	))
+	source = OfflineGamePositionSource(session)
+	session.perform_action(SessionAction.PAUSE)
+
+	assert source.play_ready is True
+
+	source.close()
+	session.close()
+
+
 def test_offline_adapter_can_bind_the_active_workspace_source_identity() -> None:
 	session = OfflineGameSession(GameSettings(OpponentKind.HUMAN, PlayerColor.WHITE), session_id="offline-identity")
 	source = OfflineGamePositionSource(session, source_id="workspace-1")
 
 	assert source.source_identity.source_id == "workspace-1"
 	assert source.current_position.source_id == source.source_identity
+	assert source.policy_context is GameContext.ACTIVE_COMPETITIVE_GAME
+	assert Capability.MOVE_SUBMISSION in source.capabilities
+	assert Capability.HYPOTHETICAL_BRANCH_EDITING in source.capabilities
+	source.close()
+	session.close()
+
+
+def test_paused_offline_engine_practice_keeps_analysis_context() -> None:
+	session = OfflineGameSession(
+		GameSettings(
+			OpponentKind.ENGINE,
+			PlayerColor.WHITE,
+			engine_options=EngineOptions(path="engine.exe"),
+		),
+		session_id="offline-practice",
+	)
+	source = OfflineGamePositionSource(session)
+	session.perform_action(SessionAction.PAUSE)
+
+	assert source.policy_context is GameContext.OFFLINE_ANALYSIS
+	assert Capability.ENGINE_RECOMMENDATIONS in source.capabilities
+
+	source.close()
+	session.close()
+
+
+def test_human_vs_human_source_never_grants_engine_recommendations_including_after_completion() -> None:
+	policy = PolicyService()
+	session = OfflineGameSession(
+		GameSettings(OpponentKind.HUMAN, PlayerColor.WHITE), policy_service=policy
+	)
+	source = OfflineGamePositionSource(
+		session, policy_service=policy, interaction_mode=lambda: InteractionMode.PLAY
+	)
+	session.perform_action(SessionAction.PAUSE)
+	assert Capability.ENGINE_RECOMMENDATIONS not in source.capabilities
+	session.perform_action(SessionAction.RESIGN)
+
+	assert source.policy_context is GameContext.COMPLETED_GAME_REVIEW
+	assert Capability.ENGINE_RECOMMENDATIONS not in source.capabilities
+	with pytest.raises(PolicyError) as error:
+		policy.require(
+			PolicyRequest(
+				action=PolicyAction.CAPABILITY_ACCESS,
+				context=source.policy_context,
+				source_capabilities=source.capabilities,
+				capability=Capability.ENGINE_RECOMMENDATIONS,
+			)
+		)
+	assert error.value.reason_code is PolicyReasonCode.SOURCE_CAPABILITY_UNAVAILABLE
+	source.close()
+	session.close()
+
+
+def test_freeform_analysis_source_can_use_engine_without_an_engine_opponent() -> None:
+	session = OfflineGameSession(
+		GameSettings(OpponentKind.HUMAN, PlayerColor.WHITE, analysis_only=True),
+		session_id="offline-freeform",
+	)
+	source = OfflineGamePositionSource(session)
+
+	assert source.policy_context is GameContext.OFFLINE_ANALYSIS
+	assert Capability.ENGINE_RECOMMENDATIONS in source.capabilities
+	assert Capability.HYPOTHETICAL_BRANCH_EDITING in source.capabilities
+	assert Capability.MOVE_SUBMISSION not in source.capabilities
 	source.close()
 	session.close()
 
@@ -162,7 +291,9 @@ def test_offline_adapter_checks_shared_policy_before_delegating_read_only_move(m
 	session = OfflineGameSession(
 		GameSettings(OpponentKind.HUMAN, PlayerColor.WHITE), policy_service=policy
 	)
-	source = OfflineGamePositionSource(session, policy_service=policy)
+	source = OfflineGamePositionSource(
+		session, policy_service=policy, interaction_mode=lambda: InteractionMode.PLAY
+	)
 	position = source.current_position
 	session.perform_action(SessionAction.RESIGN)
 	monkeypatch.setattr(
@@ -184,7 +315,9 @@ def test_online_adapter_preserves_server_revision_live_follow_and_request_identi
 	api = FakeAPI()
 	session = OnlineGameSession(api, "me")
 	session.apply_event(game_full())
-	source = OnlineGamePositionSource(session, game_id="game-1")
+	source = OnlineGamePositionSource(
+		session, game_id="game-1", interaction_mode=lambda: InteractionMode.PLAY
+	)
 	changes = []
 	source.subscribe_position_changes(changes.append)
 	initial = source.current_position
@@ -213,13 +346,34 @@ def test_online_adapter_preserves_server_revision_live_follow_and_request_identi
 	source.close()
 
 
+def test_online_adapter_rejects_real_moves_outside_play_mode() -> None:
+	session = OnlineGameSession(FakeAPI(), "me")
+	session.apply_event(game_full())
+	source = OnlineGamePositionSource(session, game_id="game-1")
+
+	with pytest.raises(PolicyError, match="Play mode") as error:
+		source.submit_move("e2e4", source.current_position)
+	assert error.value.reason_code is PolicyReasonCode.INTERACTION_MODE_RESTRICTED
+
+	assert session.pending_move is None
+	source.close()
+
+
 def test_online_adapter_can_bind_workspace_identity_without_changing_server_request_ownership() -> None:
 	session = OnlineGameSession(FakeAPI(), "me")
 	session.apply_event(game_full())
-	source = OnlineGamePositionSource(session, game_id="game-1", source_id="workspace-1")
+	source = OnlineGamePositionSource(
+		session,
+		game_id="game-1",
+		source_id="workspace-1",
+		interaction_mode=lambda: InteractionMode.PLAY,
+	)
 
 	assert source.source_identity.source_id == "workspace-1"
 	assert source.current_position.source_id == source.source_identity
+	assert source.policy_context is GameContext.ACTIVE_COMPETITIVE_GAME
+	assert Capability.HYPOTHETICAL_BRANCH_EDITING not in source.capabilities
+	assert Capability.MOVE_SUBMISSION in source.capabilities
 	request_id = source.submit_move("e2e4", source.current_position)
 	assert request_id == session.pending_move.request_id
 	source.close()
