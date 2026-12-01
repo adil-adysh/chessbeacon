@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
-from ..application.interaction_mode import InteractionMode
+from ..application.interaction_mode import InteractionMode, resolve_default_mode
 from ..engine.branch import AnalysisBranch
 from ..engine.models import ExplorationLineResult, ExplorationResult, Variation
 from ..policies.capabilities import PolicyError
@@ -70,6 +70,16 @@ class AnalysisModeCoordinator:
 		self._engine_line_viewer: EngineLineViewer | None = None
 		self._engine_line_origin_branch: AnalysisBranch | None = None
 		self._engine_line_base_node_id: str | None = None
+
+	@staticmethod
+	def resolve_source_mode(
+		intent: InteractionMode | str,
+		*,
+		play_ready: bool,
+		can_analyze: bool,
+	) -> InteractionMode:
+		"""Resolve an incoming source's default mode without changing current workspace state."""
+		return resolve_default_mode(intent, can_play=play_ready, can_analyze=can_analyze)
 
 	@property
 	def active_branch(self) -> AnalysisBranch | None:
@@ -189,6 +199,27 @@ class AnalysisModeCoordinator:
 		if mode is InteractionMode.PLAY and not self._can_play():
 			raise PolicyError("Play mode requires a writable game session")
 
+	def can_analyze_current_source(self) -> bool:
+		"""Return a fresh policy result for the source currently being installed by the workspace host."""
+		return self._can_analyze()
+
+	def availability_permissions(self) -> tuple[bool, str | None, bool, str | None]:
+		"""Return fresh presentation decisions without reconciling or mutating workspace state."""
+		can_edit = self._can_analyze()
+		edit_reason = None if can_edit else self._denial_error(
+			self._analyze_denial, "contextRestricted"
+		).reason_code
+		can_use_engine = self._can_use_engine()
+		engine_reason = None if can_use_engine else self._denial_error(
+			self._engine_denial, "contextRestricted"
+		).reason_code
+		return (
+			can_edit,
+			edit_reason.value if edit_reason is not None else (None if can_edit else "contextRestricted"),
+			can_use_engine,
+			engine_reason.value if engine_reason is not None else (None if can_use_engine else "contextRestricted"),
+		)
+
 	def clear_engine_results(self) -> None:
 		"""Discard engine-derived state while retaining source positions and user branches."""
 		self.analysis_workspace.clear_engine_results()
@@ -206,14 +237,23 @@ class AnalysisModeCoordinator:
 		return PolicyError(fallback)
 
 	def replace_source(self, mode: InteractionMode | str) -> None:
-		"""Bind the already-installed source to a freshly resolved default mode."""
+		"""Bind the installed source; a last-moment revocation falls back safely to View."""
 		mode = InteractionMode(mode)
-		self.validate_mode(mode)
+		if (
+			mode is InteractionMode.ANALYZE and not self._can_analyze()
+			or mode is InteractionMode.PLAY and not self._can_play()
+		):
+			mode = InteractionMode.VIEW
 		previous_mode = self.mode_state.mode
 		self.clear_exploration_lines()
 		self._active_branch = None
 		self._view_snapshot = None
-		self.mode_state.set_mode(mode, can_analyze=self._can_analyze, can_play=self._can_play)
+		try:
+			self.mode_state.set_mode(mode, can_analyze=self._can_analyze, can_play=self._can_play)
+		except PolicyError:
+			# A concurrent policy change after the check must not leave the new reader half-installed.
+			mode = InteractionMode.VIEW
+			self.mode_state.set_mode(mode, can_analyze=self._can_analyze, can_play=self._can_play)
 		if mode is InteractionMode.ANALYZE:
 			fen, position_id = self._get_source_position()
 			self._view_snapshot = self._get_view_snapshot()

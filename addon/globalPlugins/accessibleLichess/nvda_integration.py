@@ -186,7 +186,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 				self._menu.show()
 				self._menu.focus()
 
-	def _show_workspace(self, activity: Activity) -> None:
+	def _show_workspace(self, activity: Activity, *, setup_new_game: bool = True) -> None:
 		if self._terminated:
 			return
 		try:
@@ -208,7 +208,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			else:
 				self._coordinator.set_workspace(self._dialog)
 			self._dialog.controller.select_square(self._navigation.remembered_square)
-			self._coordinator.open_activity(activity)
+			self._coordinator.open_activity(activity, setup_new_game=setup_new_game)
 		except Exception:
 			log.exception("Could not open ChessBeacon activity %s", activity.value)
 			self._announce_application("Unable to open that ChessBeacon activity.")
@@ -285,7 +285,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			if choice.source in (ContinueSource.ONLINE_GAME, ContinueSource.CONNECT_ACCOUNT)
 			else Activity.OFFLINE
 		)
-		self._show_workspace(activity)
+		self._show_workspace(activity, setup_new_game=False)
 		if choice.source is ContinueSource.ONLINE_GAME and choice.game_id is not None and self._dialog is not None:
 			self._dialog.continue_online_game(choice.game_id)
 		elif choice.source is ContinueSource.SAVED_PGN and self._dialog is not None:

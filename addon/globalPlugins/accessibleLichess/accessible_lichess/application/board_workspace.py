@@ -2,6 +2,7 @@ from collections.abc import Callable
 from dataclasses import replace
 from uuid import uuid4
 
+from ..chess_core.board import BoardState, resolve_move_notation
 from ..engine.branch import AnalysisNode
 from ..policies.capabilities import Capability, GameContext, PolicyError
 from .analysis_modes import AnalysisModeCoordinator
@@ -9,7 +10,16 @@ from .commands import BoardCommand, CommandResult
 from .diagnostics import DiagnosticEvent, DiagnosticKind, DiagnosticSink, record_diagnostic
 from .interaction_mode import InteractionMode
 from .position_sources import HistoryNavigator, MoveSubmitter, PositionReader
-from .workspace import DisplayKind, PositionRef, WorkspaceEvent, WorkspaceEventKind, WorkspaceSnapshot
+from .workspace import (
+	DisplayKind,
+	PositionRef,
+	WorkspaceAvailability,
+	WorkspaceEvent,
+	WorkspaceEventKind,
+	WorkspaceOperation,
+	WorkspaceSnapshot,
+	WorkspaceSourceBinding,
+)
 
 _CommandOutcome = bool | CommandResult
 _WorkspaceListener = Callable[[WorkspaceEvent], None]
@@ -37,6 +47,7 @@ class BoardWorkspaceSession:
 		history_navigator: HistoryNavigator | None = None,
 		on_source_position_changed: Callable[[BoardCommand, PositionRef, bool], None] | None = None,
 		move_submitter: MoveSubmitter | None = None,
+		policy_revision: Callable[[], int] | None = None,
 		diagnostic_sink: DiagnosticSink | None = None,
 	):
 		if not workspace_id.strip():
@@ -57,6 +68,7 @@ class BoardWorkspaceSession:
 		self._history_navigator = history_navigator
 		self._on_source_position_changed = on_source_position_changed
 		self._move_submitter = move_submitter
+		self._policy_revision = policy_revision or (lambda: 0)
 		if (history_navigator is not None or move_submitter is not None) and position_reader is None:
 			raise ValueError("Source operations require a position reader")
 		self._diagnostic_sink = diagnostic_sink
@@ -136,31 +148,89 @@ class BoardWorkspaceSession:
 			snapshot = replace(snapshot, source_position=position, display_position=display)
 		return snapshot
 
+	def availability(self) -> WorkspaceAvailability:
+		"""Project current affordances for UI rendering; this snapshot does not authorize actions."""
+		snapshot = self.snapshot()
+		position = snapshot.source_position
+		operations = {WorkspaceOperation.BOARD_NAVIGATION}
+		denials: dict[WorkspaceOperation, str] = {}
+		reader = self._position_reader
+		if reader is not None and Capability.SOURCE_HISTORY_NAVIGATION in reader.capabilities:
+			if self._history_navigator is None:
+				denials[WorkspaceOperation.HISTORY_NAVIGATION] = "sourceCapabilityUnavailable"
+			elif self._history_navigator.history_state.available:
+				operations.add(WorkspaceOperation.HISTORY_NAVIGATION)
+			else:
+				denials[WorkspaceOperation.HISTORY_NAVIGATION] = "sourceHistoryUnavailable"
+		elif reader is not None:
+			denials[WorkspaceOperation.HISTORY_NAVIGATION] = "sourceCapabilityUnavailable"
+		can_edit, edit_reason, can_engine, engine_reason = self.analysis_modes.availability_permissions()
+		if can_edit and snapshot.mode is InteractionMode.ANALYZE:
+			operations.add(WorkspaceOperation.HYPOTHETICAL_EDITING)
+		elif snapshot.mode is not InteractionMode.ANALYZE:
+			denials[WorkspaceOperation.HYPOTHETICAL_EDITING] = "interactionModeRestricted"
+		else:
+			denials[WorkspaceOperation.HYPOTHETICAL_EDITING] = edit_reason or "contextRestricted"
+		if can_engine and snapshot.mode is not InteractionMode.PLAY:
+			operations.add(WorkspaceOperation.ENGINE_ANALYSIS)
+		elif snapshot.mode is InteractionMode.PLAY:
+			denials[WorkspaceOperation.ENGINE_ANALYSIS] = "interactionModeRestricted"
+		else:
+			denials[WorkspaceOperation.ENGINE_ANALYSIS] = engine_reason or "contextRestricted"
+		if self.analysis_modes.mode_state.mode is not InteractionMode.PLAY:
+			denials[WorkspaceOperation.REAL_MOVE] = "interactionModeRestricted"
+		elif reader is None or self._move_submitter is None or Capability.MOVE_SUBMISSION not in reader.capabilities:
+			denials[WorkspaceOperation.REAL_MOVE] = "sourceCapabilityUnavailable"
+		elif not reader.move_writable or snapshot.display_position.kind is not DisplayKind.SOURCE:
+			denials[WorkspaceOperation.REAL_MOVE] = "positionNotWritable"
+		else:
+			operations.add(WorkspaceOperation.REAL_MOVE)
+		return WorkspaceAvailability(
+			self.workspace_id,
+			position,
+			self._policy_revision(),
+			snapshot.mode,
+			frozenset(operations),
+			tuple(denials.items()),
+		)
+
 	def set_position_source(
 		self,
-		position_reader: PositionReader | None,
-		history_navigator: HistoryNavigator | None,
-		on_position_changed: Callable[[BoardCommand, PositionRef, bool], None] | None,
-		move_submitter: MoveSubmitter | None = None,
-		default_mode: InteractionMode = InteractionMode.VIEW,
+		binding: WorkspaceSourceBinding,
+		*,
+		on_position_changed: Callable[[BoardCommand, PositionRef, bool], None] | None = None,
 	) -> None:
-		"""Replace the active source ports after validating its resolved default mode."""
+		"""Replace all source ports transactionally after validating identity, readiness and mode."""
 		if self._closed:
 			raise RuntimeError("Workspace is closed")
-		if position_reader is None and (history_navigator is not None or move_submitter is not None):
-			raise ValueError("Source operations require a position reader")
+		if not isinstance(binding, WorkspaceSourceBinding):
+			raise TypeError("binding must be a WorkspaceSourceBinding")
+		position_reader = binding.reader
+		if position_reader is not None:
+			position = position_reader.current_position
+			if position.source_id != position_reader.source_identity:
+				raise ValueError("Source position identity does not match its reader")
+			if position_reader.default_mode_intent is not binding.default_mode_intent:
+				raise ValueError("Source default mode intent changed before binding")
+			if position_reader.play_ready is not binding.play_ready:
+				raise ValueError("Source play readiness changed before binding")
+		default_mode = AnalysisModeCoordinator.resolve_source_mode(
+			binding.default_mode_intent,
+			play_ready=binding.play_ready,
+			can_analyze=self.analysis_modes.can_analyze_current_source(),
+		)
 		self.analysis_modes.validate_mode(default_mode)
 		self._before_branch_change()
 		self._before_mode_change(default_mode)
 		self._position_reader = position_reader
-		self._history_navigator = history_navigator
+		self._history_navigator = binding.history_navigator
 		self._on_source_position_changed = on_position_changed
-		self._move_submitter = move_submitter
+		self._move_submitter = binding.move_submitter
 		self.analysis_modes.replace_source(default_mode)
 		self._revision += 1
 		self._publish(WorkspaceEvent(self.snapshot(), WorkspaceEventKind.STATE_CHANGED))
 
-	def submit_real_move(self, uci: str) -> str:
+	def submit_real_move(self, uci: str, *, expected_position: PositionRef | None = None) -> str:
 		"""Submit a real move through the active source owner from the current display position."""
 		if self._closed:
 			raise RuntimeError("Workspace is closed")
@@ -169,6 +239,8 @@ class BoardWorkspaceSession:
 		if self._position_reader is None or self._move_submitter is None:
 			raise ValueError("The active source does not accept real moves")
 		snapshot = self.snapshot()
+		if expected_position is not None and expected_position != snapshot.source_position:
+			raise ValueError("Position changed before the move was submitted")
 		if snapshot.display_position.kind is not DisplayKind.SOURCE:
 			raise ValueError("Real moves can be submitted only from the source position")
 		return self._move_submitter.submit_move(uci, snapshot.source_position)
@@ -228,9 +300,14 @@ class BoardWorkspaceSession:
 		if is_online_source:
 			following_live = self._history_navigator.history_state.following_live
 			mode = self.analysis_modes.mode_state.mode
-			if mode is InteractionMode.PLAY and not following_live:
+			if mode is InteractionMode.PLAY and (not following_live or not self._position_reader.play_ready):
 				self._change_mode(InteractionMode.VIEW)
-			elif mode is InteractionMode.VIEW and following_live and command.name == "return_live":
+			elif (
+				mode is InteractionMode.VIEW
+				and following_live
+				and command.name == "return_live"
+				and self._position_reader.play_ready
+			):
 				self._change_mode(InteractionMode.PLAY)
 		if self.analysis_modes.mode_state.mode is InteractionMode.ANALYZE:
 			try:
@@ -280,6 +357,26 @@ class BoardWorkspaceSession:
 
 	def _dispatch_common(self, command: BoardCommand) -> CommandResult | None:
 		name = command.name
+		if (
+			name == "move"
+			and self.analysis_modes.mode_state.mode is InteractionMode.PLAY
+			and self._move_submitter is not None
+			and not getattr(self._move_submitter, "requires_worker", False)
+		):
+			if command.argument is None:
+				return CommandResult(False, False, "Move notation is required.")
+			expected_position = self.snapshot().source_position
+			board = BoardState(expected_position.fen).board
+			move = resolve_move_notation(board, command.argument)
+			request_id = self.submit_real_move(move.uci(), expected_position=expected_position)
+			move_was_accepted = getattr(self._position_reader, "move_was_accepted", None)
+			if callable(move_was_accepted) and move_was_accepted(request_id) is False:
+				return CommandResult(False, False)
+			if self.snapshot().source_position == expected_position:
+				# An unchanged source means this owner did not apply the request.
+				return CommandResult(False, False)
+			# The owning session event announces the accepted move; avoid duplicate SAN speech.
+			return CommandResult(True, True)
 		if name in {"move", "analysis_engine_move"} and self.analysis_modes.mode_state.mode is InteractionMode.ANALYZE:
 			branch = self.analysis_modes.active_branch
 			if branch is None:

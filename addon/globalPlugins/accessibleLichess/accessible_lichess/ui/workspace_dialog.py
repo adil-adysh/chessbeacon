@@ -24,7 +24,6 @@ from ..application.engine_line_viewer import EngineLineViewer
 from ..application.interaction_mode import (
 	InteractionMode,
 	historical_position_blocks_real_move,
-	resolve_default_mode,
 )
 from ..application.position_sources import (
 	MoveSubmitter,
@@ -37,7 +36,9 @@ from ..application.workspace import (
 	DisplayPosition,
 	PositionRef,
 	SourceIdentity,
+	WorkspaceOperation,
 	WorkspaceSnapshot,
+	WorkspaceSourceBinding,
 )
 from ..chess_core.board import BoardState, resolve_move_notation
 from ..chess_core.pgn import PGNReview
@@ -411,6 +412,7 @@ class ChessDialog(wx.Dialog):
 			fallback=self._execute_source_semantic_action,
 			position_reader=self._position_source,
 			move_submitter=self._position_source,
+			policy_revision=lambda: self.controller.policy_service.revision,
 			diagnostic_sink=self._diagnostic_sink,
 		)
 		if self.controller.interaction_mode is InteractionMode.ANALYZE:
@@ -495,41 +497,30 @@ class ChessDialog(wx.Dialog):
 		self,
 		source: OfflineGamePositionSource | OnlineGamePositionSource | PGNReviewPositionSource | None,
 		history_navigator=None,
-		*,
-		default_mode: InteractionMode | None = None,
 	) -> None:
 		previous = self._position_source
 		self._position_source = source
 		if source is None:
-			self.workspace_session.set_position_source(None, None, None, default_mode=InteractionMode.VIEW)
+			self.workspace_session.set_position_source(
+				WorkspaceSourceBinding(None),
+				on_position_changed=None,
+			)
 			self._analysis_result = None
 			self.engine_results.Clear()
 			if previous is not None:
 				previous.close()
 			return
-		if default_mode is None:
-			if isinstance(source, OfflineGamePositionSource):
-				intent = (
-					InteractionMode.ANALYZE
-					if source.session.settings.analysis_only
-					else InteractionMode.PLAY
-				)
-			elif isinstance(source, OnlineGamePositionSource):
-				intent = InteractionMode.PLAY
-			else:
-				intent = InteractionMode.ANALYZE
-			default_mode = resolve_default_mode(
-				intent,
-				can_play=(source.play_ready if isinstance(source, OfflineGamePositionSource) else self._can_play_mode()),
-				can_analyze=self._can_edit_hypothetical(),
-			)
 		try:
-			self.workspace_session.set_position_source(
+			binding = WorkspaceSourceBinding(
 				source,
-				history_navigator,
-				self._on_workspace_source_position_changed,
-				source if isinstance(source, MoveSubmitter) else None,
-				default_mode,
+				history_navigator=history_navigator,
+				move_submitter=source if isinstance(source, MoveSubmitter) else None,
+				default_mode_intent=source.default_mode_intent,
+				play_ready=source.play_ready,
+			)
+			self.workspace_session.set_position_source(
+				binding,
+				on_position_changed=self._on_workspace_source_position_changed,
 			)
 		except (PolicyError, RuntimeError, ValueError):
 			self._position_source = previous
@@ -682,7 +673,9 @@ class ChessDialog(wx.Dialog):
 		if self.controller.mode is AppMode.ONLINE_GAME:
 			snapshot = self._game_session.snapshot if self._game_session is not None else None
 			return (
-				self.controller.is_live_online_position
+				self._position_source is not None
+				and self._position_source.play_ready
+				and self.controller.is_live_online_position
 				and snapshot is not None
 				and snapshot.status == "started"
 			)
@@ -734,12 +727,13 @@ class ChessDialog(wx.Dialog):
 	def focus_selected_square(self) -> None:
 		self.view.focus_square(self._display_square)
 
-	def show(self) -> None:
+	def show(self, *, focus_after_show: bool = True) -> None:
 		self.Show()
 		self.Raise()
 		self._speech.set_foreground_session(self._speech_session_id)
 		# wx may restore notebook focus after Show; reapply the activity's intended focus afterward.
-		wx.CallAfter(self.focus)
+		if focus_after_show:
+			wx.CallAfter(self.focus)
 
 	def hide(self) -> None:
 		self._remember_current_focus()
@@ -1019,9 +1013,15 @@ class ChessDialog(wx.Dialog):
 			self._submit_online_move(uci)
 			return
 		try:
-			self._submit_offline_real_move(origin + coordinate + (promotion or ""))
+			result = self.workspace_session.dispatch(
+				BoardCommand("move", origin + coordinate + (promotion or ""))
+			)
 		except (PolicyError, RuntimeError, ValueError) as error:
 			self._announce(str(error))
+			return
+		if result.message:
+			self._announce(result.message)
+		if not result.accepted:
 			return
 		self._reset_ray_cycle()
 
@@ -1068,6 +1068,7 @@ class ChessDialog(wx.Dialog):
 			self._announce(result.message, category=AnnouncementCategory.USER_REQUESTED)
 
 	def _render_all(self) -> None:
+		self._update_workspace_availability_controls()
 		if self._variation_navigator is not None:
 			try:
 				position_id = (
@@ -1081,6 +1082,19 @@ class ChessDialog(wx.Dialog):
 		board = self._display_board
 		self.view.update_squares({square: self._square_accessible_name(square) for square in self.square_buttons})
 		self.view.update_summary(summary_announcement(board))
+
+	def _update_workspace_availability_controls(self) -> None:
+		if not hasattr(self, "workspace_session"):
+			return
+		availability = self.workspace_session.availability()
+		allowed = availability.is_enabled(WorkspaceOperation.ENGINE_ANALYSIS)
+		reason = availability.denial_reason(WorkspaceOperation.ENGINE_ANALYSIS)
+		for control in getattr(self, "_engine_analysis_controls", ()):
+			control.Enable(allowed)
+			name = self._engine_analysis_control_names[control]
+			control.SetName(name if allowed else f"{name}; unavailable: {reason or 'policyRestricted'}")
+		if hasattr(self, "engine_results"):
+			self.engine_results.Enable(allowed)
 
 	def _render_move(self, move) -> None:
 		self.view.update_squares({square: self._square_accessible_name(square) for square in move.changed_squares})
@@ -1592,6 +1606,7 @@ class ChessDialog(wx.Dialog):
 				str(self._source_capability_denial(Capability.HYPOTHETICAL_BRANCH_EDITING)),
 				category=AnnouncementCategory.APPLICATION_STATE,
 			)
+		self._update_workspace_availability_controls()
 
 	def _apply_branch_analysis(
 		self, ticket, branch, position_id, root_fen, action, rank, policy_revision, result: AnalysisResult
@@ -2044,6 +2059,10 @@ class ChessDialog(wx.Dialog):
 		if settings is not None:
 			self._confirm_replace(lambda: self._install_session(OfflineGameSession(settings), dirty=True))
 
+	def open_new_game_dialog(self) -> None:
+		"""Open the existing setup dialog when Play Offline is selected from the main menu."""
+		self._new_game()
+
 	def _collect_game_settings(self, *, title: str = "New offline game") -> GameSettings | None:
 		defaults = config.conf[_GAME_CONFIG_SECTION]
 		dialog = wx.Dialog(self, title=title, size=(520, 500))
@@ -2389,6 +2408,8 @@ class ChessDialog(wx.Dialog):
 		return True
 
 	def _build_engine_controls(self, parent: wx.Window, layout: wx.BoxSizer) -> None:
+		self._engine_analysis_controls = []
+		self._engine_analysis_control_names = {}
 		section = wx.StaticBoxSizer(wx.VERTICAL, parent, label="Engine analysis")
 		box = section.GetStaticBox()
 		settings = config.conf[_ENGINE_CONFIG_SECTION]
@@ -2434,10 +2455,15 @@ class ChessDialog(wx.Dialog):
 			button = wx.Button(box, label=label)
 			button.SetName(name)
 			button.Bind(wx.EVT_BUTTON, handler)
+			if label == "Analyze current position":
+				self._engine_analysis_controls.append(button)
+				self._engine_analysis_control_names[button] = name
 			buttons.Add(button, 0, wx.RIGHT, 6)
 		self.engine_toggle_button = wx.Button(box, label="Toggle local engine (Z)")
 		self.engine_toggle_button.SetName("Toggle automatic local engine analysis")
 		self.engine_toggle_button.Bind(wx.EVT_BUTTON, lambda _event: self._toggle_engine_analysis())
+		self._engine_analysis_controls.append(self.engine_toggle_button)
+		self._engine_analysis_control_names[self.engine_toggle_button] = "Toggle automatic local engine analysis"
 		buttons.Add(self.engine_toggle_button, 0, wx.RIGHT, 6)
 		section.Add(buttons, 0, wx.ALL, 5)
 		self.engine_status = wx.StaticText(box, label="Engine not configured")

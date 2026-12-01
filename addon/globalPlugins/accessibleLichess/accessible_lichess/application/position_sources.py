@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import uuid
+from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass
 from threading import RLock
@@ -10,7 +11,7 @@ from typing import Protocol, runtime_checkable
 import chess
 
 from ..chess_core.pgn import PGNReview
-from ..lichess.models import OnlineGameSnapshot
+from ..lichess.models import MoveSubmissionState, OnlineGameSnapshot, OnlineSessionState
 from ..lichess.online_session import OnlineGameSession
 from ..policies.capabilities import (
 	Capability,
@@ -21,7 +22,7 @@ from ..policies.capabilities import (
 )
 from ..policies.service import PolicyRequest, PolicyService
 from ..sessions.base import GameSession
-from ..sessions.models import PlayerKind, PositionChanged, SessionStatus
+from ..sessions.models import MoveAccepted, MoveRejected, PlayerKind, PositionChanged, SessionStatus
 from ..sessions.spectator import SpectatorCursor
 from .interaction_mode import InteractionMode
 from .workspace import PositionRef, SourceIdentity
@@ -72,6 +73,15 @@ class PositionReader(Protocol):
 	def capabilities(self) -> frozenset[Capability]: ...
 
 	@property
+	def default_mode_intent(self) -> InteractionMode: ...
+
+	@property
+	def play_ready(self) -> bool: ...
+
+	@property
+	def move_writable(self) -> bool: ...
+
+	@property
 	def current_position(self) -> PositionRef: ...
 
 	def subscribe_position_changes(self, listener: PositionListener) -> Unsubscribe: ...
@@ -95,6 +105,9 @@ class HistoryNavigator(Protocol):
 
 @runtime_checkable
 class MoveSubmitter(Protocol):
+	@property
+	def requires_worker(self) -> bool: ...
+
 	def submit_move(self, uci: str, expected_position: PositionRef) -> str: ...
 
 
@@ -155,11 +168,16 @@ class OfflineGamePositionSource:
 		self._listeners = _PositionListeners()
 		self._closed = False
 		self._last_published = self.current_position
+		self._move_outcomes: OrderedDict[str, bool] = OrderedDict()
 		self._unsubscribe_session = session.subscribe(self._on_session_event)
 
 	@property
 	def source_identity(self) -> SourceIdentity:
 		return self._identity
+
+	@property
+	def requires_worker(self) -> bool:
+		return False
 
 	@property
 	def policy_context(self) -> GameContext:
@@ -201,6 +219,24 @@ class OfflineGamePositionSource:
 		)
 
 	@property
+	def move_writable(self) -> bool:
+		snapshot = self._session.snapshot
+		player = snapshot.white if snapshot.turn == "white" else snapshot.black
+		return (
+			Capability.MOVE_SUBMISSION in self.capabilities
+			and snapshot.status is SessionStatus.ACTIVE
+			and player.kind is PlayerKind.HUMAN
+		)
+
+	@property
+	def default_mode_intent(self) -> InteractionMode:
+		return (
+			InteractionMode.ANALYZE
+			if getattr(getattr(self._session, "settings", None), "analysis_only", False)
+			else InteractionMode.PLAY
+		)
+
+	@property
 	def current_position(self) -> PositionRef:
 		snapshot = self._session.snapshot
 		if snapshot.session_id != self._session_id:
@@ -234,6 +270,11 @@ class OfflineGamePositionSource:
 		)
 		return self._session.request_move(uci, expected_position.revision, actor=PlayerKind.HUMAN)
 
+	def move_was_accepted(self, request_id: str) -> bool | None:
+		"""Return the authoritative result for one synchronous offline request, if observed."""
+		with self._lock:
+			return self._move_outcomes.pop(request_id, None)
+
 	def _require_play_mode(self) -> None:
 		if (
 			self._interaction_mode is None
@@ -257,7 +298,16 @@ class OfflineGamePositionSource:
 			raise ValueError("Move position reference is stale")
 
 	def _on_session_event(self, event) -> None:
-		if not isinstance(event, PositionChanged) or event.session_id != self._session_id:
+		if event.session_id != self._session_id:
+			return
+		if isinstance(event, (MoveAccepted, MoveRejected)):
+			with self._lock:
+				self._move_outcomes[event.request_id] = isinstance(event, MoveAccepted)
+				self._move_outcomes.move_to_end(event.request_id)
+				while len(self._move_outcomes) > 64:
+					self._move_outcomes.popitem(last=False)
+			return
+		if not isinstance(event, PositionChanged):
 			return
 		position = self.current_position
 		with self._lock:
@@ -286,6 +336,18 @@ class PGNReviewPositionSource:
 	@property
 	def policy_context(self) -> GameContext:
 		return GameContext.COMPLETED_GAME_REVIEW
+
+	@property
+	def default_mode_intent(self) -> InteractionMode:
+		return InteractionMode.ANALYZE
+
+	@property
+	def play_ready(self) -> bool:
+		return False
+
+	@property
+	def move_writable(self) -> bool:
+		return False
 
 	@property
 	def capabilities(self) -> frozenset[Capability]:
@@ -391,8 +453,43 @@ class OnlineGamePositionSource:
 		return self._identity
 
 	@property
+	def requires_worker(self) -> bool:
+		return True
+
+	@property
 	def policy_context(self) -> GameContext:
 		return GameContext.ACTIVE_COMPETITIVE_GAME
+
+	@property
+	def default_mode_intent(self) -> InteractionMode:
+		return InteractionMode.PLAY if self.play_ready else InteractionMode.VIEW
+
+	@property
+	def play_ready(self) -> bool:
+		with self._lock:
+			return (
+				self._viewed_ply is None
+				and self._session.state is OnlineSessionState.PLAYING
+				and self._snapshot.status == "started"
+			)
+
+	@property
+	def move_writable(self) -> bool:
+		with self._lock:
+			pending = self._session.pending_move
+			return (
+				self._viewed_ply is None
+				and self._session.state is OnlineSessionState.PLAYING
+				and self._snapshot.status == "started"
+				and ("white" if chess.Board(self._snapshot.fen).turn else "black") == self._snapshot.player_color
+				and (
+					pending is None
+					or pending.state not in {
+						MoveSubmissionState.SUBMITTING,
+						MoveSubmissionState.PENDING_CONFIRMATION,
+					}
+				)
+			)
 
 	@property
 	def capabilities(self) -> frozenset[Capability]:
@@ -560,6 +657,18 @@ class SpectatorPositionSource:
 	@property
 	def policy_context(self) -> GameContext:
 		return GameContext.LIVE_SPECTATOR
+
+	@property
+	def default_mode_intent(self) -> InteractionMode:
+		return InteractionMode.ANALYZE
+
+	@property
+	def play_ready(self) -> bool:
+		return False
+
+	@property
+	def move_writable(self) -> bool:
+		return False
 
 	@property
 	def capabilities(self) -> frozenset[Capability]:

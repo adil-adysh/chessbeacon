@@ -17,7 +17,7 @@ from ..application.analysis_orchestrator import AnalysisOrchestrator, AnalysisRe
 from ..application.board_workspace import BoardWorkspaceSession
 from ..application.commands import BoardCommand, CommandResult, execute_board_command
 from ..application.engine_line_viewer import EngineLineViewer
-from ..application.interaction_mode import InteractionMode, InteractionModeState, resolve_default_mode
+from ..application.interaction_mode import InteractionMode, InteractionModeState
 from ..application.position_sources import (
 	OfficialBroadcastPositionSource,
 	SpectatorPositionSource,
@@ -27,7 +27,9 @@ from ..application.workspace import (
 	DisplayPosition,
 	PositionRef,
 	SourceIdentity,
+	WorkspaceOperation,
 	WorkspaceSnapshot,
+	WorkspaceSourceBinding,
 )
 from ..chess_core.board import BoardState
 from ..controller.controller import ChessController
@@ -880,6 +882,8 @@ class WatchGameDialog(wx.Dialog):
 		control_layout.Add(self.status_info, 0, wx.ALL | wx.EXPAND, 5)
 		analysis = wx.StaticBoxSizer(wx.VERTICAL, controls, label="Engine analysis of viewed position")
 		analysis_buttons = wx.BoxSizer(wx.HORIZONTAL)
+		self._engine_analysis_controls = []
+		self._engine_analysis_control_names = {}
 		for label, name, callback in (
 			("Analyze current position", "Enable automatic analysis of the viewed position", "toggle_engine_analysis"),
 			("Stop analysis", "Disable automatic analysis of the viewed position", "analysis_stop"),
@@ -887,12 +891,17 @@ class WatchGameDialog(wx.Dialog):
 			button = wx.Button(analysis.GetStaticBox(), label=label)
 			button.SetName(name)
 			button.Bind(wx.EVT_BUTTON, lambda _event, action=callback: self._execute_semantic_action(action))
+			if callback == "toggle_engine_analysis":
+				self._engine_analysis_controls.append(button)
+				self._engine_analysis_control_names[button] = name
 			analysis_buttons.Add(button, 0, wx.RIGHT | wx.BOTTOM, 4)
 		self.engine_toggle_button = wx.Button(analysis.GetStaticBox(), label="Toggle local engine (Z)")
 		self.engine_toggle_button.SetName("Toggle automatic local engine analysis")
 		self.engine_toggle_button.Bind(
 			wx.EVT_BUTTON, lambda _event: self._execute_semantic_action("toggle_engine_analysis")
 		)
+		self._engine_analysis_controls.append(self.engine_toggle_button)
+		self._engine_analysis_control_names[self.engine_toggle_button] = "Toggle automatic local engine analysis"
 		analysis_buttons.Add(self.engine_toggle_button, 0, wx.RIGHT | wx.BOTTOM, 4)
 		analysis.Add(analysis_buttons, 0, wx.ALL, 5)
 		self.analysis_status = wx.StaticText(analysis.GetStaticBox(), label="Engine analysis is not running")
@@ -971,9 +980,11 @@ class WatchGameDialog(wx.Dialog):
 			stop_analysis=self._stop_workspace_analysis,
 			format_line_summary=format_exploration_line,
 			fallback=self._execute_source_semantic_action,
+			policy_revision=lambda: self.analysis_source.policy_service.revision,
 			diagnostic_sink=self.analysis_job_manager.diagnostic_sink,
 		)
 		self._timer.Start(100)
+		self._update_workspace_availability_controls()
 		if self._broadcast_mode:
 			self.session.mark_connecting()
 			self.session.mark_connected()
@@ -1123,18 +1134,16 @@ class WatchGameDialog(wx.Dialog):
 			return
 		source_type = OfficialBroadcastPositionSource if self._broadcast_mode else SpectatorPositionSource
 		self.position_source = source_type(self.cursor)
-		analysis_allowed = self._can_edit_hypothetical()
-		default_mode = resolve_default_mode(
-			InteractionMode.ANALYZE,
-			can_play=False,
-			can_analyze=analysis_allowed,
-		)
 		self.workspace_session.set_position_source(
-			self.position_source,
-			self.position_source,
-			self._on_workspace_source_position_changed,
-			default_mode=default_mode,
+			WorkspaceSourceBinding(
+				self.position_source,
+				history_navigator=self.position_source,
+				default_mode_intent=self.position_source.default_mode_intent,
+				play_ready=self.position_source.play_ready,
+			),
+			on_position_changed=self._on_workspace_source_position_changed,
 		)
+		analysis_allowed = self._analysis_mode_state.mode is InteractionMode.ANALYZE
 		if not analysis_allowed and not self._analysis_denial_announced:
 			self._analysis_denial_announced = True
 			try:
@@ -1203,6 +1212,24 @@ class WatchGameDialog(wx.Dialog):
 			elif square in self._square_accessibility:
 				self._square_accessibility[square].name = name
 		self.position_info.SetLabel(view_text)
+		self._update_workspace_availability_controls()
+
+	def _update_workspace_availability_controls(self) -> None:
+		if not hasattr(self, "workspace_session"):
+			return
+		if not self.cursor.position_available:
+			allowed = False
+			reason = "waitingForPosition"
+		else:
+			availability = self.workspace_session.availability()
+			allowed = availability.is_enabled(WorkspaceOperation.ENGINE_ANALYSIS)
+			reason = availability.denial_reason(WorkspaceOperation.ENGINE_ANALYSIS)
+		for control in getattr(self, "_engine_analysis_controls", ()):
+			control.Enable(allowed)
+			name = self._engine_analysis_control_names[control]
+			control.SetName(name if allowed else f"{name}; unavailable: {reason or 'policyRestricted'}")
+		if hasattr(self, "engine_results"):
+			self.engine_results.Enable(allowed)
 
 	def _mode_source_position(self) -> tuple[str, str]:
 		if self._variation_navigator is not None and self._variation_root_fen and self._variation_root_position_id:
@@ -1741,6 +1768,7 @@ class WatchGameDialog(wx.Dialog):
 				event_id="spectator-analysis-policy-revoked",
 				revision=self._account_guard.policy_service.revision,
 			)
+		self._update_workspace_availability_controls()
 
 	def _apply_branch_analysis(
 		self, ticket, branch, position_id, root_fen, action, rank, policy_revision, result: AnalysisResult

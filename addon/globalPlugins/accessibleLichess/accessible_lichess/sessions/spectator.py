@@ -84,6 +84,12 @@ class SpectatorCursor:
 			)
 
 	@property
+	def position_available(self) -> bool:
+		"""Whether the delayed spectator stream has published its first board position."""
+		with self._lock:
+			return self._snapshot is not None
+
+	@property
 	def fen(self) -> str:
 		return self.view.fen
 

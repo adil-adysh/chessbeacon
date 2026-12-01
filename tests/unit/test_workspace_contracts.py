@@ -1,6 +1,7 @@
 from dataclasses import FrozenInstanceError
 
 import pytest
+from globalPlugins.accessibleLichess.accessible_lichess.application import workspace as workspace_contracts
 from globalPlugins.accessibleLichess.accessible_lichess.application.interaction_mode import InteractionMode
 from globalPlugins.accessibleLichess.accessible_lichess.application.workspace import (
 	DisplayKind,
@@ -87,3 +88,66 @@ def test_workspace_snapshot_rejects_a_display_from_another_source() -> None:
 			DisplayPosition(other_source, "e4", True),
 			InteractionMode.VIEW,
 		)
+
+
+def test_workspace_source_binding_keeps_source_ports_and_intent_immutable() -> None:
+	class Reader:
+		pass
+
+	class Navigator:
+		pass
+
+	class Submitter:
+		pass
+
+	reader = Reader()
+	navigator = Navigator()
+	submitter = Submitter()
+	binding_type = getattr(workspace_contracts, "WorkspaceSourceBinding", None)
+	assert binding_type is not None
+	binding = binding_type(
+		reader,
+		navigator,
+		submitter,
+		default_mode_intent=InteractionMode.PLAY,
+		play_ready=True,
+	)
+
+	assert binding.reader is reader
+	assert binding.history_navigator is navigator
+	assert binding.move_submitter is submitter
+	assert binding.default_mode_intent is InteractionMode.PLAY
+	assert binding.play_ready is True
+	with pytest.raises(FrozenInstanceError):
+		binding.play_ready = False
+
+
+def test_workspace_source_binding_rejects_play_readiness_without_a_move_owner() -> None:
+	with pytest.raises(ValueError, match="move submitter"):
+		workspace_contracts.WorkspaceSourceBinding(
+			object(), default_mode_intent=InteractionMode.PLAY, play_ready=True
+		)
+
+def test_workspace_availability_contract_is_immutable_and_records_stable_denials() -> None:
+	from globalPlugins.accessibleLichess.accessible_lichess.application.workspace import (
+		WorkspaceAvailability,
+		WorkspaceOperation,
+	)
+
+	source = _source_position()
+	availability = WorkspaceAvailability(
+		workspace_id="workspace-1",
+		source_position=source,
+		policy_revision=4,
+		mode=InteractionMode.VIEW,
+		enabled_operations=frozenset({WorkspaceOperation.BOARD_NAVIGATION}),
+		denial_reasons=((WorkspaceOperation.ENGINE_ANALYSIS, "accountActivityUnknown"),),
+	)
+
+	assert availability.source_identity == source.source_id
+	assert availability.source_position_id == source.cursor_id
+	assert availability.source_revision == source.revision
+	assert availability.is_enabled(WorkspaceOperation.BOARD_NAVIGATION)
+	assert availability.denial_reason(WorkspaceOperation.ENGINE_ANALYSIS) == "accountActivityUnknown"
+	with pytest.raises(FrozenInstanceError):
+		availability.policy_revision = 5

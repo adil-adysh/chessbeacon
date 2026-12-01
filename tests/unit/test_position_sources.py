@@ -84,6 +84,8 @@ def test_pgn_adapter_is_read_only_and_uses_an_isolated_cursor() -> None:
 	assert isinstance(source, HistoryNavigator)
 	assert not isinstance(source, MoveSubmitter)
 	assert source.policy_context is GameContext.COMPLETED_GAME_REVIEW
+	assert source.default_mode_intent is InteractionMode.ANALYZE
+	assert source.play_ready is False
 	assert source.capabilities == frozenset({
 		Capability.BOARD_INSPECTION,
 		Capability.SOURCE_HISTORY_NAVIGATION,
@@ -129,6 +131,8 @@ def test_offline_adapter_delegates_moves_and_rejects_stale_position_refs() -> No
 	source = OfflineGamePositionSource(
 		session, policy_service=policy, interaction_mode=lambda: InteractionMode.PLAY
 	)
+	assert source.default_mode_intent is InteractionMode.PLAY
+	assert source.play_ready is True
 	changes = []
 	source.subscribe_position_changes(changes.append)
 	before = source.current_position
@@ -172,6 +176,7 @@ def test_active_engine_game_resolves_to_play_from_incoming_source_readiness():
 	source = OfflineGamePositionSource(session)
 
 	assert source.play_ready is True
+	assert source.default_mode_intent is InteractionMode.PLAY
 	assert resolve_default_mode(
 		InteractionMode.PLAY,
 		can_play=source.play_ready,
@@ -192,6 +197,7 @@ def test_paused_engine_game_remains_play_ready_for_automatic_resume():
 	session.perform_action(SessionAction.PAUSE)
 
 	assert source.play_ready is True
+	assert source.default_mode_intent is InteractionMode.PLAY
 
 	source.close()
 	session.close()
@@ -223,6 +229,8 @@ def test_paused_offline_engine_practice_keeps_analysis_context() -> None:
 	session.perform_action(SessionAction.PAUSE)
 
 	assert source.policy_context is GameContext.OFFLINE_ANALYSIS
+	assert source.default_mode_intent is InteractionMode.PLAY
+	assert source.play_ready is True
 	assert Capability.ENGINE_RECOMMENDATIONS in source.capabilities
 
 	source.close()
@@ -265,6 +273,8 @@ def test_freeform_analysis_source_can_use_engine_without_an_engine_opponent() ->
 	source = OfflineGamePositionSource(session)
 
 	assert source.policy_context is GameContext.OFFLINE_ANALYSIS
+	assert source.default_mode_intent is InteractionMode.ANALYZE
+	assert source.play_ready is False
 	assert Capability.ENGINE_RECOMMENDATIONS in source.capabilities
 	assert Capability.HYPOTHETICAL_BRANCH_EDITING in source.capabilities
 	assert Capability.MOVE_SUBMISSION not in source.capabilities
@@ -321,16 +331,23 @@ def test_online_adapter_preserves_server_revision_live_follow_and_request_identi
 	changes = []
 	source.subscribe_position_changes(changes.append)
 	initial = source.current_position
+	assert source.move_writable is True
 
 	request_id = source.submit_move("e2e4", initial)
 	assert request_id == session.pending_move.request_id
+	assert source.move_writable is False
 	assert source.current_position == initial
+	assert source.default_mode_intent is InteractionMode.PLAY
+	assert source.play_ready is True
 	session.apply_event({"type": "gameState", "moves": "e2e4", "wtime": 299000, "btime": 300000, "status": "started"})
+	assert source.move_writable is False  # The server-confirmed turn belongs to the opponent.
 	assert source.current_position.fen == AFTER_E4
 	assert source.current_position.revision == session.snapshot.revision
 	assert changes[-1] == source.current_position
 
 	assert source.previous_position() is True
+	assert source.default_mode_intent is InteractionMode.VIEW
+	assert source.play_ready is False
 	historical = source.current_position
 	session.apply_event({"type": "gameState", "moves": "e2e4 e7e5", "wtime": 299000, "btime": 299000, "status": "started"})
 	assert source.current_position.fen == START
@@ -341,8 +358,16 @@ def test_online_adapter_preserves_server_revision_live_follow_and_request_identi
 	assert source.latest_position() is True
 	assert source.history_state.following_live is False
 	assert source.return_to_live() is True
+	assert source.default_mode_intent is InteractionMode.PLAY
+	assert source.play_ready is True
 	assert source.history_state.following_live is True
+	assert source.default_mode_intent is InteractionMode.PLAY
 	assert source.current_position.fen == AFTER_E5
+	assert source.move_writable is True
+	session.mark_reconnecting()
+	assert source.move_writable is False
+	assert source.play_ready is False
+	assert source.default_mode_intent is InteractionMode.VIEW
 	source.close()
 
 
@@ -413,6 +438,8 @@ def test_spectator_and_broadcast_adapters_share_navigation_but_not_move_submissi
 	assert isinstance(source, HistoryNavigator)
 	assert not isinstance(source, MoveSubmitter)
 	assert source.source_identity.source_id == f"lichess:{namespace}:abcd1234"
+	assert source.default_mode_intent is InteractionMode.ANALYZE
+	assert source.play_ready is False
 	assert source.history_state.following_live is True
 	assert source.previous_position() is True
 	assert source.current_position.fen == AFTER_E4

@@ -22,6 +22,28 @@ _START_FEN = BoardState().fen
 _AFTER_E4_FEN = "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1"
 
 
+@pytest.mark.parametrize(
+	("intent", "play_ready", "can_analyze", "expected"),
+	[
+		(InteractionMode.PLAY, True, False, InteractionMode.PLAY),
+		(InteractionMode.PLAY, False, True, InteractionMode.VIEW),
+		(InteractionMode.ANALYZE, False, True, InteractionMode.ANALYZE),
+		(InteractionMode.ANALYZE, False, False, InteractionMode.VIEW),
+		(InteractionMode.VIEW, True, True, InteractionMode.VIEW),
+	],
+)
+def test_source_mode_resolution_uses_intent_readiness_and_fresh_branch_permission(
+	intent, play_ready, can_analyze, expected
+):
+	resolver = getattr(AnalysisModeCoordinator, "resolve_source_mode", None)
+	assert callable(resolver)
+	assert resolver(
+		intent,
+		play_ready=play_ready,
+		can_analyze=can_analyze,
+	) is expected
+
+
 @dataclass
 class FakeSource:
 	fen: str

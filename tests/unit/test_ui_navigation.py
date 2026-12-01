@@ -175,18 +175,25 @@ class FakeWorkspace:
 		self.focus_count = 0
 		self.close_count = 0
 		self.activity: Activity | None = None
+		self.events: list[str] = []
 
-	def show(self) -> None:
+	def show(self, *, focus_after_show: bool = True) -> None:
 		self.visible = True
+		self.events.append("show" if focus_after_show else "show:no_focus")
 
 	def hide(self) -> None:
 		self.visible = False
 
 	def focus(self) -> None:
 		self.focus_count += 1
+		self.events.append("focus")
 
 	def show_activity(self, activity: Activity) -> None:
 		self.activity = activity
+		self.events.append(f"activity:{activity.value}")
+
+	def open_new_game_dialog(self) -> None:
+		self.events.append("new_game_dialog")
 
 
 def test_application_navigation_hides_workspace_without_closing_it() -> None:
@@ -219,6 +226,31 @@ def test_application_navigation_restores_previous_workspace_from_menu() -> None:
 	assert workspace.activity is Activity.OFFLINE
 	assert workspace.focus_count == 2
 	assert workspace.close_count == 0
+
+
+def test_opening_offline_activity_opens_new_game_dialog_before_board_focus() -> None:
+	navigation = NavigationModel()
+	menu = FakeMenu()
+	workspace = FakeWorkspace()
+	coordinator = ApplicationCoordinator(navigation, menu, workspace)
+
+	coordinator.open_activity(Activity.OFFLINE)
+
+	assert workspace.events == [
+		"activity:offline",
+		"show:no_focus",
+		"new_game_dialog",
+		"focus",
+	]
+
+
+def test_continuing_offline_activity_does_not_open_new_game_setup() -> None:
+	coordinator = ApplicationCoordinator(NavigationModel(), FakeMenu(), FakeWorkspace())
+	workspace = coordinator.workspace
+
+	coordinator.open_activity(Activity.OFFLINE, setup_new_game=False)
+
+	assert workspace.events == ["activity:offline", "show", "focus"]
 
 
 @pytest.mark.parametrize(
