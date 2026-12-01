@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import queue
 import threading
 
 import pytest
@@ -80,6 +81,130 @@ def test_account_event_service_deduplicates_after_reconnect_and_closes() -> None
 	assert [event.entity_id for event in events if event is not None] == ["game-1", "game-1", "challenge-1"]
 	assert len(client.opened) == 2
 	assert all(response.closed for response in client.opened)
+
+
+def _signal_when_queue_put_is_full(target_queue):
+	observed_full = threading.Event()
+	put = target_queue.put
+
+	def observed_put(item, block=True, timeout=None):
+		try:
+			return put(item, block=block, timeout=timeout)
+		except queue.Full:
+			observed_full.set()
+			raise
+
+	target_queue.put = observed_put
+	return observed_full
+
+
+def test_account_stream_backpressure_preserves_events_when_queue_drains() -> None:
+	service = AccountEventService(object(), queue_limit=1)
+	first = parse_account_event({"type": "challenge", "challenge": {"id": "challenge-1"}})
+	second = parse_account_event({"type": "challenge", "challenge": {"id": "challenge-2"}})
+	assert first is not None and second is not None
+	service._publish(first)
+	observed_full = _signal_when_queue_put_is_full(service._events)
+
+	publisher = threading.Thread(target=service._publish, args=(second,))
+	publisher.start()
+	try:
+		assert observed_full.wait(1)
+		assert publisher.is_alive()
+		assert service.get_event(timeout=1) == first
+		publisher.join(1)
+		assert not publisher.is_alive()
+		assert service.get_event(timeout=1) == second
+	finally:
+		service.close()
+		publisher.join(1)
+
+
+def test_account_stream_close_cancels_publisher_blocked_by_full_queue() -> None:
+	service = AccountEventService(object(), queue_limit=1)
+	first = parse_account_event({"type": "challenge", "challenge": {"id": "challenge-1"}})
+	second = parse_account_event({"type": "challenge", "challenge": {"id": "challenge-2"}})
+	assert first is not None and second is not None
+	service._publish(first)
+	observed_full = _signal_when_queue_put_is_full(service._events)
+
+	publisher = threading.Thread(target=service._publish, args=(second,), daemon=True)
+	publisher.start()
+	try:
+		assert observed_full.wait(1)
+		assert publisher.is_alive()
+		service.close()
+		publisher.join(1)
+		assert not publisher.is_alive()
+		assert service.get_event(timeout=0.01) == first
+		assert service.get_event(timeout=0.01) is None
+	finally:
+		service.close()
+		while service.get_event(timeout=0.01) is not None:
+			pass
+		publisher.join(1)
+
+
+def _online_snapshots_for_stream_test():
+	session = OnlineGameSession(object(), "me")
+	session.apply_event({
+		"type": "gameFull",
+		"id": "game-1",
+		"rated": False,
+		"variant": {"key": "standard"},
+		"clock": {"initial": 60, "increment": 0},
+		"white": {"id": "me", "name": "Local"},
+		"black": {"id": "opponent", "name": "Other"},
+		"state": {"moves": "", "wtime": 60000, "btime": 60000, "status": "started"},
+	})
+	first = session.snapshot
+	session.apply_event({
+		"type": "gameState", "moves": "e2e4", "wtime": 59000, "btime": 60000, "status": "started",
+	})
+	second = session.snapshot
+	assert first is not None and second is not None
+	return session, first, second
+
+
+def test_game_stream_backpressure_preserves_snapshots_when_queue_drains() -> None:
+	session, first, second = _online_snapshots_for_stream_test()
+	service = OnlineGameStreamService(object(), session, "game-1", queue_limit=1)
+	service._publish(first)
+	observed_full = _signal_when_queue_put_is_full(service._snapshots)
+	publisher = threading.Thread(target=service._publish, args=(second,))
+	publisher.start()
+	try:
+		assert observed_full.wait(1)
+		assert publisher.is_alive()
+		assert service.get_snapshot(timeout=1) == first
+		publisher.join(1)
+		assert not publisher.is_alive()
+		assert service.get_snapshot(timeout=1) == second
+	finally:
+		service.close()
+		publisher.join(1)
+
+
+def test_game_stream_close_cancels_publisher_blocked_by_full_queue() -> None:
+	session, first, second = _online_snapshots_for_stream_test()
+	service = OnlineGameStreamService(object(), session, "game-1", queue_limit=1)
+	service._publish(first)
+	observed_full = _signal_when_queue_put_is_full(service._snapshots)
+	publisher = threading.Thread(target=service._publish, args=(second,), daemon=True)
+	publisher.start()
+	try:
+		assert observed_full.wait(1)
+		assert publisher.is_alive()
+		service.close()
+		publisher.join(1)
+		assert not publisher.is_alive()
+		assert service.get_snapshot(timeout=0.01) == first
+		assert service.get_snapshot(timeout=0.01) is None
+	finally:
+		service.close()
+		while service.get_snapshot(timeout=0.01) is not None:
+			pass
+		publisher.join(1)
 
 
 def test_game_lifecycle_invalidates_refresh_when_stream_publishes_before_ui_dequeue() -> None:
