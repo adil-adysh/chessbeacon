@@ -3,6 +3,7 @@ from __future__ import annotations
 import threading
 from collections.abc import Callable
 from dataclasses import replace
+from datetime import datetime
 from itertools import pairwise
 from typing import Literal
 from uuid import uuid4
@@ -68,13 +69,19 @@ from ..engine.variation import (
 	scan_variation_ray,
 )
 from ..lichess.auth import LichessAccount, LichessOAuth, OAuthError
+from ..lichess.cache import LichessDataCache
 from ..lichess.challenges import ChallengeLists, LichessChallenges
 from ..lichess.client import AuthenticatedLichessClient, LichessAPIError
 from ..lichess.credentials import WindowsCredentialStore
 from ..lichess.game_history import LichessGameHistory
 from ..lichess.games import LichessGames, OngoingGame
 from ..lichess.models import MoveSubmissionState, OnlineGameSnapshot, OnlineSessionState, PendingMove
-from ..lichess.online_session import AccountRefreshFence, OnlineGameSession
+from ..lichess.online_session import (
+	AccountListRefreshCoordinator,
+	AccountListRefreshToken,
+	AccountRefreshFence,
+	OnlineGameSession,
+)
 from ..lichess.streams import (
 	AccountConnectionState,
 	AccountEvent,
@@ -119,6 +126,8 @@ from ..presentation.speech import (
 )
 from ..sessions.models import MoveRejected, SessionStatus
 from ..sessions.offline import OfflineGameSession
+from ..ui.account_control_state import AccountControlState
+from ..ui.account_controls import LichessAccountControls
 from ..ui.navigation import (
 	Activity,
 	FocusPolicy,
@@ -227,6 +236,7 @@ class ChessDialog(wx.Dialog):
 		self._ray_indexes = {True: 0, False: 0}
 		self._ray_square = self.controller.focused_square
 		self._online_closed = False
+		self._lichess_data_cache = LichessDataCache()
 		self._online_oauth: LichessOAuth | None = None
 		self._online_api: AuthenticatedLichessClient | None = None
 		self._online_account: LichessAccount | None = None
@@ -256,6 +266,9 @@ class ChessDialog(wx.Dialog):
 		self._online_workers_lock = threading.Lock()
 		self._online_workers: set[threading.Thread] = set()
 		self._account_refresh_fence = AccountRefreshFence()
+		self._account_list_refresh_coordinator = AccountListRefreshCoordinator()
+		self._account_status_notice: str | None = None
+		self._last_account_list_update: datetime | None = None
 		self._challenge_streams_lock = threading.Lock()
 		self._active_game_guard = WindowsCredentialStore("ChessBeacon/Lichess/ActiveGame")
 		self._active_game_guard_policy_revision: int | None = None
@@ -430,7 +443,7 @@ class ChessDialog(wx.Dialog):
 		self._update_game_controls()
 		self._online_timer.Start(250)
 		if active_game_id:
-			self.online_status.SetLabel("A prior online game may still be active. Connect to Lichess to restore its state.")
+			self.online_game_status.SetLabel("A prior Lichess game may still be active. Connect to restore its state.")
 
 	@property
 	def _branch_analysis_search_id(self) -> str | None:
@@ -750,6 +763,13 @@ class ChessDialog(wx.Dialog):
 		elif self._activity is Activity.ONLINE:
 			if self._online_account is None:
 				self.connect_account_button.SetFocus()
+			elif self._current_game_id is not None:
+				self.focus_selected_square()
+			elif self._ongoing_games:
+				if self.ongoing_games.GetSelection() == wx.NOT_FOUND:
+					self.ongoing_games.SetSelection(0)
+				self.resume_game_button.Enable(not self._logout_pending)
+				self.resume_game_button.SetFocus()
 			else:
 				self.refresh_lichess_button.SetFocus()
 		else:
@@ -810,6 +830,36 @@ class ChessDialog(wx.Dialog):
 	@property
 	def account_username(self) -> str | None:
 		return self._online_account.username if self._online_account is not None else None
+
+	@property
+	def account_control_state(self) -> AccountControlState:
+		return AccountControlState(
+			username=self.account_username,
+			connecting=self._online_connect_lock.locked() and self._online_account is None,
+			disconnecting=self._logout_pending,
+			message=self._account_status_notice,
+		)
+
+	@property
+	def account_id(self) -> str | None:
+		return self._online_account.id if self._online_account is not None else None
+
+	@property
+	def lichess_data_cache(self) -> LichessDataCache:
+		return self._lichess_data_cache
+
+	@property
+	def engine_options(self) -> EngineOptions:
+		return self._engine_options()
+
+	def authenticated_client(self) -> AuthenticatedLichessClient | None:
+		return self._online_api if self._online_account is not None else None
+
+	def connect_account(self) -> None:
+		self._connect_lichess()
+
+	def disconnect_account(self) -> None:
+		self._disconnect_lichess()
 
 	def _on_square_button(self, coordinate: str) -> None:
 		if self._variation_navigator is not None:
@@ -1455,20 +1505,26 @@ class ChessDialog(wx.Dialog):
 			branch = self.analysis_modes.active_branch if self.controller.interaction_mode is InteractionMode.ANALYZE else None
 			if self.controller.interaction_mode is InteractionMode.ANALYZE and branch is None:
 				raise ValueError("Analysis branch is unavailable")
+			if branch is not None and not self._can_edit_hypothetical():
+				raise self._source_capability_denial(Capability.HYPOTHETICAL_BRANCH_EDITING)
 			root_fen = branch.current_fen if branch is not None else self.controller.fen
 			position_id = branch.position_id if branch is not None else self.controller.position_id
 			base_node_id = branch.current_node_id if branch is not None else None
-			policy_revision = self.controller.policy_service.revision
+			authorization_context = self.controller.context
+			policy_revision = self.controller.policy_service.engine_authorization_revision(
+				authorization_context
+			)
 			source_identity = (
 				branch.source_session_id if branch is not None else self._analysis_job_source_identity()
 			)
-			authorization_context = self.controller.context
 			path_text, length_text = (argument or "").split("|", 1)
 			plies = int(length_text)
 			self.analysis_modes.clear_exploration_lines()
 			self.engine_controller.stop_analysis()
 			is_current = lambda searched_position_id: (
-				self.controller.policy_service.revision == policy_revision
+				self.controller.context is authorization_context
+				and self.controller.policy_service.engine_authorization_revision(authorization_context)
+				== policy_revision
 				and (
 					branch.source_session_id == source_identity
 					if branch is not None
@@ -1536,12 +1592,16 @@ class ChessDialog(wx.Dialog):
 			return False
 		if not self._guard_analysis_mode():
 			return False
+		if not self._can_edit_hypothetical():
+			self._announce(str(self._source_capability_denial(Capability.HYPOTHETICAL_BRANCH_EDITING)))
+			return False
 		self.engine_exploration.cancel()
 		self.engine_controller.stop_analysis()
 		self._stop_branch_analysis()
 		position_id = branch.position_id
 		root_fen = branch.current_fen
-		policy_revision = self.controller.policy_service.revision
+		authorization_context = self.controller.context
+		policy_revision = self.controller.policy_service.engine_authorization_revision(authorization_context)
 		source_identity = branch.source_session_id
 		try:
 			self.analysis_orchestrator.start_branch_analysis(
@@ -1549,7 +1609,7 @@ class ChessDialog(wx.Dialog):
 				position_id,
 				self._engine_options(),
 				source_identity=source_identity,
-				authorization_context=self.controller.context,
+				authorization_context=authorization_context,
 				policy_revision=policy_revision,
 				deliver=lambda ticket, result: wx.CallAfter(
 					self._apply_branch_analysis,
@@ -1579,11 +1639,12 @@ class ChessDialog(wx.Dialog):
 		if self._engine_shutdown:
 			return
 		was_analyzing = self.controller.interaction_mode is InteractionMode.ANALYZE
-		self.engine_exploration.cancel()
-		self._stop_branch_analysis()
 		authorization = self.analysis_modes.reconcile_authorizations()
 		engine_allowed = authorization.engine_recommendations_allowed
 		analyze_allowed = authorization.hypothetical_editing_allowed
+		if not engine_allowed or (was_analyzing and not analyze_allowed):
+			self.engine_exploration.cancel()
+			self._stop_branch_analysis()
 		if not engine_allowed:
 			self._analysis_result = None
 			self.engine_results.Clear()
@@ -1625,10 +1686,13 @@ class ChessDialog(wx.Dialog):
 				source_capabilities=frozenset({Capability.ENGINE_RECOMMENDATIONS}),
 			)
 		)
+		engine_policy_revision = self.controller.policy_service.engine_authorization_revision(
+			self.controller.context
+		)
 		authorized = (
 			decision.allowed
-			and self.controller.policy_service.is_current(decision)
-			and decision.policy_revision == policy_revision == ticket.policy_revision
+			and self.controller.policy_service.is_engine_decision_current(decision, self.controller.context)
+			and engine_policy_revision == policy_revision == ticket.policy_revision
 			and ticket.authorization_context == self.controller.context.value
 		)
 		disposition = self.analysis_orchestrator.accepts_result(
@@ -1638,7 +1702,7 @@ class ChessDialog(wx.Dialog):
 			expected_position_id=position_id,
 			current_source_identity=branch.source_session_id,
 			authorization_context=self.controller.context,
-			policy_revision=self.controller.policy_service.revision,
+			policy_revision=engine_policy_revision,
 			authorized=authorized,
 			source_current=source_current,
 		)
@@ -1647,7 +1711,9 @@ class ChessDialog(wx.Dialog):
 		if (
 			self._engine_shutdown or self._analysis_branch is not branch or branch.position_id != position_id
 			or self.controller.interaction_mode is not InteractionMode.ANALYZE
-			or self.controller.policy_service.revision != policy_revision
+			or self.controller.policy_service.engine_authorization_revision(self.controller.context)
+			!= policy_revision
+			or not self._can_edit_hypothetical()
 		):
 			return
 		if not self._guard_analysis_mode():
@@ -1710,9 +1776,12 @@ class ChessDialog(wx.Dialog):
 		if (
 			self._engine_shutdown or not job_is_current or not source_identity_is_current
 			or result.source_position_id != position_id
-			or self.controller.policy_service.revision != policy_revision
+			or self.controller.context is not authorization_context
+			or self.controller.policy_service.engine_authorization_revision(authorization_context)
+			!= policy_revision
 			or not self._exploration_origin_is_current(branch, root_fen, position_id, result.source_position_id)
 			or not self._can_analyze_mode()
+			or branch is not None and not self._can_edit_hypothetical()
 		):
 			return
 		if result.error:
@@ -2555,86 +2624,43 @@ class ChessDialog(wx.Dialog):
 		self.engine_path.SetFocus()
 
 	def _build_online_controls(self, parent: wx.Window, layout: wx.BoxSizer) -> None:
-		section = wx.StaticBoxSizer(wx.VERTICAL, parent, label="Lichess online play")
-		box = section.GetStaticBox()
-		self.online_status = wx.StaticText(box, label="Not connected")
-		self.online_status.SetName("Lichess account and game connection status")
-		section.Add(self.online_status, 0, wx.ALL | wx.EXPAND, 5)
-		connection_buttons = wx.BoxSizer(wx.HORIZONTAL)
-		for label, name, handler in (
-			("Connect account", "Connect ChessBeacon to Lichess using browser sign-in", self._connect_lichess),
-			("Disconnect and log out", "Disconnect and revoke Lichess access", self._disconnect_lichess),
-			("Refresh games", "Refresh pending challenges and ongoing games", self._refresh_lichess_lists),
-		):
-			button = wx.Button(box, label=label)
-			button.SetName(name)
-			button.Bind(wx.EVT_BUTTON, lambda _event, action=handler: action())
-			if label == "Connect account":
-				self.connect_account_button = button
-			elif label == "Disconnect and log out":
-				self.disconnect_lichess_button = button
-			elif label == "Refresh games":
-				self.refresh_lichess_button = button
-			connection_buttons.Add(button, 0, wx.RIGHT, 5)
-		self._update_account_controls()
-		section.Add(connection_buttons, 0, wx.ALL, 5)
+		account_section = wx.StaticBoxSizer(wx.VERTICAL, parent, label="Lichess account")
+		account_box = account_section.GetStaticBox()
+		self.account_controls = LichessAccountControls(account_box, self.connect_account, self.disconnect_account)
+		self.online_status = self.account_controls.status
+		account_section.Add(self.online_status, 0, wx.ALL | wx.EXPAND, 5)
+		connection_buttons = self.account_controls.buttons
+		self.connect_account_button = self.account_controls.connect_button
+		self.disconnect_lichess_button = self.account_controls.disconnect_button
+		account_section.Add(connection_buttons, 0, wx.ALL, 5)
+		layout.Add(account_section, 0, wx.ALL | wx.EXPAND, 8)
 
-		section.Add(wx.StaticText(box, label="Challenge a Lichess username"), 0, wx.LEFT | wx.RIGHT | wx.TOP, 5)
-		self.challenge_username = wx.TextCtrl(box)
-		self.challenge_username.SetName("Username to challenge")
-		self.challenge_username.SetHint("Lichess username")
-		section.Add(self.challenge_username, 0, wx.ALL | wx.EXPAND, 5)
-		challenge_settings = wx.BoxSizer(wx.HORIZONTAL)
-		self.challenge_minutes = wx.SpinCtrl(box, min=1, max=180, initial=5)
-		self.challenge_minutes.SetName("Challenge initial clock in minutes")
-		self.challenge_increment = wx.SpinCtrl(box, min=0, max=60, initial=0)
-		self.challenge_increment.SetName("Challenge clock increment in seconds")
-		self.challenge_rated = wx.CheckBox(box, label="Rated")
-		self.challenge_rated.SetName("Rated challenge")
-		self.challenge_color = wx.Choice(box, choices=["Random color", "White", "Black"])
-		self.challenge_color.SetName("Challenge color")
-		self.challenge_color.SetSelection(0)
-		for label, control in (
-			("Minutes", self.challenge_minutes),
-			("Increment", self.challenge_increment),
-			("Color", self.challenge_color),
-		):
-			challenge_settings.Add(wx.StaticText(box, label=label), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 4)
-			challenge_settings.Add(control, 0, wx.RIGHT, 8)
-		challenge_settings.Add(self.challenge_rated, 0, wx.ALIGN_CENTER_VERTICAL)
-		section.Add(challenge_settings, 0, wx.ALL | wx.EXPAND, 5)
-		create_challenge = wx.Button(box, label="Send challenge")
-		create_challenge.SetName("Send Lichess challenge")
-		create_challenge.Bind(wx.EVT_BUTTON, lambda _event: self._create_challenge())
-		section.Add(create_challenge, 0, wx.ALL, 5)
-
-		section.Add(wx.StaticText(box, label="Pending challenges"), 0, wx.LEFT | wx.RIGHT | wx.TOP, 5)
-		self.challenge_list = wx.ListBox(box, name="Pending Lichess challenges", size=(-1, 80))
-		self.challenge_list.SetName("Pending Lichess challenges")
-		section.Add(self.challenge_list, 0, wx.ALL | wx.EXPAND, 5)
-		challenge_actions = wx.BoxSizer(wx.HORIZONTAL)
-		for label, name, handler in (
-			("Accept", "Accept selected incoming challenge", self._accept_challenge),
-			("Decline", "Decline selected incoming challenge", self._decline_challenge),
-			("Cancel outgoing", "Cancel selected outgoing challenge", self._cancel_challenge),
-		):
-			button = wx.Button(box, label=label)
-			button.SetName(name)
-			button.Bind(wx.EVT_BUTTON, lambda _event, action=handler: action())
-			challenge_actions.Add(button, 0, wx.RIGHT, 5)
-		section.Add(challenge_actions, 0, wx.ALL, 5)
-
-		section.Add(wx.StaticText(box, label="Your ongoing games"), 0, wx.LEFT | wx.RIGHT | wx.TOP, 5)
-		self.ongoing_games = wx.ListBox(box, name="Ongoing Lichess games", size=(-1, 70))
-		self.ongoing_games.SetName("Ongoing Lichess games")
-		section.Add(self.ongoing_games, 0, wx.ALL | wx.EXPAND, 5)
-		resume_game = wx.Button(box, label="Open selected game")
-		resume_game.SetName("Open selected ongoing Lichess game")
-		resume_game.Bind(wx.EVT_BUTTON, lambda _event: self._resume_selected_game())
-		section.Add(resume_game, 0, wx.ALL, 5)
-		self.online_clock = wx.StaticText(box, label="Clock: unavailable")
+		games_section = wx.StaticBoxSizer(wx.VERTICAL, parent, label="Your Lichess games")
+		games_box = games_section.GetStaticBox()
+		self.online_game_status = wx.StaticText(games_box, label="No Lichess game is open.")
+		self.online_game_status.SetName("Current Lichess game status")
+		games_section.Add(self.online_game_status, 0, wx.ALL | wx.EXPAND, 5)
+		self.online_clock = wx.StaticText(games_box, label="Clock: unavailable")
 		self.online_clock.SetName("Online game clock")
-		section.Add(self.online_clock, 0, wx.ALL, 5)
+		games_section.Add(self.online_clock, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 5)
+		self.refresh_lichess_button = wx.Button(games_box, label="Refresh games and challenges")
+		self.refresh_lichess_button.SetName("Refresh my Lichess games and challenges")
+		self.refresh_lichess_button.Bind(wx.EVT_BUTTON, lambda _event: self._refresh_lichess_lists())
+		games_section.Add(self.refresh_lichess_button, 0, wx.ALL, 5)
+		self._update_account_controls()
+		self.online_lists_status = wx.StaticText(games_box, label="Games and challenges have not been refreshed yet.")
+		self.online_lists_status.SetName("Lichess games and challenge refresh status")
+		games_section.Add(self.online_lists_status, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 5)
+		games_section.Add(wx.StaticText(games_box, label="Ongoing games"), 0, wx.LEFT | wx.RIGHT | wx.TOP, 5)
+		self.ongoing_games = wx.ListBox(games_box, name="Ongoing Lichess games", size=(-1, 70))
+		self.ongoing_games.SetName("Ongoing Lichess games")
+		self.ongoing_games.Bind(wx.EVT_LISTBOX, self._on_ongoing_game_selected)
+		games_section.Add(self.ongoing_games, 0, wx.ALL | wx.EXPAND, 5)
+		self.resume_game_button = wx.Button(games_box, label="Open selected game")
+		self.resume_game_button.SetName("Open selected ongoing Lichess game")
+		self.resume_game_button.Bind(wx.EVT_BUTTON, lambda _event: self._resume_selected_game())
+		self.resume_game_button.Disable()
+		games_section.Add(self.resume_game_button, 0, wx.ALL, 5)
 		action_row = wx.BoxSizer(wx.HORIZONTAL)
 		for label, name, handler in (
 			("Read clock", "Read online game clocks", self._read_online_clock),
@@ -2643,27 +2669,79 @@ class ChessDialog(wx.Dialog):
 			("Decline draw", "Decline opponent draw offer", self._decline_draw),
 			("Resign…", "Resign from online game with confirmation", self._resign_online_game),
 		):
-			button = wx.Button(box, label=label)
+			button = wx.Button(games_box, label=label)
 			button.SetName(name)
 			button.Bind(wx.EVT_BUTTON, lambda _event, action=handler: action())
 			action_row.Add(button, 0, wx.RIGHT, 5)
-		section.Add(action_row, 0, wx.ALL, 5)
-		section.Add(wx.StaticText(box, label="Import a completed game by ID"), 0, wx.LEFT | wx.RIGHT | wx.TOP, 5)
-		self.history_game_id = wx.TextCtrl(box)
+		games_section.Add(action_row, 0, wx.ALL, 5)
+		layout.Add(games_section, 0, wx.ALL | wx.EXPAND, 8)
+
+		challenges_section = wx.StaticBoxSizer(wx.VERTICAL, parent, label="Lichess challenges")
+		challenges_box = challenges_section.GetStaticBox()
+		challenges_section.Add(wx.StaticText(challenges_box, label="Challenge a Lichess username"), 0, wx.LEFT | wx.RIGHT | wx.TOP, 5)
+		self.challenge_username = wx.TextCtrl(challenges_box)
+		self.challenge_username.SetName("Username to challenge")
+		self.challenge_username.SetHint("Lichess username")
+		challenges_section.Add(self.challenge_username, 0, wx.ALL | wx.EXPAND, 5)
+		challenge_settings = wx.BoxSizer(wx.HORIZONTAL)
+		self.challenge_minutes = wx.SpinCtrl(challenges_box, min=1, max=180, initial=5)
+		self.challenge_minutes.SetName("Challenge initial clock in minutes")
+		self.challenge_increment = wx.SpinCtrl(challenges_box, min=0, max=60, initial=0)
+		self.challenge_increment.SetName("Challenge clock increment in seconds")
+		self.challenge_rated = wx.CheckBox(challenges_box, label="Rated")
+		self.challenge_rated.SetName("Rated challenge")
+		self.challenge_color = wx.Choice(challenges_box, choices=["Random color", "White", "Black"])
+		self.challenge_color.SetName("Challenge color")
+		self.challenge_color.SetSelection(0)
+		for label, control in (
+			("Minutes", self.challenge_minutes),
+			("Increment", self.challenge_increment),
+			("Color", self.challenge_color),
+		):
+			challenge_settings.Add(wx.StaticText(challenges_box, label=label), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 4)
+			challenge_settings.Add(control, 0, wx.RIGHT, 8)
+		challenge_settings.Add(self.challenge_rated, 0, wx.ALIGN_CENTER_VERTICAL)
+		challenges_section.Add(challenge_settings, 0, wx.ALL | wx.EXPAND, 5)
+		create_challenge = wx.Button(challenges_box, label="Send challenge")
+		create_challenge.SetName("Send Lichess challenge")
+		create_challenge.Bind(wx.EVT_BUTTON, lambda _event: self._create_challenge())
+		challenges_section.Add(create_challenge, 0, wx.ALL, 5)
+
+		challenges_section.Add(wx.StaticText(challenges_box, label="Pending challenges"), 0, wx.LEFT | wx.RIGHT | wx.TOP, 5)
+		self.challenge_list = wx.ListBox(challenges_box, name="Pending Lichess challenges", size=(-1, 80))
+		self.challenge_list.SetName("Pending Lichess challenges")
+		challenges_section.Add(self.challenge_list, 0, wx.ALL | wx.EXPAND, 5)
+		challenge_actions = wx.BoxSizer(wx.HORIZONTAL)
+		for label, name, handler in (
+			("Accept", "Accept selected incoming challenge", self._accept_challenge),
+			("Decline", "Decline selected incoming challenge", self._decline_challenge),
+			("Cancel outgoing", "Cancel selected outgoing challenge", self._cancel_challenge),
+		):
+			button = wx.Button(challenges_box, label=label)
+			button.SetName(name)
+			button.Bind(wx.EVT_BUTTON, lambda _event, action=handler: action())
+			challenge_actions.Add(button, 0, wx.RIGHT, 5)
+		challenges_section.Add(challenge_actions, 0, wx.ALL, 5)
+		layout.Add(challenges_section, 0, wx.ALL | wx.EXPAND, 8)
+
+		history_section = wx.StaticBoxSizer(wx.VERTICAL, parent, label="Completed game history")
+		history_box = history_section.GetStaticBox()
+		history_section.Add(wx.StaticText(history_box, label="Import a completed Lichess game by ID"), 0, wx.LEFT | wx.RIGHT | wx.TOP, 5)
+		self.history_game_id = wx.TextCtrl(history_box)
 		self.history_game_id.SetName("Completed Lichess game ID")
 		self.history_game_id.SetHint("Eight character game ID")
-		section.Add(self.history_game_id, 0, wx.ALL | wx.EXPAND, 5)
+		history_section.Add(self.history_game_id, 0, wx.ALL | wx.EXPAND, 5)
 		history_buttons = wx.BoxSizer(wx.HORIZONTAL)
 		for label, name, handler in (
 			("Open for review", "Import completed game into offline PGN review", self._import_history_game),
 			("Save PGN…", "Save completed Lichess game as PGN", self._save_history_game),
 		):
-			button = wx.Button(box, label=label)
+			button = wx.Button(history_box, label=label)
 			button.SetName(name)
 			button.Bind(wx.EVT_BUTTON, lambda _event, action=handler: action())
 			history_buttons.Add(button, 0, wx.RIGHT, 5)
-		section.Add(history_buttons, 0, wx.ALL, 5)
-		layout.Add(section, 0, wx.ALL | wx.EXPAND, 8)
+		history_section.Add(history_buttons, 0, wx.ALL, 5)
+		layout.Add(history_section, 0, wx.ALL | wx.EXPAND, 8)
 
 	def _connect_lichess(self) -> None:
 		if self._online_closed:
@@ -2671,6 +2749,7 @@ class ChessDialog(wx.Dialog):
 		if self._account_events is not None:
 			self._refresh_lichess_lists()
 			return
+		self._account_status_notice = None
 		self.controller.policy_service.mark_account_activity_unknown()
 		self._schedule_active_game_marker_persist()
 		if not self._online_connect_lock.acquire(blocking=False):
@@ -2723,6 +2802,7 @@ class ChessDialog(wx.Dialog):
 			on_state_change=self._note_account_stream_state,
 		)
 		self._account_events.start()
+		self._account_status_notice = None
 		self.online_status.SetLabel(f"Connected as {account.username}")
 		self._update_account_controls()
 		self._announce(f"Connected to Lichess as {account.username}.")
@@ -2732,30 +2812,112 @@ class ChessDialog(wx.Dialog):
 		if self._online_closed:
 			return
 		self._logout_pending = False
-		self.online_status.SetLabel("Lichess connection failed")
+		self._account_status_notice = f"Connection failed: {message}"
 		self._update_account_controls()
 		self._announce(f"Could not connect to Lichess. {message}")
 
-	def _refresh_lichess_lists(self) -> None:
+	def refresh_account_lists(self) -> None:
+		"""Refresh the visible Lichess lists after an explicit user request."""
+		self._refresh_lichess_lists(force_challenges=True)
+
+	def _refresh_lichess_lists(self, *, force_challenges: bool = True) -> None:
 		challenges, games = self._challenges, self._games
 		if challenges is None or games is None:
 			self._announce("Connect to Lichess before refreshing challenges and games.")
 			return
+		refresh_lease = self._account_list_refresh_coordinator.request_with_token(
+			force_challenges=force_challenges
+		)
+		if refresh_lease is None:
+			self.online_lists_status.SetLabel("An update is queued after the current Lichess refresh.")
+			return
 		self.controller.policy_service.mark_account_activity_unknown()
 		self._schedule_active_game_marker_persist()
+		self.online_lists_status.SetLabel("Refreshing challenges and checking ongoing games…")
 
-		refresh_token = self._account_refresh_fence.begin()
+		activity_token = self._account_refresh_fence.begin()
 
 		def refresh() -> None:
 			try:
-				challenge_lists = challenges.list_challenges()
+				challenge_lists = challenges.list_challenges(force_refresh=force_challenges)
 				ongoing_games = games.list_ongoing(limit=50)
-			except (LichessAPIError, ValueError) as error:
-				wx.CallAfter(self._online_list_refresh_failed, str(error))
+			except (LichessAPIError, OSError, TimeoutError, ValueError) as error:
+				wx.CallAfter(
+					self._complete_account_list_refresh,
+					refresh_lease,
+					activity_token,
+					None,
+					None,
+					str(error),
+				)
 				return
-			wx.CallAfter(self._online_lists_refreshed, refresh_token, challenge_lists, ongoing_games)
+			except Exception as error:  # noqa: BLE001 - release the refresh lease after any worker failure
+				log.error("Unexpected error refreshing Lichess account lists: %s", type(error).__name__)
+				wx.CallAfter(
+					self._complete_account_list_refresh,
+					refresh_lease,
+					activity_token,
+					None,
+					None,
+					"Unexpected refresh failure. Try again.",
+				)
+				return
+			wx.CallAfter(
+				self._complete_account_list_refresh,
+				refresh_lease,
+				activity_token,
+				challenge_lists,
+				ongoing_games,
+				None,
+			)
 
-		self._start_online_worker(refresh, "ChessBeaconLichessRefresh")
+		try:
+			started = self._start_online_worker(refresh, "ChessBeaconLichessRefresh")
+		except RuntimeError as error:
+			self._complete_account_list_refresh(
+				refresh_lease,
+				activity_token,
+				None,
+				None,
+				str(error),
+			)
+			return
+		if not started:
+			self._complete_account_list_refresh(
+				refresh_lease,
+				activity_token,
+				None,
+				None,
+				"Online requests are busy. Wait for one to finish, then retry.",
+			)
+
+	def _complete_account_list_refresh(
+		self,
+		refresh_lease: AccountListRefreshToken,
+		activity_token,
+		challenge_lists: ChallengeLists | None,
+		games: tuple[OngoingGame, ...] | None,
+		error: str | None,
+	) -> None:
+		if not self._account_list_refresh_coordinator.is_current(refresh_lease):
+			return
+		if self._online_closed:
+			self._account_list_refresh_coordinator.complete(refresh_lease)
+			return
+		if error is not None:
+			if self._account_refresh_fence.accepts(activity_token):
+				self._online_list_refresh_failed(error)
+			else:
+				self.online_lists_status.SetLabel("Refresh superseded by newer account activity; showing the previous lists.")
+		elif (
+			challenge_lists is not None
+			and games is not None
+			and not self._online_lists_refreshed(activity_token, challenge_lists, games)
+		):
+			self.online_lists_status.SetLabel("Refresh superseded by newer account activity; showing the previous lists.")
+		follow_up_force = self._account_list_refresh_coordinator.complete(refresh_lease)
+		if follow_up_force is not None:
+			self._refresh_lichess_lists(force_challenges=follow_up_force)
 
 	def _note_account_activity(self, event: AccountEvent) -> None:
 		if event.kind in {AccountEventKind.GAME_START, AccountEventKind.GAME_FINISH}:
@@ -2788,6 +2950,15 @@ class ChessDialog(wx.Dialog):
 		if not self._online_closed:
 			self.controller.policy_service.mark_account_activity_unknown()
 			self._persist_active_game_marker()
+			last_updated = (
+				self._last_account_list_update.astimezone().strftime("%H:%M")
+				if self._last_account_list_update is not None
+				else "no successful refresh yet"
+			)
+			self.online_lists_status.SetLabel(
+				f"Could not refresh games and challenges: {message}. Showing the previous lists. "
+				f"Last successful check: {last_updated}. Try Refresh games and challenges again."
+			)
 			self._announce(f"Could not refresh Lichess games. {message}")
 
 	def _online_lists_refreshed(
@@ -2795,9 +2966,16 @@ class ChessDialog(wx.Dialog):
 		refresh_token,
 		challenge_lists: ChallengeLists,
 		games: tuple[OngoingGame, ...],
-	) -> None:
+	) -> bool:
 		if self._online_closed or not self._account_refresh_fence.accepts(refresh_token):
-			return
+			return False
+		self._last_account_list_update = datetime.now().astimezone()
+		last_updated = self._last_account_list_update.strftime("%H:%M")
+		self.online_lists_status.SetLabel(
+			f"Checked at {last_updated}: {len(games)} ongoing games and "
+			f"{len(challenge_lists.incoming) + len(challenge_lists.outgoing)} challenges. "
+			"Challenge updates may be cached for up to 15 seconds."
+		)
 		self.challenge_list.Clear()
 		self._challenge_ids = []
 		self._outgoing_challenge_ids = {challenge.id for challenge in challenge_lists.outgoing}
@@ -2806,6 +2984,7 @@ class ChessDialog(wx.Dialog):
 				self.challenge_list.Append(f"{label}: {challenge.opponent}, {challenge.status}, {'rated' if challenge.rated else 'casual'}")
 				self._challenge_ids.append(challenge.id)
 		self.ongoing_games.Clear()
+		self.resume_game_button.Disable()
 		self._ongoing_games = list(games)
 		for game in games:
 			self.ongoing_games.Append(
@@ -2851,6 +3030,7 @@ class ChessDialog(wx.Dialog):
 			f"Found {len(challenge_lists.incoming)} incoming challenges, {len(challenge_lists.outgoing)} outgoing challenges, and {len(games)} ongoing games.",
 
 		)
+		return True
 
 	def _create_challenge(self) -> None:
 		challenges = self._challenges
@@ -2877,9 +3057,11 @@ class ChessDialog(wx.Dialog):
 					increment_seconds=increment_seconds,
 					color=color,
 				)
-			except (LichessAPIError, ValueError) as error:
+			except (LichessAPIError, OSError, TimeoutError, ValueError) as error:
+				wx.CallAfter(self._refresh_challenges_after_action)
 				wx.CallAfter(self._announce_online_action, f"Could not create challenge. {error}")
 				return
+			wx.CallAfter(self._refresh_challenges_after_action)
 			if self._online_cancel.is_set() or self._online_closed:
 				stream.close()
 				return
@@ -3015,13 +3197,21 @@ class ChessDialog(wx.Dialog):
 		challenge_id = self._selected_challenge_id()
 		if challenge_id is None or self._challenges is None:
 			return
-		self._run_online_action(lambda: self._challenges.accept(challenge_id), "Challenge accepted.")
+		self._run_online_action(
+			lambda: self._challenges.accept(challenge_id),
+			"Challenge accepted.",
+			on_finish=self._refresh_challenges_after_action,
+		)
 
 	def _decline_challenge(self) -> None:
 		challenge_id = self._selected_challenge_id()
 		if challenge_id is None or self._challenges is None:
 			return
-		self._run_online_action(lambda: self._challenges.decline(challenge_id), "Challenge declined.")
+		self._run_online_action(
+			lambda: self._challenges.decline(challenge_id),
+			"Challenge declined.",
+			on_finish=self._refresh_challenges_after_action,
+		)
 
 	def _cancel_challenge(self) -> None:
 		selection = self.challenge_list.GetSelection()
@@ -3032,7 +3222,16 @@ class ChessDialog(wx.Dialog):
 		if challenge_id not in self._outgoing_challenge_ids or self._challenges is None:
 			self._announce("Select one of your outgoing challenges.")
 			return
-		self._run_online_action(lambda: self._challenges.cancel(challenge_id), "Challenge canceled.")
+		self._run_online_action(
+			lambda: self._challenges.cancel(challenge_id),
+			"Challenge canceled.",
+			on_finish=self._refresh_challenges_after_action,
+		)
+
+	def _refresh_challenges_after_action(self) -> None:
+		if self._online_closed or self._online_account is None:
+			return
+		self._refresh_lichess_lists(force_challenges=False)
 
 	def _resume_selected_game(self) -> None:
 		selection = self.ongoing_games.GetSelection()
@@ -3041,6 +3240,13 @@ class ChessDialog(wx.Dialog):
 			return
 		game = self._ongoing_games[selection]
 		self.continue_online_game(game.game_id)
+
+	def _on_ongoing_game_selected(self, _event: wx.CommandEvent) -> None:
+		self.resume_game_button.Enable(
+			self._online_account is not None
+			and not self._logout_pending
+			and self.ongoing_games.GetSelection() != wx.NOT_FOUND
+		)
 
 	def continue_online_game(self, game_id: str) -> None:
 		game = next((item for item in self._ongoing_games if item.game_id == game_id), None)
@@ -3143,7 +3349,7 @@ class ChessDialog(wx.Dialog):
 		self._game_session = OnlineGameSession(self._online_api, self._online_account.id, self.controller)
 		self._game_stream = OnlineGameStreamService(self._online_api, self._game_session, game_id)
 		self._game_stream.start()
-		self.online_status.SetLabel(f"Connected to game {game_id}")
+		self.online_game_status.SetLabel(f"Connected to Lichess game {game_id}.")
 		if announce:
 			self._announce(announce)
 
@@ -3261,7 +3467,7 @@ class ChessDialog(wx.Dialog):
 					event_id=f"game-finished:{snapshot.game_id}",
 					revision=snapshot.revision,
 				)
-				self.online_status.SetLabel(finished_text)
+				self.online_game_status.SetLabel(finished_text)
 				service, self._game_stream = self._game_stream, None
 				threading.Thread(target=service.close, name="ChessBeaconGameClose", daemon=True).start()
 				self._current_game_id = None
@@ -3269,21 +3475,25 @@ class ChessDialog(wx.Dialog):
 
 	def _handle_account_event(self, event: AccountEvent) -> None:
 		if event.kind is AccountEventKind.CHALLENGE:
+			if self._challenges is not None:
+				self._challenges.invalidate_cache()
 			self._announce("You received a Lichess challenge.")
-			self._refresh_lichess_lists()
+			self._refresh_lichess_lists(force_challenges=False)
 		elif event.kind in {AccountEventKind.CHALLENGE_CANCELED, AccountEventKind.CHALLENGE_DECLINED}:
+			if self._challenges is not None:
+				self._challenges.invalidate_cache()
 			self._announce("A Lichess challenge was canceled or declined.")
-			self._refresh_lichess_lists()
+			self._refresh_lichess_lists(force_challenges=False)
 		elif event.kind is AccountEventKind.GAME_START:
 			self.controller.register_active_competitive_game(event.entity_id)
 			self._persist_active_game_marker()
 			game = event.payload.get("game", {})
 			opponent = game.get("opponent", {}).get("username", "opponent") if isinstance(game, dict) else "opponent"
 			self._start_online_game(event.entity_id, announce=f"Game started against {opponent}.")
-			self._refresh_lichess_lists()
+			self._refresh_lichess_lists(force_challenges=False)
 		elif event.kind is AccountEventKind.GAME_FINISH:
 			self._announce("A Lichess game has finished; synchronizing its final position.")
-			self._refresh_lichess_lists()
+			self._refresh_lichess_lists(force_challenges=False)
 
 	def _announce_online_moves(self, previous: OnlineGameSnapshot, current: OnlineGameSnapshot) -> None:
 		try:
@@ -3353,7 +3563,13 @@ class ChessDialog(wx.Dialog):
 			dialog.Destroy()
 		self._run_online_action(lambda: self._game_session.resign(confirm=True), "Resignation sent to Lichess.")
 
-	def _run_online_action(self, action: Callable[[], object], success_message: str | None) -> bool:
+	def _run_online_action(
+		self,
+		action: Callable[[], object],
+		success_message: str | None,
+		*,
+		on_finish: Callable[[], None] | None = None,
+	) -> bool:
 		if not self._online_action_lock.acquire(blocking=False):
 			self._announce("An online action is still in progress. Wait for it to finish.")
 			return False
@@ -3379,7 +3595,13 @@ class ChessDialog(wx.Dialog):
 				elif success_message is not None:
 					wx.CallAfter(self._announce_online_action, success_message)
 			finally:
-				self._online_action_lock.release()
+				try:
+					if on_finish is not None:
+						wx.CallAfter(on_finish)
+				except RuntimeError:
+					log.warning("Could not schedule an online action completion callback after UI shutdown")
+				finally:
+					self._online_action_lock.release()
 
 		started = self._start_online_worker(run, "ChessBeaconOnlineAction")
 		if not started:
@@ -3507,11 +3729,24 @@ class ChessDialog(wx.Dialog):
 			try:
 				oauth.logout()
 			except (LichessAPIError, OAuthError, OSError) as error:
-				wx.CallAfter(self._online_connection_failed, str(error))
+				wx.CallAfter(self._online_logout_failed, str(error))
 			else:
 				wx.CallAfter(self._online_logged_out)
 
-		self._start_online_worker(logout, "ChessBeaconLichessLogout")
+		try:
+			started = self._start_online_worker(logout, "ChessBeaconLichessLogout")
+		except RuntimeError as error:
+			self._online_logout_start_failed(str(error))
+			return
+		if not started:
+			try:
+				threading.Thread(
+					target=logout,
+					name="ChessBeaconLichessLogoutPriority",
+					daemon=True,
+				).start()
+			except RuntimeError as error:
+				self._online_logout_start_failed(str(error))
 
 	def _close_online_connections(self, *, require_persisted: bool = False) -> bool:
 		account = self._account_events
@@ -3529,6 +3764,7 @@ class ChessDialog(wx.Dialog):
 			marker_required = bool(activity.active_game_ids) or (activity.relevant and not activity.authoritative)
 			if require_persisted and marker_required and not self._active_game_marker_is_current(activity):
 				return False
+		self._account_list_refresh_coordinator.cancel()
 		self._online_cancel.set()
 		account, self._account_events = self._account_events, None
 		game, self._game_stream = self._game_stream, None
@@ -3556,20 +3792,49 @@ class ChessDialog(wx.Dialog):
 		if self._online_closed:
 			return
 		self._logout_pending = False
-		self.online_status.SetLabel("Not connected")
+		self._account_status_notice = None
 		self._update_account_controls()
+		self.online_lists_status.SetLabel("Not connected. Challenge and game lists were cleared.")
 		self.challenge_list.Clear()
 		self.ongoing_games.Clear()
 		self._challenge_ids.clear()
 		self._ongoing_games.clear()
 		self._announce("Disconnected from Lichess and revoked the access token.")
 
+	def _online_logout_failed(self, message: str) -> None:
+		if self._online_closed:
+			return
+		self._logout_pending = False
+		self._account_status_notice = "Signed out on this device; Lichess did not confirm token revocation."
+		self._update_account_controls()
+		self.challenge_list.Clear()
+		self.ongoing_games.Clear()
+		self._challenge_ids.clear()
+		self._ongoing_games.clear()
+		self.online_lists_status.SetLabel("Not connected. Lichess did not confirm token revocation.")
+		self._announce(f"Signed out on this device, but Lichess could not confirm token revocation. {message}")
+
+	def _online_logout_start_failed(self, message: str) -> None:
+		if self._online_closed:
+			return
+		self._logout_pending = False
+		self._account_status_notice = "Sign-out could not start. Connect again and retry."
+		self._update_account_controls()
+		self.challenge_list.Clear()
+		self.ongoing_games.Clear()
+		self._challenge_ids.clear()
+		self._ongoing_games.clear()
+		self.online_lists_status.SetLabel("Sign-out did not run. Connect again and retry.")
+		self._announce(f"Lichess sign-out could not start. Connect again and retry. {message}")
+
 	def _update_account_controls(self) -> None:
-		connected = self._online_account is not None
-		busy = self._online_connect_lock.locked() or self._logout_pending
-		self.connect_account_button.Enable(not connected and not busy)
-		self.disconnect_lichess_button.Enable((connected or self._online_oauth is not None) and not busy)
-		self.refresh_lichess_button.Enable(connected and not busy)
+		self.account_controls.update(self.account_control_state)
+		self.refresh_lichess_button.Enable(self._online_account is not None and not self._logout_pending)
+		self.resume_game_button.Enable(
+			self._online_account is not None
+			and not self._logout_pending
+			and self.ongoing_games.GetSelection() != wx.NOT_FOUND
+		)
 
 	@staticmethod
 	def _add_spin(parent: wx.Window, name: str, value: int, minimum: int, maximum: int) -> wx.SpinCtrl:

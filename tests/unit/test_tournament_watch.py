@@ -5,6 +5,7 @@ import threading
 import time
 
 import pytest
+from globalPlugins.accessibleLichess.accessible_lichess.lichess.cache import LichessDataCache
 from globalPlugins.accessibleLichess.accessible_lichess.lichess.tournament_watch import (
 	ArenaTournament,
 	LichessTournamentClient,
@@ -111,6 +112,30 @@ def test_tournament_client_uses_public_list_and_lightweight_game_stream() -> Non
 	assert all("Authorization" not in headers for _, headers in requests)
 
 
+def test_tournament_list_cache_expires_and_manual_refresh_bypasses_it() -> None:
+	now = [0.0]
+	calls = []
+	payload = {"started": [{"id": "arena001", "fullName": "Blitz"}]}
+
+	def transport(url: str, timeout: float, headers: dict[str, str]) -> HTTPResponse:
+		calls.append(url)
+		return HTTPResponse(200, {}, json.dumps(payload).encode())
+
+	client = LichessTournamentClient(
+		transport=transport,
+		cache=LichessDataCache(clock=lambda: now[0]),
+	)
+	first = client.current_tournaments()
+	assert client.current_tournaments() == first
+	assert len(calls) == 1
+
+	client.current_tournaments(force_refresh=True)
+	assert len(calls) == 2
+	now[0] += 15
+	client.current_tournaments()
+	assert len(calls) == 3
+
+
 def test_tournament_client_validates_tournament_id_before_network_request() -> None:
 	def unexpected_transport(*args) -> HTTPResponse:
 		pytest.fail("invalid tournament IDs must not reach the network")
@@ -133,7 +158,7 @@ def test_discovery_service_fetches_tournaments_and_games_off_the_calling_thread(
 			pass
 
 	class Client:
-		def current_tournaments(self):
+		def current_tournaments(self, *, force_refresh=False):
 			worker_threads.append(threading.current_thread().name)
 			return (ArenaTournament("arena001", "Blitz", None, 20, None, None),)
 
@@ -181,6 +206,107 @@ def test_discovery_service_cancel_closes_an_open_game_stream() -> None:
 	service.close()
 	assert closed.is_set()
 	assert service.wait(1)
+
+
+def test_replacing_tournament_games_cancels_old_stream_and_tags_new_events() -> None:
+	entered = {"arena001": threading.Event(), "arena002": threading.Event()}
+	allow_old_read = threading.Event()
+	allow_new_read = threading.Event()
+	allowed = {"arena001": allow_old_read, "arena002": allow_new_read}
+	streams = {}
+
+	class Stream:
+		def __init__(self, tournament_id):
+			self.tournament_id = tournament_id
+
+		def iter_events(self, _cancel_event):
+			entered[self.tournament_id].set()
+			allowed[self.tournament_id].wait(2)
+			game_id = "game0001" if self.tournament_id == "arena001" else "game0002"
+			yield {"id": game_id, "status": "started", "players": {}}
+
+		def close(self):
+			allowed[self.tournament_id].set()
+
+	class Client:
+		def open_live_games_stream(self, tournament_id):
+			stream = Stream(tournament_id)
+			streams[tournament_id] = stream
+			return stream
+
+	service = TournamentDiscoveryService(Client())
+	try:
+		first_request = service.refresh_games("arena001")
+		assert entered["arena001"].wait(1)
+		second_request = service.refresh_games("arena002")
+		assert second_request > first_request
+		assert entered["arena002"].wait(1)
+		allow_new_read.set()
+		assert service.wait(1)
+		events = service.drain_events()
+		game_events = [event for event in events if event.kind == "game"]
+		assert [(event.tournament_id, event.request_id, event.game.game_id) for event in game_events] == [
+			("arena002", second_request, "game0002")
+		]
+		assert streams["arena001"].tournament_id == "arena001"
+	finally:
+		service.close()
+
+
+def test_cancel_games_invalidates_late_events_without_waiting_for_worker() -> None:
+	entered = threading.Event()
+	allow_read = threading.Event()
+
+	class Stream:
+		def iter_events(self, _cancel_event):
+			entered.set()
+			allow_read.wait(2)
+			yield {"id": "game0001", "status": "started", "players": {}}
+
+		def close(self):
+			allow_read.set()
+
+	class Client:
+		def open_live_games_stream(self, _tournament_id):
+			return Stream()
+
+	service = TournamentDiscoveryService(Client())
+	try:
+		service.refresh_games("arena001")
+		assert entered.wait(1)
+		service.cancel_games()
+		assert service.wait(1)
+		assert not [event for event in service.drain_events() if event.kind == "game"]
+	finally:
+		service.close()
+
+
+def test_thread_start_failure_rolls_back_the_unstarted_discovery_request(monkeypatch) -> None:
+	from globalPlugins.accessibleLichess.accessible_lichess.lichess import tournament_watch
+
+	class FailingThread:
+		def __init__(self, *args, **kwargs):
+			pass
+
+		def start(self):
+			raise RuntimeError("thread start failed")
+
+		def join(self, _timeout=None):
+			raise AssertionError("must not join an unstarted thread")
+
+	class Client:
+		def current_tournaments(self, *, force_refresh=False):
+			return ()
+
+	monkeypatch.setattr(tournament_watch.threading, "Thread", FailingThread)
+	service = TournamentDiscoveryService(Client())
+	with pytest.raises(RuntimeError, match="thread start failed"):
+		service.refresh_tournaments()
+
+	assert service._requests == {}
+	assert service._latest_request == {}
+	assert service.wait(0)
+	service.close()
 
 
 def _wait_for_kind(service: TournamentDiscoveryService, expected: str) -> list[TournamentWatchEvent]:

@@ -9,6 +9,7 @@ from globalPlugins.accessibleLichess.accessible_lichess.lichess.auth import (
 	LichessOAuth,
 	OAuthError,
 )
+from globalPlugins.accessibleLichess.accessible_lichess.lichess.client import LichessHTTPError
 from globalPlugins.accessibleLichess.accessible_lichess.lichess.transport import HTTPResponse
 
 
@@ -122,6 +123,21 @@ def test_logout_revokes_token_and_clears_protected_store() -> None:
 	oauth = LichessOAuth("chessbeacon-nvda", credentials, transport=transport)
 	oauth.logout()
 	assert calls == [("https://lichess.org/api/token", "DELETE")]
+	assert credentials.load() is None
+
+
+def test_logout_clears_local_token_when_remote_revocation_fails() -> None:
+	credentials = MemoryCredentials()
+	credentials.save("secret-token")
+	oauth = LichessOAuth(
+		"chessbeacon-nvda",
+		credentials,
+		transport=lambda *_args: HTTPResponse(500),
+	)
+
+	with pytest.raises(LichessHTTPError):
+		oauth.logout()
+
 	assert credentials.load() is None
 
 

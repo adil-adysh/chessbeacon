@@ -228,7 +228,7 @@ def test_context_change_during_search_registration_cancels_the_new_search() -> N
 	assert results == []
 
 
-def test_account_activity_change_cancels_search_and_hides_late_result() -> None:
+def test_account_activity_change_preserves_offline_search_and_late_result() -> None:
 	service = FakeService()
 	controller = ChessController()
 	engine_controller = EngineAnalysisController(controller, service)
@@ -237,16 +237,14 @@ def test_account_activity_change_cancels_search_and_hides_late_result() -> None:
 	fen, _options, position_id, deliver = service.starts[0]
 
 	controller.policy_service.register_active_competitive_game("correspondence-game")
-	deliver(AnalysisResult(fen, search_id, position_id, 8, 20, None, (), AnalysisStatus.COMPLETE))
+	result = AnalysisResult(fen, search_id, position_id, 8, 20, None, (), AnalysisStatus.COMPLETE)
+	deliver(result)
 
-	assert service.stop_calls == 1
-	assert results == []
-	assert engine_controller.is_result_current(
-		AnalysisResult(fen, search_id, position_id, 8, 20, None, (), AnalysisStatus.COMPLETE)
-	) is False
+	assert service.stop_calls == 0
+	assert results == [result]
 
 
-def test_retained_workspace_engine_uses_shared_account_policy_revision() -> None:
+def test_retained_offline_engine_ignores_shared_account_activity_revision() -> None:
 	from globalPlugins.accessibleLichess.accessible_lichess.policies.service import PolicyService
 
 	policy = PolicyService()
@@ -259,10 +257,11 @@ def test_retained_workspace_engine_uses_shared_account_policy_revision() -> None
 	fen, _options, position_id, deliver = service.starts[0]
 
 	first.register_active_competitive_game("remote-game")
-	deliver(AnalysisResult(fen, search_id, position_id, 10, 30, None, (), AnalysisStatus.COMPLETE))
+	result = AnalysisResult(fen, search_id, position_id, 10, 30, None, (), AnalysisStatus.COMPLETE)
+	deliver(result)
 
-	assert service.stop_calls == 1
-	assert results == []
+	assert service.stop_calls == 0
+	assert results == [result]
 
 
 def test_shared_job_manager_rejects_old_workspace_callback_at_the_same_fen() -> None:

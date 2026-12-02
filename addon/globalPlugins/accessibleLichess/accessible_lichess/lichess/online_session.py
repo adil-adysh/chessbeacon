@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -39,6 +40,14 @@ class AccountRefreshToken:
 	activity_revision: int
 
 
+@dataclass(frozen=True)
+class AccountListRefreshToken:
+	"""Identify one account-list refresh within one connected-account session."""
+
+	generation: int
+	request_id: int
+
+
 class AccountRefreshFence:
 	"""Reject account-list responses superseded by newer refreshes or stream events."""
 
@@ -59,6 +68,57 @@ class AccountRefreshFence:
 	def accepts(self, token: AccountRefreshToken) -> bool:
 		with self._lock:
 			return token == AccountRefreshToken(self._request_id, self._activity_revision)
+
+
+class AccountListRefreshCoordinator:
+	"""Allow one account-list refresh and coalesce later requests into one follow-up."""
+
+	def __init__(self):
+		self._lock = threading.Lock()
+		self._generation = 0
+		self._request_id = 0
+		self._active_token: AccountListRefreshToken | None = None
+		self._pending = False
+		self._pending_force_challenges = False
+
+	def request(self, *, force_challenges: bool) -> bool:
+		"""Compatibility wrapper for callers that only need to know whether work started."""
+		return self.request_with_token(force_challenges=force_challenges) is not None
+
+	def request_with_token(self, *, force_challenges: bool) -> AccountListRefreshToken | None:
+		"""Start a refresh and return its lease, or coalesce it behind the active refresh."""
+		with self._lock:
+			if self._active_token is not None:
+				self._pending = True
+				self._pending_force_challenges |= force_challenges
+				return None
+			self._request_id += 1
+			self._active_token = AccountListRefreshToken(self._generation, self._request_id)
+			return self._active_token
+
+	def is_current(self, token: AccountListRefreshToken) -> bool:
+		with self._lock:
+			return token == self._active_token
+
+	def complete(self, token: AccountListRefreshToken | None = None) -> bool | None:
+		with self._lock:
+			if token is not None and token != self._active_token:
+				return None
+			if not self._pending:
+				self._active_token = None
+				return None
+			force_challenges = self._pending_force_challenges
+			self._active_token = None
+			self._pending = False
+			self._pending_force_challenges = False
+			return force_challenges
+
+	def cancel(self) -> None:
+		with self._lock:
+			self._generation += 1
+			self._active_token = None
+			self._pending = False
+			self._pending_force_challenges = False
 
 
 class OnlineClock:
@@ -379,21 +439,18 @@ class OnlineGameSession:
 			raise ValueError("gameFull event contains an invalid initial position")
 		initial_fen_value = None if initial_fen == "startpos" else initial_fen
 		increment = clock.get("increment", 0)
-		if not isinstance(increment, (int, float)) or isinstance(increment, bool) or increment < 0:
+		if (
+			not isinstance(increment, (int, float))
+			or isinstance(increment, bool)
+			or not math.isfinite(increment)
+			or increment < 0
+		):
 			raise ValueError("gameFull event contains an invalid clock increment")
 		try:
 			board = chess.Board() if initial_fen_value is None else chess.Board(initial_fen_value)
 		except ValueError as error:
 			raise ValueError("gameFull event contains an invalid FEN") from error
-		try:
-			for move in incoming_moves:
-				board.push_uci(move)
-		except (ValueError, chess.InvalidMoveError, chess.IllegalMoveError) as error:
-			raise ValueError("gameFull event contains an invalid server move list") from error
-		self._initial_fen = initial_fen_value
-		self._increment_seconds = float(increment)
-		self._board = board
-		self._snapshot = OnlineGameSnapshot(
+		base_snapshot = OnlineGameSnapshot(
 			game_id=game_id,
 			player_color=player_color,
 			opponent=str(opponent_data.get("name") or opponent_data.get("id") or "Opponent"),
@@ -401,34 +458,66 @@ class OnlineGameSession:
 			rated=event.get("rated") is True,
 			moves=(),
 			fen=board.fen(),
-			turn="white",
+			turn="white" if board.turn else "black",
 			status="started",
 			winner=None,
 			draw_offered_by=None,
 			revision=previous_revision,
 			initial_fen=initial_fen_value,
 		)
-		self._state = OnlineSessionState.PLAYING
-		return self._apply_state(state)
+		updated = self._build_state(
+			state,
+			base_snapshot,
+			board,
+			initial_fen=initial_fen_value,
+			increment_seconds=float(increment),
+		)
+		if updated is None:
+			return False
+		self._initial_fen = initial_fen_value
+		self._increment_seconds = float(increment)
+		self._commit_state(*updated, increment_seconds=self._increment_seconds)
+		return True
 
 	def _apply_state(self, event: dict[str, Any]) -> bool:
 		if self._snapshot is None or self._initial_fen is None and self._board is None:
 			raise ValueError("gameState received before gameFull")
+		if self._board is None:
+			raise ValueError("gameState received before an authoritative board was created")
+		updated = self._build_state(
+			event,
+			self._snapshot,
+			self._board,
+			initial_fen=self._initial_fen,
+			increment_seconds=self._increment_seconds,
+		)
+		if updated is None:
+			return False
+		self._commit_state(*updated, increment_seconds=self._increment_seconds)
+		return True
+
+	@staticmethod
+	def _build_state(
+		event: dict[str, Any],
+		snapshot: OnlineGameSnapshot,
+		base_board: chess.Board,
+		*,
+		initial_fen: str | None,
+		increment_seconds: float,
+	) -> tuple[chess.Board, OnlineGameSnapshot, tuple[int, int] | None] | None:
 		moves_value = event.get("moves")
 		status = event.get("status")
 		if not isinstance(moves_value, str) or not isinstance(status, str):
 			raise ValueError("gameState event is missing moves or status")
 		moves = tuple(moves_value.split())
-		if moves[: len(self._snapshot.moves)] != self._snapshot.moves:
-			return False
-		board = chess.Board() if self._initial_fen is None else chess.Board(self._initial_fen)
+		if moves[: len(snapshot.moves)] != snapshot.moves or len(moves) < len(snapshot.moves):
+			return None
+		board = base_board.copy(stack=True)
 		try:
-			for move in moves:
+			for move in moves[len(snapshot.moves):]:
 				board.push_uci(move)
 		except (ValueError, chess.InvalidMoveError, chess.IllegalMoveError) as error:
 			raise ValueError("gameState contains an invalid server move list") from error
-		if len(moves) < len(self._snapshot.moves):
-			return False
 		turn = "white" if board.turn else "black"
 		winner_value = event.get("winner")
 		if winner_value is not None and winner_value not in {"white", "black"}:
@@ -438,37 +527,51 @@ class OnlineGameSession:
 			draw_offer = "white"
 		elif event.get("bdraw") is True:
 			draw_offer = "black"
-		self._board = board
 		clock_values = event.get("wtime"), event.get("btime")
 		clock_is_valid = all(isinstance(value, int) and not isinstance(value, bool) and value >= 0 for value in clock_values)
-		if clock_is_valid:
-			self._clock.update(clock_values[0], clock_values[1], self._increment_seconds, turn)
-		self._snapshot = OnlineGameSnapshot(
-			self._snapshot.game_id,
-			self._snapshot.player_color,
-			self._snapshot.opponent,
-			self._snapshot.variant,
-			self._snapshot.rated,
+		new_snapshot = OnlineGameSnapshot(
+			snapshot.game_id,
+			snapshot.player_color,
+			snapshot.opponent,
+			snapshot.variant,
+			snapshot.rated,
 			moves,
 			board.fen(),
 			turn,
 			status,
 			winner_value,
 			draw_offer,
-			self._snapshot.revision + 1,
-			self._initial_fen,
+			snapshot.revision + 1,
+			initial_fen,
 			clock_values[0] / 1000.0 if clock_is_valid else None,
 			clock_values[1] / 1000.0 if clock_is_valid else None,
-			self._increment_seconds,
+			increment_seconds,
 		)
+		return board, new_snapshot, clock_values if clock_is_valid else None
+
+	def _commit_state(
+		self,
+		board: chess.Board,
+		snapshot: OnlineGameSnapshot,
+		clock_values: tuple[int, int] | None,
+		*,
+		increment_seconds: float,
+	) -> None:
+		self._board = board
+		self._snapshot = snapshot
+		if clock_values is not None:
+			self._clock.update(clock_values[0], clock_values[1], increment_seconds, snapshot.turn)
 		if self._pending and self._pending.state in {
 			MoveSubmissionState.SUBMITTING,
 			MoveSubmissionState.PENDING_CONFIRMATION,
 		}:
 			base = self._pending.base_moves
-			if len(moves) > len(base) and moves[: len(base)] == base and moves[len(base)] == self._pending.uci:
+			if (
+				len(snapshot.moves) > len(base)
+				and snapshot.moves[: len(base)] == base
+				and snapshot.moves[len(base)] == self._pending.uci
+			):
 				self._replace_pending_state(self._pending, MoveSubmissionState.CONFIRMED)
-			elif len(moves) > len(base) or status != "started":
+			elif len(snapshot.moves) > len(base) or snapshot.status != "started":
 				self._replace_pending_state(self._pending, MoveSubmissionState.REJECTED)
-		self._state = OnlineSessionState.PLAYING if status == "started" else OnlineSessionState.COMPLETED
-		return True
+		self._state = OnlineSessionState.PLAYING if snapshot.status == "started" else OnlineSessionState.COMPLETED

@@ -1,5 +1,7 @@
 # NVDA accessibility acceptance checklist
 
+The installed-build observations dated 2026-11-29 below document an earlier package. They do not verify the account-control, cache, refresh-coalescing, or tournament-selection changes in the current implementation branch.
+
 ## Phase 8 extraction note
 
 The main workspace and spectator dialogs now live in `ui.workspace_dialog` and `ui.spectator_dialogs`. The keyboard adapter, accessibility wrapper, NVDA speech delivery and settings registration also moved under `accessible_lichess.ui`. Complete the manual checks below against the built archive to verify these relocated adapters under the supported NVDA runtime; headless tests do not exercise native focus, speech, labels or key interception.
@@ -34,7 +36,7 @@ Record one run per built add-on package. Use NVDA Speech Viewer and note its exa
 | Promotion choices | Promote once each to queen, rook, bishop, knight | Choice dialog preserves board/origin if cancelled; each choice produces the selected piece | | |
 | Check and result | Play check, checkmate, stalemate/draw positions | Move and status are accurate without a duplicate focus utterance | | |
 
-## Main menu and account navigation — current branch
+## Main menu and account navigation — installed build from 2026-11-29 (historical)
 
 Installed-package run: 2026-11-29, NVDA 2026.3.1, built from this branch as `accessibleLichess-0.1.0.nvda-addon`, installed and activated after NVDA restart. Focus was checked through the NVDA bridge; Speech Viewer text was not captured for this run. An authorized Lichess account was used; no challenge or game was created.
 
@@ -51,7 +53,29 @@ Installed-package run: 2026-11-29, NVDA 2026.3.1, built from this branch as `acc
 | Context help | F1 from menu and workspace | Relevant help opens without changing game/session state | | Not run |
 | Live online move journey | Open active game, submit move, observe server confirmation/opponent reply | Server-authoritative position and clocks update without focus theft | No ongoing game was available; no challenge/game was created | Not run |
 
-## Watch Live tournament and spectator acceptance — current branch
+## Account controls, caching, and UX clarity acceptance — current implementation pending
+
+Run these checks against the add-on built from the current implementation branch. Keep the account signed out for browsing-only rows; use an account with no active competitive game for connect/disconnect checks. The earlier installed-package results above do not cover these changes.
+
+| Scenario | Action | Expected result | Observed result | Pass |
+| --- | --- | --- | --- | --- |
+| Signed-out account controls | Open Play Online and Official broadcasts while signed out; then open Watch Live | Online and Official broadcasts show `Not connected`, enabled `Connect account`, and disabled `Disconnect and log out`; Watch Live has no account controls and can browse public Arena games | Not run on current implementation | Pending |
+| Connected account controls | Connect from Official broadcasts, then open Play Online and Watch Live | Online and Official broadcasts show the same username and separate connect/disconnect actions; Watch Live remains a public browser without account controls | Not run on current implementation | Pending |
+| Account change propagation | Leave Official broadcasts open while connecting or logging out from Play Online | Official broadcasts updates account status and enabled actions without reopening; Watch Live does not depend on the account state | Not run on current implementation | Pending |
+| Active-game guard | While a competitive game is active, activate `Disconnect and log out` | Status stays connected and the user is told to finish or resign first | Not run on current implementation; no active game available | Pending |
+| Logout result | Log out without an active game; then repeat with Lichess revocation unavailable | Successful logout clears rows and enables Connect; failed remote revocation clearly reports the local signed-out state | Not run on current implementation | Pending |
+| Main menu labels and outcomes | Open every main-menu item; compare Open/Return label and Escape instruction; press F1 with and without a previous activity; activate each entry | Labels and F1 describe their outcome; **New offline game** always opens setup; Continue resumes; a connected account with unknown online-game state offers **Check Lichess for ongoing games** | Not run on current implementation | Pending |
+| Online task groups and status ownership | Open Play Online, start or reconnect a game, then inspect list refresh failure | Account username stays in account status; game connection/result and refresh failure appear in separate named statuses; current games precede challenge creation | Not run on current implementation | Pending |
+| Challenge list freshness | Refresh lists twice within 15 seconds, then after expiry; activate Refresh games for a forced update | Fresh cache avoids the repeat challenge request; expiry and manual refresh request new data | Not run on current implementation | Pending |
+| Authoritative game reconciliation | Observe an account/game event burst and list refresh | Ongoing games are fetched from Lichess; stale/cache data never authorizes engine analysis in the user's own active game context | Not run on current implementation | Pending |
+| Engine account-check scope | With Lichess signed out or activity unknown, use engine analysis on an offline position, PGN, and watched public game; then open the user's own active and correspondence games | Local and watched-public analysis remain available without account checks; engine assistance stays disabled in the user's own active and correspondence game contexts | Not run on current implementation | Pending |
+| Refresh error handling | Cause an account-list request to fail after rows have loaded | Previous rows remain visible; accessible status says refresh failed and gives last successful update | Not run on current implementation | Pending |
+| Watch Live selection | Load games and single-select one; clear the selection or change tournaments | Single selection enables **Watch selected game**; clearing or changing tournament disables it and invalidates the prior list | Not run on current implementation | Pending |
+| Official Broadcasts filter clarity | Type a partial event name, pause, then activate **Search all broadcasts** | Status distinguishes filtering loaded events from remote search and reports source/count; meaningful result and error summaries are announced without scan chatter | Not run on current implementation | Pending |
+| Tournament switch during stream | Load tournament A games, select tournament B before A finishes | A's games clear immediately; late A events do not appear or enable Watch in B | Not run on current implementation | Pending |
+| Modal focus restoration | Open and close Watch Live and Official Broadcasts nested game viewers with Escape and Main menu | Focus returns to the initiating control only if it still exists, is enabled, shown, and owned by the dialog; otherwise focus returns to the game list | Not run on current implementation | Pending |
+
+## Watch Live tournament and spectator acceptance — installed build from 2026-11-29 (historical)
 
 Installed-package run: 2026-11-29, NVDA 2026.3.1, rebuilt and reinstalled `accessibleLichess-0.1.0.nvda-addon`. The installed `spectator_stream.py` and `nvda_integration.py` SHA-256 hashes matched the workspace build. The Lichess account was disconnected and had no active games. Speech Viewer text was not captured; control names and status labels below came from NVDA UI Automation.
 
@@ -68,7 +92,7 @@ Installed-package run: 2026-11-29, NVDA 2026.3.1, rebuilt and reinstalled `acces
 
 Known limitation: if the spectator stream reconnects several plies ahead, End may remain at the last position reconciled from the earlier PGN export until history refresh is added. Home still returns to the latest server-confirmed live snapshot, and the viewer does not infer missing moves.
 
-## Official broadcast browser and live game acceptance — installed final build
+## Official broadcast browser and live game acceptance — installed build from 2026-11-29 (historical)
 
 Installed-package run: 2026-11-29, NVDA 2026.3.1, ChessBeacon 0.1.0 from `accessibleLichess-0.1.0.nvda-addon`. The connected Lichess account authorized the existing OAuth flow with `study:read`. No competitive game was created. Speech Viewer text was not captured; focus/control names came from NVDA UI Automation, and stream state was checked in the running add-on.
 
@@ -171,7 +195,7 @@ Unit tests cover the branch/mode model, command grammar, deadlines, authorizatio
 | Partial PV and bounds | Use a short PV or invalid count/path/length | Partial status and actual count are spoken; invalid text stays editable | | Not run |
 | Cancellation/policy | Stop a search or make an account-policy transition during a stage | Search stops; stale or unauthorized result is not announced | | Not run |
 | Spectator live update | Analyze a spectator position while new stream snapshots arrive, then type `view` | Branch stays frozen during updates; source view restores selected snapshot; focus does not jump | | Not run |
-| Active-game denial | With any competitive account game active, type `analyze`, `line`, and `lines` in View | Analyze/engine actions are denied; no engine recommendation is spoken | | Not run |
+| Active-game denial | Open the user's own active competitive game and correspondence game, then request `analyze`, `line`, and `lines`; also inspect a watched public game while an account game is active | Engine assistance is denied in the user's own active and correspondence sources; the watched public game can still use engine analysis without checking account activity | | Not run |
 | Command typing | Focus command field and type mode/line text including `L` | Native text entry is preserved; successful command clears once; invalid command remains editable | | Not run |
 | Online command confirmation | Submit a move through the command field in an eligible online game | Text remains while confirmation is pending; only the matching confirmed move clears it; rejection leaves it editable | | Not run |
 | Historical Analyze routing | Review a historical position, enter Analyze, then make a hypothetical move; try the same from Play | Analyze changes only its branch; Play cannot submit from history; View remains read-only | | Not run |

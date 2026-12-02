@@ -64,3 +64,23 @@ def test_challenge_validation_rejects_unsupported_time_controls_and_reasons() ->
 		challenges.create("friend", rated=True, initial_seconds=17, increment_seconds=0)
 	with pytest.raises(ValueError, match="reason"):
 		challenges.decline("challenge-1", reason="unsupported")
+
+
+def test_challenge_list_cache_expires_and_successful_mutations_invalidate() -> None:
+	class CountingAPI(FakeAPI):
+		def get_json(self, path):
+			self.calls.append(("GET", path, None))
+			return {"in": [], "out": []}
+
+	now = [0.0]
+	api = CountingAPI()
+	challenges = LichessChallenges(api, clock=lambda: now[0])
+	assert challenges.list_challenges() == challenges.list_challenges()
+	assert len(api.calls) == 1
+
+	now[0] += 15
+	challenges.list_challenges()
+	assert len(api.calls) == 2
+	challenges.accept("incoming-1")
+	challenges.list_challenges()
+	assert len(api.calls) == 4

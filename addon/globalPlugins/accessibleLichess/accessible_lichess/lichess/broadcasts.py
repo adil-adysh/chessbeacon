@@ -12,6 +12,7 @@ from urllib.parse import urlencode, urlsplit
 import chess
 import chess.pgn
 
+from .cache import LichessDataCache
 from .client import AuthenticatedLichessClient, LichessClient
 from .spectator import SpectatorPlayer
 from .spectator_stream import SpectatorSnapshot
@@ -230,23 +231,59 @@ def iter_broadcast_pgn_games(lines):
 class LichessBroadcastClient:
 	"""Official broadcast discovery and authenticated search."""
 
-	def __init__(self, public_client: LichessClient, authenticated_client: AuthenticatedLichessClient | None = None):
+	def __init__(
+		self,
+		public_client: LichessClient,
+		authenticated_client: AuthenticatedLichessClient | None = None,
+		*,
+		cache: LichessDataCache | None = None,
+		account_id: str | None = None,
+	):
 		self._public_client = public_client
 		self._authenticated_client = authenticated_client
+		self._cache = cache or LichessDataCache()
+		self._account_id = account_id
 
-	def list_official(self, cancel_event) -> tuple[BroadcastTournament, ...]:
+	def list_official(self, cancel_event, *, force_refresh: bool = False) -> tuple[BroadcastTournament, ...]:
+		cache_key = ("public", "official-broadcasts")
+		cached = self._cache.get_fresh(cache_key)
+		if cached is not None and not force_refresh:
+			return cached.value
 		items = self._public_client.iter_ndjson("/api/broadcast?nb=100", cancel_event)
-		return tuple(parse_official_broadcast(item) for item in items)
+		result = tuple(parse_official_broadcast(item) for item in items)
+		if not cancel_event.is_set():
+			self._cache.put(cache_key, result, ttl_seconds=300)
+		return result
 
-	def search(self, query: str, page: int = 1) -> tuple[BroadcastTournament, ...]:
+	def search(
+		self,
+		query: str,
+		page: int = 1,
+		*,
+		force_refresh: bool = False,
+	) -> tuple[BroadcastTournament, ...]:
 		if self._authenticated_client is None:
 			raise PermissionError("Connect a Lichess account with the study:read scope to search all broadcasts")
 		if not isinstance(query, str) or not query.strip() or len(query.strip()) > 100:
 			raise ValueError("Broadcast search must contain 1 to 100 characters")
 		if not isinstance(page, int) or not 1 <= page <= 20:
 			raise ValueError("Broadcast search page must be from 1 to 20")
-		path = "/api/broadcast/search?" + urlencode({"q": query.strip(), "page": page})
-		return parse_broadcast_search_page(self._authenticated_client.get_json(path))
+		normalized_query = query.strip()
+		account_key = self._account_id or f"client:{id(self._authenticated_client)}"
+		cache_key = (
+			"account",
+			account_key,
+			"broadcast-search",
+			normalized_query.casefold(),
+			str(page),
+		)
+		cached = self._cache.get_fresh(cache_key)
+		if cached is not None and not force_refresh:
+			return cached.value
+		path = "/api/broadcast/search?" + urlencode({"q": normalized_query, "page": page})
+		result = parse_broadcast_search_page(self._authenticated_client.get_json(path))
+		self._cache.put(cache_key, result, ttl_seconds=60)
+		return result
 
 
 def _parse_buffer(lines: list[str]) -> BroadcastGame | None:

@@ -4,6 +4,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
+from globalPlugins.accessibleLichess.accessible_lichess.chess_core import board as chess_board
 from globalPlugins.accessibleLichess.accessible_lichess.chess_core.board import (
 	BoardState,
 	resolve_move_notation,
@@ -15,6 +16,7 @@ from globalPlugins.accessibleLichess.accessible_lichess.lichess.models import (
 	OnlineSessionState,
 )
 from globalPlugins.accessibleLichess.accessible_lichess.lichess.online_session import (
+	AccountListRefreshCoordinator,
 	AccountRefreshFence,
 	OnlineGameSession,
 )
@@ -58,6 +60,21 @@ def test_account_refresh_fence_rejects_responses_superseded_by_events_or_newer_r
 	assert fence.accepts(newer_request) is True
 
 
+def test_account_list_refresh_coordinator_coalesces_bursts_and_preserves_forced_refresh() -> None:
+	coordinator = AccountListRefreshCoordinator()
+	assert coordinator.request(force_challenges=False) is True
+	assert coordinator.request(force_challenges=False) is False
+	assert coordinator.request(force_challenges=True) is False
+	assert coordinator.request(force_challenges=False) is False
+	follow_up_force = coordinator.complete()
+	assert follow_up_force is True
+	assert coordinator.request(force_challenges=follow_up_force) is True
+	assert coordinator.request(force_challenges=False) is False
+	assert coordinator.complete() is False
+	assert coordinator.request(force_challenges=False) is True
+	assert coordinator.complete() is None
+
+
 def game_full(variant: str = "standard") -> dict:
 	return {
 		"type": "gameFull",
@@ -94,6 +111,81 @@ def test_server_game_events_rebuild_authoritative_position_and_confirm_pending_m
 	clock[0] += 3
 	assert session.clock.remaining_black == pytest.approx(297.0)
 	assert session.state is OnlineSessionState.PLAYING
+
+
+def test_online_game_state_applies_only_new_moves_to_the_cached_board(monkeypatch) -> None:
+	session = OnlineGameSession(FakeAPI(), "me", ChessController())
+	session.apply_event(game_full())
+	pushes = []
+	original_push_uci = chess_board.chess.Board.push_uci
+
+	def count_push(board, uci):
+		pushes.append(uci)
+		return original_push_uci(board, uci)
+
+	monkeypatch.setattr(chess_board.chess.Board, "push_uci", count_push)
+	session.apply_event(
+		{"type": "gameState", "moves": "e2e4 e7e5 g1f3", "wtime": 290000, "btime": 290000, "status": "started"}
+	)
+	assert pushes == ["e2e4", "e7e5", "g1f3"]
+
+	pushes.clear()
+	session.apply_event(
+		{
+			"type": "gameState",
+			"moves": "e2e4 e7e5 g1f3 b8c6",
+			"wtime": 289000,
+			"btime": 290000,
+			"status": "started",
+		}
+	)
+
+	assert pushes == ["b8c6"]
+	expected = chess_board.chess.Board()
+	for uci in ("e2e4", "e7e5", "g1f3", "b8c6"):
+		expected.push_uci(uci)
+	assert session.snapshot.fen == expected.fen()
+	assert session._board.move_stack == expected.move_stack
+
+
+def test_invalid_appended_server_move_keeps_board_snapshot_and_clock_unchanged() -> None:
+	controller = ChessController()
+	session = OnlineGameSession(FakeAPI(), "me", controller)
+	session.apply_event(game_full())
+	session.apply_event({"type": "gameState", "moves": "e2e4", "wtime": 299000, "btime": 300000, "status": "started"})
+	previous_snapshot = session.snapshot
+	previous_fen = session._board.fen()
+	previous_clock = session.clock.reading
+
+	with pytest.raises(ValueError, match="invalid server move list"):
+		session.apply_event(
+			{"type": "gameState", "moves": "e2e4 not-a-uci", "wtime": 1000, "btime": 2000, "status": "started"}
+		)
+
+	assert session.snapshot == previous_snapshot
+	assert session._board.fen() == previous_fen
+	assert session.clock.reading == previous_clock
+
+
+def test_shorter_or_non_prefix_server_history_is_rejected_without_changing_state() -> None:
+	session = OnlineGameSession(FakeAPI(), "me", ChessController())
+	session.apply_event(game_full())
+	session.apply_event(
+		{"type": "gameState", "moves": "e2e4 e7e5", "wtime": 290000, "btime": 290000, "status": "started"}
+	)
+	previous_snapshot = session.snapshot
+	previous_fen = session._board.fen()
+	previous_clock = session.clock.reading
+
+	assert session.apply_event(
+		{"type": "gameState", "moves": "e2e4", "wtime": 1000, "btime": 1000, "status": "started"}
+	) is False
+	assert session.apply_event(
+		{"type": "gameState", "moves": "d2d4 d7d5", "wtime": 1000, "btime": 1000, "status": "started"}
+	) is False
+	assert session.snapshot == previous_snapshot
+	assert session._board.fen() == previous_fen
+	assert session.clock.reading == previous_clock
 
 
 def test_lowercase_san_command_move_is_submitted_to_online_session_once() -> None:
@@ -233,6 +325,28 @@ def test_reconnected_game_full_keeps_revisions_monotonic_for_controller() -> Non
 	assert reconnected_snapshot.revision > first_connection_snapshot.revision
 	assert controller.apply_online_snapshot(reconnected_snapshot) is True
 	assert controller.fen == reconnected_snapshot.fen
+
+
+def test_invalid_reconnect_full_state_preserves_the_previous_authoritative_game() -> None:
+	session = OnlineGameSession(FakeAPI(), "me", ChessController())
+	session.apply_event(game_full())
+	session.apply_event(
+		{"type": "gameState", "moves": "e2e4", "wtime": 299000, "btime": 300000, "status": "started"}
+	)
+	previous_snapshot = session.snapshot
+	previous_fen = session._board.fen()
+	previous_moves = tuple(session._board.move_stack)
+	previous_clock = session.clock.reading
+	bad_reconnect = game_full()
+	bad_reconnect["state"].update(moves="e2e4 not-a-uci", wtime=1000, btime=1000)
+
+	with pytest.raises(ValueError, match="invalid server move list"):
+		session.apply_event(bad_reconnect)
+
+	assert session.snapshot == previous_snapshot
+	assert session._board.fen() == previous_fen
+	assert tuple(session._board.move_stack) == previous_moves
+	assert session.clock.reading == previous_clock
 
 
 def test_online_history_cursor_stays_separate_while_live_snapshot_advances() -> None:

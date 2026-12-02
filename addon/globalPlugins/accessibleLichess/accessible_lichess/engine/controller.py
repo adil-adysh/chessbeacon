@@ -111,15 +111,16 @@ class EngineAnalysisController:
 		callback: Callable[[AnalysisResult], None] | None = None,
 	) -> str:
 		self._position_source.require_capability(Capability.ENGINE_RECOMMENDATIONS)
-		if not self._policy_action_allowed(PolicyAction.ENGINE_ANALYSIS):
+		context = self._position_source.context
+		if not self._policy_action_allowed(PolicyAction.ENGINE_ANALYSIS, context=context):
 			self._position_source.require_capability(Capability.ENGINE_RECOMMENDATIONS)
 		fen, position_id = self._position_source.engine_position_snapshot()
-		policy_revision = getattr(self._policy_service, "revision", None)
+		policy_revision = self._engine_authorization_revision(context)
 		ticket = self._job_manager.begin(
 			self._workspace_id,
 			self._source_identity_provider(),
 			position_id,
-			self._position_source.context,
+			context,
 			policy_revision=policy_revision,
 		)
 		with self._lock:
@@ -178,11 +179,11 @@ class EngineAnalysisController:
 			raise
 		position_is_current = self._position_source.engine_position_is_current(position_id)
 		source_identity_is_current = self._source_identity_is_current(ticket)
-		analysis_allowed = self._policy_action_allowed(PolicyAction.ENGINE_ANALYSIS)
+		analysis_allowed = self._policy_action_allowed(PolicyAction.ENGINE_ANALYSIS, context=context)
 		authorization_context_is_current = ticket.authorization_context == self._position_source.context.value
 		policy_is_current = (
 			self._policy_service is None
-			or getattr(self._policy_service, "revision", None) == policy_revision
+			or self._engine_authorization_revision(context) == policy_revision
 		)
 		with self._lock:
 			search_is_current = (
@@ -232,7 +233,7 @@ class EngineAnalysisController:
 		policy_is_current = (
 			self._policy_service is None
 			or policy_revision is not None
-			and getattr(self._policy_service, "revision", None) == policy_revision
+			and self._engine_authorization_revision(self._position_source.context) == policy_revision
 		)
 		return (
 			search_is_current
@@ -335,11 +336,18 @@ class EngineAnalysisController:
 			self._service.stop_analysis(new_search_id)
 
 	def _on_policy_change(self, _revision: int) -> None:
-		"""Cancel work accepted under a different authorization revision."""
+		"""Cancel work only when its engine authorization scope changed."""
+		context = self._position_source.context
 		with self._lock:
+			ticket = self._active_job_ticket
+			if ticket is not None and ticket.authorization_context == context.value:
+				current_revision = self._engine_authorization_revision(context)
+				if ticket.policy_revision == current_revision:
+					return
+			elif ticket is None and not self._engine_authorization_uses_account_activity(context):
+				return
 			self._generation += 1
 			search_id = self._active_search_id
-			ticket = self._active_job_ticket
 			self._active_search_id = None
 			self._active_job_ticket = None
 			self._active_policy_revision = None
@@ -358,17 +366,49 @@ class EngineAnalysisController:
 			return False
 		return True
 
-	def _policy_action_allowed(self, action: PolicyAction) -> bool:
+	def _policy_action_allowed(
+		self,
+		action: PolicyAction,
+		*,
+		context: GameContext | None = None,
+	) -> bool:
 		if self._policy_service is None:
 			return self._capability_allowed()
+		context = self._position_source.context if context is None else context
 		decision = self._policy_service.evaluate(
 			PolicyRequest(
 				action=action,
-				context=self._position_source.context,
+				context=context,
 				source_capabilities=frozenset({Capability.ENGINE_RECOMMENDATIONS}),
 			)
 		)
-		return decision.allowed and self._policy_service.is_current(decision)
+		is_current = getattr(self._policy_service, "is_engine_decision_current", None)
+		if callable(is_current):
+			current = is_current(decision, context)
+		else:
+			current = self._policy_service.is_current(decision)
+		return decision.allowed and current
+
+	def _engine_authorization_revision(self, context: GameContext | None = None) -> int | None:
+		if self._policy_service is None:
+			return None
+		context = self._position_source.context if context is None else context
+		revision_for_context = getattr(self._policy_service, "engine_authorization_revision", None)
+		if callable(revision_for_context):
+			return revision_for_context(context)
+		return getattr(self._policy_service, "revision", None)
+
+	def _engine_authorization_uses_account_activity(self, context: GameContext) -> bool:
+		if self._policy_service is None:
+			return False
+		depends_on_account = getattr(
+			self._policy_service,
+			"engine_authorization_uses_account_activity",
+			None,
+		)
+		if callable(depends_on_account):
+			return depends_on_account(context)
+		return True
 
 	def _source_identity_is_current(self, ticket: AnalysisJobTicket) -> bool:
 		return self._current_source_identity() == ticket.source_identity

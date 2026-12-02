@@ -2,17 +2,33 @@
 
 Audit baseline: commit `826f0d275ab22f9c4cbe14245b89cf40f72eecca`, inspected on 2026-11-29. This document separates behavior confirmed by source inspection from behavior that still needs the rebuilt add-on under NVDA.
 
-## Remediation state on `refactor/accessibility-ux-and-speech`
+## Current follow-up source audit — 2026-12-02
+
+The following findings describe the current reliability/UI implementation source; none establishes NVDA runtime acceptance:
+
+- Play Online and Official broadcasts share the same account-control adapter. Account status stays separate from the stable `Connect account` and `Disconnect and log out` actions. Watch Live is a public Arena browser and has no account controls. The retained workspace owns OAuth state and applies the existing active-game logout guard.
+- Watch Live clears its game list on tournament change and rejects events whose request ID or tournament ID no longer matches the selected tournament. Replaced stream workers are cancelled without joining them on the UI thread.
+- **P1, fixed in source:** selecting one Watch Live game enables `Watch selected game`; clearing the list or changing tournaments disables it. Public engine analysis is account-independent, while the user's own active-game and correspondence contexts remain restricted.
+- Account refresh requests are coalesced to one in-flight refresh and one queued follow-up. Successful refreshes fetch ongoing games fresh and reconcile policy; challenge-list caching only supplies display rows. Failure leaves existing rows in place and exposes stale/last-updated status.
+- Arena lists, official broadcast index/search, and challenge lists use bounded in-memory caches with explicit TTLs and manual-refresh bypass. The ongoing-game endpoint is not cached, and cached entries never grant fair-play capabilities.
+- `OnlineGameSession` applies only appended moves to a copied board. A reconnect `gameFull` starts from its supplied starting FEN and passes the authoritative move list through the same validation path once.
+- **P2, fixed in source:** the main menu distinguishes resuming a game from starting a new offline game, offers an explicit Lichess refresh choice when ongoing-game state is unknown, and describes whether Escape returns or closes the menu.
+- **P2, fixed in source:** the Online page separates account, current games, challenges, and completed-game history. Account identity remains stable while current-game connection/result state and refresh errors have separate reviewable status controls.
+- **P2, fixed in source:** Official Broadcasts explains local filtering versus remote Lichess search, reports result source and visible counts, debounces filter announcements, and restores nested-dialog focus only to a still-valid control.
+
+These are source-level findings, not runtime acceptance. NVDA status labels, tab order, focus restoration, speech, network cancellation, engine behavior in each policy context, and real-account logout still need the pending acceptance rows in `docs/nvda_accessibility_test_checklist.md`.
+
+## Historical remediation state on `refactor/accessibility-ux-and-speech`
 
 Source updates now scope Enter to the activity list, leave button activation to native wx, merge activity purpose into the accessible list item, and make Back/history transitions explicit. Main-menu and workspace dialogs are retained modeless windows (`Show`/`Hide`); title-bar closes use `EVT_CLOSE` and `Destroy` when accepted, while forced closes proceed without `Veto`. Modal dialogs retain owner-managed `ShowModal()`/`Destroy()` in `finally`. The tournament browser tracks its nested viewer and closes it before the browser's modal owner destroys it. Workspace focus is remembered by logical control and validated before restore. These are source-level findings; NVDA testing of this branch is still pending.
 
-## Main menu entry paths
+## Main menu entry paths — 2026-11-29 baseline source snapshot
 
 The menu is a modeless `wx.Dialog`. Its focused control on first open is the `wx.ListBox` named “ChessBeacon activities”; the selected entry is a list item (for example, “Continue Game”). The accessible name describes the list, but the separately rendered description `wx.StaticText` is not programmatically associated with a specific list item. NVDA may therefore announce the item without its purpose. This requires runtime verification.
 
 The menu has `Open` and `Back` buttons. Tab/Shift+Tab are intended to use wx traversal. Up/Down are left to the list control. In the current key hook, Enter activates the selected item regardless of focus, F1 opens main-menu help, and Escape invokes the back callback. Button Enter/Space behavior and the key hook can both receive activation; whether this duplicates activation depends on wx event propagation and must be verified under NVDA.
 
-| Entry | Current activation and destination | Focus, Escape, and session effect | Speech/background and error behavior |
+| Entry | Baseline activation and destination | Focus, Escape, and session effect | Speech/background and error behavior |
 | --- | --- | --- | --- |
 | Continue Game | Builds choices for an offline session, online games and saved PGNs. Multiple choices use a modal list; an online game is synchronized before use. A saved PGN opens the picker. | The menu is hidden during selection. Offline/online session owners remain alive. The selected workflow should return focus to the selected game or picker result; detailed restoration is not currently modeled. Escape in the picker cancels that choice. | Source labels provide opponent/game details. Account/network refreshes may run in background. Failures are handled by labels or spoken errors in the workspace. Verify actual focus and announcements. |
 | Play Offline | Selects the Offline notebook page in the retained workspace. | Workspace focus currently targets the selected board square. Returning to the menu hides the workspace, preserving its offline session and engine. Reopening focuses the square, but does not remember a non-board logical control. | The initial square is announced by its accessible button name. Offline activity has timers/workers only when relevant. New-game/persistence failures are announced by the workspace. |
@@ -24,7 +40,7 @@ The menu has `Open` and `Back` buttons. Tab/Shift+Tab are intended to use wx tra
 | Return to Main Menu | Escape/Back in a workspace calls the coordinator to hide the workspace and show/focus the menu. | The workspace and sessions are retained. Current navigation history can accumulate menu/activity entries and `Back` may reopen an older activity after repeated transitions. | Menu focus is forced to the list on every return, so the previous menu selection is not restored. Background workspace events continue while hidden and can still speak. |
 | Close ChessBeacon | There is no explicit “Close ChessBeacon” menu item. Closing the modeless main-menu window invokes `_on_close`, which unconditionally vetoes the close and calls the back callback. Closing the workspace dialog invokes save/discard/cancel handling. Add-on `terminate()` is a separate NVDA lifecycle path. | Confirmed: the menu's title-bar close currently behaves as Back/hide, not product exit. Workspace close can discard only after explicit confirmation; Cancel vetoes and Save retries close after successful save. Add-on termination destroys owned windows and requests worker shutdown. The menu's unconditional `Veto()` is invalid when `CanVeto()` is false. | Add-on shutdown and worker termination are separate from navigation. Verify repeated close/terminate events, active online guards, and stale callback suppression under real NVDA. |
 
-## Baseline defects and remediation
+## Baseline defects and remediation — historical status at audit time
 
 1. **Fixed in source:** `MainMenuDialog._on_key()` consumes Enter only for the activity list. Button/unrelated-control Enter passes to wx; Open/Back retain native button activation.
 2. **Fixed in source:** close policy checks `CanVeto`, invokes Back once for a vetoable menu close, and destroys the menu for a forced close. Workspace close keeps save/policy vetoes within the vetoable path.

@@ -75,6 +75,7 @@ class ContinueSource(str, Enum):
 	ONLINE_GAME = "onlineGame"
 	SAVED_PGN = "savedPgn"
 	CONNECT_ACCOUNT = "connectAccount"
+	CHECK_ONLINE_GAMES = "checkOnlineGames"
 
 
 @dataclass(frozen=True)
@@ -122,6 +123,8 @@ def continue_game_choices(
 	choices.append(ContinueGameChoice("Choose an unfinished saved offline game…", ContinueSource.SAVED_PGN))
 	if not account_connected and active_online_game_id is None and not games:
 		choices.append(ContinueGameChoice("Connect to Lichess to find online games", ContinueSource.CONNECT_ACCOUNT))
+	elif account_connected and active_online_game_id is None and not games:
+		choices.append(ContinueGameChoice("Check Lichess for ongoing games", ContinueSource.CHECK_ONLINE_GAMES))
 	return tuple(choices)
 
 
@@ -132,22 +135,22 @@ def format_ongoing_game_label(game: OngoingGameSummary) -> str:
 
 
 MAIN_MENU_ENTRIES = (
-	MenuEntry(Activity.CONTINUE_GAME, "Continue Game", "Resume unfinished play"),
-	MenuEntry(Activity.OFFLINE, "Play Offline", "Start or resume local chess"),
-	MenuEntry(Activity.ONLINE, "Play Online", "Lichess games and challenges"),
+	MenuEntry(Activity.CONTINUE_GAME, "Continue a game", "Resume an unfinished game or choose a saved game"),
+	MenuEntry(Activity.OFFLINE, "New offline game", "Choose settings and start a local chess game"),
+	MenuEntry(Activity.ONLINE, "Play online", "Manage Lichess games, challenges, and account"),
 	MenuEntry(
 		Activity.WATCH_LIVE,
-		"Watch Live",
-		"Browse active Arena tournament games",
+		"Watch an Arena game",
+		"Browse games currently being played in Arena tournaments",
 	),
 	MenuEntry(
 		Activity.OFFICIAL_BROADCASTS,
-		"Official broadcasts",
-		"Find official Lichess events, rounds and live games",
+		"Browse official broadcasts",
+		"Find official events, rounds, and broadcast games",
 	),
-	MenuEntry(Activity.REVIEW_ANALYZE, "Review & Analyze", "Review PGN or analyze a position"),
-	MenuEntry(Activity.SETTINGS, "Settings", "Change game and engine preferences"),
-	MenuEntry(Activity.HELP, "Help", "Keyboard and navigation help"),
+	MenuEntry(Activity.REVIEW_ANALYZE, "Review a game or analyze a position", "Open a PGN or explore a chess position"),
+	MenuEntry(Activity.SETTINGS, "Settings", "Change offline game and engine preferences"),
+	MenuEntry(Activity.HELP, "Help", "Read keyboard and navigation guidance"),
 )
 
 
@@ -167,24 +170,27 @@ def context_help_text(activity: Activity) -> str:
 		raise TypeError("activity must be an Activity value")
 	help_text = {
 		Activity.MAIN_MENU: (
-			"Main menu: use the arrow keys to choose an activity, Enter to open it, Tab or Shift+Tab to move "
-			"between controls, and Escape to return to the previous screen. NVDA+Alt+C opens this menu."
+			"Main menu: use the arrow keys to choose an activity, Enter to open it, and Tab or Shift+Tab to move "
+			"between controls. Escape performs the action named on the final button: return to the previous "
+			"ChessBeacon activity when available, or close this menu. NVDA+Alt+C opens this menu."
 		),
 		Activity.CONTINUE_GAME: (
-			"Continue Game lists unfinished offline and Lichess sessions. Lichess games reconnect and synchronize "
-			"before moves are enabled. Choose a saved PGN to resume an offline game."
+			"Continue a game lists unfinished offline and Lichess sessions. If Lichess games have not been checked, "
+			"choose Check Lichess for ongoing games. Lichess reconnects and synchronizes before moves are enabled. "
+			"Choose a saved PGN to resume an offline game."
 		),
 		Activity.OFFLINE: (
-			"Offline chess: use New game to choose analysis, local players, or an engine opponent. Use the game "
-			"controls to pause, undo, save, or resume. Escape returns to the menu without closing the game."
+			"New offline game always opens setup for a new local game. Choose analysis, local players, or an engine "
+			"opponent. Use Continue a game to resume an existing game. Escape returns to the menu."
 		),
 		Activity.ONLINE: (
 			"Play Online: connect to Lichess in your browser, review challenges and ongoing games, or create a "
 			"challenge. Moves are confirmed by the Lichess game stream. Escape returns to the menu without resigning."
 		),
 		Activity.REVIEW_ANALYZE: (
-			"Review and Analyze: open or resume a PGN, navigate the move history, and use engine analysis only "
-			"when the current account and game context permit it."
+			"Review and Analyze: open or resume a PGN and navigate its move history. Local and PGN engine analysis "
+			"does not require a Lichess account check; engine assistance is unavailable in your own active or "
+			"correspondence game."
 		),
 		Activity.SETTINGS: (
 			"Settings: edit default offline opponent, color, clock, increment, and orientation. Engine preferences "
@@ -194,8 +200,8 @@ def context_help_text(activity: Activity) -> str:
 		Activity.WATCH_LIVE: (
 			"Watch Live: choose a currently running Arena tournament, load its ongoing games, and open one in the "
 			"read-only spectator board. Use Shift+A/D to review moves, End for latest confirmed game history, and "
-			"Home to return to the latest available live position. Engine analysis is disabled while your account "
-			"has an active competitive game."
+			"Home to return to the latest available live position. Engine analysis on watched public games does not "
+			"require a Lichess account check. Engine assistance stays disabled on your own active or correspondence game."
 		),
 		Activity.OFFICIAL_BROADCASTS: (
 			"Official broadcasts: search Lichess official chess events, choose a tournament round and game, and follow "

@@ -1,5 +1,7 @@
 # ChessBeacon Activity-Aware Modes Design
 
+> **Policy update (2026-12-02):** The later user clarification supersedes the account-activity engine restriction below. Engine recommendations for offline analysis, PGN review, and watched public spectator games do not require a Lichess account-activity check. Engine assistance remains denied in the user's own active competitive-game and correspondence contexts. The separate hypothetical-branch editing restriction for public live games remains account-aware.
+
 ## Goal
 
 Make activity selection lead directly to the appropriate interaction, preserve navigation and analysis branches across source history, and enforce source-aware capabilities at the application and owning-session boundaries. The acceptance basis is the 10 product requirements and 15 invariants in the supplied ChessBeacon requirements brief.

@@ -6,6 +6,7 @@ from importlib import import_module, util
 from urllib.parse import quote_plus
 
 import pytest
+from globalPlugins.accessibleLichess.accessible_lichess.lichess.cache import LichessDataCache
 from globalPlugins.accessibleLichess.accessible_lichess.lichess.client import (
 	AuthenticatedLichessClient,
 	LichessClient,
@@ -154,6 +155,48 @@ def test_remote_broadcast_search_uses_authenticated_study_read_client() -> None:
 	assert calls[0][0] == f"https://lichess.org/api/broadcast/search?q={quote_plus('World Chess Championship')}&page=2"
 	assert calls[0][1]["Authorization"] == "Bearer secret-token"
 	assert calls[0][2] == "GET"
+
+
+def test_broadcast_index_and_search_cache_are_scoped_and_force_refreshable() -> None:
+	module = broadcasts_module()
+	cache = LichessDataCache()
+	public_calls = []
+	payload = {
+		"tour": {
+			"id": "tour0001",
+			"name": "World Chess Championship",
+			"url": "https://lichess.org/broadcast/world-championship/tour0001",
+		},
+		"rounds": [],
+	}
+
+	def public_transport(url, timeout, headers):
+		public_calls.append(url)
+		return HTTPResponse(200, {}, (json.dumps(payload) + "\n").encode())
+
+	public = LichessClient(transport=public_transport)
+	client = module.LichessBroadcastClient(public, cache=cache)
+	assert client.list_official(threading.Event()) == client.list_official(threading.Event())
+	assert len(public_calls) == 1
+	client.list_official(threading.Event(), force_refresh=True)
+	assert len(public_calls) == 2
+
+	search_calls = []
+	search_response = {"currentPageResults": []}
+
+	def auth_transport(url, timeout, headers, method, body):
+		search_calls.append(url)
+		return HTTPResponse(200, {}, json.dumps(search_response).encode())
+
+	for account_id in ("user-1", "user-1", "user-2"):
+		search = module.LichessBroadcastClient(
+			public,
+			AuthenticatedLichessClient("secret-token", transport=auth_transport),
+			cache=cache,
+			account_id=account_id,
+		)
+		search.search("World Chess Championship", page=1)
+	assert len(search_calls) == 2
 
 
 def test_search_results_group_multiple_rounds_under_one_tournament() -> None:

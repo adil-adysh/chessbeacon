@@ -36,12 +36,12 @@ class MainMenuDialog(wx.Dialog):
 		heading = wx.StaticText(panel, label="Choose an activity")
 		heading.SetName("ChessBeacon main menu")
 		layout.Add(heading, 0, wx.ALL | wx.EXPAND, 12)
-		instructions = wx.StaticText(
+		self.instructions = wx.StaticText(
 			panel,
-			label="Use the arrow keys to choose an activity, then press Enter. Escape returns to the previous screen.",
+			label="Use the arrow keys to choose an activity, then press Enter. Escape closes this menu.",
 		)
-		instructions.Wrap(480)
-		layout.Add(instructions, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 12)
+		self.instructions.Wrap(480)
+		layout.Add(self.instructions, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 12)
 		self.account_status = wx.StaticText(panel, label=account_status_label(None))
 		self.account_status.SetName("Lichess account status")
 		layout.Add(self.account_status, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 12)
@@ -58,8 +58,8 @@ class MainMenuDialog(wx.Dialog):
 		self.open_button.SetName("Open selected ChessBeacon activity")
 		self.open_button.Bind(wx.EVT_BUTTON, lambda _event: self._activate_selection())
 		buttons.Add(self.open_button, 0, wx.RIGHT, 8)
-		self.back_button = wx.Button(panel, wx.ID_CANCEL, label="Back")
-		self.back_button.SetName("Return to the previous ChessBeacon screen")
+		self.back_button = wx.Button(panel, wx.ID_CANCEL, label="Close menu")
+		self.back_button.SetName("Close the ChessBeacon main menu")
 		self.back_button.Bind(wx.EVT_BUTTON, lambda _event: self._back_once())
 		buttons.Add(self.back_button)
 		layout.Add(buttons, 0, wx.ALL | wx.ALIGN_RIGHT, 12)
@@ -84,6 +84,23 @@ class MainMenuDialog(wx.Dialog):
 
 	def set_account_status(self, username: str | None) -> None:
 		self.account_status.SetLabel(account_status_label(username))
+
+	def set_return_action(self, can_return: bool) -> None:
+		if can_return:
+			self.back_button.SetLabel("Return to previous activity")
+			self.back_button.SetName("Return to the previous ChessBeacon activity")
+			self.instructions.SetLabel(
+				"Use the arrow keys to choose an activity, then press Enter. Escape or Return to previous activity "
+				"goes back to the last ChessBeacon activity."
+			)
+		else:
+			self.back_button.SetLabel("Close menu")
+			self.back_button.SetName("Close the ChessBeacon main menu")
+			self.instructions.SetLabel(
+				"Use the arrow keys to choose an activity, then press Enter. Escape or Close menu hides this menu."
+			)
+		self.instructions.Wrap(480)
+		self.Layout()
 
 	def _activate_selection(self) -> None:
 		selection = self.activity_list.GetSelection()

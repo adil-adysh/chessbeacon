@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from time import monotonic
 from typing import Any
 from urllib.parse import quote, urlencode
+
+from .cache import LichessDataCache
 
 _REALTIME_LIMITS = {0, 15, 30, 45, 60, 90}
 _DECLINE_REASONS = {
@@ -37,17 +40,29 @@ class ChallengeLists:
 class LichessChallenges:
 	"""Board API challenge operations. Call from a worker, not NVDA UI callbacks."""
 
-	def __init__(self, api):
+	def __init__(self, api, *, clock=monotonic, cache_ttl_seconds: float = 15):
 		self._api = api
+		self._cache = LichessDataCache(capacity=1, clock=clock)
+		self._cache_ttl_seconds = cache_ttl_seconds
+		self._cache_key = ("account", "challenges")
 
-	def list_challenges(self) -> ChallengeLists:
+	def list_challenges(self, *, force_refresh: bool = False) -> ChallengeLists:
+		cached = self._cache.get_fresh(self._cache_key)
+		if cached is not None and not force_refresh:
+			return cached.value
+		generation = self._cache.begin_refresh(self._cache_key)
 		data: Any = self._api.get_json("/api/challenge")
 		if not isinstance(data, dict):
 			raise ValueError("Lichess challenge list response must be an object")
-		return ChallengeLists(
+		result = ChallengeLists(
 			self._parse_list(data.get("in"), "challenger"),
 			self._parse_list(data.get("out"), "destUser"),
 		)
+		self._cache.put_if_current(self._cache_key, generation, result, self._cache_ttl_seconds)
+		return result
+
+	def invalidate_cache(self) -> None:
+		self._cache.invalidate(self._cache_key)
 
 	def create(
 		self,
@@ -69,18 +84,21 @@ class LichessChallenges:
 		if color not in {"white", "black", "random"}:
 			raise ValueError("color must be white, black, or random")
 		path = f"/api/challenge/{quote(username.strip(), safe='')}"
-		return self._api.open_stream(
-			path,
-			method="POST",
-			form={
-				"rated": str(rated).lower(),
-				"clock.limit": str(initial_seconds),
-				"clock.increment": str(increment_seconds),
-				"color": color,
-				"variant": "standard",
-				"keepAliveStream": "true",
-			},
-		)
+		try:
+			return self._api.open_stream(
+				path,
+				method="POST",
+				form={
+					"rated": str(rated).lower(),
+					"clock.limit": str(initial_seconds),
+					"clock.increment": str(increment_seconds),
+					"color": color,
+					"variant": "standard",
+					"keepAliveStream": "true",
+				},
+			)
+		finally:
+			self.invalidate_cache()
 
 	def accept(self, challenge_id: str, color: str | None = None) -> None:
 		path = self._challenge_path(challenge_id, "accept")
@@ -88,15 +106,24 @@ class LichessChallenges:
 			if color not in {"white", "black"}:
 				raise ValueError("color must be white or black")
 			path += "?" + urlencode({"color": color})
-		self._api.post(path)
+		try:
+			self._api.post(path)
+		finally:
+			self.invalidate_cache()
 
 	def decline(self, challenge_id: str, *, reason: str = "generic") -> None:
 		if reason not in _DECLINE_REASONS:
 			raise ValueError("unsupported challenge decline reason")
-		self._api.post_form(self._challenge_path(challenge_id, "decline"), {"reason": reason})
+		try:
+			self._api.post_form(self._challenge_path(challenge_id, "decline"), {"reason": reason})
+		finally:
+			self.invalidate_cache()
 
 	def cancel(self, challenge_id: str) -> None:
-		self._api.post(self._challenge_path(challenge_id, "cancel"))
+		try:
+			self._api.post(self._challenge_path(challenge_id, "cancel"))
+		finally:
+			self.invalidate_cache()
 
 	@staticmethod
 	def _valid_initial_time(seconds: int) -> bool:

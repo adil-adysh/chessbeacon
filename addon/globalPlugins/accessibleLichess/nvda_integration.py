@@ -83,6 +83,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 				self._navigation.remember_square(self._dialog.controller.focused_square)
 			self._menu.set_account_status(self._dialog.account_username if self._dialog is not None else None)
 			self._coordinator.show_menu()
+			self._menu.set_return_action(self._navigation.can_return_to_previous_activity)
 		except Exception:
 			log.exception("Could not create the ChessBeacon main menu")
 			self._announce_application("Unable to open the ChessBeacon main menu.")
@@ -130,9 +131,10 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 				gui.mainFrame,
 				self._dialog.controller,
 				self._dialog.engine_service,
-				self._dialog._engine_options(),
+				self._dialog.engine_options,
 				self._speech,
 				analysis_job_manager=self._dialog.analysis_job_manager,
+				cache=self._dialog.lichess_data_cache,
 			)
 			self._watch_live_window = browser
 			try:
@@ -148,6 +150,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 				self._navigation.close_current_dialog()
 			if self._menu is not None and not self._terminated:
 				self._menu.set_account_status(self._dialog.account_username if self._dialog is not None else None)
+				self._menu.set_return_action(self._navigation.can_return_to_previous_activity)
 				self._menu.show()
 				self._menu.focus()
 
@@ -183,6 +186,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 				self._navigation.close_current_dialog()
 			if self._menu is not None and not self._terminated:
 				self._menu.set_account_status(self._dialog.account_username if self._dialog is not None else None)
+				self._menu.set_return_action(self._navigation.can_return_to_previous_activity)
 				self._menu.show()
 				self._menu.focus()
 
@@ -236,7 +240,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		account_connected = False
 		online_games: tuple[OngoingGameSummary, ...] = ()
 		if dialog is not None:
-			account_connected = dialog._online_account is not None
+			account_connected = dialog.account_username is not None
 			snapshot = dialog.session.snapshot
 			offline_session_available = (
 				not dialog.session.settings.analysis_only
@@ -282,7 +286,11 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			choice = choices[0]
 		activity = (
 			Activity.ONLINE
-			if choice.source in (ContinueSource.ONLINE_GAME, ContinueSource.CONNECT_ACCOUNT)
+			if choice.source in (
+				ContinueSource.ONLINE_GAME,
+				ContinueSource.CONNECT_ACCOUNT,
+				ContinueSource.CHECK_ONLINE_GAMES,
+			)
 			else Activity.OFFLINE
 		)
 		self._show_workspace(activity, setup_new_game=False)
@@ -290,6 +298,8 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			self._dialog.continue_online_game(choice.game_id)
 		elif choice.source is ContinueSource.SAVED_PGN and self._dialog is not None:
 			self._dialog._resume_pgn()
+		elif choice.source is ContinueSource.CHECK_ONLINE_GAMES and self._dialog is not None:
+			self._dialog.refresh_account_lists()
 	def _on_dialog_destroy(self, dialog: ChessDialog) -> None:
 		if self._dialog is dialog:
 			self._dialog = None

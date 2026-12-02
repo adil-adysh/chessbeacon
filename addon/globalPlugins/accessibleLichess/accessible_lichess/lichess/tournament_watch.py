@@ -7,6 +7,7 @@ from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from urllib.parse import quote
 
+from .cache import LichessDataCache
 from .client import LichessClient, LichessStream
 from .transport import Transport, urllib_transport
 
@@ -62,6 +63,18 @@ class TournamentWatchEvent:
 	game: TournamentGame | None = None
 	processed_games: int | None = None
 	error: str | None = None
+	request_id: int | None = None
+	tournament_id: str | None = None
+
+
+@dataclass
+class _DiscoveryRequest:
+	request_id: int
+	kind: str
+	cancel: threading.Event
+	tournament_id: str | None = None
+	stream: LichessStream | None = None
+	thread: threading.Thread | None = None
 
 
 def parse_tournament_id(value: str) -> str:
@@ -129,15 +142,39 @@ def parse_live_tournament_game(payload: object) -> TournamentGame | None:
 class LichessTournamentClient:
 	"""Public tournament API wrapper. Call methods from worker threads."""
 
-	def __init__(self, *, transport: Transport = urllib_transport, timeout: float = 10.0):
+	def __init__(
+		self,
+		*,
+		transport: Transport = urllib_transport,
+		timeout: float = 10.0,
+		cache: LichessDataCache | None = None,
+	):
 		self._client = LichessClient(transport=transport, timeout=timeout)
+		self._cache = cache or LichessDataCache()
 
-	def current_tournaments(self) -> tuple[ArenaTournament, ...]:
+	def current_tournaments(
+		self,
+		*,
+		force_refresh: bool = False,
+		refresh_generation: int | None = None,
+	) -> tuple[ArenaTournament, ...]:
+		cache_key = ("public", "arena-tournaments", "started")
+		generation = refresh_generation
+		cached = self._cache.get_fresh(cache_key)
+		if cached is not None and not force_refresh:
+			return cached.value
+		if generation is None:
+			generation = self._cache.begin_refresh(cache_key)
 		try:
 			payload = json.loads(self._client.get_text("/api/tournament", accept="application/json"))
 		except json.JSONDecodeError as error:
 			raise ValueError("Lichess tournament list contains invalid JSON") from error
-		return parse_active_tournaments(payload)
+		tournaments = parse_active_tournaments(payload)
+		self._cache.put_if_current(cache_key, generation, tournaments, ttl_seconds=15)
+		return tournaments
+
+	def begin_tournament_refresh(self) -> int:
+		return self._cache.begin_refresh(("public", "arena-tournaments", "started"))
 
 	def live_games(self, tournament_id: str, cancel_event: threading.Event) -> Iterator[TournamentGame]:
 		with self.open_live_games_stream(tournament_id) as stream:
@@ -164,20 +201,33 @@ class TournamentDiscoveryService:
 		self._events = queue.Queue(maxsize=queue_limit)
 		self._join_timeout = join_timeout
 		self._lock = threading.Lock()
-		self._cancel = threading.Event()
 		self._done = threading.Event()
 		self._done.set()
-		self._active_stream: LichessStream | None = None
-		self._thread: threading.Thread | None = None
+		self._closed = False
+		self._next_request_id = 0
+		self._requests: dict[int, _DiscoveryRequest] = {}
+		self._latest_request: dict[str, int] = {}
 
-	def refresh_tournaments(self) -> None:
-		self._start(self._load_tournaments, "ChessBeacon-LichessTournaments")
-
-	def refresh_games(self, tournament_id: str) -> None:
-		tournament_id = parse_tournament_id(tournament_id)
-		self._start(
-			lambda cancel: self._load_games(tournament_id, cancel), "ChessBeacon-LichessTournamentGames"
+	def refresh_tournaments(self, *, force_refresh: bool = False) -> int:
+		generation = self._client.begin_tournament_refresh()
+		return self._start(
+			"tournaments",
+			None,
+			lambda request: self._load_tournaments(request, force_refresh, generation),
+			"ChessBeacon-LichessTournaments",
 		)
+
+	def refresh_games(self, tournament_id: str) -> int:
+		tournament_id = parse_tournament_id(tournament_id)
+		return self._start(
+			"games",
+			tournament_id,
+			lambda request: self._load_games(request, tournament_id),
+			"ChessBeacon-LichessTournamentGames",
+		)
+
+	def cancel_games(self) -> None:
+		self._cancel_latest("games")
 
 	def drain_events(self, limit: int = 64) -> tuple[TournamentWatchEvent, ...]:
 		import queue
@@ -196,82 +246,195 @@ class TournamentDiscoveryService:
 		return self._done.wait(timeout)
 
 	def close(self) -> None:
-		self._cancel.set()
 		with self._lock:
-			stream = self._active_stream
-			thread = self._thread
-		if stream is not None:
-			stream.close()
-		if thread is not None and thread is not threading.current_thread():
-			thread.join(self._join_timeout)
+			self._closed = True
+			requests = tuple(self._requests.values())
+			self._latest_request.clear()
+			streams = []
+			threads = []
+			for request in requests:
+				request.cancel.set()
+				if request.stream is not None:
+					streams.append(request.stream)
+				if request.thread is not None:
+					threads.append(request.thread)
+		for stream in streams:
+			self._close_stream_async(stream)
+		for thread in threads:
+			if thread is not threading.current_thread():
+				thread.join(self._join_timeout)
+		with self._lock:
+			if not self._requests:
+				self._done.set()
 
-	def _start(self, target, name: str) -> None:
+	def _start(self, kind: str, tournament_id: str | None, target, name: str) -> int:
+		old_stream = None
+		start_error = None
 		with self._lock:
-			if self._thread is not None and self._thread.is_alive():
-				raise RuntimeError("a tournament request is already running")
-			self._cancel = threading.Event()
+			if self._closed:
+				raise RuntimeError("tournament discovery service is closed")
+			old_id = self._latest_request.get(kind)
+			old_request = self._requests.get(old_id) if old_id is not None else None
+			if old_request is not None:
+				old_request.cancel.set()
+				old_stream = old_request.stream
+			self._next_request_id += 1
+			request = _DiscoveryRequest(
+				self._next_request_id,
+				kind,
+				threading.Event(),
+				tournament_id,
+			)
+			self._requests[request.request_id] = request
+			self._latest_request[kind] = request.request_id
 			self._done.clear()
-			self._thread = threading.Thread(
+			request.thread = threading.Thread(
 				target=self._run,
-				args=(target, self._cancel),
+				args=(request, target),
 				name=name,
 				daemon=True,
 			)
-			self._thread.start()
+			try:
+				request.thread.start()
+			except RuntimeError as error:
+				request.cancel.set()
+				self._requests.pop(request.request_id, None)
+				if self._latest_request.get(kind) == request.request_id:
+					self._latest_request.pop(kind, None)
+				if not self._requests:
+					self._done.set()
+				start_error = error
+		if old_stream is not None:
+			self._close_stream_async(old_stream)
+		if start_error is not None:
+			raise start_error
+		return request.request_id
 
-	def _run(self, target, cancel: threading.Event) -> None:
+	def _cancel_latest(self, kind: str) -> None:
+		stream = None
+		with self._lock:
+			request_id = self._latest_request.pop(kind, None)
+			request = self._requests.get(request_id) if request_id is not None else None
+			if request is not None:
+				request.cancel.set()
+				stream = request.stream
+		if stream is not None:
+			self._close_stream_async(stream)
+
+	def _run(self, request: _DiscoveryRequest, target) -> None:
 		try:
-			target(cancel)
+			target(request)
 		except (OSError, RuntimeError, TimeoutError, ValueError) as error:
-			if not cancel.is_set():
-				self._publish(TournamentWatchEvent("error", error=str(error)))
+			if not request.cancel.is_set():
+				self._publish(
+					request,
+					TournamentWatchEvent(
+						"error",
+						error=str(error),
+						request_id=request.request_id,
+						tournament_id=request.tournament_id,
+					),
+				)
 		finally:
-			self._done.set()
+			with self._lock:
+				self._requests.pop(request.request_id, None)
+				if not self._requests:
+					self._done.set()
 
-	def _load_tournaments(self, cancel: threading.Event) -> None:
-		tournaments = self._client.current_tournaments()
-		if not cancel.is_set():
-			self._publish(TournamentWatchEvent("tournaments", tournaments=tournaments))
-			self._publish(TournamentWatchEvent("tournaments_complete"))
+	def _load_tournaments(
+		self,
+		request: _DiscoveryRequest,
+		force_refresh: bool,
+		generation: int,
+	) -> None:
+		tournaments = self._client.current_tournaments(
+			force_refresh=force_refresh,
+			refresh_generation=generation,
+		)
+		if not request.cancel.is_set():
+			self._publish(
+				request,
+				TournamentWatchEvent("tournaments", tournaments=tournaments, request_id=request.request_id),
+			)
+			self._publish(
+				request,
+				TournamentWatchEvent("tournaments_complete", request_id=request.request_id),
+			)
 
-	def _load_games(self, tournament_id: str, cancel: threading.Event) -> None:
+	def _load_games(self, request: _DiscoveryRequest, tournament_id: str) -> None:
 		stream = self._client.open_live_games_stream(tournament_id)
 		with self._lock:
-			self._active_stream = stream
-			cancelled_while_opening = self._cancel.is_set() or cancel.is_set()
+			request.stream = stream
+			cancelled_while_opening = self._closed or request.cancel.is_set()
 		if cancelled_while_opening:
 			stream.close()
 			return
 		seen: set[str] = set()
 		processed = 0
 		try:
-			for payload in stream.iter_events(cancel):
-				if cancel.is_set():
+			for payload in stream.iter_events(request.cancel):
+				if request.cancel.is_set():
 					return
 				processed += 1
 				game = parse_live_tournament_game(payload)
 				if game is not None and game.game_id not in seen:
 					seen.add(game.game_id)
-					self._publish(TournamentWatchEvent("game", game=game))
+					self._publish(
+						request,
+						TournamentWatchEvent(
+							"game",
+							game=game,
+							request_id=request.request_id,
+							tournament_id=tournament_id,
+						),
+					)
 				elif processed % 50 == 0:
-					self._publish(TournamentWatchEvent("progress", processed_games=processed))
-			if not cancel.is_set():
-				self._publish(TournamentWatchEvent("games_complete", processed_games=processed))
+					self._publish(
+						request,
+						TournamentWatchEvent(
+							"progress",
+							processed_games=processed,
+							request_id=request.request_id,
+							tournament_id=tournament_id,
+						),
+					)
+			if not request.cancel.is_set():
+				self._publish(
+					request,
+					TournamentWatchEvent(
+						"games_complete",
+						processed_games=processed,
+						request_id=request.request_id,
+						tournament_id=tournament_id,
+					),
+				)
 		finally:
 			stream.close()
 			with self._lock:
-				if self._active_stream is stream:
-					self._active_stream = None
+				if request.stream is stream:
+					request.stream = None
 
-	def _publish(self, event: TournamentWatchEvent) -> None:
+	def _publish(self, request: _DiscoveryRequest, event: TournamentWatchEvent) -> None:
 		import queue
 
-		while not self._cancel.is_set():
+		while self._request_is_current(request):
 			try:
 				self._events.put(event, timeout=0.05)
 				return
 			except queue.Full:
 				continue
+
+	def _request_is_current(self, request: _DiscoveryRequest) -> bool:
+		with self._lock:
+			return (
+				not self._closed
+				and not request.cancel.is_set()
+				and self._latest_request.get(request.kind) == request.request_id
+			)
+
+	@staticmethod
+	def _close_stream_async(stream: LichessStream) -> None:
+		threading.Thread(target=stream.close, name="ChessBeaconTournamentStreamClose", daemon=True).start()
 
 
 def _player_name(value: object, color: str) -> str | None:

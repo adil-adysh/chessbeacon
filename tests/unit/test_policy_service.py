@@ -56,7 +56,7 @@ def test_policy_denial_emits_only_the_action_and_stable_reason_code() -> None:
 	sink = RecordingSink()
 	service = PolicyService(diagnostic_sink=sink)
 	service.register_active_competitive_game("private-game-id")
-	decision = service.evaluate(request())
+	decision = service.evaluate(request(context=GameContext.ACTIVE_COMPETITIVE_GAME))
 
 	assert not decision.allowed
 	event = sink.events[-1]
@@ -74,23 +74,25 @@ def test_failing_diagnostic_sink_does_not_change_policy_decision() -> None:
 	service = PolicyService(diagnostic_sink=FailingSink())
 	service.register_active_competitive_game("private-game-id")
 
-	decision = service.evaluate(request())
+	decision = service.evaluate(request(context=GameContext.ACTIVE_COMPETITIVE_GAME))
 
 	assert not decision.allowed
 	assert decision.reason_code is PolicyReasonCode.ACCOUNT_ACTIVE_COMPETITIVE_GAME
 
 
-def test_unknown_relevant_account_activity_blocks_engine_until_authoritative_reconcile() -> None:
+def test_unknown_relevant_account_activity_blocks_sensitive_engine_context_until_reconcile() -> None:
 	service = PolicyService()
 	service.mark_account_activity_unknown()
+	competitive_request = request(context=GameContext.ACTIVE_COMPETITIVE_GAME)
 
-	blocked = service.evaluate(request())
+	blocked = service.evaluate(competitive_request)
 	assert not blocked.allowed
 	assert blocked.reason_code is PolicyReasonCode.ACCOUNT_ACTIVITY_UNKNOWN
 
 	service.reconcile_active_competitive_games(())
-	allowed = service.evaluate(request())
-	assert allowed.allowed
+	context_denied = service.evaluate(competitive_request)
+	assert not context_denied.allowed
+	assert context_denied.reason_code is PolicyReasonCode.CONTEXT_RESTRICTED
 
 
 def test_hypothetical_branch_editing_does_not_require_engine_access() -> None:
@@ -192,7 +194,7 @@ def test_protected_account_marker_rejects_empty_id_segments() -> None:
 		decode_protected_account_marker("game-a,,game-b")
 
 
-def test_account_activity_is_shared_across_source_contexts() -> None:
+def test_engine_account_checks_are_skipped_only_for_exempt_source_contexts() -> None:
 	service = PolicyService()
 	service.reconcile_active_competitive_games({"correspondence-1"})
 
@@ -202,8 +204,15 @@ def test_account_activity_is_shared_across_source_contexts() -> None:
 		GameContext.LIVE_SPECTATOR,
 	):
 		decision = service.evaluate(request(context=context))
-		assert not decision.allowed
-		assert decision.reason_code is PolicyReasonCode.ACCOUNT_ACTIVE_COMPETITIVE_GAME
+		assert decision.allowed
+
+	competitive = service.evaluate(request(context=GameContext.ACTIVE_COMPETITIVE_GAME))
+	assert not competitive.allowed
+	assert competitive.reason_code is PolicyReasonCode.ACCOUNT_ACTIVE_COMPETITIVE_GAME
+
+	correspondence = service.evaluate(request(context=GameContext.CORRESPONDENCE_GAME))
+	assert not correspondence.allowed
+	assert correspondence.reason_code is PolicyReasonCode.CORRESPONDENCE_RESTRICTED
 
 
 def test_correspondence_context_has_a_stable_restriction_reason() -> None:
@@ -281,7 +290,7 @@ def test_require_preserves_reason_code_on_policy_error() -> None:
 	assert error.value.reason_code is PolicyReasonCode.ACCOUNT_ACTIVE_COMPETITIVE_GAME
 
 
-def test_shared_service_guards_offline_pgn_and_retained_workspaces() -> None:
+def test_shared_service_keeps_offline_pgn_and_retained_workspaces_available() -> None:
 	service = PolicyService()
 	offline = ChessController(policy_service=service)
 	pgn = ChessController(policy_service=service)
@@ -290,9 +299,7 @@ def test_shared_service_guards_offline_pgn_and_retained_workspaces() -> None:
 	service.mark_account_activity_unknown()
 
 	for controller in (offline, pgn, retained):
-		with pytest.raises(PermissionError) as error:
-			controller.require_capability(Capability.ENGINE_RECOMMENDATIONS)
-		assert error.value.reason_code is PolicyReasonCode.ACCOUNT_ACTIVITY_UNKNOWN
+		controller.require_capability(Capability.ENGINE_RECOMMENDATIONS)
 
 	service.reconcile_active_competitive_games(())
 	for controller in (offline, pgn, retained):
@@ -300,9 +307,7 @@ def test_shared_service_guards_offline_pgn_and_retained_workspaces() -> None:
 
 	service.register_active_competitive_game("saved-correspondence-game")
 	for controller in (offline, pgn, retained):
-		with pytest.raises(PermissionError) as error:
-			controller.require_capability(Capability.ENGINE_RECOMMENDATIONS)
-		assert error.value.reason_code is PolicyReasonCode.ACCOUNT_ACTIVE_COMPETITIVE_GAME
+		controller.require_capability(Capability.ENGINE_RECOMMENDATIONS)
 
 
 def test_branch_and_preview_engine_actions_share_engine_analysis_rule() -> None:

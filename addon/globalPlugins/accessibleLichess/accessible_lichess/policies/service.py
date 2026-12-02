@@ -103,6 +103,17 @@ _ENGINE_ACTIONS = frozenset(
 	}
 )
 
+_ENGINE_CONTEXTS_WITHOUT_ACCOUNT_CHECK = frozenset(
+	{
+		GameContext.OFFLINE_ANALYSIS,
+		GameContext.ENGINE_ANALYSIS,
+		GameContext.LOCAL_ENGINE_GAME,
+		GameContext.COMPLETED_GAME_REVIEW,
+		GameContext.TRAINING,
+		GameContext.LIVE_SPECTATOR,
+	}
+)
+
 UNKNOWN_ACCOUNT_ACTIVITY_MARKER = "__unknown_account_activity__"
 
 _EXPLANATIONS = {
@@ -110,10 +121,10 @@ _EXPLANATIONS = {
 	PolicyReasonCode.CORRESPONDENCE_RESTRICTED: "Engine assistance is disabled during correspondence games.",
 	PolicyReasonCode.CONTEXT_RESTRICTED: "Analyze mode or engine assistance is unavailable in this game context.",
 	PolicyReasonCode.ACCOUNT_ACTIVE_COMPETITIVE_GAME: (
-		"Engine assistance is disabled while your account has an active competitive game."
+		"This analysis action is restricted while your account has an active competitive game."
 	),
 	PolicyReasonCode.ACCOUNT_ACTIVITY_UNKNOWN: (
-		"Lichess account activity is not confirmed. Refresh your games before using engine assistance."
+		"Lichess account activity is not confirmed. Refresh your games before using this analysis action."
 	),
 	PolicyReasonCode.POSITION_NOT_WRITABLE: "The current position does not accept moves.",
 	PolicyReasonCode.AUTHORIZATION_STALE: "The source authorization is no longer current.",
@@ -188,6 +199,36 @@ class PolicyService:
 			return False
 		with self._lock:
 			return decision.policy_revision == self._revision
+
+	def engine_authorization_revision(self, context: GameContext | str) -> int:
+		"""Return the revision that can change an engine decision in this context.
+
+		Offline, PGN, and public spectator engine authorization does not depend on
+		account activity, so account-only revisions do not invalidate those jobs.
+		"""
+		context = GameContext(context)
+		with self._lock:
+			return 0 if context in _ENGINE_CONTEXTS_WITHOUT_ACCOUNT_CHECK else self._revision
+
+	@staticmethod
+	def engine_authorization_uses_account_activity(context: GameContext | str) -> bool:
+		"""Return whether account activity can affect engine authorization in a context."""
+		return GameContext(context) not in _ENGINE_CONTEXTS_WITHOUT_ACCOUNT_CHECK
+
+	def is_engine_decision_current(
+		self,
+		decision: PolicyDecision,
+		context: GameContext | str,
+	) -> bool:
+		"""Check an engine decision against only the policy state it depends on."""
+		if not isinstance(decision, PolicyDecision):
+			return False
+		context = GameContext(context)
+		with self._lock:
+			return (
+				context in _ENGINE_CONTEXTS_WITHOUT_ACCOUNT_CHECK
+				or decision.policy_revision == self._revision
+			)
 
 	def subscribe_revision_changes(self, listener: Callable[[int], None]) -> Callable[[], None]:
 		with self._lock:
@@ -307,9 +348,13 @@ class PolicyService:
 				return self._deny(PolicyReasonCode.AUTHORIZATION_STALE)
 			if request.context is GameContext.CORRESPONDENCE_GAME:
 				return self._deny(PolicyReasonCode.CORRESPONDENCE_RESTRICTED)
-			if self._active_game_ids:
+			is_engine_request = action in _ENGINE_ACTIONS or capability is Capability.ENGINE_RECOMMENDATIONS
+			needs_account_check = not (
+				is_engine_request and request.context in _ENGINE_CONTEXTS_WITHOUT_ACCOUNT_CHECK
+			)
+			if needs_account_check and self._active_game_ids:
 				return self._deny(PolicyReasonCode.ACCOUNT_ACTIVE_COMPETITIVE_GAME)
-			if self._account_relevant and not self._account_authoritative:
+			if needs_account_check and self._account_relevant and not self._account_authoritative:
 				return self._deny(PolicyReasonCode.ACCOUNT_ACTIVITY_UNKNOWN)
 
 		if capability is not None and not capability_allowed(request.context, capability):

@@ -2,6 +2,10 @@ from __future__ import annotations
 
 import pytest
 
+from addon.globalPlugins.accessibleLichess.accessible_lichess.ui.account_control_state import (
+	AccountControlState,
+	account_control_presentation,
+)
 from addon.globalPlugins.accessibleLichess.accessible_lichess.ui.navigation import (
 	MAIN_MENU_ENTRIES,
 	Activity,
@@ -77,6 +81,55 @@ def test_navigation_model_does_not_own_game_sessions() -> None:
 
 	assert not hasattr(model, "session")
 	assert not hasattr(model, "close_session")
+
+
+@pytest.mark.parametrize(
+	("state", "status", "connect_label", "disconnect_label", "connect_enabled", "disconnect_enabled"),
+	[
+		(AccountControlState(), "Not connected", "Connect account", "Disconnect and log out", True, False),
+		(
+			AccountControlState(username="Ada"),
+			"Connected as Ada",
+			"Connect account",
+			"Disconnect and log out",
+			False,
+			True,
+		),
+		(
+			AccountControlState(connecting=True),
+			"Connecting to Lichess…",
+			"Connecting…",
+			"Disconnect and log out",
+			False,
+			False,
+		),
+		(
+			AccountControlState(message="Connection failed: offline"),
+			"Connection failed: offline",
+			"Connect account",
+			"Disconnect and log out",
+			True,
+			False,
+		),
+		(
+			AccountControlState(username="Ada", disconnecting=True),
+			"Disconnecting from Lichess…",
+			"Connect account",
+			"Disconnecting…",
+			False,
+			False,
+		),
+	],
+)
+def test_account_control_presentation_has_stable_status_and_actions(
+	state, status, connect_label, disconnect_label, connect_enabled, disconnect_enabled
+) -> None:
+	presentation = account_control_presentation(state)
+	assert presentation.status == status
+	assert presentation.connect_label == connect_label
+	assert presentation.disconnect_label == disconnect_label
+	assert presentation.connect_enabled is connect_enabled
+	assert presentation.disconnect_enabled is disconnect_enabled
 
 
 def test_open_rejects_non_activity_values() -> None:

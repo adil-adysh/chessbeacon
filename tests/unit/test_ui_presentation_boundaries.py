@@ -29,6 +29,17 @@ def test_spectator_dialogs_do_not_import_global_plugin() -> None:
 	assert not any("nvda_integration" in module for module in imports)
 
 
+def test_spectator_account_actions_use_the_public_workspace_contract() -> None:
+	source = (UI / "spectator_dialogs.py").read_text(encoding="utf-8")
+	assert "_online_account" not in source
+	assert "_online_oauth" not in source
+	assert "_connect_lichess" not in source
+	assert "_disconnect_lichess" not in source
+	assert "connect_account()" in source
+	assert "workspace.disconnect_account" in source
+	assert "authenticated_client()" in source
+
+
 def test_global_plugin_reexports_the_dialog_compatibility_names() -> None:
 	path = Path("addon/globalPlugins/accessibleLichess/nvda_integration.py")
 	tree = ast.parse(path.read_text(encoding="utf-8"))
