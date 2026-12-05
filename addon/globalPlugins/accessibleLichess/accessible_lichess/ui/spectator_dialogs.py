@@ -17,6 +17,7 @@ from ..application.analysis_orchestrator import AnalysisOrchestrator, AnalysisRe
 from ..application.board_workspace import BoardWorkspaceSession
 from ..application.commands import BoardCommand, CommandResult, execute_board_command
 from ..application.engine_line_viewer import EngineLineViewer
+from ..application.exploration_dsl import ExplorationRequest
 from ..application.interaction_mode import InteractionMode, InteractionModeState
 from ..application.position_sources import (
 	OfficialBroadcastPositionSource,
@@ -1792,7 +1793,7 @@ class WatchGameDialog(wx.Dialog):
 		else:
 			self._announce_view()
 
-	def _start_branch_exploration(self, name: str, argument: str | None) -> bool:
+	def _start_branch_exploration(self, name: str, request: ExplorationRequest) -> bool:
 		try:
 			if self._analysis_mode_state.mode not in {InteractionMode.VIEW, InteractionMode.ANALYZE}:
 				raise ValueError("Engine lines can be inspected in View or Analyze mode")
@@ -1819,8 +1820,7 @@ class WatchGameDialog(wx.Dialog):
 			policy_revision = self._account_guard.policy_service.engine_authorization_revision(
 				authorization_context
 			)
-			path_text, length_text = (argument or "").split("|", 1)
-			plies = int(length_text)
+			plies = request.plies
 			self.analysis_modes.clear_exploration_lines()
 			self.engine_controller.stop_analysis()
 			is_current = lambda searched_position_id: (
@@ -1847,8 +1847,8 @@ class WatchGameDialog(wx.Dialog):
 				authorization_context,
 				result,
 			)
-			if name == "analysis_lines":
-				count = int(path_text)
+			if request.line_count is not None:
+				count = request.line_count
 				request_speech = format_exploration_request((), plies, line_count=count)
 				self.analysis_orchestrator.start_exploration(
 					root_fen,
@@ -1864,7 +1864,7 @@ class WatchGameDialog(wx.Dialog):
 					callback=callback,
 				)
 			else:
-				rank_path = tuple(int(rank) for rank in path_text.split(">"))
+				rank_path = request.rank_path
 				request_speech = format_exploration_request(rank_path, plies)
 				self.analysis_orchestrator.start_exploration(
 					root_fen,

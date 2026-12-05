@@ -8,6 +8,7 @@ from ..policies.capabilities import Capability, GameContext, PolicyError
 from .analysis_modes import AnalysisModeCoordinator
 from .commands import BoardCommand, CommandResult
 from .diagnostics import DiagnosticEvent, DiagnosticKind, DiagnosticSink, record_diagnostic
+from .exploration_dsl import ExplorationRequest
 from .interaction_mode import InteractionMode
 from .position_sources import HistoryNavigator, MoveSubmitter, PositionReader
 from .workspace import (
@@ -37,7 +38,7 @@ class BoardWorkspaceSession:
 		before_mode_change: Callable[[InteractionMode], None],
 		before_branch_change: Callable[[], None],
 		on_branch_position_changed: Callable[[AnalysisNode], None],
-		start_exploration: Callable[[str, str | None], _CommandOutcome],
+		start_exploration: Callable[[str, ExplorationRequest], _CommandOutcome],
 		request_branch_analysis: Callable[[str, int], _CommandOutcome],
 		cycle_engine_variation: Callable[[bool], _CommandOutcome],
 		stop_analysis: Callable[[], _CommandOutcome],
@@ -409,7 +410,13 @@ class BoardWorkspaceSession:
 			self.analysis_modes.require_engine_access()
 			if self.analysis_modes.mode_state.mode is InteractionMode.ANALYZE:
 				self._require_valid_branch_context()
-			return self._as_result(self._start_exploration(name, command.argument))
+			if command.exploration is None:
+				return CommandResult(False, False, "Enter a valid exploration command, such as line 2>1(4).")
+			try:
+				command.exploration.validate(multiple=name == "analysis_lines")
+			except ValueError as error:
+				return CommandResult(False, False, str(error))
+			return self._as_result(self._start_exploration(name, command.exploration))
 		if name == "analysis_select_line":
 			if self.analysis_modes.mode_state.mode not in {InteractionMode.VIEW, InteractionMode.ANALYZE}:
 				return CommandResult(False, False, "Engine lines can be inspected in View or Analyze mode.")

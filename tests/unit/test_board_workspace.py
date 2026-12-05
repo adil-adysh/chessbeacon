@@ -14,6 +14,7 @@ from globalPlugins.accessibleLichess.accessible_lichess.application.commands imp
 	execute_board_command,
 )
 from globalPlugins.accessibleLichess.accessible_lichess.application.diagnostics import DiagnosticKind
+from globalPlugins.accessibleLichess.accessible_lichess.application.exploration_dsl import ExplorationRequest
 from globalPlugins.accessibleLichess.accessible_lichess.application.interaction_mode import (
 	InteractionMode,
 	InteractionModeState,
@@ -372,10 +373,10 @@ def test_stale_coordinator_branch_is_unavailable_outside_analyze_mode(command: s
 def test_line_preview_runs_in_view_and_requires_explicit_analyze_insertion() -> None:
 	workspace, source, mode, _views, _shown, _updates, _stops, exploration, _analysis = _workspace()
 	line = type("Line", (), {"rank_path": (1,), "san_moves": ("e4",), "uci_moves": ("e2e4",)})()
-	result = workspace.dispatch(BoardCommand("analysis_line", "1|4"))
+	result = workspace.dispatch(BoardCommand("analysis_line", exploration=ExplorationRequest(4, (1,))))
 	assert result.accepted is True
 	assert mode.mode is InteractionMode.VIEW
-	assert exploration == [("analysis_line", "1|4")]
+	assert exploration == [("analysis_line", ExplorationRequest(4, (1,)))]
 
 	workspace.analysis_modes.set_exploration_lines(
 		(line,), root_fen=source.fen, position_id=source.cursor_id
@@ -414,9 +415,9 @@ def test_async_exploration_result_and_source_specific_fallback_keep_clear_policy
 		start_exploration=lambda name, argument: exploration.append((name, argument)) or accepted_pending
 	)
 
-	result = workspace.dispatch(BoardCommand("analysis_line", "2|4"))
+	result = workspace.dispatch(BoardCommand("analysis_line", exploration=ExplorationRequest(4, (2,))))
 	assert result is accepted_pending
-	assert exploration == [("analysis_line", "2|4")]
+	assert exploration == [("analysis_line", ExplorationRequest(4, (2,)))]
 
 	assert workspace.dispatch(BoardCommand("mode_analyze")).accepted
 	branch_result = workspace.dispatch(BoardCommand("analysis_eval"))

@@ -3,20 +3,20 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from ..chess_core.board import parse_square
+from .exploration_dsl import EXPLORATION_ACTIONS, ExplorationRequest, parse_exploration
 
 _UCI_MOVE = re.compile(r"^[a-h][1-8][a-h][1-8][qrbn]?$", re.IGNORECASE)
 _SAN_MOVE = re.compile(
 	r"^(?:O-O(?:-O)?|0-0(?:-0)?|(?:[KQRBN](?:[a-h][1-8]|[a-h]|[1-8])?x?|[a-h]?x?)[a-h][1-8](?:=[QRBN])?[+#]?)$",
 	re.IGNORECASE,
 )
-_EXPLORATION = re.compile(r"^(line|nextline|lines)\s+(.+?)\s*\(\s*(\d+)\s*(m)?\s*\)$", re.IGNORECASE)
-_RANK_PATH = re.compile(r"^\d+(?:\s*>\s*\d+)*$")
 
 
 @dataclass(frozen=True)
 class BoardCommand:
 	name: str
 	argument: str | None = None
+	exploration: ExplorationRequest | None = None
 
 
 @dataclass(frozen=True)
@@ -81,30 +81,9 @@ def parse_board_command(text: str) -> BoardCommand:
 			return BoardCommand("analysis_branch" if name == "branch" else "analysis_redo", parts[1])
 		if len(parts) == 2:
 			raise ValueError(f"{name.capitalize()} branch choice must be between 1 and 4")
-	if name in ("line", "lines", "nextline"):
-		match = _EXPLORATION.fullmatch(text.strip())
-		if match is None:
-			raise ValueError("Use line <rank-path>(<plies>), lines <count>(<plies>), or nextline <rank-path>(<plies>)")
-		kind, path_or_count, length_text, is_moves = match.groups()
-		length = int(length_text) * (2 if is_moves else 1)
-		if length < 1 or length > 20:
-			raise ValueError("Exploration length must be between 1 and 20 plies")
-		kind = kind.lower()
-		if kind == "lines":
-			if not path_or_count.isdigit() or not 1 <= int(path_or_count) <= 4:
-				raise ValueError("Candidate count must be between 1 and 4")
-			return BoardCommand("analysis_lines", f"{int(path_or_count)}|{length}")
-		if not _RANK_PATH.fullmatch(path_or_count):
-			raise ValueError("Rank path must contain ranks 1 through 4 separated by >")
-		ranks = tuple(int(rank.strip()) for rank in path_or_count.split(">"))
-		if len(ranks) > 8 or any(rank < 1 or rank > 4 for rank in ranks):
-			raise ValueError("Rank paths allow 1 to 8 selectors, each between 1 and 4")
-		if len(ranks) > length:
-			raise ValueError("Exploration length cannot be shorter than its rank path")
-		return BoardCommand(
-			"analysis_nextline" if kind == "nextline" else "analysis_line",
-			f"{'>'.join(map(str, ranks))}|{length}",
-		)
+	if name in EXPLORATION_ACTIONS:
+		request = parse_exploration(text.strip(), multiple=name == "lines")
+		return BoardCommand(EXPLORATION_ACTIONS[name], exploration=request)
 	if name == "selectline" and len(parts) == 2 and parts[1].isdigit():
 		rank = int(parts[1])
 		if 1 <= rank <= 4:

@@ -6,6 +6,7 @@ from globalPlugins.accessibleLichess.accessible_lichess.application.commands imp
 	execute_board_command,
 	parse_board_command,
 )
+from globalPlugins.accessibleLichess.accessible_lichess.application.exploration_dsl import ExplorationRequest
 from globalPlugins.accessibleLichess.accessible_lichess.chess_core.board import (
 	BoardState,
 	resolve_move_notation,
@@ -69,11 +70,11 @@ def test_parse_board_command_rejects_non_text_input() -> None:
 		("view", BoardCommand("mode_view")),
 		("ANALYZE", BoardCommand("mode_analyze")),
 		("play", BoardCommand("mode_play")),
-		("line 1(4)", BoardCommand("analysis_line", "1|4")),
-		("line 2 > 1 > 2 ( 6 )", BoardCommand("analysis_line", "2>1>2|6")),
-		("line 1(4m)", BoardCommand("analysis_line", "1|8")),
-		("lines 4(8)", BoardCommand("analysis_lines", "4|8")),
-		("nextline 2>1(4)", BoardCommand("analysis_nextline", "2>1|4")),
+		("line 1(4)", BoardCommand("analysis_line", exploration=ExplorationRequest(4, (1,)))),
+		("line 2 > 1 > 2 ( 6 )", BoardCommand("analysis_line", exploration=ExplorationRequest(6, (2, 1, 2)))),
+		("line 1(4m)", BoardCommand("analysis_line", exploration=ExplorationRequest(8, (1,)))),
+		("lines 4(8)", BoardCommand("analysis_lines", exploration=ExplorationRequest(8, line_count=4))),
+		("nextline 2>1(4)", BoardCommand("analysis_nextline", exploration=ExplorationRequest(4, (2, 1)))),
 		("selectline 3", BoardCommand("analysis_select_line", "3")),
 		("readline", BoardCommand("analysis_read_line")),
 		("insertline", BoardCommand("analysis_insert_line")),
@@ -233,3 +234,22 @@ def test_resolve_move_notation_rejects_illegal_input_without_mutation(notation: 
 		resolve_move_notation(board, notation)
 
 	assert board.fen() == before
+
+
+def test_exploration_rejects_oversized_input_with_actionable_error():
+	with pytest.raises(ValueError, match="too long"):
+		parse_board_command("line " + "1" * 5000 + "(4)")
+
+
+@pytest.mark.parametrize(
+	("request_data", "multiple"),
+	[
+		(ExplorationRequest(0, (1,)), False),
+		(ExplorationRequest(4, (5,)), False),
+		(ExplorationRequest(4, (1,), line_count=1), True),
+		(ExplorationRequest(4), False),
+	],
+)
+def test_exploration_request_rejects_invalid_direct_construction(request_data, multiple):
+	with pytest.raises(ValueError):
+		request_data.validate(multiple=multiple)
