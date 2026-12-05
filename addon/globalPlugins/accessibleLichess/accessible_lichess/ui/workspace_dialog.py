@@ -3945,6 +3945,7 @@ class ChessDialog(wx.Dialog):
 			self._pending_engine_action = None
 			self.engine_controller.enable_auto_analysis(
 				options,
+				progressive=True,
 				callback=lambda result: wx.CallAfter(self._on_engine_result, result, options.verbosity),
 			)
 			self.engine_status.SetLabel("Automatic analysis enabled")
@@ -4103,6 +4104,10 @@ class ChessDialog(wx.Dialog):
 
 	def _on_engine_result(self, result: AnalysisResult, verbosity: str) -> None:
 		if self._engine_shutdown or not self.engine_controller.is_result_current(result):
+			return
+		if result.status is AnalysisStatus.PROVISIONAL:
+			if result.variations:
+				self.engine_status.SetLabel(f"Provisional. {format_variation(result.variations[0], 'minimal')}")
 			return
 		self.engine_status.SetLabel(result.status.value.replace("_", " ").capitalize())
 		if result.status is AnalysisStatus.ERROR:

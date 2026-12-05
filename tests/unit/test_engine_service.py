@@ -840,3 +840,40 @@ def test_node_budget_is_sent_to_uci_without_a_time_limit(tmp_path) -> None:
 		assert engine.analysis_limit.time is None
 	finally:
 		service.shutdown()
+
+
+def test_progressive_analysis_reports_one_preview_then_the_final_ranking(tmp_path):
+	class StreamingAnalysis(FakeAnalysis):
+		def __iter__(self):
+			yield {**self.multipv[0], "depth": 2}
+			yield {**self.multipv[0], "depth": 4}
+			yield {**self.multipv[0], "depth": 6}
+
+	class StreamingEngine(FakeEngine):
+		def analysis(self, board, limit, *, multipv=None):
+			initial = super().analysis(board, limit, multipv=multipv)
+			return StreamingAnalysis(initial.multipv)
+
+	engine = StreamingEngine()
+	service = _service(engine_factory=lambda *_args, **_kwargs: engine)
+	finished = threading.Event()
+	results = []
+
+	def collect(result):
+		results.append(result)
+		if result.status is AnalysisStatus.COMPLETE:
+			finished.set()
+
+	try:
+		search_id = service.start_analysis(
+			chess.STARTING_FEN, _options(tmp_path, multipv=2),
+			position_id="root", callback=collect, progressive=True,
+		)
+		assert finished.wait(2)
+		assert [result.status for result in results] == [AnalysisStatus.PROVISIONAL, AnalysisStatus.COMPLETE]
+		assert results[0].depth == 4
+		assert len(results[0].variations) == 1
+		assert len(results[1].variations) == 2
+		assert all(result.search_id == search_id for result in results)
+	finally:
+		service.shutdown()

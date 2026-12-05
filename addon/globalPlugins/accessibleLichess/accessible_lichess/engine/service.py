@@ -109,6 +109,7 @@ class EngineService:
 		use_cache: bool = False,
 		request_current: Callable[[], bool] | None = None,
 		only_if_idle: bool = False,
+		progressive: bool = False,
 	) -> str | None:
 		self._require_authorized()
 		search_id = uuid.uuid4().hex
@@ -139,7 +140,8 @@ class EngineService:
 			selected_options = options or self._options
 			share_key = (
 				self._cache_key(board, selected_options)
-				if use_cache and not only_if_idle and request_current is None and selected_options is not None
+				if use_cache and not progressive and not only_if_idle
+				and request_current is None and selected_options is not None
 				else None
 			)
 			subscribers = self._subscribers
@@ -169,7 +171,7 @@ class EngineService:
 			try:
 				self._latest_analysis_future = self._executor.submit(
 					self._run_analysis, board, fen, selected_options, search_id, position_id,
-					callback, use_cache, request_current,
+					callback, use_cache, request_current, progressive,
 				)
 			except RuntimeError:
 				self._active_search_id = None
@@ -451,6 +453,7 @@ class EngineService:
 		callback: Callable[[AnalysisResult], None] | None,
 		use_cache: bool,
 		request_current: Callable[[], bool] | None,
+		progressive: bool,
 	) -> None:
 		started = time.monotonic()
 		timed_out = threading.Event()
@@ -554,6 +557,30 @@ class EngineService:
 					daemon=True,
 				).start()
 			try:
+				if progressive and callback is not None and hasattr(analysis, "__iter__"):
+					for info in analysis:
+						if info.get("multipv", 1) != 1 or not isinstance(info.get("depth"), int):
+							continue
+						if info["depth"] < 4 or "score" not in info or not info.get("pv"):
+							continue
+						variation = self._make_variation(board, info, 1, options.pv_length)
+						if variation is None or not variation.uci_moves:
+							continue
+						if request_current is not None and not request_current():
+							break
+						self._require_authorized()
+						with self._lock:
+							current = (
+								not self._shutdown and search_id == self._active_search_id
+								and search_id not in self._cancelled_searches
+							)
+						if current:
+							self._deliver(callback, AnalysisResult(
+								fen, search_id, position_id, variation.depth,
+								round((time.monotonic() - started) * 1000), info.get("nodes"),
+								(variation,), AnalysisStatus.PROVISIONAL,
+							))
+						break
 				analysis.wait()
 			finally:
 				wait_finished.set()

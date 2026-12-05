@@ -7,6 +7,7 @@ class AnalysisStatus(str, Enum):
 	IDLE = "idle"
 	STARTING = "starting"
 	ANALYZING = "analyzing"
+	PROVISIONAL = "provisional"
 	STOPPING = "stopping"
 	COMPLETE = "complete"
 	CANCELLED = "cancelled"

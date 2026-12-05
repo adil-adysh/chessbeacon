@@ -4,6 +4,7 @@ from collections.abc import Callable
 from typing import Protocol
 
 from ..application.analysis_jobs import (
+	AnalysisCompletionState,
 	AnalysisJobManager,
 	AnalysisJobTicket,
 	analysis_result_matches_ticket,
@@ -83,6 +84,7 @@ class EngineAnalysisController:
 		options: EngineOptions,
 		*,
 		callback: Callable[[AnalysisResult], None] | None = None,
+		progressive: bool = False,
 	) -> str:
 		with self._lock:
 			self._auto_generation += 1
@@ -90,7 +92,7 @@ class EngineAnalysisController:
 			self._auto_callback = callback
 			auto_generation = self._auto_generation
 		try:
-			search_id = self.start_analysis(options, callback=callback)
+			search_id = self.start_analysis(options, callback=callback, progressive=progressive)
 		except Exception:
 			with self._lock:
 				if self._auto_generation == auto_generation:
@@ -109,6 +111,7 @@ class EngineAnalysisController:
 		options: EngineOptions,
 		*,
 		callback: Callable[[AnalysisResult], None] | None = None,
+		progressive: bool = False,
 	) -> str:
 		self._position_source.require_capability(Capability.ENGINE_RECOMMENDATIONS)
 		context = self._position_source.context
@@ -158,6 +161,10 @@ class EngineAnalysisController:
 					reason_code="result_identity_or_authorization_changed",
 				)
 				return
+			if result.status is AnalysisStatus.PROVISIONAL:
+				if callback is not None:
+					callback(result)
+				return
 			if not self._job_manager.accept_result(
 				ticket,
 				authorized=self._policy_action_allowed(PolicyAction.ENGINE_RESULT_PRESENTATION),
@@ -170,7 +177,12 @@ class EngineAnalysisController:
 				callback(result)
 
 		try:
-			search_id = self._service.start_analysis(fen, options, position_id=position_id, callback=deliver)
+			if progressive:
+				search_id = self._service.start_analysis(
+					fen, options, position_id=position_id, callback=deliver, progressive=True,
+				)
+			else:
+				search_id = self._service.start_analysis(fen, options, position_id=position_id, callback=deliver)
 		except (OSError, RuntimeError, ValueError, PolicyError):
 			self._job_manager.cancel(ticket)
 			with self._lock:
@@ -230,15 +242,19 @@ class EngineAnalysisController:
 			search_is_current = result.search_id == self._active_search_id
 			ticket = self._active_job_ticket
 			policy_revision = self._active_policy_revision
+		if not search_is_current or ticket is None:
+			return False
+		if result.status is AnalysisStatus.PROVISIONAL:
+			snapshot = self._job_manager.status(ticket.job_id)
+			if snapshot is None or snapshot.completion is not AnalysisCompletionState.PENDING:
+				return False
 		policy_is_current = (
 			self._policy_service is None
 			or policy_revision is not None
 			and self._engine_authorization_revision(self._position_source.context) == policy_revision
 		)
 		return (
-			search_is_current
-			and ticket is not None
-			and self._job_manager.is_current(ticket)
+			self._job_manager.is_current(ticket)
 			and ticket.source_position_id == result.position_id
 			and self._source_identity_is_current(ticket)
 			and ticket.authorization_context == self._position_source.context.value

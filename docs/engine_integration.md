@@ -74,3 +74,5 @@ Automated tests use mocked UCI engines. NVDA/wx focus and speech behavior, a rea
 12. Close the dialog and disable/reload the add-on during a search. Confirm the engine process exits and no orphan remains.
 
 The optional **Nodes** setting limits each UCI search by evaluated nodes. Set it to zero to disable it. Time is used when both depth and node limits are disabled. When both depth and nodes are set, the engine can stop at either limit. Exploration stage deadlines still apply.
+
+When you explicitly start automatic analysis, the status field can show one provisional candidate while the same UCI search continues. Only the final ranking populates the candidate list or answers move commands. Automatic searches triggered by later position changes continue to report only their final results.
