@@ -6,8 +6,10 @@ import sys
 import threading
 import time
 import uuid
+from collections import OrderedDict
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError
+from dataclasses import replace
 from typing import Any
 
 import chess
@@ -26,6 +28,7 @@ from .models import (
 )
 
 log = logging.getLogger(__name__)
+_CACHE_CAPACITY = 128
 _ENGINE_OPTIONS = {"Threads": "threads", "Hash": "hash_mb"}
 
 
@@ -64,10 +67,14 @@ class EngineService:
 		self._analysis: Any | None = None
 		self._opponent_stop: Callable[[], None] | None = None
 		self._active_search_id: str | None = None
+		self._latest_analysis_id: str | None = None
 		self._cancelled_searches: set[str] = set()
 		self._status = AnalysisStatus.NOT_CONFIGURED
 		self._options: EngineOptions | None = None
 		self._shutdown = False
+		self._cache: OrderedDict[tuple, AnalysisResult] = OrderedDict()
+		self._cache_hits = 0
+		self._cache_misses = 0
 
 	def configure_engine(self, options: EngineOptions) -> Future[None]:
 		self._require_authorized()
@@ -83,17 +90,22 @@ class EngineService:
 
 	def start_analysis(
 		self,
-		fen: str,
+		fen: str | chess.Board,
 		options: EngineOptions | None = None,
 		*,
 		position_id: str,
 		callback: Callable[[AnalysisResult], None] | None = None,
+		use_cache: bool = False,
 	) -> str:
 		self._require_authorized()
 		search_id = uuid.uuid4().hex
 		self.stop_analysis()
 		try:
-			board = chess.Board(fen)
+			if isinstance(fen, chess.Board):
+				board = fen.copy(stack=True)
+				fen = board.fen()
+			else:
+				board = chess.Board(fen)
 			if not board.is_valid():
 				raise ValueError("Position is not a valid chess position")
 		except (TypeError, ValueError) as error:
@@ -107,6 +119,7 @@ class EngineService:
 				return search_id
 			selected_options = options or self._options
 			self._active_search_id = search_id
+			self._latest_analysis_id = search_id
 			self._status = AnalysisStatus.STARTING
 		try:
 			with self._lock:
@@ -117,7 +130,7 @@ class EngineService:
 				else:
 					shutdown = False
 					self._executor.submit(
-						self._run_analysis, board, fen, selected_options, search_id, position_id, callback
+						self._run_analysis, board, fen, selected_options, search_id, position_id, callback, use_cache
 					)
 		except RuntimeError as error:
 			with self._lock:
@@ -319,6 +332,22 @@ class EngineService:
 		if configured:
 			engine.configure(configured)
 
+	def cache_counts(self) -> tuple[int, int, int]:
+		"""Return cumulative hits, misses and current entry count."""
+		with self._lock:
+			return self._cache_hits, self._cache_misses, len(self._cache)
+
+	@staticmethod
+	def _cache_key(board: chess.Board, options: EngineOptions) -> tuple | None:
+		# Keep history in the key and bound its size independently of entry count.
+		if len(board.move_stack) > 512:
+			return None
+		return (
+			type(board), board.chess960, board.fen(en_passant="fen"),
+			board.root().fen(en_passant="fen"), tuple(move.uci() for move in board.move_stack),
+			options,
+		)
+
 	def _run_analysis(
 		self,
 		board: chess.Board,
@@ -327,13 +356,19 @@ class EngineService:
 		search_id: str,
 		position_id: str,
 		callback: Callable[[AnalysisResult], None] | None,
+		use_cache: bool,
 	) -> None:
 		started = time.monotonic()
 		timed_out = threading.Event()
 		try:
+			with self._lock:
+				if search_id != self._active_search_id:
+					self._cancelled_searches.discard(search_id)
+					return
 			self._require_authorized()
 			with self._lock:
 				if search_id != self._active_search_id:
+					self._cancelled_searches.discard(search_id)
 					return
 				cancelled_before_start = search_id in self._cancelled_searches
 			if cancelled_before_start:
@@ -344,6 +379,30 @@ class EngineService:
 			options = validate_engine_options(options)
 			if options.path is None:
 				raise EngineConfigurationError("Choose a UCI engine executable first")
+			cache_key = self._cache_key(board, options) if use_cache else None
+			if cache_key is not None:
+				with self._lock:
+					cached = self._cache.get(cache_key) if self._engine_path == options.path else None
+					if cached is None:
+						self._cache_misses += 1
+				if cached is not None:
+					self._require_authorized()
+					with self._lock:
+						if self._shutdown or search_id != self._active_search_id:
+							self._cancelled_searches.discard(search_id)
+							return
+						if search_id in self._cancelled_searches:
+							self._finish_cancelled(fen, search_id, position_id, callback, started)
+							return
+						self._cache_hits += 1
+						self._cache.move_to_end(cache_key)
+						self._active_search_id = None
+						self._status = AnalysisStatus.COMPLETE
+					self._deliver_authorized(callback, replace(
+						cached, search_id=search_id, position_id=position_id,
+						elapsed_ms=round((time.monotonic() - started) * 1000),
+					))
+					return
 			self._ensure_engine(options)
 			self._require_authorized()
 			with self._lock:
@@ -390,6 +449,18 @@ class EngineService:
 			if timed_out.is_set():
 				raise TimeoutError(f"Engine search exceeded {self._max_search_seconds:g} seconds")
 			infos = analysis.multipv
+			variations = tuple(
+				variation
+				for rank, info in enumerate(infos[:options.multipv], start=1)
+				if (variation := self._make_variation(board, info, rank, options.pv_length)) is not None
+			)
+			try:
+				self._require_authorized()
+			except PolicyError:
+				with self._lock:
+					cancelled = search_id in self._cancelled_searches
+				if not cancelled:
+					raise
 			with self._lock:
 				cancelled = search_id in self._cancelled_searches
 				self._cancelled_searches.discard(search_id)
@@ -398,11 +469,12 @@ class EngineService:
 					self._analysis = None
 				if was_active:
 					self._active_search_id = None
-			variations = tuple(
-				variation
-				for rank, info in enumerate(infos[:options.multipv], start=1)
-				if (variation := self._make_variation(board, info, rank, options.pv_length)) is not None
-			)
+					self._status = AnalysisStatus.CANCELLED if cancelled else AnalysisStatus.COMPLETE
+			if cancelled:
+				self._finish_cancelled(fen, search_id, position_id, callback, started)
+				return
+			if not was_active:
+				return
 			result = AnalysisResult(
 				fen=fen,
 				search_id=search_id,
@@ -411,12 +483,16 @@ class EngineService:
 				elapsed_ms=round((time.monotonic() - started) * 1000),
 				nodes=next((info["nodes"] for info in infos if isinstance(info.get("nodes"), int)), None),
 				variations=variations,
-				status=AnalysisStatus.CANCELLED if cancelled else AnalysisStatus.COMPLETE,
+				status=AnalysisStatus.COMPLETE,
 			)
-			with self._lock:
-				if was_active:
-					self._status = result.status
-			self._deliver(callback, result)
+			if cache_key is not None and len(variations) == options.multipv:
+				with self._lock:
+					if not self._shutdown and self._engine is engine:
+						self._cache[cache_key] = result
+						self._cache.move_to_end(cache_key)
+						if len(self._cache) > _CACHE_CAPACITY:
+							self._cache.popitem(last=False)
+			self._deliver_authorized(callback, result)
 		except Exception as error:
 			log.exception("UCI engine analysis failed")
 			with self._lock:
@@ -647,6 +723,7 @@ class EngineService:
 			engine = self._engine
 			self._engine = None
 			self._engine_path = None
+			self._cache.clear()
 			self._closing_engine = engine
 		if engine is None:
 			return
@@ -726,6 +803,23 @@ class EngineService:
 			status=AnalysisStatus.ERROR,
 			error=EngineErrorInfo(code=code, message=message),
 		)
+
+	def _deliver_authorized(
+		self, callback: Callable[[AnalysisResult], None] | None, result: AnalysisResult,
+	) -> None:
+		try:
+			self._require_authorized()
+		except PolicyError as error:
+			with self._lock:
+				if self._active_search_id is None and not self._shutdown:
+					self._status = AnalysisStatus.ERROR
+			result = self._error_result(
+				result.fen, result.search_id, result.position_id, "permission_denied", str(error),
+			)
+		with self._lock:
+			if self._shutdown or result.search_id != self._latest_analysis_id:
+				return
+		self._deliver(callback, result)
 
 	@staticmethod
 	def _deliver(callback: Callable[[AnalysisResult], None] | None, result: AnalysisResult) -> None:

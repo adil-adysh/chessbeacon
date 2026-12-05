@@ -15,6 +15,7 @@ from ..application.analysis_jobs import (
 from ..application.analysis_modes import AnalysisModeCoordinator, ViewSnapshot
 from ..application.analysis_orchestrator import AnalysisOrchestrator, AnalysisResultDisposition
 from ..application.board_workspace import BoardWorkspaceSession
+from ..application.command_history import CommandHistory
 from ..application.commands import BoardCommand, CommandResult, execute_board_command
 from ..application.engine_line_viewer import EngineLineViewer
 from ..application.exploration_dsl import ExplorationRequest
@@ -1036,6 +1037,7 @@ class WatchGameDialog(wx.Dialog):
 			self.board_grid.Add(button, 1, wx.EXPAND)
 		self.board_panel.SetSizer(self.board_grid)
 		board_layout.Add(self.board_panel, 1, wx.ALL | wx.EXPAND, 5)
+		self._command_history = CommandHistory()
 		self.command_input = wx.TextCtrl(board_panel, style=wx.TE_PROCESS_ENTER)
 		self.command_input.SetName("Spectator command input")
 		self.command_input.SetHint("Commands: view, analyze, line 1(4), lines 3(6), selectline 1, readline, insertline, prev, next, live")
@@ -1631,7 +1633,18 @@ class WatchGameDialog(wx.Dialog):
 
 	def _on_key(self, event: wx.KeyEvent) -> None:
 		if self.FindFocus() is self.command_input:
+			if (
+				event.AltDown() and not event.ControlDown() and not event.ShiftDown()
+				and event.GetKeyCode() in (wx.WXK_UP, wx.WXK_DOWN)
+			):
+				text = self._command_history.recall(
+					self.command_input.GetValue(), previous=event.GetKeyCode() == wx.WXK_UP,
+				)
+				self.command_input.ChangeValue(text)
+				self.command_input.SetInsertionPointEnd()
+				return
 			if event.GetKeyCode() == wx.WXK_ESCAPE:
+				self._command_history.reset_navigation()
 				self.command_input.SetValue("")
 				self._focus_square(self._focused_square)
 			else:
@@ -1723,14 +1736,16 @@ class WatchGameDialog(wx.Dialog):
 				self._announce(format_square(self._display_board, target))
 
 	def _on_command(self, _event: wx.CommandEvent) -> None:
-		result = execute_board_command(self.command_input.GetValue(), self._execute_command)
+		command_text = self.command_input.GetValue()
+		result = execute_board_command(command_text, self._execute_command)
 		if result.message:
 			self._announce(result.message)
 		if result.clear_input:
+			self._command_history.remember(command_text)
 			self.command_input.SetValue("")
 
 	def _execute_command(self, command: BoardCommand) -> bool | CommandResult:
-		if command.name in {
+		if command.name.startswith("inspect_") or command.name in {
 			"move",
 			"previous_move", "next_move", "return_live", "analysis_stop", "analysis_eval", "analysis_best",
 			"analysis_prev_line", "analysis_next_line", "mode_view", "mode_analyze", "mode_play",
@@ -1740,7 +1755,7 @@ class WatchGameDialog(wx.Dialog):
 		}:
 			return self.workspace_session.dispatch(command)
 		elif command.name == "help":
-			self._announce("Commands: view, analyze, line, lines, nextline, selectline, readline, insertline, branch, parent, root, back, undo, redo, prev, next, live, eval, best, or stop.")
+			self._announce("Commands: value, threats, mobility, compare, pieces, weakpieces, view, analyze, line, lines, nextline, selectline, readline, insertline, branch, parent, root, back, undo, redo, prev, next, live, eval, best, or stop.")
 			return True
 		else:
 			raise ValueError("That command is unavailable in the read-only spectator workspace.")
@@ -1808,10 +1823,12 @@ class WatchGameDialog(wx.Dialog):
 			if self._analysis_mode_state.mode is InteractionMode.ANALYZE and branch is None:
 				raise ValueError("Analysis branch is unavailable")
 			if branch is not None:
-				root_fen, position_id = branch.current_fen, branch.position_id
+				root_board = branch.board
+				root_fen, position_id = root_board.fen(), branch.position_id
 				base_node_id = branch.current_node_id
 			else:
 				root_fen, position_id = self._mode_source_position()
+				root_board = root_fen
 				base_node_id = None
 			if branch is not None and not self._can_edit_hypothetical():
 				raise self._source_capability_denial(Capability.HYPOTHETICAL_BRANCH_EDITING)
@@ -1851,7 +1868,7 @@ class WatchGameDialog(wx.Dialog):
 				count = request.line_count
 				request_speech = format_exploration_request((), plies, line_count=count)
 				self.analysis_orchestrator.start_exploration(
-					root_fen,
+					root_board,
 					position_id,
 					self._engine_options,
 					source_identity=source_identity,
@@ -1867,7 +1884,7 @@ class WatchGameDialog(wx.Dialog):
 				rank_path = request.rank_path
 				request_speech = format_exploration_request(rank_path, plies)
 				self.analysis_orchestrator.start_exploration(
-					root_fen,
+					root_board,
 					position_id,
 					self._engine_options,
 					source_identity=source_identity,

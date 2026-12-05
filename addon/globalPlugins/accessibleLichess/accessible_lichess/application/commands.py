@@ -12,11 +12,15 @@ _SAN_MOVE = re.compile(
 )
 
 
+INSPECTION_ARITY = {"value": 1, "threats": 1, "mobility": 1, "compare": 2, "pieces": 0, "weakpieces": 0}
+
+
 @dataclass(frozen=True)
 class BoardCommand:
 	name: str
 	argument: str | None = None
 	exploration: ExplorationRequest | None = None
+	inspection_squares: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -64,6 +68,15 @@ def parse_board_command(text: str) -> BoardCommand:
 	if not parts:
 		raise ValueError("Enter a board command")
 	name = parts[0].lower()
+	if name in INSPECTION_ARITY:
+		arity = INSPECTION_ARITY[name]
+		if len(parts) != arity + 1:
+			examples = ("", " d5", " d5 f3")
+			raise ValueError(f"Use {name}{examples[arity]}.")
+		squares = tuple(part.lower() for part in parts[1:])
+		for square in squares:
+			parse_square(square)
+		return BoardCommand(f"inspect_{name}", inspection_squares=squares)
 	if len(parts) == 1:
 		mode_actions = {
 			"view": "mode_view", "analyze": "mode_analyze", "play": "mode_play",

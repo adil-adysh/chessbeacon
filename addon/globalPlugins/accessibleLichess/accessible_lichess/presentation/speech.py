@@ -128,7 +128,9 @@ def format_exploration_request(
 def format_exploration_line(line: ExplorationLineResult) -> str:
 	rank = line.rank_path[0] if line.rank_path else 1
 	move = line.san_moves[0] if line.san_moves else "no move"
-	if line.mate is not None:
+	if line.terminal_result is not None:
+		evaluation = {"1-0": "White wins", "0-1": "Black wins", "1/2-1/2": "draw"}[line.terminal_result]
+	elif line.mate is not None:
 		evaluation = f"mate in {abs(line.mate)} for {'White' if line.mate > 0 else 'Black'}"
 	elif line.score_cp is None:
 		evaluation = "evaluation unavailable"

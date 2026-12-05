@@ -672,3 +672,76 @@ def test_search_submission_and_shutdown_are_serialized_without_losing_process_cl
 		shutdown_future.result(timeout=3)
 	assert not created.is_set() or engine.closed
 	assert not created.is_set() or engine.returncode.done()
+
+
+def test_service_withholds_engine_results_when_policy_changes_during_search(tmp_path):
+	controller = ChessController()
+	engine = FakeEngine(block=True)
+	service = _service(
+		engine_factory=lambda *_args, **_kwargs: engine,
+		authorize=lambda: controller.require_capability(Capability.ENGINE_RECOMMENDATIONS),
+	)
+	completed = threading.Event()
+	results = []
+	try:
+		service.start_analysis(
+			chess.STARTING_FEN, _options(tmp_path), position_id="position-1",
+			callback=lambda result: (results.append(result), completed.set()),
+		)
+		deadline = time.monotonic() + 2
+		while engine.analysis_handle is None and time.monotonic() < deadline:
+			time.sleep(0.005)
+		assert engine.analysis_handle is not None
+		controller.set_context(GameContext.ACTIVE_COMPETITIVE_GAME)
+		engine.analysis_handle.release.set()
+		assert completed.wait(2)
+		assert results[0].status is AnalysisStatus.ERROR
+		assert not results[0].variations
+	finally:
+		service.shutdown()
+
+
+def test_repeated_compatible_requests_reuse_search_and_rebind_identity(tmp_path):
+	class CountingEngine(FakeEngine):
+		searches = 0
+
+		def analysis(self, board, limit, *, multipv=None):
+			self.searches += 1
+			return super().analysis(board, limit, multipv=multipv)
+
+	engine = CountingEngine()
+	service = _service(engine_factory=lambda *_args, **_kwargs: engine)
+	options = _options(tmp_path, multipv=2)
+	results = []
+	try:
+		for position_id in ("original", "repeat"):
+			completed = threading.Event()
+			search_id = service.start_analysis(
+				chess.STARTING_FEN, options, position_id=position_id,
+				callback=lambda result, done=completed: (results.append(result), done.set()),
+				use_cache=True,
+			)
+			assert completed.wait(2)
+			assert results[-1].search_id == search_id
+			assert results[-1].position_id == position_id
+			assert results[-1].status == AnalysisStatus.COMPLETE
+		assert engine.searches == 1
+		assert results[0].variations == results[1].variations
+		assert service.cache_counts() == (1, 1, 1)
+
+		board = chess.Board()
+		for san in ("Nf3", "Nf6", "Ng1", "Ng8"):
+			board.push_san(san)
+		for position in (board, board.fen()):
+			completed = threading.Event()
+			service.start_analysis(
+				position, options, position_id="history",
+				callback=lambda result, done=completed: (results.append(result), done.set()),
+				use_cache=True,
+			)
+			assert completed.wait(2)
+			assert results[-1].status is AnalysisStatus.COMPLETE
+		assert engine.searches == 3
+		assert service.cache_counts() == (1, 3, 3)
+	finally:
+		service.shutdown()

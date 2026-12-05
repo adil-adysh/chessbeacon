@@ -5,8 +5,9 @@ from uuid import uuid4
 from ..chess_core.board import BoardState, resolve_move_notation
 from ..engine.branch import AnalysisNode
 from ..policies.capabilities import Capability, GameContext, PolicyError
+from ..presentation.inspection import describe_inspection
 from .analysis_modes import AnalysisModeCoordinator
-from .commands import BoardCommand, CommandResult
+from .commands import INSPECTION_ARITY, BoardCommand, CommandResult
 from .diagnostics import DiagnosticEvent, DiagnosticKind, DiagnosticSink, record_diagnostic
 from .exploration_dsl import ExplorationRequest
 from .interaction_mode import InteractionMode
@@ -358,6 +359,13 @@ class BoardWorkspaceSession:
 
 	def _dispatch_common(self, command: BoardCommand) -> CommandResult | None:
 		name = command.name
+		if name.startswith("inspect_"):
+			action = name.removeprefix("inspect_")
+			if INSPECTION_ARITY.get(action) != len(command.inspection_squares):
+				return CommandResult(False, False, "Enter a valid inspection command.")
+			self.analysis_modes.require_engine_access()
+			fen = self.snapshot().display_position.position.fen
+			return CommandResult(True, True, describe_inspection(fen, action, command.inspection_squares))
 		if (
 			name == "move"
 			and self.analysis_modes.mode_state.mode is InteractionMode.PLAY

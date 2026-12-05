@@ -36,7 +36,8 @@ class ScriptedEngineService:
 		self.pending_callback = None
 		self.block = False
 
-	def start_analysis(self, fen, options, *, position_id, callback=None):
+	def start_analysis(self, board, options, *, position_id, callback=None, use_cache=False):
+		fen = board.fen()
 		if self.active:
 			raise AssertionError("overlapping engine calls")
 		self.active = True
@@ -407,3 +408,37 @@ def test_overall_deadline_is_enforced_inside_a_stage() -> None:
 	assert results[0].error == "overall_timeout"
 	assert engine.stopped == ["search-1"]
 
+
+
+def test_final_rank_reuses_sufficient_pv_before_leaf_evaluation():
+	EngineExplorationService, _ = _exploration_types()
+	engine = ScriptedEngineService([
+		[_variation(1, ("e2e4", "e7e5", "g1f3", "b8c6"), ("e4", "e5", "Nf3", "Nc6"), 40)],
+		[_variation(1, (), (), 21)],
+	])
+	results = []
+	service = EngineExplorationService(engine)
+	service.explore_line(
+		BoardState().fen, "root", (1,), 4, EngineOptions(),
+		authorize=lambda: True, is_current=lambda _: True, callback=results.append,
+	)
+	assert len(engine.calls) == 2
+	assert results[0].lines[0].san_moves == ("e4", "e5", "Nf3", "Nc6")
+	assert results[0].lines[0].score_cp == 21
+	assert results[0].complete
+
+
+def test_terminal_child_ends_line_without_another_engine_search():
+	EngineExplorationService, _ = _exploration_types()
+	engine = ScriptedEngineService([[_variation(1, ("d8h4",), ("Qh4#",), 0)]])
+	results = []
+	service = EngineExplorationService(engine)
+	service.explore_line(
+		"rnbqkbnr/pppp1ppp/8/4p3/6P1/5P2/PPPPP2P/RNBQKBNR b KQkq g3 0 2",
+		"root", (1, 1), 4, EngineOptions(),
+		authorize=lambda: True, is_current=lambda _: True, callback=results.append,
+	)
+	assert len(engine.calls) == 1
+	assert results[0].lines[0].san_moves == ("Qh4#",)
+	assert results[0].lines[0].terminal_result == "0-1"
+	assert results[0].complete

@@ -50,7 +50,7 @@ class EngineExplorationService:
 
 	def explore_line(
 		self,
-		fen: str,
+		fen: str | chess.Board,
 		source_position_id: str,
 		rank_path: tuple[int, ...],
 		requested_plies: int,
@@ -79,7 +79,7 @@ class EngineExplorationService:
 
 	def explore_lines(
 		self,
-		fen: str,
+		fen: str | chess.Board,
 		source_position_id: str,
 		requested_count: int,
 		requested_plies: int,
@@ -129,7 +129,7 @@ class EngineExplorationService:
 		policy_revision=None,
 	) -> str:
 		try:
-			board = chess.Board(fen)
+			board = fen.copy(stack=True) if isinstance(fen, chess.Board) else chess.Board(fen)
 			if not board.is_valid():
 				raise ValueError("Position is not a valid chess position")
 		except (TypeError, ValueError) as error:
@@ -184,6 +184,15 @@ class EngineExplorationService:
 		return job_id
 
 	def _begin(self, job):
+		if job["board"].is_game_over():
+			if not self._allowed(job):
+				self._finish(job, "permission or source-position check failed")
+				return
+			if job["kind"] == "line":
+				job["line_complete"] = True
+				self._append_explicit_line(job, None)
+			self._finish(job, None)
+			return
 		if job["kind"] == "lines":
 			self._search(job, job["board"], job["requested_count"], job["plies"], "root_lines")
 		else:
@@ -192,6 +201,10 @@ class EngineExplorationService:
 	def _rank_stage(self, job):
 		if job["index"] < len(job["rank_path"]):
 			rank = job["rank_path"][job["index"]]
+			legal_count = job["board"].legal_moves.count()
+			if rank > legal_count:
+				self._finish(job, f"Rank {rank} is unavailable at a position with {legal_count} legal moves")
+				return
 			self._search(job, job["board"], rank, min(job["options"].pv_length, MAX_PLIES), "rank")
 		elif len(job["moves_uci"]) < job["plies"]:
 			remaining = job["plies"] - len(job["moves_uci"])
@@ -233,7 +246,7 @@ class EngineExplorationService:
 
 		try:
 			search_id = self._engine.start_analysis(
-				board.fen(), stage_options, position_id=stage_id, callback=receive
+				board, stage_options, position_id=stage_id, callback=receive, use_cache=True
 			)
 		except (RuntimeError, ValueError) as error:
 			self._finish(job, str(error))
@@ -268,28 +281,41 @@ class EngineExplorationService:
 		if stage in ("rank", "continuation"):
 			wanted = job["rank_path"][job["index"]] if stage == "rank" else 1
 			variation = next((item for item in variations if item.rank == wanted), None)
+			if stage == "continuation" and (variation is None or not variation.uci_moves):
+				job["line_complete"] = False
+				self._append_explicit_line(job, variation)
+				self._finish(job, None)
+				return
 			if variation is None:
 				self._finish(job, f"Requested rank {wanted} was not returned")
 				return
 			if stage == "rank":
-				moves = variation.uci_moves[:1]
-				sans = variation.san_moves[:1]
+				remaining = job["plies"] - len(job["moves_uci"])
+				last_selector = job["index"] + 1 == len(job["rank_path"])
+				pv_sufficient = last_selector and len(variation.uci_moves) >= remaining
+				count = remaining if pv_sufficient else 1
+				moves = variation.uci_moves[:count]
+				sans = variation.san_moves[:count]
+				if not moves:
+					self._finish(job, f"Requested rank {wanted} did not contain a move")
+					return
 			else:
-				moves, sans = variation.uci_moves, variation.san_moves
+				remaining = job["plies"] - len(job["moves_uci"])
+				moves, sans = variation.uci_moves[:remaining], variation.san_moves[:remaining]
 			if not self._apply_moves(job, moves, sans):
 				self._finish(job, "Engine returned an illegal variation")
 				return
 			if result.depth is not None:
 				job["depths"].append(result.depth)
-			if stage == "rank":
+			if job["board"].is_game_over():
+				job["line_complete"] = True
+				self._append_explicit_line(job, None)
+				self._finish(job, None)
+			elif stage == "rank":
 				job["index"] += 1
 				self._rank_stage(job)
-			elif len(job["moves_uci"]) < job["plies"]:
-				job["line_complete"] = False
-				self._search(job, job["board"], 1, 1, "evaluate")
 			else:
-				job["line_complete"] = True
-				self._search(job, job["board"], 1, 1, "evaluate")
+				self._rank_stage(job)
 		elif stage == "root_lines":
 			valid = []
 			for variation in variations:
@@ -300,14 +326,21 @@ class EngineExplorationService:
 			job["candidate_variations"] = valid
 			job["candidate_index"] = 0
 			self._evaluate_next_candidate(job)
-		elif stage == "candidate_evaluate":
-			candidate = job["candidate_variations"][job["candidate_index"]]
-			job["lines"].append(self._make_line(
-				job, candidate.rank, candidate.uci_moves, candidate.san_moves, job["candidate_board"],
-				variations[0] if variations else None, len(candidate.uci_moves) >= job["plies"],
-			))
-			job["candidate_index"] += 1
-			self._evaluate_next_candidate(job)
+		elif stage in {"candidate_continue", "candidate_evaluate"}:
+			variation = variations[0] if variations else None
+			board = job["candidate_board"]
+			if stage == "candidate_continue" and variation is not None and variation.uci_moves:
+				if not self._variation_is_legal(board, variation):
+					self._finish(job, "Engine returned an illegal variation")
+					return
+				remaining = job["plies"] - len(job["candidate_moves"])
+				moves = variation.uci_moves[:remaining]
+				self._apply_to_board(board, moves)
+				job["candidate_moves"] += moves
+				job["candidate_sans"] += variation.san_moves[:remaining]
+				self._continue_candidate(job)
+			else:
+				self._finish_candidate(job, variation)
 		elif stage == "evaluate":
 			if job["kind"] == "lines":
 				self._finish(job, None)
@@ -330,11 +363,26 @@ class EngineExplorationService:
 		job["candidate_board"] = board
 		job["candidate_moves"] = moves
 		job["candidate_sans"] = sans
-		if len(moves) < job["plies"]:
-			job["candidate_partial"] = True
+		self._continue_candidate(job)
+
+	def _continue_candidate(self, job):
+		board = job["candidate_board"]
+		remaining = job["plies"] - len(job["candidate_moves"])
+		if board.is_game_over():
+			self._finish_candidate(job, None)
+		elif remaining > 0:
+			self._search(job, board, 1, remaining, "candidate_continue")
 		else:
-			job["candidate_partial"] = False
-		self._search(job, board, 1, 1, "candidate_evaluate")
+			self._search(job, board, 1, 1, "candidate_evaluate")
+
+	def _finish_candidate(self, job, evaluation):
+		candidate = job["candidate_variations"][job["candidate_index"]]
+		board = job["candidate_board"]
+		moves = job["candidate_moves"]
+		complete = board.is_game_over() or len(moves) >= job["plies"]
+		self._append_line(job, candidate.rank, moves, job["candidate_sans"], board, evaluation, complete)
+		job["candidate_index"] += 1
+		self._evaluate_next_candidate(job)
 
 	def _append_explicit_line(self, job, evaluation):
 		board = job["board"]
@@ -349,6 +397,7 @@ class EngineExplorationService:
 
 	def _make_line(self, job, ranks, moves, sans, board, evaluation, complete):
 		count = len(moves)
+		outcome = board.outcome() if evaluation is None else None
 		return ExplorationLineResult(
 			rank_path=(ranks,) if isinstance(ranks, int) else tuple(ranks),
 			uci_moves=tuple(moves), san_moves=tuple(sans), final_fen=board.fen(),
@@ -358,6 +407,7 @@ class EngineExplorationService:
 			stage_depths=tuple(job["depths"]),
 			elapsed_ms=round((time.monotonic() - job["started"]) * 1000),
 			settings=job["options"], complete=complete,
+			terminal_result=outcome.result() if outcome is not None else None,
 			explanation=None if complete else f"Engine returned {count} of {job['plies']} requested plies",
 		)
 

@@ -4,6 +4,8 @@ import threading
 from collections.abc import Callable
 from enum import Enum
 
+import chess
+
 from ..engine.exploration import EngineExplorationService
 from ..engine.models import AnalysisResult, EngineOptions, ExplorationResult
 from ..engine.service import EngineService
@@ -118,7 +120,7 @@ class AnalysisOrchestrator:
 
 	def start_exploration(
 		self,
-		fen: str,
+		fen: str | chess.Board,
 		position_id: str,
 		options: EngineOptions,
 		*,

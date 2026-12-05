@@ -12,6 +12,7 @@ from globalPlugins.accessibleLichess.accessible_lichess.application.commands imp
 	BoardCommand,
 	CommandResult,
 	execute_board_command,
+	parse_board_command,
 )
 from globalPlugins.accessibleLichess.accessible_lichess.application.diagnostics import DiagnosticKind
 from globalPlugins.accessibleLichess.accessible_lichess.application.exploration_dsl import ExplorationRequest
@@ -1130,3 +1131,15 @@ def test_availability_refreshes_account_policy_and_revision_without_mutating_wor
 	assert availability.denial_reason(WorkspaceOperation.ENGINE_ANALYSIS) == expected
 	assert availability.denial_reason(WorkspaceOperation.HYPOTHETICAL_EDITING) == expected
 	assert workspace.snapshot().revision == initial_revision
+
+
+def test_positional_dsl_describes_displayed_board_and_obeys_policy():
+	workspace, *_ = _workspace()
+	result = workspace.dispatch(parse_board_command("VALUE E2"))
+	assert result.accepted
+	assert "White pawn on e2" in result.message
+	assert "2 legal moves" in result.message
+	denied, *_ = _workspace(can_use_engine=lambda: False)
+	result = denied.dispatch(parse_board_command("threats e2"))
+	assert not result.accepted
+	assert "e2" not in (result.message or "")

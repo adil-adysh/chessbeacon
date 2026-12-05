@@ -106,3 +106,21 @@ Online play currently supports standard chess and direct challenges. Broadcast r
 The **Offline game** controls create a local or engine-opponent game, pause/resume, undo, resign, restart, claim an available draw, save a PGN, and load a PGN collection for review or resume. New Game settings include player color (including random), engine strength, optional time and increment, names, and board auto-flip. A restored game starts paused; offline time does not run while ChessBeacon is closed. After choosing **against engine**, the game starts in Play automatically. Select a piece and destination with Space/Enter, or type SAN/UCI in the command field; both paths submit the human move through the offline game session, and the engine starts its reply automatically. The user does not need to type `play`. The freeform analysis board remains available separately. Online games use Lichess clocks and server-confirmed moves.
 
 See [the shortcut compatibility matrix](lichess_keyboard_compatibility.md) for context-specific support and unsupported Lichess commands, and the [Lichess Blind Mode tutorial](https://lichess.org/page/blind-mode-tutorial) for the reference interaction model.
+
+
+### Position inspection
+
+With the command field focused, press Alt+Up or Alt+Down to recall accepted commands from this board session. Enter executes the recalled command.
+
+Enter these commands in the board command field to inspect the displayed source, analysis branch, or preview. They use the same account fair-play guard as engine analysis and compute their results from the board.
+
+| Command | Result |
+| --- | --- |
+| `value d5` | Conventional material points, legal move count for the side to move, attackers, defenders, and pin status. |
+| `threats d5` | Geometric attackers and defenders, legal captures against the piece by the side to move, and pin status. |
+| `mobility d5` | Legal moves when the piece is on the side to move, plus geometric attacks and pin status. |
+| `compare d5 f3` | The same activity summary for both pieces. |
+| `pieces` | Piece counts by color and counts of pinned and undefended attacked pieces. |
+| `weakpieces` | Potential vulnerabilities based on the attacked and undefended heuristic, excluding kings. |
+
+Geometric attacks include attacks from pinned pieces. Legal moves obey turn, pins, check, and king safety. Conventional material points and the vulnerability heuristic are independent of engine evaluation.

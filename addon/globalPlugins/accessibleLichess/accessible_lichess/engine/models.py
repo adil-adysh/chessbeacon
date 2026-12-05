@@ -143,6 +143,7 @@ class ExplorationLineResult:
 	settings: EngineOptions
 	complete: bool
 	explanation: str | None = None
+	terminal_result: str | None = None
 
 	def __post_init__(self) -> None:
 		object.__setattr__(self, "rank_path", tuple(self.rank_path))
