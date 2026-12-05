@@ -44,6 +44,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		super().__init__()
 		_register_engine_config()
 		self._dialog: ChessDialog | None = None
+		self._review_dialog: ChessDialog | None = None
 		self._menu: MainMenuDialog | None = None
 		self._watch_live_window: WatchLiveDialog | None = None
 		self._broadcast_window: OfficialBroadcastsDialog | None = None
@@ -74,13 +75,14 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 					self._return_from_menu,
 					self._on_menu_destroy,
 				)
-				self._coordinator = ApplicationCoordinator(self._navigation, self._menu, self._dialog)
+				self._coordinator = ApplicationCoordinator(
+					self._navigation, self._menu,
+					self._review_dialog if self._navigation.current_activity is Activity.REVIEW_ANALYZE else self._dialog,
+				)
 			if self._menu.IsShown():
 				self._menu.Raise()
 				self._menu.focus()
 				return
-			if self._dialog is not None:
-				self._navigation.remember_square(self._dialog.controller.focused_square)
 			self._menu.set_account_status(self._dialog.account_username if self._dialog is not None else None)
 			self._coordinator.show_menu()
 			self._menu.set_return_action(self._navigation.can_return_to_previous_activity)
@@ -94,9 +96,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		if not self._navigation.can_return_to_previous_activity:
 			self._menu.hide()
 			return
-		activity = self._coordinator.return_to_previous_activity()
-		if activity is not Activity.MAIN_MENU and self._dialog is not None:
-			self._navigation.remember_square(self._dialog.controller.focused_square)
+		self._coordinator.return_to_previous_activity()
 
 	def _activate_menu_item(self, activity: Activity) -> None:
 		if activity is Activity.CONTINUE_GAME:
@@ -123,8 +123,6 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 					self._speech,
 					diagnostic_sink=self._diagnostics,
 				)
-			if self._coordinator is not None:
-				self._coordinator.set_workspace(self._dialog)
 			self._navigation.open(Activity.WATCH_LIVE)
 			self._menu.hide()
 			browser = WatchLiveDialog(
@@ -167,8 +165,6 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 					self._speech,
 					diagnostic_sink=self._diagnostics,
 				)
-			if self._coordinator is not None:
-				self._coordinator.set_workspace(self._dialog)
 			self._navigation.open(Activity.OFFICIAL_BROADCASTS)
 			self._menu.hide()
 			browser = OfficialBroadcastsDialog(gui.mainFrame, self._dialog, self._speech)
@@ -190,32 +186,42 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 				self._menu.show()
 				self._menu.focus()
 
-	def _show_workspace(self, activity: Activity, *, setup_new_game: bool = True) -> None:
+	def _show_workspace(self, activity: Activity, *, setup_new_game: bool = True) -> bool:
 		if self._terminated:
-			return
+			return False
 		try:
-			if self._dialog is None:
-				self._dialog = ChessDialog(
+			review_only = activity is Activity.REVIEW_ANALYZE
+			workspace = self._review_dialog if review_only else self._dialog
+			if workspace is None:
+				workspace = ChessDialog(
 					gui.mainFrame,
 					self._on_dialog_destroy,
 					self._show_main_menu,
 					self._show_context_help,
 					self._speech,
 					diagnostic_sink=self._diagnostics,
+					review_only=review_only,
 				)
+				if review_only:
+					self._review_dialog = workspace
+				else:
+					self._dialog = workspace
 			if self._coordinator is None:
 				if self._menu is None:
 					self._show_main_menu()
 				if self._menu is None:
-					return
-				self._coordinator = ApplicationCoordinator(self._navigation, self._menu, self._dialog)
+					return False
+				self._coordinator = ApplicationCoordinator(self._navigation, self._menu, workspace)
 			else:
-				self._coordinator.set_workspace(self._dialog)
-			self._dialog.controller.select_square(self._navigation.remembered_square)
+				self._coordinator.set_workspace(workspace)
 			self._coordinator.open_activity(activity, setup_new_game=setup_new_game)
 		except Exception:
-			log.exception("Could not open ChessBeacon activity %s", activity.value)
+			log.exception(f"Could not open ChessBeacon activity {activity.value}")
+			self._navigation.close_current_dialog()
+			self._show_main_menu()
 			self._announce_application("Unable to open that ChessBeacon activity.")
+			return False
+		return True
 
 	def _show_context_help(self, activity: Activity) -> None:
 		wx.MessageBox(context_help_text(activity), "ChessBeacon Help", wx.OK | wx.ICON_INFORMATION, self._menu)
@@ -293,7 +299,8 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			)
 			else Activity.OFFLINE
 		)
-		self._show_workspace(activity, setup_new_game=False)
+		if not self._show_workspace(activity, setup_new_game=False):
+			return
 		if choice.source is ContinueSource.ONLINE_GAME and choice.game_id is not None and self._dialog is not None:
 			self._dialog.continue_online_game(choice.game_id)
 		elif choice.source is ContinueSource.SAVED_PGN and self._dialog is not None:
@@ -303,8 +310,11 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 	def _on_dialog_destroy(self, dialog: ChessDialog) -> None:
 		if self._dialog is dialog:
 			self._dialog = None
-			if self._coordinator is not None:
-				self._coordinator.set_workspace(None)
+		elif self._review_dialog is dialog:
+			self._review_dialog = None
+		if self._coordinator is not None and self._coordinator.workspace is dialog:
+			self._navigation.close_current_dialog()
+			self._coordinator.set_workspace(None)
 
 	def _on_menu_destroy(self, menu: wx.Window) -> None:
 		if self._menu is menu:
@@ -331,14 +341,15 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		if self._menu is not None:
 			menu, self._menu = self._menu, None
 			wx.CallAfter(menu.Destroy)
-		if self._dialog is not None:
-			dialog = self._dialog
-			try:
-				dialog._shutdown_engine()
-			except Exception:
-				log.exception("Could not stop the chess engine during add-on termination")
-			wx.CallAfter(self._destroy_dialog, dialog)
-			self._dialog = None
+		for dialog in (self._dialog, self._review_dialog):
+			if dialog is not None:
+				try:
+					dialog._shutdown_engine()
+				except Exception:
+					log.exception("Could not stop the chess engine during add-on termination")
+				wx.CallAfter(self._destroy_dialog, dialog)
+		self._dialog = None
+		self._review_dialog = None
 		super().terminate()
 
 	@staticmethod

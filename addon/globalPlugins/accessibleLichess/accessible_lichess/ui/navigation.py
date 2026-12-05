@@ -188,9 +188,8 @@ def context_help_text(activity: Activity) -> str:
 			"challenge. Moves are confirmed by the Lichess game stream. Escape returns to the menu without resigning."
 		),
 		Activity.REVIEW_ANALYZE: (
-			"Review and Analyze: open or resume a PGN and navigate its move history. Local and PGN engine analysis "
-			"does not require a Lichess account check; engine assistance is unavailable in your own active or "
-			"correspondence game."
+			"Review and Analyze: open a PGN and navigate its move history, or explore a position on the local "
+			"analysis board. Configure a local UCI engine for evaluation and candidate moves."
 		),
 		Activity.SETTINGS: (
 			"Settings: edit default offline opponent, color, clock, increment, and orientation. Engine preferences "

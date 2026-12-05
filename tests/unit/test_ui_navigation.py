@@ -340,7 +340,7 @@ def test_main_menu_exposes_a_tournament_watching_destination() -> None:
 		Activity.HELP,
 	]
 	watch_live = next(entry for entry in MAIN_MENU_ENTRIES if entry.activity is Activity.WATCH_LIVE)
-	assert watch_live.label == "Watch Live"
+	assert watch_live.label == "Watch an Arena game"
 	assert "tournament" in watch_live.description.casefold()
 	assert "games" in watch_live.description.casefold()
 
@@ -348,8 +348,8 @@ def test_main_menu_exposes_a_tournament_watching_destination() -> None:
 def test_menu_list_item_names_include_a_concise_purpose_once() -> None:
 	labels = menu_accessible_labels()
 
-	assert labels[1] == "Play Offline — Start or resume local chess"
-	assert labels[2] == "Play Online — Lichess games and challenges"
+	assert labels[1] == "New offline game — Choose settings and start a local chess game"
+	assert labels[2] == "Play online — Manage Lichess games, challenges, and account"
 	assert len(labels) == len(set(labels)) == 8
 
 
@@ -379,7 +379,7 @@ def test_continue_game_offers_saved_game_when_no_active_game_is_known() -> None:
 	assert "connect" in choices[1].label.casefold()
 
 
-def test_connected_account_with_no_games_offers_direct_saved_game_only() -> None:
+def test_connected_account_with_no_known_games_can_refresh() -> None:
 	choices = continue_game_choices(
 		offline_session_available=False,
 		active_online_game_id=None,
@@ -387,8 +387,10 @@ def test_connected_account_with_no_games_offers_direct_saved_game_only() -> None
 		account_connected=True,
 	)
 
-	assert len(choices) == 1
-	assert choices[0].source is ContinueSource.SAVED_PGN
+	assert [choice.source for choice in choices] == [
+		ContinueSource.SAVED_PGN,
+		ContinueSource.CHECK_ONLINE_GAMES,
+	]
 
 
 def test_continue_game_lists_all_distinct_sessions_with_online_details() -> None:

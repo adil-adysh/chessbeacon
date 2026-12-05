@@ -21,6 +21,7 @@ from globalPlugins.accessibleLichess.accessible_lichess.policies.capabilities im
 	Capability,
 	GameContext,
 	PolicyAction,
+	PolicyReasonCode,
 )
 from globalPlugins.accessibleLichess.accessible_lichess.policies.service import (
 	PolicyRequest,
@@ -255,7 +256,8 @@ def test_stream_reconnect_invalidates_older_account_refresh_and_preserves_unknow
 		source_capabilities=frozenset({Capability.ENGINE_RECOMMENDATIONS}),
 	))
 	assert not fence.accepts(old_refresh)
-	assert decision.allowed
+	assert not decision.allowed
+	assert decision.reason_code is PolicyReasonCode.ACCOUNT_ACTIVITY_UNKNOWN
 
 
 def test_disconnect_after_empty_reconcile_saves_unknown_before_restart() -> None:
@@ -283,7 +285,8 @@ def test_disconnect_after_empty_reconcile_saves_unknown_before_restart() -> None
 		context=GameContext.OFFLINE_ANALYSIS,
 		source_capabilities=frozenset({Capability.ENGINE_RECOMMENDATIONS}),
 	))
-	assert decision.allowed
+	assert not decision.allowed
+	assert decision.reason_code is PolicyReasonCode.ACCOUNT_ACTIVITY_UNKNOWN
 
 
 @pytest.mark.parametrize(

@@ -158,10 +158,14 @@ class ChessDialog(wx.Dialog):
 		on_help: Callable[[Activity], None],
 		speech: SpeechCoordinator | None = None,
 		diagnostic_sink: DiagnosticSink | None = None,
+		*,
+		review_only: bool = False,
 	):
 		display = wx.GetDisplaySize()
 		size = (min(1440, max(800, display.width - 48)), min(900, max(560, display.height - 80)))
-		super().__init__(parent, title="ChessBeacon", size=size, style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER)
+		title = "ChessBeacon — Review & Analyze" if review_only else "ChessBeacon"
+		super().__init__(parent, title=title, size=size, style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER)
+		self._review_only = review_only
 		self.SetMinSize((min(size[0], 960), min(size[1], 640)))
 		self.Centre()
 		self._diagnostic_sink = diagnostic_sink
@@ -215,14 +219,11 @@ class ChessDialog(wx.Dialog):
 		self._analysis_square = self.controller.focused_square
 		self._analysis_move_origin: str | None = None
 		self._branch_analysis_auto = False
-		self._unsubscribe_policy_revision = self.controller.policy_service.subscribe_revision_changes(
-			self._on_policy_revision_changed
-		)
 		self._selection_before_variation = self.controller.focused_square
 		self._on_destroy = on_destroy
 		self._on_menu = on_menu
 		self._on_help = on_help
-		self._activity = Activity.OFFLINE
+		self._activity = Activity.REVIEW_ANALYZE if review_only else Activity.OFFLINE
 		self._focus_policy = FocusPolicy()
 		self._speech = speech or SpeechCoordinator()
 		self._speech_session_id = f"workspace-{uuid4().hex}"
@@ -235,7 +236,7 @@ class ChessDialog(wx.Dialog):
 		)
 		self._ray_indexes = {True: 0, False: 0}
 		self._ray_square = self.controller.focused_square
-		self._online_closed = False
+		self._online_closed = review_only
 		self._lichess_data_cache = LichessDataCache()
 		self._online_oauth: LichessOAuth | None = None
 		self._online_api: AuthenticatedLichessClient | None = None
@@ -270,35 +271,7 @@ class ChessDialog(wx.Dialog):
 		self._account_status_notice: str | None = None
 		self._last_account_list_update: datetime | None = None
 		self._challenge_streams_lock = threading.Lock()
-		self._active_game_guard = WindowsCredentialStore("ChessBeacon/Lichess/ActiveGame")
-		self._active_game_guard_policy_revision: int | None = None
-		try:
-			stored_game_ids = self._active_game_guard.load()
-			stored_activity = decode_protected_account_marker(stored_game_ids)
-		except OSError:
-			stored_game_ids = None
-			stored_activity = None
-			self.controller.policy_service.mark_account_activity_unknown()
-			self._active_game_guard_saved = False
-		except ValueError:
-			stored_game_ids = None
-			stored_activity = None
-			self.controller.policy_service.mark_account_activity_unknown()
-			self._active_game_guard_saved = False
-		else:
-			self._active_game_guard_saved = True
-		self._guarded_game_ids = (
-			set(stored_activity.active_game_ids) if stored_activity is not None else set()
-		)
-		if stored_activity is not None and stored_activity.relevant:
-			self.controller.policy_service.restore_active_games(self._guarded_game_ids)
-		for game_id in sorted(self._guarded_game_ids):
-			self.controller.register_active_competitive_game(game_id)
-		if self._active_game_guard_saved:
-			self._active_game_guard_policy_revision = self.controller.policy_service.revision
-		active_game_id = min(self._guarded_game_ids, default=None)
-		if active_game_id:
-			self.controller.begin_online_game(active_game_id)
+		active_game_id = self._restore_active_game_guard() if not review_only else None
 		panel = wx.Panel(self)
 		layout = wx.BoxSizer(wx.HORIZONTAL)
 		board_container = wx.Panel(panel)
@@ -353,27 +326,29 @@ class ChessDialog(wx.Dialog):
 		board_container.SetSizer(board_layout)
 		self.activity_notebook = wx.Notebook(panel)
 		self.activity_notebook.SetName("ChessBeacon activity workspace")
-		self.offline_panel = self._new_activity_page("Play Offline")
-		offline_layout = wx.BoxSizer(wx.VERTICAL)
-		self._build_game_controls(self.offline_panel, offline_layout)
-		self.offline_panel.SetSizer(offline_layout)
-		self.offline_panel.FitInside()
-		self.online_panel = self._new_activity_page("Play Online")
-		online_layout = wx.BoxSizer(wx.VERTICAL)
-		self._build_online_controls(self.online_panel, online_layout)
-		self.online_panel.SetSizer(online_layout)
-		self.online_panel.FitInside()
+		if not review_only:
+			self.offline_panel = self._new_activity_page("Play Offline")
+			offline_layout = wx.BoxSizer(wx.VERTICAL)
+			self._build_game_controls(self.offline_panel, offline_layout)
+			self.offline_panel.SetSizer(offline_layout)
+			self.offline_panel.FitInside()
+			self.online_panel = self._new_activity_page("Play Online")
+			online_layout = wx.BoxSizer(wx.VERTICAL)
+			self._build_online_controls(self.online_panel, online_layout)
+			self.online_panel.SetSizer(online_layout)
+			self.online_panel.FitInside()
 		self.review_panel = self._new_activity_page("Review & Analyze")
 		review_layout = wx.BoxSizer(wx.VERTICAL)
 		self._build_review_controls(self.review_panel, review_layout)
 		self._build_engine_controls(self.review_panel, review_layout)
 		self.review_panel.SetSizer(review_layout)
 		self.review_panel.FitInside()
-		self.settings_panel = self._new_activity_page("Settings")
-		settings_layout = wx.BoxSizer(wx.VERTICAL)
-		self._build_settings_controls(self.settings_panel, settings_layout)
-		self.settings_panel.SetSizer(settings_layout)
-		self.settings_panel.FitInside()
+		if not review_only:
+			self.settings_panel = self._new_activity_page("Settings")
+			settings_layout = wx.BoxSizer(wx.VERTICAL)
+			self._build_settings_controls(self.settings_panel, settings_layout)
+			self.settings_panel.SetSizer(settings_layout)
+			self.settings_panel.FitInside()
 		layout.Add(board_container, 3, wx.ALL | wx.EXPAND, 8)
 		layout.Add(self.activity_notebook, 2, wx.ALL | wx.EXPAND, 8)
 		panel.SetSizer(layout)
@@ -438,12 +413,49 @@ class ChessDialog(wx.Dialog):
 		)
 		self._clock_timer = wx.Timer(self)
 		self.Bind(wx.EVT_TIMER, self._on_clock_timer, self._clock_timer)
-		self._clock_timer.Start(1000)
 		self._render_all()
 		self._update_game_controls()
-		self._online_timer.Start(250)
+		self._unsubscribe_policy_revision = self.controller.policy_service.subscribe_revision_changes(
+			self._on_policy_revision_changed
+		)
+		self._clock_timer.Start(1000)
+		if not review_only:
+			self._update_account_controls()
+			self._online_timer.Start(250)
 		if active_game_id:
 			self.online_game_status.SetLabel("A prior Lichess game may still be active. Connect to restore its state.")
+
+	def _restore_active_game_guard(self) -> str | None:
+		self._active_game_guard = WindowsCredentialStore("ChessBeacon/Lichess/ActiveGame")
+		self._active_game_guard_policy_revision: int | None = None
+		try:
+			stored_game_ids = self._active_game_guard.load()
+			stored_activity = decode_protected_account_marker(stored_game_ids)
+		except OSError:
+			stored_game_ids = None
+			stored_activity = None
+			self.controller.policy_service.mark_account_activity_unknown()
+			self._active_game_guard_saved = False
+		except ValueError:
+			stored_game_ids = None
+			stored_activity = None
+			self.controller.policy_service.mark_account_activity_unknown()
+			self._active_game_guard_saved = False
+		else:
+			self._active_game_guard_saved = True
+		self._guarded_game_ids = (
+			set(stored_activity.active_game_ids) if stored_activity is not None else set()
+		)
+		if stored_activity is not None and stored_activity.relevant:
+			self.controller.policy_service.restore_active_games(self._guarded_game_ids)
+		for game_id in sorted(self._guarded_game_ids):
+			self.controller.register_active_competitive_game(game_id)
+		if self._active_game_guard_saved:
+			self._active_game_guard_policy_revision = self.controller.policy_service.revision
+		active_game_id = min(self._guarded_game_ids, default=None)
+		if active_game_id:
+			self.controller.begin_online_game(active_game_id)
+		return active_game_id
 
 	@property
 	def _branch_analysis_search_id(self) -> str | None:
@@ -818,6 +830,10 @@ class ChessDialog(wx.Dialog):
 		return True
 
 	def show_activity(self, activity: Activity) -> None:
+		if self._review_only:
+			if activity is not Activity.REVIEW_ANALYZE:
+				raise ValueError("The review workspace only supports Review & Analyze")
+			return
 		page = workspace_page_for(activity)
 		self.activity_notebook.SetSelection({
 			WorkspacePage.OFFLINE: 0,
@@ -1953,6 +1969,9 @@ class ChessDialog(wx.Dialog):
 		layout.Add(section, 0, wx.ALL | wx.EXPAND, 8)
 
 	def _update_game_controls(self) -> None:
+		self.return_button.Enable(self.controller.mode is AppMode.PGN_REVIEW)
+		if self._review_only:
+			return
 		snapshot = self.session.snapshot
 		analysis_only = self.session.settings.analysis_only
 		self.pause_button.SetLabel("Resume" if snapshot.status.value == "paused" else "Pause")
@@ -1961,7 +1980,6 @@ class ChessDialog(wx.Dialog):
 		self.resign_button.Enable(not analysis_only)
 		self.undo_button.Enable("undo" in {action.value for action in snapshot.actions})
 		self.claim_button.Enable(not analysis_only and "claimDraw" in {action.value for action in snapshot.actions})
-		self.return_button.Enable(self.controller.mode is AppMode.PGN_REVIEW)
 		result = snapshot.result.result if snapshot.result is not None else None
 		self.game_status.SetLabel(format_game_status(
 			side_to_move=snapshot.turn,
@@ -2200,6 +2218,7 @@ class ChessDialog(wx.Dialog):
 		outer.Add(buttons, 0, wx.ALL | wx.EXPAND, 8)
 		dialog.SetSizer(outer)
 		try:
+			wx.CallAfter(opponent.SetFocus)
 			if dialog.ShowModal() != wx.ID_OK:
 				return None
 			analysis_only = opponent.GetSelection() == 0
@@ -2413,7 +2432,8 @@ class ChessDialog(wx.Dialog):
 			self._render_all()
 			self._update_game_controls()
 			self.focus_selected_square()
-			self._announce("PGN review opened. Use Shift+D for the next move, then Return to game.")
+			return_label = "Return to analysis board" if self._review_only else "Return to game"
+			self._announce(f"PGN review opened. Use Shift+D for the next move, or {return_label}.")
 			return
 		if not game.resumable:
 			self._announce(game.resume_error or "This game cannot be resumed.")
@@ -2450,7 +2470,7 @@ class ChessDialog(wx.Dialog):
 		self._render_all()
 		self._update_game_controls()
 		self.focus_selected_square()
-		self._announce("Returned to the current game.")
+		self._announce("Returned to the analysis board." if self._review_only else "Returned to the current game.")
 
 	def _open_pgn(self) -> None:
 		self._review_pgn()
@@ -2561,14 +2581,17 @@ class ChessDialog(wx.Dialog):
 		buttons = wx.FlexGridSizer(rows=0, cols=2, vgap=5, hgap=5)
 		for label, name, handler in (
 			("Open PGN collection…", "Open a PGN collection for review", self._review_pgn),
+			("Return to analysis board" if self._review_only else "Return to game",
+			 "Return from PGN review", self._return_to_game),
 			("Resume saved game…", "Resume an unfinished saved offline game", self._resume_pgn),
-			("Return to game", "Return from PGN review to the current game", self._return_to_game),
 		):
+			if self._review_only and handler == self._resume_pgn:
+				continue
 			button = wx.Button(box, label=label)
 			button.SetName(name)
 			button.Bind(wx.EVT_BUTTON, lambda _event, callback=handler: callback())
 			buttons.Add(button, 0, wx.EXPAND)
-			if label == "Return to game":
+			if handler == self._return_to_game:
 				self.return_button = button
 		section.Add(buttons, 0, wx.ALL | wx.EXPAND, 5)
 		layout.Add(section, 0, wx.ALL | wx.EXPAND, 8)
@@ -2647,7 +2670,6 @@ class ChessDialog(wx.Dialog):
 		self.refresh_lichess_button.SetName("Refresh my Lichess games and challenges")
 		self.refresh_lichess_button.Bind(wx.EVT_BUTTON, lambda _event: self._refresh_lichess_lists())
 		games_section.Add(self.refresh_lichess_button, 0, wx.ALL, 5)
-		self._update_account_controls()
 		self.online_lists_status = wx.StaticText(games_box, label="Games and challenges have not been refreshed yet.")
 		self.online_lists_status.SetName("Lichess games and challenge refresh status")
 		games_section.Add(self.online_lists_status, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 5)
@@ -2659,7 +2681,6 @@ class ChessDialog(wx.Dialog):
 		self.resume_game_button = wx.Button(games_box, label="Open selected game")
 		self.resume_game_button.SetName("Open selected ongoing Lichess game")
 		self.resume_game_button.Bind(wx.EVT_BUTTON, lambda _event: self._resume_selected_game())
-		self.resume_game_button.Disable()
 		games_section.Add(self.resume_game_button, 0, wx.ALL, 5)
 		action_row = wx.BoxSizer(wx.HORIZONTAL)
 		for label, name, handler in (

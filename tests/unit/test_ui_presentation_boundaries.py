@@ -4,6 +4,22 @@ from pathlib import Path
 UI = Path("addon/globalPlugins/accessibleLichess/accessible_lichess/ui")
 
 
+def test_workspace_initializes_before_refreshing_controls_and_subscribing() -> None:
+	tree = ast.parse((UI / "workspace_dialog.py").read_text(encoding="utf-8"))
+	dialog = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "ChessDialog")
+	methods = {node.name: node for node in dialog.body if isinstance(node, ast.FunctionDef)}
+
+	def call_line(method: str, name: str) -> int:
+		return next(
+			node.lineno
+			for node in ast.walk(methods[method])
+			if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == name
+		)
+
+	assert call_line("__init__", "_build_online_controls") < call_line("__init__", "_update_account_controls")
+	assert call_line("__init__", "_render_all") < call_line("__init__", "subscribe_revision_changes")
+
+
 def _imports(path: Path) -> set[str]:
 	tree = ast.parse(path.read_text(encoding="utf-8"))
 	modules = set()
@@ -58,3 +74,23 @@ def test_global_plugin_reexports_the_dialog_compatibility_names() -> None:
 		"OfficialBroadcastsDialog",
 		"WatchGameDialog",
 	}
+
+
+def test_review_only_dialog_skips_account_initialization_and_online_controls() -> None:
+	tree = ast.parse((UI / "workspace_dialog.py").read_text(encoding="utf-8"))
+	dialog = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "ChessDialog")
+	constructor = next(node for node in dialog.body if isinstance(node, ast.FunctionDef) and node.name == "__init__")
+	review_switch = ast.parse("not review_only", mode="eval").body
+	online_branches = [
+		node
+		for node in ast.walk(constructor)
+		if isinstance(node, (ast.If, ast.IfExp)) and ast.dump(node.test) == ast.dump(review_switch)
+	]
+
+	for name in ("_restore_active_game_guard", "_build_online_controls", "_update_account_controls"):
+		calls = {
+			node for node in ast.walk(constructor)
+			if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == name
+		}
+		assert len(calls) == 1
+		assert any(calls <= set(ast.walk(branch)) for branch in online_branches)

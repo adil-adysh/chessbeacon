@@ -158,7 +158,10 @@ def test_discovery_service_fetches_tournaments_and_games_off_the_calling_thread(
 			pass
 
 	class Client:
-		def current_tournaments(self, *, force_refresh=False):
+		def begin_tournament_refresh(self):
+			return 1
+
+		def current_tournaments(self, *, force_refresh=False, refresh_generation=None):
 			worker_threads.append(threading.current_thread().name)
 			return (ArenaTournament("arena001", "Blitz", None, 20, None, None),)
 
@@ -295,7 +298,10 @@ def test_thread_start_failure_rolls_back_the_unstarted_discovery_request(monkeyp
 			raise AssertionError("must not join an unstarted thread")
 
 	class Client:
-		def current_tournaments(self, *, force_refresh=False):
+		def begin_tournament_refresh(self):
+			return 1
+
+		def current_tournaments(self, *, force_refresh=False, refresh_generation=None):
 			return ()
 
 	monkeypatch.setattr(tournament_watch.threading, "Thread", FailingThread)
