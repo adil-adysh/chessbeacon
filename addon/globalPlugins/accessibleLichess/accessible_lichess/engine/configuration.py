@@ -36,6 +36,8 @@ def validate_engine_options(options: EngineOptions) -> EngineOptions:
 		raise EngineConfigurationError("Analysis time must be greater than 0 and no more than 600 seconds")
 	if options.depth_limit is not None and not _is_int_in_range(options.depth_limit, 1, 256):
 		raise EngineConfigurationError("Analysis depth must be an integer from 1 to 256")
+	if options.node_limit is not None and not _is_int_in_range(options.node_limit, 1, 100_000_000):
+		raise EngineConfigurationError("Analysis node limit must be an integer from 1 to 100 million")
 	if not _is_int_in_range(options.pv_length, 1, 256):
 		raise EngineConfigurationError("Principal variation length must be an integer from 1 to 256")
 	if options.verbosity not in {"minimal", "standard", "detailed"}:
@@ -52,6 +54,7 @@ def serialize_engine_options(options: EngineOptions) -> dict[str, int | str | bo
 		"multipv": options.multipv,
 		"timeLimit": int(options.time_limit),
 		"depthLimit": options.depth_limit or 0,
+		"nodeLimit": options.node_limit or 0,
 		"pvLength": options.pv_length,
 		"verbosity": options.verbosity,
 		"prefetch": options.prefetch,

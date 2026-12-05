@@ -72,3 +72,5 @@ Automated tests use mocked UCI engines. NVDA/wx focus and speech behavior, a rea
 10. Play a move against the engine. Check the selected difficulty's advertised UCI option or bounded fallback message, legal move application, single announcement and unchanged focus. Restart or undo during a search and confirm stale moves are discarded.
 11. Exercise an active-competitive `GameContext` through the controller and verify no engine process starts.
 12. Close the dialog and disable/reload the add-on during a search. Confirm the engine process exits and no orphan remains.
+
+The optional **Nodes** setting limits each UCI search by evaluated nodes. Set it to zero to disable it. Time is used when both depth and node limits are disabled. When both depth and nodes are set, the engine can stop at either limit. Exploration stage deadlines still apply.

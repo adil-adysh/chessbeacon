@@ -12,6 +12,7 @@ These are ChessBeacon-specific commands, not Lichess website shortcuts or server
 | `nextline 2>1(4)` | Explore from the current analysis-branch node in Analyze mode or the current source position in View mode. |
 | `selectline` or `selectline 2` | Open the currently selected line or choose engine rank 2. Both begin at ply zero. |
 | `readline` | Read the selected line in full on request. |
+| `readline details` | Read each ranked decision, its evaluation and whether the search was cached, plus moves taken from a principal variation and the final evaluation. |
 | `prev line`, `next line` | Step backward or forward through the selected temporary line. |
 | `returnline` | Leave the preview and return focus to the square where you started. The lines remain available. |
 | `insertline` | In Analyze mode, explicitly insert the selected line into the persistent branch at the position where it was explored. |

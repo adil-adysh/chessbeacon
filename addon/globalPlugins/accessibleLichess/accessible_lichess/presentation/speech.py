@@ -6,7 +6,7 @@ from enum import Enum
 from time import monotonic
 
 from ..engine.models import ExplorationLineResult, ExplorationResult, Variation
-from ..engine.presentation import format_variation
+from ..engine.presentation import format_evaluation, format_variation
 
 
 class AnnouncementCategory(str, Enum):
@@ -151,3 +151,21 @@ def format_exploration_line(line: ExplorationLineResult | Variation) -> str:
 	if not line.complete:
 		message += f" Partial. {line.explanation or ''}"
 	return message.strip()
+
+
+def format_line_details(line: ExplorationLineResult | Variation) -> str:
+	if isinstance(line, Variation):
+		return format_variation(line, "detailed")
+	parts = []
+	decisions = {decision.ply: decision for decision in line.decisions}
+	for ply, san in enumerate(line.san_moves, start=1):
+		decision = decisions.get(ply)
+		if decision is None:
+			parts.append(f"Ply {ply}, {san}, followed the principal variation.")
+			continue
+		provenance = "cached search" if decision.cache_hit else "engine search"
+		score = format_evaluation(decision.variation)
+		depth = f" Depth {decision.variation.depth}." if decision.variation.depth is not None else ""
+		parts.append(f"Ply {ply}, {san}, rank {decision.variation.rank}, {provenance}. {score}{depth}")
+	parts.append(f"Final position. {format_exploration_line(line)}")
+	return " ".join(parts)

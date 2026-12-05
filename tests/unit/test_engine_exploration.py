@@ -126,6 +126,10 @@ def test_line_rank_path_searches_each_position_and_scores_final_fen() -> None:
 	line = results[0].lines[0]
 	assert line.rank_path == (2, 1)
 	assert line.rank == 2
+	assert [(step.ply, step.variation.rank) for step in line.decisions] == [(1, 2), (2, 1), (3, 1)]
+	assert line.decisions[1].fen == engine.calls[1][0]
+	assert line.decisions[1].variation.score_cp == 25
+	assert all(not decision.cache_hit for decision in line.decisions)
 	assert line.uci_moves == ("d2d4", "d7d5", "c2c4", "e7e6")
 	assert line.san_moves == ("d4", "d5", "c4", "e6")
 	assert line.final_fen == engine.calls[3][0]

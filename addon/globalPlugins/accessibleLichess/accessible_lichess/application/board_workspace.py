@@ -7,6 +7,7 @@ from ..engine.branch import AnalysisNode
 from ..engine.presentation import speak_san_move
 from ..policies.capabilities import Capability, GameContext, PolicyError
 from ..presentation.inspection import describe_inspection
+from ..presentation.speech import format_line_details
 from .analysis_modes import AnalysisModeCoordinator
 from .commands import INSPECTION_ARITY, BoardCommand, CommandResult
 from .diagnostics import DiagnosticEvent, DiagnosticKind, DiagnosticSink, record_diagnostic
@@ -452,6 +453,8 @@ class BoardWorkspaceSession:
 			if line is None or viewer is None:
 				return CommandResult(False, False, "No engine line is selected.")
 			self._require_valid_engine_line_context()
+			if command.argument == "details":
+				return CommandResult(True, True, format_line_details(line))
 			return CommandResult(True, True, " ".join(viewer.selected_san_moves))
 		if name == "analysis_insert_line":
 			if self.analysis_modes.mode_state.mode is not InteractionMode.ANALYZE:

@@ -68,6 +68,8 @@ def parse_board_command(text: str) -> BoardCommand:
 	if not parts:
 		raise ValueError("Enter a board command")
 	name = parts[0].lower()
+	if name == "readline" and len(parts) == 2 and parts[1].lower() == "details":
+		return BoardCommand("analysis_read_line", "details")
 	if name in INSPECTION_ARITY:
 		arity = INSPECTION_ARITY[name]
 		if len(parts) != arity + 1:

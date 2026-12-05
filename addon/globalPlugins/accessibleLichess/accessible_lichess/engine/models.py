@@ -74,6 +74,7 @@ class EngineOptions:
 	pv_length: int = 12
 	verbosity: str = "standard"
 	prefetch: bool = False
+	node_limit: int | None = None
 
 
 @dataclass(frozen=True)
@@ -111,6 +112,7 @@ class AnalysisResult:
 	variations: tuple[Variation, ...]
 	status: AnalysisStatus
 	error: EngineErrorInfo | None = None
+	cache_hit: bool = False
 
 	def __post_init__(self) -> None:
 		object.__setattr__(self, "variations", tuple(self.variations))
@@ -131,6 +133,16 @@ class ExplorationBudgets:
 
 
 @dataclass(frozen=True)
+class ExplorationDecision:
+	"""Ranked search at the position before the indexed move. Scores are White-oriented."""
+
+	ply: int
+	fen: str
+	variation: Variation
+	cache_hit: bool
+
+
+@dataclass(frozen=True)
 class ExplorationLineResult:
 	rank_path: tuple[int, ...]
 	uci_moves: tuple[str, ...]
@@ -145,12 +157,14 @@ class ExplorationLineResult:
 	complete: bool
 	explanation: str | None = None
 	terminal_result: str | None = None
+	decisions: tuple[ExplorationDecision, ...] = ()
 
 	def __post_init__(self) -> None:
 		object.__setattr__(self, "rank_path", tuple(self.rank_path))
 		object.__setattr__(self, "uci_moves", tuple(self.uci_moves))
 		object.__setattr__(self, "san_moves", tuple(self.san_moves))
 		object.__setattr__(self, "stage_depths", tuple(self.stage_depths))
+		object.__setattr__(self, "decisions", tuple(self.decisions))
 
 	@property
 	def rank(self) -> int:

@@ -193,7 +193,10 @@ class EngineService:
 		position_id: str, request_current: Callable[[], bool],
 	) -> str | None:
 		"""Warm one eligible cache entry only when the existing engine is idle."""
-		if not request_current() or options.depth_limit is not None or options.time_limit > 2:
+		if (
+			not request_current() or options.depth_limit is not None
+			or options.node_limit is not None or options.time_limit > 2
+		):
 			return None
 		options = validate_engine_options(options)
 		if self._cache_key(board, options) is None:
@@ -498,7 +501,7 @@ class EngineService:
 						self._finish_cancelled(fen, search_id, position_id, callback, started)
 						return
 					self._deliver_authorized(callback, replace(
-						cached, search_id=search_id, position_id=position_id,
+						cached, search_id=search_id, position_id=position_id, cache_hit=True,
 						elapsed_ms=round((time.monotonic() - started) * 1000),
 					))
 					return
@@ -524,8 +527,8 @@ class EngineService:
 				self._finish_cancelled(fen, search_id, position_id, callback, started)
 				return
 			limit = chess.engine.Limit(
-				time=None if options.depth_limit is not None else options.time_limit,
-				depth=options.depth_limit,
+				time=None if options.depth_limit is not None or options.node_limit is not None else options.time_limit,
+				depth=options.depth_limit, nodes=options.node_limit,
 			)
 			analysis = engine.analysis(board, limit, multipv=multipv)
 			with self._lock:

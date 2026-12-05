@@ -77,6 +77,7 @@ def test_parse_board_command_rejects_non_text_input() -> None:
 		("nextline 2>1(4)", BoardCommand("analysis_nextline", exploration=ExplorationRequest(4, (2, 1)))),
 		("selectline 3", BoardCommand("analysis_select_line", "3")),
 		("readline", BoardCommand("analysis_read_line")),
+		("Readline DETAILS", BoardCommand("analysis_read_line", "details")),
 		("insertline", BoardCommand("analysis_insert_line")),
 		("branch", BoardCommand("analysis_branch")),
 		("branch 2", BoardCommand("analysis_branch", "2")),

@@ -727,6 +727,7 @@ def test_repeated_compatible_requests_reuse_search_and_rebind_identity(tmp_path)
 			assert results[-1].status == AnalysisStatus.COMPLETE
 		assert engine.searches == 1
 		assert results[0].variations == results[1].variations
+		assert not results[0].cache_hit and results[1].cache_hit
 		assert service.cache_counts() == (1, 1, 1)
 
 		board = chess.Board()
@@ -821,5 +822,21 @@ def test_compatible_in_flight_requests_have_independent_cancellation(tmp_path):
 		assert result.search_id == second_id
 		assert result.status == AnalysisStatus.COMPLETE
 		assert engine.analysis_handle is handle
+	finally:
+		service.shutdown()
+
+
+def test_node_budget_is_sent_to_uci_without_a_time_limit(tmp_path) -> None:
+	engine = FakeEngine()
+	service = _service(engine_factory=lambda *_args, **_kwargs: engine)
+	result = Future()
+	try:
+		service.start_analysis(
+			chess.STARTING_FEN, _options(tmp_path, node_limit=50_000),
+			position_id="root", callback=result.set_result,
+		)
+		assert result.result(timeout=2).status == AnalysisStatus.COMPLETE
+		assert engine.analysis_limit.nodes == 50_000
+		assert engine.analysis_limit.time is None
 	finally:
 		service.shutdown()

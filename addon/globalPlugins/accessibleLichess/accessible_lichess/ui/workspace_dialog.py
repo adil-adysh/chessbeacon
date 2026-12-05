@@ -2543,6 +2543,7 @@ class ChessDialog(wx.Dialog):
 		self.engine_multipv = self._add_spin(box, "Number of candidate moves", settings["multipv"], 1, 128)
 		self.engine_time = self._add_spin(box, "Analysis time in seconds", int(settings["timeLimit"]), 1, 600)
 		self.engine_depth = self._add_spin(box, "Analysis depth; zero uses time only", settings["depthLimit"], 0, 256)
+		self.engine_nodes = self._add_spin(box, "Analysis node limit, zero disables it", settings["nodeLimit"], 0, 100000000)
 		self.engine_pv_length = self._add_spin(box, "Principal variation move limit", settings["pvLength"], 1, 256)
 		settings_row = wx.FlexGridSizer(rows=3, cols=5, vgap=3, hgap=8)
 		for label, control in (
@@ -2550,7 +2551,8 @@ class ChessDialog(wx.Dialog):
 			("Hash MB", self.engine_hash),
 			("Candidate lines", self.engine_multipv),
 			("Time seconds", self.engine_time),
-			("Depth, 0 = time", self.engine_depth),
+			("Depth, 0 = disabled", self.engine_depth),
+			("Nodes, 0 = disabled", self.engine_nodes),
 			("PV moves", self.engine_pv_length),
 		):
 			settings_row.Add(wx.StaticText(box, label=label), 0, wx.ALIGN_CENTER_VERTICAL)
@@ -3915,6 +3917,7 @@ class ChessDialog(wx.Dialog):
 			multipv=self.engine_multipv.GetValue(),
 			time_limit=self.engine_time.GetValue(),
 			depth_limit=depth_limit,
+			node_limit=self.engine_nodes.GetValue() or None,
 			pv_length=self.engine_pv_length.GetValue(),
 			verbosity=verbosity,
 			prefetch=self.engine_prefetch.GetValue(),

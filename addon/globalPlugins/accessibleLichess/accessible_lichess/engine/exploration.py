@@ -16,6 +16,7 @@ from .models import (
 	AnalysisStatus,
 	EngineOptions,
 	ExplorationBudgets,
+	ExplorationDecision,
 	ExplorationLineResult,
 	ExplorationResult,
 	Variation,
@@ -175,7 +176,7 @@ class EngineExplorationService:
 					"callback": callback, "kind": kind, "rank_path": rank_path or (),
 					"requested_count": requested_count, "started": time.monotonic(), "lines": [],
 					"board": board, "root_board": board.copy(stack=True),
-					"moves_uci": [], "moves_san": [], "depths": [], "index": 0,
+					"moves_uci": [], "moves_san": [], "depths": [], "decisions": [], "index": 0,
 					"candidate_variations": [], "active_search": None, "timer": None,
 					"generation": 0, "done": False, "pending": None,
 					"analysis_ticket": ticket,
@@ -308,9 +309,11 @@ class EngineExplorationService:
 			else:
 				remaining = job["plies"] - len(job["moves_uci"])
 				moves, sans = variation.uci_moves[:remaining], variation.san_moves[:remaining]
+			decision = ExplorationDecision(len(job["moves_uci"]) + 1, fen, variation, result.cache_hit)
 			if not self._apply_moves(job, moves, sans):
 				self._finish(job, "Engine returned an illegal variation")
 				return
+			job["decisions"].append(decision)
 			if result.depth is not None:
 				job["depths"].append(result.depth)
 			if job["board"].is_game_over():
@@ -330,6 +333,7 @@ class EngineExplorationService:
 					return
 				valid.append(variation)
 			job["candidate_variations"] = valid
+			job["root_cache_hit"] = result.cache_hit
 			job["candidate_index"] = 0
 			self._evaluate_next_candidate(job)
 		elif stage in {"candidate_continue", "candidate_evaluate"}:
@@ -341,6 +345,9 @@ class EngineExplorationService:
 					return
 				remaining = job["plies"] - len(job["candidate_moves"])
 				moves = variation.uci_moves[:remaining]
+				job["decisions"].append(
+					ExplorationDecision(len(job["candidate_moves"]) + 1, fen, variation, result.cache_hit)
+				)
 				self._apply_to_board(board, moves)
 				job["candidate_moves"] += moves
 				job["candidate_sans"] += variation.san_moves[:remaining]
@@ -368,6 +375,7 @@ class EngineExplorationService:
 			return
 		job["candidate_board"] = board
 		job["candidate_moves"] = moves
+		job["decisions"] = [ExplorationDecision(1, job["board"].fen(), candidate, job["root_cache_hit"])]
 		job["candidate_sans"] = sans
 		self._continue_candidate(job)
 
@@ -412,7 +420,7 @@ class EngineExplorationService:
 			depth=evaluation.depth if evaluation else None,
 			stage_depths=tuple(job["depths"]),
 			elapsed_ms=round((time.monotonic() - job["started"]) * 1000),
-			settings=job["options"], complete=complete,
+			settings=job["options"], complete=complete, decisions=tuple(job["decisions"]),
 			terminal_result=outcome.result() if outcome is not None else None,
 			explanation=None if complete else f"Engine returned {count} of {job['plies']} requested plies",
 		)
