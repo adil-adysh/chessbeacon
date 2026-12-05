@@ -107,7 +107,10 @@ def format_exploration_summary(result: ExplorationResult) -> str:
 	count = len(result.lines)
 	partial = any(not line.complete for line in result.lines)
 	status = "Partial engine line exploration" if partial or not result.complete else "Engine line exploration complete"
-	return f"{status} with {count} line{'s' if count != 1 else ''}."
+	summary = f"{status} with {count} line{'s' if count != 1 else ''}."
+	if count:
+		summary += " Press Alt Shift D to explore. Escape returns to the starting position."
+	return summary
 
 
 def format_exploration_request(

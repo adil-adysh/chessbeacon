@@ -162,6 +162,7 @@ class ChessDialog(wx.Dialog):
 		diagnostic_sink: DiagnosticSink | None = None,
 		*,
 		review_only: bool = False,
+		policy_service: PolicyService | None = None,
 	):
 		display = wx.GetDisplaySize()
 		size = (min(1440, max(800, display.width - 48)), min(900, max(560, display.height - 80)))
@@ -171,7 +172,9 @@ class ChessDialog(wx.Dialog):
 		self.SetMinSize((min(size[0], 960), min(size[1], 640)))
 		self.Centre()
 		self._diagnostic_sink = diagnostic_sink
-		self.controller = ChessController(policy_service=PolicyService(diagnostic_sink=diagnostic_sink))
+		self.controller = ChessController(
+			policy_service=policy_service or PolicyService(diagnostic_sink=diagnostic_sink),
+		)
 		self.controller.select_square("e4")
 		self.session = OfflineGameSession(GameSettings(OpponentKind.HUMAN, PlayerColor.WHITE, analysis_only=True))
 		self.engine_opponent_controller = None
@@ -399,6 +402,7 @@ class ChessDialog(wx.Dialog):
 			request_branch_analysis=self._analyze_branch_position,
 			cycle_engine_variation=self._cycle_engine_variation,
 			stop_analysis=self._stop_workspace_analysis,
+			leave_line_preview=self._return_from_line_preview,
 			format_line_summary=format_exploration_line,
 			fallback=self._execute_source_semantic_action,
 			position_reader=self._position_source,
@@ -653,12 +657,13 @@ class ChessDialog(wx.Dialog):
 			self._variation_navigator = None
 			self._render_all()
 			return
+		if self._variation_navigator is None:
+			self._selection_before_variation = self._display_square
+			self._variation_square = self._selection_before_variation
 		self._variation_navigator = viewer
 		self._variation_root_fen = viewer.root_fen
 		self._variation_root_position_id = viewer.source_position_id
 		self._variation_from_branch = self.analysis_modes.engine_line_origin_branch is not None
-		self._selection_before_variation = self._display_square
-		self._variation_square = self._selection_before_variation
 		self._render_all()
 
 	def _can_analyze_mode(self) -> bool:
@@ -937,6 +942,7 @@ class ChessDialog(wx.Dialog):
 			board_focused=board_focused,
 			command_focused=False,
 			engine_controls_focused=engine_controls_focused,
+			line_preview_open=self._variation_navigator is not None,
 		)
 		if action is None:
 			event.Skip()
@@ -978,6 +984,7 @@ class ChessDialog(wx.Dialog):
 			elif action.name in {
 				"announce_clock", "analysis_eval", "analysis_best", "analysis_play_best",
 				"analysis_prev_line", "analysis_next_line", "toggle_engine_analysis",
+				"analysis_select_line", "analysis_return_line",
 			}:
 				self._execute_semantic_action(action.name, action.argument)
 			elif action.name in ("navigate_rank", "navigate_file"):
@@ -1377,7 +1384,7 @@ class ChessDialog(wx.Dialog):
 			"analysis_prev_line", "analysis_next_line", "announce_clock", "announce_last_move",
 			"announce_opponent", "return_live", "analysis_stop", "mode_view", "mode_analyze", "mode_play",
 			"first_position", "latest_position",
-			"analysis_line", "analysis_lines", "analysis_nextline", "analysis_select_line",
+			"analysis_line", "analysis_lines", "analysis_nextline", "analysis_select_line", "analysis_return_line",
 			"analysis_read_line", "analysis_insert_line", "analysis_branch", "analysis_parent", "analysis_root", "analysis_back",
 			"analysis_undo", "analysis_redo",
 		}:
@@ -1402,7 +1409,7 @@ class ChessDialog(wx.Dialog):
 				"Commands: SAN or UCI moves, b <square>, p <piece>, s <rank or file>, "
 				"value, threats, mobility, compare, pieces, weakpieces, "
 				"c/clock, l/last, o, eval, best [1-128], view, analyze, play, line/lines/nextline, "
-				"selectline, readline, insertline, branch, parent, root, back, undo, redo, prev, next, or help."
+				"selectline, readline, returnline, insertline, branch, parent, root, back, undo, redo, prev, next, or help."
 			)
 			return True
 		return False
@@ -1507,7 +1514,7 @@ class ChessDialog(wx.Dialog):
 			)
 			return True
 		self._stop_branch_analysis()
-		self._stop_analysis()
+		self._stop_engine_analysis(None, exploration_stopped=exploration_stopped)
 		return True
 
 	def _cycle_engine_variation(self, forward: bool) -> bool:
@@ -2551,6 +2558,9 @@ class ChessDialog(wx.Dialog):
 		settings_row.Add(wx.StaticText(box, label="Speech verbosity"), 0, wx.ALIGN_CENTER_VERTICAL)
 		settings_row.Add(self.engine_verbosity, 0)
 		section.Add(settings_row, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 5)
+		self.engine_prefetch = wx.CheckBox(box, label="Prefetch one likely reply after exploration")
+		self.engine_prefetch.SetValue(settings["prefetch"])
+		section.Add(self.engine_prefetch, 0, wx.ALL, 5)
 		buttons = wx.BoxSizer(wx.HORIZONTAL)
 		for label, name, handler in (
 			("Analyze current position", "Enable automatic engine analysis", self._start_engine_analysis),
@@ -2582,7 +2592,7 @@ class ChessDialog(wx.Dialog):
 		for label, name, handler in (
 			("Previous PV move", "Previous principal variation move", self._step_variation_backward),
 			("Next PV move", "Next principal variation move", self._step_variation_forward),
-			("Return to game position", "Return from temporary variation board", self._leave_variation),
+			("Return to starting position", "Return to the position where the line began", self._return_from_line_preview),
 		):
 			button = wx.Button(box, label=label)
 			button.SetName(name)
@@ -3904,6 +3914,7 @@ class ChessDialog(wx.Dialog):
 			depth_limit=depth_limit,
 			pv_length=self.engine_pv_length.GetValue(),
 			verbosity=verbosity,
+			prefetch=self.engine_prefetch.GetValue(),
 		)
 
 	def _analysis_job_source_identity(self) -> str:
@@ -3958,8 +3969,10 @@ class ChessDialog(wx.Dialog):
 		else:
 			self._start_engine_analysis(None)
 
-	def _stop_engine_analysis(self, _event: wx.CommandEvent) -> None:
-		stopped = self.engine_controller.stop_analysis()
+	def _stop_engine_analysis(
+		self, _event: wx.CommandEvent | None, *, exploration_stopped: bool = False,
+	) -> None:
+		stopped = self.engine_controller.stop_analysis() or exploration_stopped
 		self._pending_engine_action = None
 		self.engine_status.SetLabel("Stopping analysis" if stopped else "No analysis is running")
 		self._announce("Stopping engine analysis." if stopped else "No engine analysis is running.")
@@ -4195,6 +4208,15 @@ class ChessDialog(wx.Dialog):
 			self._render_all()
 			self._announce("The board changed. This variation is no longer available.")
 
+	def _return_from_line_preview(self) -> bool:
+		viewer = self._variation_navigator
+		if viewer is None:
+			return False
+		viewer.return_to_root()
+		self._leave_variation()
+		self.focus_selected_square()
+		return True
+
 	def _leave_variation(self) -> None:
 		if self._variation_navigator is None:
 			return
@@ -4204,7 +4226,7 @@ class ChessDialog(wx.Dialog):
 		else:
 			self.controller.select_square(self._selection_before_variation)
 		self._render_all()
-		self._announce("Returned to the game position.")
+		self._announce("Returned to the position where the line began.")
 
 	def _shutdown_engine(self) -> None:
 		if self._engine_shutdown:
@@ -4261,7 +4283,9 @@ class ChessDialog(wx.Dialog):
 	def _on_close(self, event: wx.CloseEvent) -> None:
 		self._prepare_account_activity_for_shutdown()
 		activity = self.controller.policy_service.account_activity
-		marker_required = bool(activity.active_game_ids) or (activity.relevant and not activity.authoritative)
+		marker_required = not self._review_only and (
+			bool(activity.active_game_ids) or (activity.relevant and not activity.authoritative)
+		)
 		if not event.CanVeto():
 			if marker_required and not self._active_game_marker_is_current(activity):
 				self._persist_active_game_marker()

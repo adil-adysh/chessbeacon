@@ -134,3 +134,16 @@ def test_spectator_does_not_consume_ctrl_o_for_an_unavailable_pgn_picker() -> No
 	assert map_board_gesture(
 		KeyGesture("F", control=True), board_focused=True, command_focused=False, spectator_mode=True
 	).name == "announce_fen"
+
+
+def test_line_shortcuts_only_intercept_the_board_and_escape_exits_preview_first():
+	select = KeyGesture("2", alt=True)
+	assert map_board_gesture(select, board_focused=True, command_focused=False).argument == "2"
+	assert map_board_gesture(select, board_focused=False, command_focused=False) is None
+	assert map_board_gesture(select, board_focused=False, command_focused=True) is None
+	for spectator in (False, True):
+		options = {"board_focused": True, "command_focused": False, "spectator_mode": spectator}
+		assert map_board_gesture(KeyGesture("ESCAPE"), **options).name == "escape"
+		assert map_board_gesture(
+			KeyGesture("ESCAPE"), **options, line_preview_open=True,
+		).name == "analysis_return_line"

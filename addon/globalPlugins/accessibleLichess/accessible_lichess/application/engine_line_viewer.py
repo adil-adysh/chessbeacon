@@ -50,6 +50,10 @@ class EngineLineViewer:
 		return self._lines[self._selected_index]
 
 	@property
+	def selected_rank(self) -> int:
+		return self._line_rank(self.selected_line)
+
+	@property
 	def selected_variation(self) -> EngineLine:
 		"""Compatibility alias; the selected value may also be an exploration line."""
 		return self.selected_line

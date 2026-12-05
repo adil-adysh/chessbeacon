@@ -14,6 +14,7 @@ def register_engine_config() -> None:
 		"multipv": "integer(default=3, min=1, max=128)",
 		"timeLimit": "integer(default=2, min=1, max=600)",
 		"depthLimit": "integer(default=0, min=0, max=256)",
+		"prefetch": "boolean(default=False)",
 		"pvLength": "integer(default=12, min=1, max=256)",
 		"verbosity": 'option("minimal", "standard", "detailed", default="standard")',
 	}

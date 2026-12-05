@@ -68,7 +68,7 @@ def _workspace(
 	*, can_analyze=lambda: True, can_play=lambda: True, start_exploration=None, fallback=None,
 	source_fen: str = _START_FEN, diagnostic_sink=None, position_reader=None, history_navigator=None,
 	on_source_position_changed=None, move_submitter=None, can_use_engine=None,
-	engine_denial=None, analyze_denial=None, policy_revision=None,
+	engine_denial=None, analyze_denial=None, policy_revision=None, leave_line_preview=None,
 ):
 	source = FakeSource(fen=source_fen)
 	mode = InteractionModeState()
@@ -153,6 +153,7 @@ def _workspace(
 		move_submitter=move_submitter,
 		policy_revision=policy_revision,
 		diagnostic_sink=diagnostic_sink,
+		leave_line_preview=leave_line_preview,
 	)
 	workspace_holder.append(workspace)
 	return workspace, source, mode, views, shown, branch_updates, stop_calls, exploration_calls, analysis_calls
@@ -288,9 +289,9 @@ def test_branch_navigation_and_staged_line_steps_use_the_shared_coordinator() ->
 	line = type("Line", (), {"rank_path": (2,), "san_moves": ("d4",), "uci_moves": ("d2d4",)})()
 	workspace.analysis_modes.set_exploration_lines((line,))
 	assert workspace.dispatch(BoardCommand("analysis_select_line", "2")).message == "line 2: d4"
-	assert workspace.dispatch(BoardCommand("analysis_next_line")).message == "d4"
+	assert workspace.dispatch(BoardCommand("analysis_next_line")).message == "Ply 1 of 1. pawn to d4."
 	assert branch.current_node.san is None
-	assert workspace.dispatch(BoardCommand("analysis_prev_line")).message == "d4"
+	assert workspace.dispatch(BoardCommand("analysis_prev_line")).message == "Ply 0 of 1. Undid pawn to d4."
 	assert branch.current_node.san is None
 	assert workspace.dispatch(BoardCommand("analysis_insert_line")).accepted
 	assert branch.current_node.san == "d4"
@@ -383,7 +384,7 @@ def test_line_preview_runs_in_view_and_requires_explicit_analyze_insertion() -> 
 		(line,), root_fen=source.fen, position_id=source.cursor_id
 	)
 	assert workspace.dispatch(BoardCommand("analysis_select_line", "1")).accepted
-	assert workspace.dispatch(BoardCommand("analysis_next_line")).message == "e4"
+	assert workspace.dispatch(BoardCommand("analysis_next_line")).message == "Ply 1 of 1. pawn to e4."
 	assert workspace.dispatch(BoardCommand("analysis_read_line")).message == "e4"
 	assert workspace.dispatch(BoardCommand("analysis_insert_line")).accepted is False
 	assert workspace.analysis_modes.active_branch is None
@@ -1143,3 +1144,18 @@ def test_positional_dsl_describes_displayed_board_and_obeys_policy():
 	result = denied.dispatch(parse_board_command("threats e2"))
 	assert not result.accepted
 	assert "e2" not in (result.message or "")
+
+
+def test_default_line_selection_and_return_leave_the_source_unchanged():
+	returns = []
+	workspace, source, *_ = _workspace(leave_line_preview=lambda: returns.append(True) or True)
+	line = type("Line", (), {"rank_path": (2,), "san_moves": ("d4",), "uci_moves": ("d2d4",)})()
+	workspace.analysis_modes.set_exploration_lines((line,), root_fen=source.fen, position_id=source.cursor_id)
+	first_position = workspace.snapshot().source_position
+	assert workspace.dispatch(parse_board_command("selectline")).message == "line 2: d4"
+	assert workspace.dispatch(parse_board_command("next line")).accepted
+	assert workspace.dispatch(parse_board_command("returnline")).accepted
+	assert returns == [True]
+	assert workspace.snapshot().source_position == first_position
+	assert workspace.dispatch(parse_board_command("selectline")).accepted
+	assert workspace.analysis_modes.line_cursor == 0

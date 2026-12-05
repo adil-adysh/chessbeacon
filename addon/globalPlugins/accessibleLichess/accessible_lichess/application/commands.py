@@ -81,6 +81,7 @@ def parse_board_command(text: str) -> BoardCommand:
 		mode_actions = {
 			"view": "mode_view", "analyze": "mode_analyze", "play": "mode_play",
 			"readline": "analysis_read_line", "branch": "analysis_branch",
+			"selectline": "analysis_select_line", "returnline": "analysis_return_line",
 			"insertline": "analysis_insert_line",
 			"parent": "analysis_parent", "root": "analysis_root", "back": "analysis_back",
 			"undo": "analysis_undo", "redo": "analysis_redo",
@@ -149,5 +150,5 @@ def parse_board_command(text: str) -> BoardCommand:
 		"Use b <square>, p <piece>, s <rank or file>, a SAN/UCI move, "
 		"c/clock, l/last, o, eval, best [1-128], prev, next, live, stop, "
 		"view, analyze, play, line <ranks>(<plies>), lines <count>(<plies>), "
-		"nextline <ranks>(<plies>), selectline <rank>, readline, insertline, branch, parent, root, back, undo, redo, or help"
+		"nextline <ranks>(<plies>), selectline [rank], readline, returnline, insertline, branch, parent, root, back, undo, redo, or help"
 	)

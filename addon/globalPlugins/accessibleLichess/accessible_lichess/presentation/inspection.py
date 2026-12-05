@@ -16,7 +16,8 @@ def _mobility(activity: PieceActivity) -> str:
 
 
 def _summary(activity: PieceActivity) -> str:
-	material = f"{activity.material} material points" if activity.material is not None else "king has no material score"
+	points = activity.material
+	material = "king has no material score" if points is None else f"{points} material point{'s' if points != 1 else ''}"
 	return (
 		f"{activity.name}, {material}, {_mobility(activity)}, "
 		f"{len(activity.attackers)} attackers and {len(activity.defenders)} defenders"

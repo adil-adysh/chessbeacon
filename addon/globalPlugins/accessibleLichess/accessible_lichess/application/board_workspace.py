@@ -4,6 +4,7 @@ from uuid import uuid4
 
 from ..chess_core.board import BoardState, resolve_move_notation
 from ..engine.branch import AnalysisNode
+from ..engine.presentation import speak_san_move
 from ..policies.capabilities import Capability, GameContext, PolicyError
 from ..presentation.inspection import describe_inspection
 from .analysis_modes import AnalysisModeCoordinator
@@ -51,6 +52,7 @@ class BoardWorkspaceSession:
 		move_submitter: MoveSubmitter | None = None,
 		policy_revision: Callable[[], int] | None = None,
 		diagnostic_sink: DiagnosticSink | None = None,
+		leave_line_preview: Callable[[], bool] | None = None,
 	):
 		if not workspace_id.strip():
 			raise ValueError("Workspace identity must not be empty")
@@ -74,6 +76,7 @@ class BoardWorkspaceSession:
 		if (history_navigator is not None or move_submitter is not None) and position_reader is None:
 			raise ValueError("Source operations require a position reader")
 		self._diagnostic_sink = diagnostic_sink
+		self._leave_line_preview = leave_line_preview
 		self._revision = 0
 		self._listeners: list[_WorkspaceListener] = []
 		self._closed = False
@@ -425,14 +428,20 @@ class BoardWorkspaceSession:
 			except ValueError as error:
 				return CommandResult(False, False, str(error))
 			return self._as_result(self._start_exploration(name, command.exploration))
+		if name == "analysis_return_line":
+			if self._leave_line_preview is None or not self._leave_line_preview():
+				return CommandResult(False, False, "The board is already at its starting position.")
+			return CommandResult(True, True)
 		if name == "analysis_select_line":
 			if self.analysis_modes.mode_state.mode not in {InteractionMode.VIEW, InteractionMode.ANALYZE}:
 				return CommandResult(False, False, "Engine lines can be inspected in View or Analyze mode.")
 			self.analysis_modes.require_engine_access()
 			self._require_valid_engine_line_context()
-			if command.argument is None:
-				return CommandResult(False, False, "An engine line rank is required.")
-			line = self.analysis_modes.select_line(int(command.argument))
+			viewer = self.analysis_modes.engine_line_viewer
+			if viewer is None:
+				return CommandResult(False, False, "Explore a line first, for example line 1(4).")
+			rank = int(command.argument) if command.argument is not None else viewer.selected_rank
+			line = self.analysis_modes.select_line(rank)
 			return CommandResult(True, True, self._format_line_summary(line))
 		if name == "analysis_read_line":
 			if self.analysis_modes.mode_state.mode not in {InteractionMode.VIEW, InteractionMode.ANALYZE}:
@@ -530,7 +539,11 @@ class BoardWorkspaceSession:
 				if move is None:
 					message = "End of this engine line." if name == "analysis_next_line" else "At the start of this engine line."
 					return CommandResult(False, False, message)
-				return CommandResult(True, True, move)
+				san = speak_san_move(move)
+				progress = f"Ply {viewer.current_ply} of {len(viewer.selected_line.uci_moves)}"
+				if name == "analysis_prev_line":
+					return CommandResult(True, True, f"{progress}. Undid {san}.")
+				return CommandResult(True, True, f"{progress}. {san}.")
 			if self.analysis_modes.mode_state.mode is InteractionMode.ANALYZE:
 				self._require_valid_branch_context()
 			return self._as_result(self._cycle_engine_variation(name == "analysis_next_line"))

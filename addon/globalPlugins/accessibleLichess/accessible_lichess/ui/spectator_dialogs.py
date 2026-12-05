@@ -1101,7 +1101,7 @@ class WatchGameDialog(wx.Dialog):
 		for label, name, callback in (
 			("Previous PV move", "Previous spectator analysis variation move", self._step_variation_backward),
 			("Next PV move", "Next spectator analysis variation move", self._step_variation_forward),
-			("Return to viewed position", "Leave the temporary engine variation board", self._leave_variation),
+			("Return to starting position", "Return to the position where the line began", self._return_from_line_preview),
 		):
 			button = wx.Button(analysis.GetStaticBox(), label=label)
 			button.SetName(name)
@@ -1164,6 +1164,7 @@ class WatchGameDialog(wx.Dialog):
 			request_branch_analysis=self._analyze_branch_position,
 			cycle_engine_variation=self._cycle_engine_variation,
 			stop_analysis=self._stop_workspace_analysis,
+			leave_line_preview=self._return_from_line_preview,
 			format_line_summary=format_exploration_line,
 			fallback=self._execute_source_semantic_action,
 			policy_revision=lambda: self.analysis_source.policy_service.revision,
@@ -1501,6 +1502,8 @@ class WatchGameDialog(wx.Dialog):
 			self._variation_navigator = None
 			self._render_position()
 			return
+		if self._variation_navigator is None:
+			self._selection_before_variation = self._focused_square
 		self._variation_navigator = viewer
 		self._variation_root_fen = viewer.root_fen
 		self._variation_root_position_id = viewer.source_position_id
@@ -1653,7 +1656,7 @@ class WatchGameDialog(wx.Dialog):
 		if isinstance(self.FindFocus(), wx.TextCtrl):
 			event.Skip()
 			return
-		if event.GetKeyCode() == wx.WXK_ESCAPE:
+		if event.GetKeyCode() == wx.WXK_ESCAPE and self.FindFocus() not in self.square_buttons.values():
 			self.Close()
 			return
 		board_focused = self.FindFocus() in self.square_buttons.values()
@@ -1668,6 +1671,7 @@ class WatchGameDialog(wx.Dialog):
 			command_focused=False,
 			spectator_mode=True,
 			engine_controls_focused=engine_controls_focused,
+			line_preview_open=self._variation_navigator is not None,
 		)
 		if action is None:
 			event.Skip()
@@ -1716,8 +1720,9 @@ class WatchGameDialog(wx.Dialog):
 		elif action.name in {
 			"analysis_eval", "analysis_best", "analysis_play_best", "analysis_prev_line", "analysis_next_line",
 			"return_live", "latest_position", "toggle_engine_analysis",
+			"analysis_select_line", "analysis_return_line",
 		}:
-			self._execute_semantic_action(action.name)
+			self._execute_semantic_action(action.name, action.argument)
 		elif action.name == "cycle_piece":
 			self._cycle_piece(action.argument, reverse=False)
 		elif action.name == "cycle_piece_reverse":
@@ -1749,13 +1754,13 @@ class WatchGameDialog(wx.Dialog):
 			"move",
 			"previous_move", "next_move", "return_live", "analysis_stop", "analysis_eval", "analysis_best",
 			"analysis_prev_line", "analysis_next_line", "mode_view", "mode_analyze", "mode_play",
-			"analysis_line", "analysis_lines", "analysis_nextline", "analysis_select_line",
+			"analysis_line", "analysis_lines", "analysis_nextline", "analysis_select_line", "analysis_return_line",
 			"analysis_read_line", "analysis_insert_line", "analysis_branch", "analysis_parent", "analysis_root", "analysis_back",
 			"analysis_undo", "analysis_redo",
 		}:
 			return self.workspace_session.dispatch(command)
 		elif command.name == "help":
-			self._announce("Commands: value, threats, mobility, compare, pieces, weakpieces, view, analyze, line, lines, nextline, selectline, readline, insertline, branch, parent, root, back, undo, redo, prev, next, live, eval, best, or stop.")
+			self._announce("Commands: value, threats, mobility, compare, pieces, weakpieces, view, analyze, line, lines, nextline, selectline, readline, returnline, insertline, branch, parent, root, back, undo, redo, prev, next, live, eval, best, or stop.")
 			return True
 		else:
 			raise ValueError("That command is unavailable in the read-only spectator workspace.")
@@ -2402,11 +2407,11 @@ class WatchGameDialog(wx.Dialog):
 			)
 			return True
 		self._stop_branch_analysis()
-		self._stop_analysis()
+		self._stop_analysis(exploration_stopped=exploration_stopped)
 		return True
 
-	def _stop_analysis(self, _event: wx.CommandEvent | None = None) -> None:
-		stopped = self.engine_controller.stop_analysis()
+	def _stop_analysis(self, _event: wx.CommandEvent | None = None, *, exploration_stopped: bool = False) -> None:
+		stopped = self.engine_controller.stop_analysis() or exploration_stopped
 		self._pending_engine_action = None
 		self.analysis_status.SetLabel("Stopping analysis" if stopped else "No analysis is running")
 		self._announce("Stopping engine analysis." if stopped else "No engine analysis is running.")
@@ -2566,10 +2571,23 @@ class WatchGameDialog(wx.Dialog):
 			self.engine_results.Clear()
 			self.analysis_status.SetLabel("Variation position changed. Analyze this position to inspect it.")
 
+	def _return_from_line_preview(self) -> bool:
+		viewer = self._variation_navigator
+		if viewer is None:
+			return False
+		viewer.return_to_root()
+		self._leave_variation()
+		self._focus_square(self._focused_square)
+		self._announce("Returned to the position where the line began.")
+		return True
+
 	def _leave_variation(self) -> None:
 		if self._variation_navigator is not None:
 			variation_from_branch = self._variation_from_branch
 			self._variation_navigator = None
+			self._focused_square = self._selection_before_variation
+			if variation_from_branch:
+				self._analysis_square = self._focused_square
 			if variation_from_branch:
 				self._variation_from_branch = False
 			elif self._variation_root_position_id == self.cursor.position_id:

@@ -7,6 +7,8 @@ import wx
 from scriptHandler import script
 
 from .accessible_lichess.application.diagnostics import DiagnosticEvent, DiagnosticKind, record_diagnostic
+from .accessible_lichess.lichess.credentials import WindowsCredentialStore
+from .accessible_lichess.policies.service import PolicyService, decode_protected_account_marker
 from .accessible_lichess.presentation.speech import (
 	AnnouncementCategory,
 	AnnouncementPriority,
@@ -51,6 +53,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		self._navigation = NavigationModel()
 		self._speech = SpeechCoordinator()
 		self._diagnostics = LoggingDiagnosticSink()
+		self._account_policy_service: PolicyService | None = None
 		self._coordinator: ApplicationCoordinator | None = None
 		self._terminated = False
 
@@ -110,6 +113,20 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		else:
 			self._show_workspace(activity)
 
+	def _account_policy(self) -> PolicyService:
+		if self._account_policy_service is None:
+			policy = PolicyService(diagnostic_sink=self._diagnostics)
+			try:
+				stored = WindowsCredentialStore("ChessBeacon/Lichess/ActiveGame").load()
+				activity = decode_protected_account_marker(stored)
+			except (OSError, ValueError):
+				policy.mark_account_activity_unknown()
+			else:
+				if activity.relevant:
+					policy.restore_active_games(activity.active_game_ids)
+			self._account_policy_service = policy
+		return self._account_policy_service
+
 	def _watch_live(self) -> None:
 		if self._terminated or self._menu is None:
 			return
@@ -122,6 +139,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 					self._show_context_help,
 					self._speech,
 					diagnostic_sink=self._diagnostics,
+					policy_service=self._account_policy(),
 				)
 			self._navigation.open(Activity.WATCH_LIVE)
 			self._menu.hide()
@@ -164,6 +182,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 					self._show_context_help,
 					self._speech,
 					diagnostic_sink=self._diagnostics,
+					policy_service=self._account_policy(),
 				)
 			self._navigation.open(Activity.OFFICIAL_BROADCASTS)
 			self._menu.hide()
@@ -200,6 +219,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 					self._show_context_help,
 					self._speech,
 					diagnostic_sink=self._diagnostics,
+					policy_service=self._account_policy(),
 					review_only=review_only,
 				)
 				if review_only:

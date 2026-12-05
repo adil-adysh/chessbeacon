@@ -10,10 +10,20 @@ These are ChessBeacon-specific commands, not Lichess website shortcuts or server
 | `line 1(4m)` | Request four full moves (eight plies). |
 | `lines 4(8)` | Retain up to four engine-returned root candidates, each with an eight-ply PV. |
 | `nextline 2>1(4)` | Explore from the current analysis-branch node in Analyze mode or the current source position in View mode. |
-| `selectline 2` | Select engine rank 2 from the latest result. |
+| `selectline` or `selectline 2` | Open the currently selected line or choose engine rank 2. Both begin at ply zero. |
 | `readline` | Read the selected line in full on request. |
 | `prev line`, `next line` | Step backward or forward through the selected temporary line. |
+| `returnline` | Leave the preview and return focus to the square where you started. The lines remain available. |
 | `insertline` | In Analyze mode, explicitly insert the selected line into the persistent branch at the position where it was explored. |
+
+## Explore from the board
+
+1. Enter a command such as `lines 4(8)` and wait for the completion announcement.
+2. On the board, press **Alt+1** through **Alt+4** to choose a returned rank, or **Alt+Shift+D** to advance into the selected line.
+3. Press **Alt+Shift+D** for the next ply or **Alt+Shift+A** for the previous ply. ChessBeacon announces the move and your place in the line. Arrow keys still browse squares.
+4. Press **Escape** with a square focused to return to the position and square where you opened the preview. **Return to starting position** and `returnline` do the same. Reopen a rank to compare it from the beginning.
+
+In Analyze mode, use `insertline` when you want to add a selected continuation to your hypothetical branch.
 
 Spaces around selectors and parentheses are accepted. Ranks are integers 1–4 separated by `>`.
 
@@ -32,3 +42,7 @@ Spaces around selectors and parentheses are accepted. Ranks are integers 1–4 s
 The temporary line viewer and persistent analysis tree have separate cursors. In View, candidate browsing never changes a branch or source history. In Analyze, browsing still leaves the branch unchanged; `insertline` copies the selected line only after validating every move. Existing equivalent child moves are reused and sibling variations are preserved. None of these operations submits a move to Lichess. For modes and fair-play rules, see [analysis modes](analysis_modes.md) and [engine integration](engine_integration.md).
 
 The engine process can reuse up to 128 completed exploration searches in memory. Entries require matching engine settings, position and known variation history. Cache hits pass the same authorization and position checks as fresh results. Replacing or shutting down the engine clears the cache.
+
+The **Prefetch one likely reply after exploration** setting is off by default. When enabled, time-limited searches of at most two seconds can warm one likely reply after a completed command. A foreground request can stop that work. The speculative search uses the same live position and fair-play checks and publishes results only into the authorized cache path.
+
+Compatible in-flight searches can share the engine computation. Each caller receives a result tagged with its own request identity and can cancel independently. The service limits each search to 32 waiting callers.

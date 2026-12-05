@@ -94,3 +94,30 @@ def test_review_only_dialog_skips_account_initialization_and_online_controls() -
 		}
 		assert len(calls) == 1
 		assert any(calls <= set(ast.walk(branch)) for branch in online_branches)
+
+
+def test_all_plugin_boards_receive_the_same_account_policy():
+	path = UI.parents[1] / "nvda_integration.py"
+	tree = ast.parse(path.read_text(encoding="utf-8"))
+	constructors = [
+		node for node in ast.walk(tree)
+		if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "ChessDialog"
+	]
+	assert len(constructors) == 3
+	for call in constructors:
+		policy = next(keyword.value for keyword in call.keywords if keyword.arg == "policy_service")
+		assert ast.unparse(policy) == "self._account_policy()"
+
+
+def test_workspace_stop_uses_the_existing_engine_stop_handler():
+	tree = ast.parse((UI / "workspace_dialog.py").read_text(encoding="utf-8"))
+	stop = next(
+		node for node in ast.walk(tree)
+		if isinstance(node, ast.FunctionDef) and node.name == "_stop_workspace_analysis"
+	)
+	assert any(
+		isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+		and node.func.attr == "_stop_engine_analysis"
+		and any(keyword.arg == "exploration_stopped" for keyword in node.keywords)
+		for node in ast.walk(stop)
+	)
