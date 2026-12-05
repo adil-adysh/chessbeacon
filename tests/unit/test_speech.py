@@ -5,6 +5,7 @@ from addon.globalPlugins.accessibleLichess.accessible_lichess.engine.models impo
 	EngineOptions,
 	ExplorationLineResult,
 	ExplorationResult,
+	Variation,
 )
 from addon.globalPlugins.accessibleLichess.accessible_lichess.presentation.speech import (
 	AnnouncementCategory,
@@ -39,7 +40,9 @@ def test_mode_and_exploration_speech_is_concise_and_partial_is_explicit() -> Non
 	result = ExplorationResult("job", "branch-position", (line,), 4, False, requested_count=3, available_count=1)
 
 	assert format_interaction_mode(InteractionMode.ANALYZE) == "Analyze mode."
-	assert format_exploration_summary(result) == "Found 1 of 3 requested engine lines."
+	assert format_exploration_summary(result) == (
+		"Found 1 of 3 requested engine lines. Press Alt Shift D to explore. Escape returns to the starting position."
+	)
 	assert format_exploration_line(line) == (
 		"Line 2: d4. White advantage, 0.3 pawns. Depth 18. Partial. Engine returned 1 of 4 requested plies"
 	)
@@ -176,3 +179,8 @@ def test_same_text_with_distinct_semantic_events_is_announced_twice() -> None:
 	coordinator.announce(event("Connected.", revision=2, event_id="connection-restored"), spoken.append)
 
 	assert spoken == ["Connected.", "Connected."]
+
+
+def test_board_line_speech_accepts_an_ordinary_engine_variation():
+	line = Variation(1, 34, None, ("e2e4",), ("e4",), 18)
+	assert "e4" in format_exploration_line(line)

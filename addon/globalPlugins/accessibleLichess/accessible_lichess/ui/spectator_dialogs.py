@@ -1657,7 +1657,10 @@ class WatchGameDialog(wx.Dialog):
 			event.Skip()
 			return
 		if event.GetKeyCode() == wx.WXK_ESCAPE and self.FindFocus() not in self.square_buttons.values():
-			self.Close()
+			if self._variation_navigator is not None:
+				self._execute_semantic_action("analysis_return_line")
+			else:
+				self.Close()
 			return
 		board_focused = self.FindFocus() in self.square_buttons.values()
 		engine_controls_focused = self.FindFocus() in {

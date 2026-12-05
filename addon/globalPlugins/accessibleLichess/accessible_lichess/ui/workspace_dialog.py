@@ -928,7 +928,10 @@ class ChessDialog(wx.Dialog):
 			self._on_help(self._activity)
 			return
 		if event.GetKeyCode() == wx.WXK_ESCAPE and self.FindFocus() not in self.square_buttons.values():
-			self._on_menu()
+			if self._variation_navigator is not None:
+				self._execute_semantic_action("analysis_return_line")
+			else:
+				self._on_menu()
 			return
 		gesture = self._gesture_from_event(event)
 		board_focused = self.FindFocus() in self.square_buttons.values()

@@ -5,7 +5,8 @@ from dataclasses import dataclass
 from enum import Enum
 from time import monotonic
 
-from ..engine.models import ExplorationLineResult, ExplorationResult
+from ..engine.models import ExplorationLineResult, ExplorationResult, Variation
+from ..engine.presentation import format_variation
 
 
 class AnnouncementCategory(str, Enum):
@@ -102,12 +103,13 @@ def format_interaction_mode(mode: str) -> str:
 def format_exploration_summary(result: ExplorationResult) -> str:
 	if result.error:
 		return f"Engine line exploration stopped: {result.error}."
-	if result.requested_count is not None and result.available_count < result.requested_count:
-		return f"Found {result.available_count} of {result.requested_count} requested engine lines."
 	count = len(result.lines)
-	partial = any(not line.complete for line in result.lines)
-	status = "Partial engine line exploration" if partial or not result.complete else "Engine line exploration complete"
-	summary = f"{status} with {count} line{'s' if count != 1 else ''}."
+	if result.requested_count is not None and result.available_count < result.requested_count:
+		summary = f"Found {result.available_count} of {result.requested_count} requested engine lines."
+	else:
+		partial = any(not line.complete for line in result.lines)
+		status = "Partial engine line exploration" if partial or not result.complete else "Engine line exploration complete"
+		summary = f"{status} with {count} line{'s' if count != 1 else ''}."
 	if count:
 		summary += " Press Alt Shift D to explore. Escape returns to the starting position."
 	return summary
@@ -128,7 +130,9 @@ def format_exploration_request(
 	return f"Exploring {path} for {requested_plies} plies."
 
 
-def format_exploration_line(line: ExplorationLineResult) -> str:
+def format_exploration_line(line: ExplorationLineResult | Variation) -> str:
+	if isinstance(line, Variation):
+		return format_variation(line)
 	rank = line.rank_path[0] if line.rank_path else 1
 	move = line.san_moves[0] if line.san_moves else "no move"
 	if line.terminal_result is not None:
