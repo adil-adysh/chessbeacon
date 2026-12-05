@@ -9,7 +9,7 @@ import uuid
 from collections import OrderedDict
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import Any
 
 import chess
@@ -29,6 +29,7 @@ from .models import (
 
 log = logging.getLogger(__name__)
 _CACHE_CAPACITY = 128
+_MAX_SUBSCRIBERS = 32
 _ENGINE_OPTIONS = {"Threads": "threads", "Hash": "hash_mb"}
 
 
@@ -38,6 +39,14 @@ def _default_engine_factory(command: str, *, timeout: float) -> Any:
 	if sys.platform == "win32":
 		popen_options["creationflags"] = subprocess.CREATE_NO_WINDOW
 	return chess.engine.SimpleEngine.popen_uci(command, timeout=timeout, **popen_options)
+
+
+@dataclass
+class _AnalysisSubscribers:
+	search_id: str
+	fen: str
+	key: tuple
+	callbacks: dict[str, tuple[str, Callable[[AnalysisResult], None]]]
 
 
 class EngineService:
@@ -68,6 +77,8 @@ class EngineService:
 		self._opponent_stop: Callable[[], None] | None = None
 		self._active_search_id: str | None = None
 		self._latest_analysis_id: str | None = None
+		self._latest_analysis_future: Future[None] | None = None
+		self._subscribers: _AnalysisSubscribers | None = None
 		self._cancelled_searches: set[str] = set()
 		self._status = AnalysisStatus.NOT_CONFIGURED
 		self._options: EngineOptions | None = None
@@ -96,10 +107,11 @@ class EngineService:
 		position_id: str,
 		callback: Callable[[AnalysisResult], None] | None = None,
 		use_cache: bool = False,
-	) -> str:
+		request_current: Callable[[], bool] | None = None,
+		only_if_idle: bool = False,
+	) -> str | None:
 		self._require_authorized()
 		search_id = uuid.uuid4().hex
-		self.stop_analysis()
 		try:
 			if isinstance(fen, chess.Board):
 				board = fen.copy(stack=True)
@@ -112,53 +124,114 @@ class EngineService:
 			result = self._error_result(fen, search_id, position_id, "invalid_position", str(error))
 			self._deliver(callback, result)
 			return search_id
+		queued_group = None
 		with self._lock:
+			if only_if_idle and (
+				options is None or self._shutdown or self._active_search_id is not None
+				or self._engine is None or self._engine_path != options.path
+				or self._cache_key(board, options) in self._cache
+			):
+				return None
 			if self._shutdown:
 				result = self._error_result(fen, search_id, position_id, "shutdown", "Engine service is shut down")
 				self._deliver(callback, result)
 				return search_id
 			selected_options = options or self._options
+			share_key = (
+				self._cache_key(board, selected_options)
+				if use_cache and not only_if_idle and request_current is None and selected_options is not None
+				else None
+			)
+			subscribers = self._subscribers
+			if (
+				share_key is not None and callback is not None and subscribers is not None
+				and subscribers.search_id == self._active_search_id and subscribers.key == share_key
+				and subscribers.search_id not in self._cancelled_searches
+			):
+				if len(subscribers.callbacks) >= _MAX_SUBSCRIBERS:
+					raise ValueError("Too many callers are waiting for this engine search")
+				subscribers.callbacks[search_id] = (position_id, callback)
+				return search_id
+			if not only_if_idle:
+				self.stop_analysis()
+			if self._latest_analysis_future is not None and self._latest_analysis_future.cancel():
+				if self._latest_analysis_id is not None:
+					self._cancelled_searches.discard(self._latest_analysis_id)
+				queued_group = subscribers
+			self._subscribers = None
+			if share_key is not None and callback is not None:
+				group = _AnalysisSubscribers(search_id, fen, share_key, {search_id: (position_id, callback)})
+				self._subscribers = group
+				callback = lambda result: self._deliver_subscribers(group, result)
 			self._active_search_id = search_id
 			self._latest_analysis_id = search_id
 			self._status = AnalysisStatus.STARTING
-		try:
-			with self._lock:
-				if self._shutdown:
-					self._active_search_id = None
-					self._status = AnalysisStatus.SHUTDOWN
-					shutdown = True
-				else:
-					shutdown = False
-					self._executor.submit(
-						self._run_analysis, board, fen, selected_options, search_id, position_id, callback, use_cache
-					)
-		except RuntimeError as error:
-			with self._lock:
+			try:
+				self._latest_analysis_future = self._executor.submit(
+					self._run_analysis, board, fen, selected_options, search_id, position_id,
+					callback, use_cache, request_current,
+				)
+			except RuntimeError:
 				self._active_search_id = None
 				self._status = AnalysisStatus.ERROR
+				rejected = True
+			else:
+				rejected = False
+		if queued_group is not None:
+			self._deliver_subscribers(queued_group, AnalysisResult(
+				queued_group.fen, queued_group.search_id, "", None, 0, None, (), AnalysisStatus.CANCELLED,
+			))
+		if rejected:
 			self._deliver(
 				callback,
 				self._error_result(fen, search_id, position_id, "shutdown", "Engine service is shutting down"),
 			)
-			log.debug("Engine search submission was rejected during shutdown: %s", error)
-			return search_id
-		if shutdown:
-			self._deliver(
-				callback,
-				self._error_result(fen, search_id, position_id, "shutdown", "Engine service is shut down"),
-			)
 		return search_id
 
+	def try_prefetch(
+		self, board: chess.Board, options: EngineOptions, *,
+		position_id: str, request_current: Callable[[], bool],
+	) -> str | None:
+		"""Warm one eligible cache entry only when the existing engine is idle."""
+		if not request_current() or options.depth_limit is not None or options.time_limit > 2:
+			return None
+		options = validate_engine_options(options)
+		if self._cache_key(board, options) is None:
+			return None
+		return self.start_analysis(
+			board, options, position_id=position_id, use_cache=True,
+			request_current=request_current, only_if_idle=True,
+		)
+
 	def stop_analysis(self, search_id: str | None = None) -> bool:
+		cancelled_subscriber = None
 		with self._lock:
 			analysis = self._analysis
 			opponent_stop = self._opponent_stop
 			active_search_id = self._active_search_id
-			if active_search_id is None or (search_id is not None and active_search_id != search_id):
+			if active_search_id is None:
 				return False
-			self._cancelled_searches.add(active_search_id)
-			self._status = AnalysisStatus.STOPPING
-		if analysis is not None:
+			group = self._subscribers
+			if search_id is not None and group is not None and group.search_id == active_search_id:
+				if search_id not in group.callbacks:
+					return False
+				if len(group.callbacks) > 1:
+					position_id, callback = group.callbacks.pop(search_id)
+					cancelled_subscriber = (
+						callback, AnalysisResult(
+							group.fen, search_id, position_id, None, 0, None, (), AnalysisStatus.CANCELLED,
+						),
+					)
+				else:
+					search_id = active_search_id
+			if cancelled_subscriber is None:
+				if search_id is not None and active_search_id != search_id:
+					return False
+				self._cancelled_searches.add(active_search_id)
+				self._status = AnalysisStatus.STOPPING
+		if cancelled_subscriber is not None:
+			self._deliver(*cancelled_subscriber)
+		elif analysis is not None:
 			try:
 				analysis.stop()
 			except Exception:
@@ -169,6 +242,22 @@ class EngineService:
 			except Exception:
 				log.exception("Could not stop UCI opponent move search")
 		return True
+
+	def _deliver_subscribers(self, group: _AnalysisSubscribers, result: AnalysisResult) -> None:
+		with self._lock:
+			callbacks = tuple(group.callbacks.items())
+			group.callbacks.clear()
+			if self._subscribers is group:
+				self._subscribers = None
+		for search_id, (position_id, callback) in callbacks:
+			if result.status == AnalysisStatus.COMPLETE:
+				try:
+					self._require_authorized()
+				except PolicyError as error:
+					result = self._error_result(
+						group.fen, group.search_id, position_id, "permission_denied", str(error),
+					)
+			self._deliver(callback, replace(result, search_id=search_id, position_id=position_id))
 
 	def start_opponent_move(
 		self,
@@ -181,7 +270,6 @@ class EngineService:
 		callback: Callable[[OpponentMoveResult], None] | None = None,
 	) -> str:
 		request_id = uuid.uuid4().hex
-		self.stop_analysis()
 		try:
 			board = chess.Board(fen)
 			if not board.is_valid():
@@ -203,6 +291,8 @@ class EngineService:
 					session_id, request_id, position_revision, None, "Unavailable", "Engine service is shut down"
 				))
 				return request_id
+			self.stop_analysis()
+			self._latest_analysis_id = None
 			self._active_search_id = request_id
 			self._status = AnalysisStatus.STARTING
 		self._executor.submit(
@@ -345,7 +435,7 @@ class EngineService:
 		return (
 			type(board), board.chess960, board.fen(en_passant="fen"),
 			board.root().fen(en_passant="fen"), tuple(move.uci() for move in board.move_stack),
-			options,
+			replace(options, prefetch=False, verbosity="standard"),
 		)
 
 	def _run_analysis(
@@ -357,6 +447,7 @@ class EngineService:
 		position_id: str,
 		callback: Callable[[AnalysisResult], None] | None,
 		use_cache: bool,
+		request_current: Callable[[], bool] | None,
 	) -> None:
 		started = time.monotonic()
 		timed_out = threading.Event()
@@ -374,6 +465,9 @@ class EngineService:
 			if cancelled_before_start:
 				self._finish_cancelled(fen, search_id, position_id, callback, started)
 				return
+			if request_current is not None and not request_current():
+				self._finish_cancelled(fen, search_id, position_id, callback, started)
+				return
 			if options is None:
 				raise EngineConfigurationError("Choose a UCI engine executable first")
 			options = validate_engine_options(options)
@@ -387,17 +481,22 @@ class EngineService:
 						self._cache_misses += 1
 				if cached is not None:
 					self._require_authorized()
+					if request_current is not None and not request_current():
+						self._finish_cancelled(fen, search_id, position_id, callback, started)
+						return
 					with self._lock:
 						if self._shutdown or search_id != self._active_search_id:
 							self._cancelled_searches.discard(search_id)
 							return
-						if search_id in self._cancelled_searches:
-							self._finish_cancelled(fen, search_id, position_id, callback, started)
-							return
-						self._cache_hits += 1
-						self._cache.move_to_end(cache_key)
-						self._active_search_id = None
-						self._status = AnalysisStatus.COMPLETE
+						cancelled = search_id in self._cancelled_searches
+						if not cancelled:
+							self._cache_hits += 1
+							self._cache.move_to_end(cache_key)
+							self._active_search_id = None
+							self._status = AnalysisStatus.COMPLETE
+					if cancelled:
+						self._finish_cancelled(fen, search_id, position_id, callback, started)
+						return
 					self._deliver_authorized(callback, replace(
 						cached, search_id=search_id, position_id=position_id,
 						elapsed_ms=round((time.monotonic() - started) * 1000),
@@ -421,6 +520,9 @@ class EngineService:
 			if cancelled_during_startup:
 				self._finish_cancelled(fen, search_id, position_id, callback, started)
 				return
+			if request_current is not None and not request_current():
+				self._finish_cancelled(fen, search_id, position_id, callback, started)
+				return
 			limit = chess.engine.Limit(
 				time=None if options.depth_limit is not None else options.time_limit,
 				depth=options.depth_limit,
@@ -441,6 +543,13 @@ class EngineService:
 			)
 			watchdog.daemon = True
 			watchdog.start()
+			if request_current is not None:
+				threading.Thread(
+					target=self._watch_request,
+					args=(search_id, request_current, wait_finished),
+					name="ChessBeaconPrefetchGuard",
+					daemon=True,
+				).start()
 			try:
 				analysis.wait()
 			finally:
@@ -448,6 +557,12 @@ class EngineService:
 				watchdog.cancel()
 			if timed_out.is_set():
 				raise TimeoutError(f"Engine search exceeded {self._max_search_seconds:g} seconds")
+			if request_current is not None and not request_current():
+				with self._lock:
+					if self._analysis is analysis:
+						self._analysis = None
+				self._finish_cancelled(fen, search_id, position_id, callback, started)
+				return
 			infos = analysis.multipv
 			variations = tuple(
 				variation
@@ -485,7 +600,8 @@ class EngineService:
 				variations=variations,
 				status=AnalysisStatus.COMPLETE,
 			)
-			if cache_key is not None and len(variations) == options.multipv:
+			cache_current = request_current is None or request_current()
+			if cache_current and cache_key is not None and len(variations) == options.multipv:
 				with self._lock:
 					if not self._shutdown and self._engine is engine:
 						self._cache[cache_key] = result
@@ -511,6 +627,18 @@ class EngineService:
 				else "engine_error"
 			)
 			self._deliver(callback, self._error_result(fen, search_id, position_id, code, str(error), started))
+
+	def _watch_request(
+		self, search_id: str, request_current: Callable[[], bool], finished: threading.Event,
+	) -> None:
+		while not finished.wait(0.025):
+			try:
+				if request_current():
+					continue
+			except (PolicyError, RuntimeError, ValueError):
+				pass
+			self.stop_analysis(search_id)
+			return
 
 	def _run_opponent_move(
 		self,

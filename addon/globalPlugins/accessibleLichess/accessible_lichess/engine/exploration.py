@@ -23,6 +23,7 @@ from .models import (
 
 log = logging.getLogger(__name__)
 _DEFAULT_BUDGETS = ExplorationBudgets()
+_PREFETCH_IDLE_SECONDS = 0.075
 _ENGINE_JOB_LOCK = threading.Lock()
 _ACTIVE_ENGINE_IDS: set[int] = set()
 MAX_CANDIDATES = 4
@@ -46,6 +47,9 @@ class EngineExplorationService:
 		self._lock = threading.RLock()
 		self._job: dict | None = None
 		self._starting = False
+		self._prefetch_id: str | None = None
+		self._prefetch_generation = 0
+		self._prefetch_timer: threading.Timer | None = None
 		self._unsubscribe_job = self._job_manager.subscribe_invalidations(self._on_job_invalidated)
 
 	def explore_line(
@@ -136,6 +140,7 @@ class EngineExplorationService:
 			raise ValueError(str(error)) from error
 		if not callable(authorize) or not callable(is_current) or not callable(callback):
 			raise TypeError("Exploration requires authorization, current-position, and callback guards")
+		self._cancel_prefetch()
 		with self._lock:
 			if self._job is not None or self._starting:
 				raise RuntimeError("An active exploration job already exists")
@@ -169,7 +174,8 @@ class EngineExplorationService:
 					"budgets": budgets, "authorize": authorize, "is_current": is_current,
 					"callback": callback, "kind": kind, "rank_path": rank_path or (),
 					"requested_count": requested_count, "started": time.monotonic(), "lines": [],
-					"board": board, "moves_uci": [], "moves_san": [], "depths": [], "index": 0,
+					"board": board, "root_board": board.copy(stack=True),
+					"moves_uci": [], "moves_san": [], "depths": [], "index": 0,
 					"candidate_variations": [], "active_search": None, "timer": None,
 					"generation": 0, "done": False, "pending": None,
 					"analysis_ticket": ticket,
@@ -481,11 +487,21 @@ class EngineExplorationService:
 			job["active_search"] = None
 		self._finish(job, error, stop_search=search_id)
 
+	def _cancel_prefetch(self) -> bool:
+		with self._lock:
+			self._prefetch_generation += 1
+			search_id, self._prefetch_id = self._prefetch_id, None
+			timer, self._prefetch_timer = self._prefetch_timer, None
+		if timer is not None:
+			timer.cancel()
+		return search_id is not None and self._engine.stop_analysis(search_id)
+
 	def cancel(self, job_id: str | None = None) -> bool:
+		prefetch_cancelled = self._cancel_prefetch() if job_id is None else False
 		with self._lock:
 			job = self._job
 			if job is None or (job_id is not None and job["id"] != job_id):
-				return False
+				return prefetch_cancelled
 			ticket = job["analysis_ticket"]
 		return self._job_manager.cancel(ticket)
 
@@ -517,6 +533,7 @@ class EngineExplorationService:
 			if self._job is not job or job["done"]:
 				return
 			job["done"] = True
+			prefetch_generation = self._prefetch_generation
 			if job["timer"] is not None:
 				job["timer"].cancel()
 			job["timer"] = None
@@ -550,3 +567,50 @@ class EngineExplorationService:
 			job["callback"](result)
 		except Exception:
 			log.exception("Engine exploration result callback failed")
+		if job["options"].prefetch and result.complete and result.lines:
+			with self._lock:
+				if prefetch_generation == self._prefetch_generation:
+					timer = threading.Timer(
+						_PREFETCH_IDLE_SECONDS, self._prefetch_reply, (job, result, prefetch_generation),
+					)
+					timer.daemon = True
+					self._prefetch_timer = timer
+					timer.start()
+
+	def _prefetch_reply(self, job, result: ExplorationResult, generation: int) -> None:
+		with self._lock:
+			if generation != self._prefetch_generation:
+				return
+			self._prefetch_timer = None
+		if not self._allowed(job):
+			return
+		moves = result.lines[0].uci_moves
+		if not moves:
+			return
+		board = job["root_board"].copy(stack=True)
+		board.push_uci(moves[0])
+		if board.is_game_over():
+			return
+		options = replace(
+			job["options"], multipv=1, pv_length=min(job["options"].pv_length, MAX_PLIES),
+			time_limit=min(job["options"].time_limit, job["budgets"].per_stage_seconds),
+		)
+		def prefetch_current() -> bool:
+			with self._lock:
+				if generation != self._prefetch_generation or self._job is not None or self._starting:
+					return False
+			return self._allowed(job)
+
+		try:
+			search_id = self._engine.try_prefetch(
+				board, options, position_id=f"{job['id']}:reply", request_current=prefetch_current,
+			)
+		except (PolicyError, RuntimeError, ValueError):
+			return
+		if search_id is None:
+			return
+		with self._lock:
+			if generation == self._prefetch_generation:
+				self._prefetch_id = search_id
+				return
+		self._engine.stop_analysis(search_id)

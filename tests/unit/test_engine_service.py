@@ -745,3 +745,81 @@ def test_repeated_compatible_requests_reuse_search_and_rebind_identity(tmp_path)
 		assert service.cache_counts() == (1, 3, 3)
 	finally:
 		service.shutdown()
+
+
+def test_foreground_search_preempts_prefetch_and_prefetch_cannot_preempt_it(tmp_path):
+	engine = FakeEngine(block=True)
+	service = _service(engine_factory=lambda *_args, **_kwargs: engine)
+	options = _options(tmp_path, multipv=1)
+	try:
+		service.configure_engine(options).result(timeout=2)
+		board = chess.Board()
+		assert service.try_prefetch(board, options, position_id="speculative", request_current=lambda: True)
+		deadline = time.monotonic() + 2
+		while engine.analysis_handle is None and time.monotonic() < deadline:
+			time.sleep(0.005)
+		active_handle = engine.analysis_handle
+		assert active_handle is not None
+		assert service.try_prefetch(board, options, position_id="duplicate", request_current=lambda: True) is None
+		foreground = Future()
+		service.start_analysis(board, options, position_id="foreground", callback=foreground.set_result)
+		assert active_handle.stopped.wait(1)
+		assert foreground.result(timeout=2).position_id == "foreground"
+		assert service.cache_counts()[2] == 0
+	finally:
+		service.shutdown()
+
+
+def test_prefetch_stops_when_its_position_or_policy_is_no_longer_current(tmp_path):
+	engine = FakeEngine(block=True)
+	service = _service(engine_factory=lambda *_args, **_kwargs: engine)
+	settings = _options(tmp_path, multipv=1)
+	current = threading.Event()
+	current.set()
+	try:
+		service.configure_engine(settings).result(timeout=2)
+		ticket = service.try_prefetch(
+			chess.Board(), settings, position_id="speculative", request_current=current.is_set,
+		)
+		assert ticket is not None
+		deadline = time.monotonic() + 2
+		while engine.analysis_handle is None and time.monotonic() < deadline:
+			time.sleep(0.005)
+		assert engine.analysis_handle is not None
+		current.clear()
+		assert engine.analysis_handle.stopped.wait(1)
+		assert service.cache_counts()[2] == 0
+	finally:
+		service.shutdown()
+
+
+def test_compatible_in_flight_requests_have_independent_cancellation(tmp_path):
+	engine = FakeEngine(block=True)
+	service = _service(engine_factory=lambda *_args, **_kwargs: engine)
+	options = _options(tmp_path, multipv=1)
+	first = Future()
+	second = Future()
+	try:
+		first_id = service.start_analysis(
+			chess.STARTING_FEN, options, position_id="first", callback=first.set_result, use_cache=True,
+		)
+		second_id = service.start_analysis(
+			chess.STARTING_FEN, options, position_id="second", callback=second.set_result, use_cache=True,
+		)
+		assert first_id != second_id
+		deadline = time.monotonic() + 2
+		while engine.analysis_handle is None and time.monotonic() < deadline:
+			time.sleep(0.005)
+		handle = engine.analysis_handle
+		assert handle is not None
+		assert service.stop_analysis(first_id)
+		assert first.result(timeout=2).status == AnalysisStatus.CANCELLED
+		assert not handle.stopped.is_set()
+		handle.release.set()
+		result = second.result(timeout=2)
+		assert result.position_id == "second"
+		assert result.search_id == second_id
+		assert result.status == AnalysisStatus.COMPLETE
+		assert engine.analysis_handle is handle
+	finally:
+		service.shutdown()

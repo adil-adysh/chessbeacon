@@ -43,7 +43,7 @@ def validate_engine_options(options: EngineOptions) -> EngineOptions:
 	return replace(options, path=path_value)
 
 
-def serialize_engine_options(options: EngineOptions) -> dict[str, int | str]:
+def serialize_engine_options(options: EngineOptions) -> dict[str, int | str | bool]:
 	"""Convert engine preferences to values accepted by NVDA's config spec."""
 	return {
 		"path": options.path or "",
@@ -54,6 +54,7 @@ def serialize_engine_options(options: EngineOptions) -> dict[str, int | str]:
 		"depthLimit": options.depth_limit or 0,
 		"pvLength": options.pv_length,
 		"verbosity": options.verbosity,
+		"prefetch": options.prefetch,
 	}
 
 

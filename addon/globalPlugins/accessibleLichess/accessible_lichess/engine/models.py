@@ -73,6 +73,7 @@ class EngineOptions:
 	depth_limit: int | None = None
 	pv_length: int = 12
 	verbosity: str = "standard"
+	prefetch: bool = False
 
 
 @dataclass(frozen=True)
@@ -150,6 +151,11 @@ class ExplorationLineResult:
 		object.__setattr__(self, "uci_moves", tuple(self.uci_moves))
 		object.__setattr__(self, "san_moves", tuple(self.san_moves))
 		object.__setattr__(self, "stage_depths", tuple(self.stage_depths))
+
+	@property
+	def rank(self) -> int:
+		"""Root candidate rank used by both ordinary and staged line previews."""
+		return self.rank_path[0] if self.rank_path else 0
 
 
 @dataclass(frozen=True)

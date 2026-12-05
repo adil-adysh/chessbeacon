@@ -125,6 +125,7 @@ def test_line_rank_path_searches_each_position_and_scores_final_fen() -> None:
 	assert engine.calls[2][0] == "rnbqkbnr/ppp1pppp/8/3p4/3P4/8/PPP1PPPP/RNBQKBNR w KQkq - 0 2"
 	line = results[0].lines[0]
 	assert line.rank_path == (2, 1)
+	assert line.rank == 2
 	assert line.uci_moves == ("d2d4", "d7d5", "c2c4", "e7e6")
 	assert line.san_moves == ("d4", "d5", "c4", "e6")
 	assert line.final_fen == engine.calls[3][0]
