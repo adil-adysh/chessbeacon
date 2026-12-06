@@ -47,3 +47,5 @@ The engine process can reuse up to 128 completed exploration searches in memory.
 The **Prefetch one likely reply after exploration** setting is off by default. When enabled, time-limited searches of at most two seconds can warm one likely reply after a completed command. A foreground request can stop that work. The speculative search uses the same live position and fair-play checks and publishes results only into the authorized cache path.
 
 Compatible in-flight searches can share the engine computation. Each caller receives a result tagged with its own request identity and can cancel independently. The service limits each search to 32 waiting callers.
+
+For an end-to-end command smoke test, set `CHESSBEACON_UCI_ENGINE` to an installed Stockfish executable and run `python -m pytest -q tests/unit/test_board_workspace.py -k documented_rank_commands`. This sends the seven ranked examples through command parsing and workspace dispatch, validates the returned ranks and legal continuations, and checks that line preview leaves the source position intact.

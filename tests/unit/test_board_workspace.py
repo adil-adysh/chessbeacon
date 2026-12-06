@@ -1,4 +1,6 @@
+import os
 from dataclasses import dataclass
+from queue import Queue
 
 import pytest
 from globalPlugins.accessibleLichess.accessible_lichess.application.analysis_modes import (
@@ -34,9 +36,12 @@ from globalPlugins.accessibleLichess.accessible_lichess.application.workspace im
 	WorkspaceSnapshot,
 	WorkspaceSourceBinding,
 )
+from globalPlugins.accessibleLichess.accessible_lichess.chess_core.board import BoardState
 from globalPlugins.accessibleLichess.accessible_lichess.chess_core.pgn import PGNReview
+from globalPlugins.accessibleLichess.accessible_lichess.engine.exploration import EngineExplorationService
 from globalPlugins.accessibleLichess.accessible_lichess.engine.models import EngineOptions, OpponentMoveResult
 from globalPlugins.accessibleLichess.accessible_lichess.engine.opponent import EngineOpponentController
+from globalPlugins.accessibleLichess.accessible_lichess.engine.service import EngineService
 from globalPlugins.accessibleLichess.accessible_lichess.offline.game_settings import (
 	GameSettings,
 	OpponentKind,
@@ -1159,3 +1164,57 @@ def test_default_line_selection_and_return_leave_the_source_unchanged():
 	assert workspace.snapshot().source_position == first_position
 	assert workspace.dispatch(parse_board_command("selectline")).accepted
 	assert workspace.analysis_modes.line_cursor == 0
+
+
+
+def test_documented_rank_commands_through_workspace_with_real_uci():
+	path = os.environ.get("CHESSBEACON_UCI_ENGINE")
+	if not path:
+		pytest.skip("Set CHESSBEACON_UCI_ENGINE to a Stockfish executable")
+	options = EngineOptions(path=path, node_limit=100_000, threads=1, hash_mb=32)
+	engine = EngineService(authorize=lambda: None)
+	exploration = EngineExplorationService(engine)
+	results = Queue()
+
+	def start_exploration(name, request):
+		kwargs = {
+			"authorize": lambda: True, "is_current": lambda identity: identity == source.cursor_id,
+			"callback": results.put,
+		}
+		if name == "analysis_lines":
+			exploration.explore_lines(source.fen, source.cursor_id, request.line_count, request.plies, options, **kwargs)
+		else:
+			exploration.explore_line(source.fen, source.cursor_id, request.rank_path, request.plies, options, **kwargs)
+		return True
+
+	workspace, source, *_ = _workspace(start_exploration=start_exploration)
+	original = workspace.snapshot().source_position
+	try:
+		for command, ranks, plies in (
+			("line 1(4)", ((1,),), 4),
+			("line 2(4)", ((2,),), 4),
+			("line 2>1(4)", ((2, 1),), 4),
+			("line 2>1>2(6)", ((2, 1, 2),), 6),
+			("lines 4(8)", ((1,), (2,), (3,), (4,)), 8),
+			("line 1(4m)", ((1,),), 8),
+			("nextline 2>1(4)", ((2, 1),), 4),
+		):
+			assert execute_board_command(command, workspace.dispatch).accepted
+			result = results.get(timeout=20)
+			assert result.complete and result.error is None, result
+			assert result.requested_plies == plies
+			assert tuple(line.rank_path for line in result.lines) == ranks
+			for line in result.lines:
+				board = BoardState(source.fen).board
+				for move in line.uci_moves:
+					board.push_uci(move)
+				assert board.fen() == line.final_fen
+				assert len(line.uci_moves) == plies or board.is_game_over()
+				assert tuple(step.variation.rank for step in line.decisions[:len(line.rank_path)]) == line.rank_path
+			workspace.analysis_modes.set_exploration_lines(result, root_fen=source.fen)
+			assert execute_board_command("selectline", workspace.dispatch).accepted
+			assert execute_board_command("next line", workspace.dispatch).accepted
+			assert workspace.snapshot().source_position == original
+	finally:
+		exploration.close()
+		engine.shutdown()
