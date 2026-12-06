@@ -281,8 +281,16 @@ class BoardWorkspaceSession:
 		if self._position_reader is None:
 			return CommandResult(False, False, "The source position reader is unavailable.")
 		history = self._history_navigator.history_state
-		if kind == CommandKind.RETURN_LIVE and history.live_available and history.following_live:
-			return CommandResult(True, True, "Following the latest live position.")
+		returning_to_spectator_live = (
+			kind is CommandKind.RETURN_LIVE
+			and history.live_available
+			and self._position_reader.policy_context is GameContext.LIVE_SPECTATOR
+		)
+		if kind is CommandKind.RETURN_LIVE and history.live_available and history.following_live:
+			if not returning_to_spectator_live:
+				return CommandResult(True, True, "Following the latest live position.")
+			self._show_spectator_live(command, was_following_live=True)
+			return CommandResult(True, True)
 		can_navigate = {
 			CommandKind.PREVIOUS_MOVE: history.can_previous,
 			CommandKind.NEXT_MOVE: history.can_next,
@@ -300,6 +308,9 @@ class BoardWorkspaceSession:
 				CommandKind.RETURN_LIVE: "The latest live position is unavailable.",
 			}[kind]
 			return CommandResult(False, False, message)
+		if returning_to_spectator_live:
+			self._show_spectator_live(command, was_following_live)
+			return CommandResult(True, True)
 		self._before_branch_change()
 		position = self._position_reader.current_position
 		if self._on_source_position_changed is not None:

@@ -812,6 +812,43 @@ def test_board_history_keys_step_hypothetical_moves_without_moving_the_source_cu
 		reader.close()
 
 
+@pytest.mark.parametrize("source_type", [SpectatorPositionSource, OfficialBroadcastPositionSource])
+def test_return_live_leaves_analysis_even_when_cursor_already_follows(source_type) -> None:
+	cursor = SpectatorCursor("abcd1234")
+	cursor.update_live(SpectatorSnapshot(
+		"abcd1234", _START_FEN, _START_FEN, 0, "started", None, None, SpectatorPlayer(), SpectatorPlayer(),
+		"standard", None, False, None, None, 1,
+	))
+	source = source_type(cursor, source_id="session-1")
+	changes = []
+	workspace, *_ = _workspace(
+		position_reader=source, history_navigator=source,
+		on_source_position_changed=lambda *args: changes.append(args),
+	)
+	try:
+		assert workspace.dispatch(BoardCommand("mode_analyze")).accepted
+		assert workspace.dispatch(BoardCommand("move", "e2e4")).accepted
+		branch = workspace.analysis_modes.active_branch
+		assert source.history_state.following_live
+		assert workspace.dispatch(BoardCommand("return_live")).accepted
+		assert workspace.snapshot().display_position.kind is DisplayKind.SOURCE
+		assert len(changes) == 1
+		assert workspace.dispatch(BoardCommand("mode_analyze")).accepted
+		assert workspace.analysis_modes.active_branch is branch
+	finally:
+		source.close()
+
+
+def test_rejected_branch_navigation_does_not_cancel_current_analysis() -> None:
+	workspace, _source, _mode, _views, _shown, _updates, stops, *_ = _workspace()
+	assert workspace.dispatch(BoardCommand("mode_analyze")).accepted
+	assert workspace.dispatch(BoardCommand("move", "e2e4")).accepted
+	stops.clear()
+	assert not workspace.dispatch(BoardCommand("next_board_move")).accepted
+	assert not workspace.dispatch(BoardCommand("analysis_branch", "4")).accepted
+	assert stops == []
+
+
 def test_source_identity_change_rejects_old_analysis_branch_before_engine_request() -> None:
 	workspace, source, mode, _views, _shown, _updates, _stop, _explore, analysis = _workspace()
 	workspace.dispatch(BoardCommand("mode_analyze"))

@@ -1779,6 +1779,8 @@ class WatchGameDialog(wx.Dialog):
 	) -> None:
 		self._view_snapshot_override = None
 		self._leave_variation()
+		if command.name == "return_live":
+			self.analysis_source.set_analysis_position(None, None)
 		self._render_position()
 		if command.name == "return_live":
 			self._announce(
