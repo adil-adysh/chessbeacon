@@ -339,6 +339,14 @@ class BoardWorkspaceSession:
 					self._change_mode(InteractionMode.VIEW)
 		return CommandResult(True, True)
 
+	def _show_spectator_live(self, command: BoardCommand, was_following_live: bool) -> None:
+		self._before_branch_change()
+		self.analysis_modes.clear_exploration_lines()
+		if self.analysis_modes.mode_state.mode is InteractionMode.ANALYZE:
+			self._change_mode(InteractionMode.VIEW)
+		if self._on_source_position_changed is not None:
+			self._on_source_position_changed(command, self._position_reader.current_position, was_following_live)
+
 	def subscribe(self, listener: _WorkspaceListener) -> Callable[[], None]:
 		"""Subscribe to command and lifecycle events; return an idempotent unsubscribe action."""
 		if self._closed:
@@ -615,7 +623,6 @@ class BoardWorkspaceSession:
 		branch = self.analysis_modes.active_branch
 		if branch is None:
 			return CommandResult(False, False, "Enter Analyze mode first.")
-		self._before_branch_change()
 		if action == "analysis_branch" or action == "analysis_redo" and argument:
 			children = branch.current_children
 			index = int(argument or "1") - 1
@@ -631,6 +638,7 @@ class BoardWorkspaceSession:
 			}[action]()
 		if node is None:
 			return CommandResult(False, False, "No branch move is available in that direction.")
+		self._before_branch_change()
 		self.analysis_modes.clear_exploration_lines()
 		self._on_branch_position_changed(node)
 		return CommandResult(True, True, node.san or "Analysis branch root.")
