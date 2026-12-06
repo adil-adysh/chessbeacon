@@ -47,6 +47,8 @@ def map_board_gesture(
 	if gesture.control:
 		if gesture.shift or gesture.alt:
 			return None
+		if key in ("PAGEUP", "PAGEDOWN"):
+			return BoardKeyAction("analysis_prev_line" if key == "PAGEUP" else "analysis_next_line")
 		if spectator_mode and key == "O":
 			return None
 		return {"O": BoardKeyAction("open_pgn"), "F": BoardKeyAction("announce_fen")}.get(key)

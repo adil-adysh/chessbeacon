@@ -1048,8 +1048,8 @@ class WatchGameDialog(wx.Dialog):
 		navigation_row = wx.BoxSizer(wx.HORIZONTAL)
 		for label, name, callback in (
 			("First position", "Go to the first available game position", "first_position"),
-			("Previous move", "Review the previous game move", "previous_move"),
-			("Next move", "Review the next game move", "next_move"),
+			("Previous game move", "Previous game move", "previous_move"),
+			("Next game move", "Next game move", "next_move"),
 			("Latest history", "Go to the latest position in available history", "latest_position"),
 			("Return to Live", "Follow the latest available spectator position", "return_live"),
 		):
@@ -1096,13 +1096,13 @@ class WatchGameDialog(wx.Dialog):
 		analysis.Add(self.engine_results, 0, wx.ALL | wx.EXPAND, 5)
 		pv_row = wx.BoxSizer(wx.HORIZONTAL)
 		for label, name, callback in (
-			("Previous PV move", "Previous spectator analysis variation move", self._step_variation_backward),
-			("Next PV move", "Next spectator analysis variation move", self._step_variation_forward),
-			("Return to starting position", "Return to the position where the line began", self._return_from_line_preview),
+			("Previous engine move", "Previous engine move", "analysis_prev_line"),
+			("Next engine move", "Next engine move", "analysis_next_line"),
+			("Return to starting position", "Return to the position where the line began", "analysis_return_line"),
 		):
 			button = wx.Button(analysis.GetStaticBox(), label=label)
 			button.SetName(name)
-			button.Bind(wx.EVT_BUTTON, lambda _event, action=callback: action())
+			button.Bind(wx.EVT_BUTTON, lambda _event, action=callback: self._execute_semantic_action(action))
 			pv_row.Add(button, 0, wx.RIGHT | wx.BOTTOM, 4)
 		analysis.Add(pv_row, 0, wx.ALL | wx.EXPAND, 5)
 		control_layout.Add(analysis, 0, wx.ALL | wx.EXPAND, 5)
@@ -2535,34 +2535,6 @@ class WatchGameDialog(wx.Dialog):
 		except ValueError:
 			log.exception("Could not select the engine variation")
 			self._announce("Unable to open this engine variation.")
-
-	def _step_variation_forward(self) -> None:
-		if self._variation_navigator is None:
-			self._announce("Select an engine candidate first.")
-			return
-		if not self._guard_analysis_mode():
-			return
-		move = self._variation_navigator.move_forward()
-		if move is None:
-			self._announce("End of this principal variation.")
-		else:
-			self._sync_variation_analysis_position(clear_results=True)
-			self._render_position()
-			self._announce(f"Exploratory engine move: {speak_san_move(move)}.")
-
-	def _step_variation_backward(self) -> None:
-		if self._variation_navigator is None:
-			self._announce("Select an engine candidate first.")
-			return
-		if not self._guard_analysis_mode():
-			return
-		move = self._variation_navigator.move_backward()
-		if move is None:
-			self._announce("At the start of this principal variation.")
-		else:
-			self._sync_variation_analysis_position(clear_results=True)
-			self._render_position()
-			self._announce(f"Back one exploratory move: {speak_san_move(move)}.")
 
 	def _sync_variation_analysis_position(self, *, clear_results: bool = False) -> None:
 		navigator = self._variation_navigator

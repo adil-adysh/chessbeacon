@@ -147,3 +147,14 @@ def test_line_shortcuts_only_intercept_the_board_and_escape_exits_preview_first(
 		assert map_board_gesture(
 			KeyGesture("ESCAPE"), **options, line_preview_open=True,
 		).name == "analysis_return_line"
+
+
+def test_played_moves_and_engine_moves_have_distinct_shortcuts_in_review_and_spectating():
+	for spectator in (False, True):
+		options = {"board_focused": True, "command_focused": False, "spectator_mode": spectator}
+		for key, played, preview in (
+			("PAGEUP", "previous_move", "analysis_prev_line"),
+			("PAGEDOWN", "next_move", "analysis_next_line"),
+		):
+			assert map_board_gesture(KeyGesture(key), **options).name == played
+			assert map_board_gesture(KeyGesture(key, control=True), **options).name == preview

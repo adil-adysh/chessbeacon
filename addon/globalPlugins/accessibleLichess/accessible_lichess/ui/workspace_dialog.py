@@ -2616,8 +2616,8 @@ class ChessDialog(wx.Dialog):
 		section.Add(self.engine_results, 0, wx.ALL | wx.EXPAND, 5)
 		variation_row = wx.BoxSizer(wx.HORIZONTAL)
 		for label, name, handler in (
-			("Previous PV move", "Previous principal variation move", self._step_variation_backward),
-			("Next PV move", "Next principal variation move", self._step_variation_forward),
+			("Previous engine move", "Previous engine move", self._step_variation_backward),
+			("Next engine move", "Next engine move", self._step_variation_forward),
 			("Return to starting position", "Return to the position where the line began", self._return_from_line_preview),
 		):
 			button = wx.Button(box, label=label)
@@ -2645,6 +2645,11 @@ class ChessDialog(wx.Dialog):
 			buttons.Add(button, 0, wx.EXPAND)
 			if handler == self._return_to_game:
 				self.return_button = button
+		for label, action in (("Previous game move", "previous_move"), ("Next game move", "next_move")):
+			button = wx.Button(box, label=label)
+			button.SetName(label)
+			button.Bind(wx.EVT_BUTTON, lambda _event, action=action: self._execute_semantic_action(action))
+			buttons.Add(button, 0, wx.EXPAND)
 		section.Add(buttons, 0, wx.ALL | wx.EXPAND, 5)
 		layout.Add(section, 0, wx.ALL | wx.EXPAND, 8)
 
