@@ -124,3 +124,46 @@ def test_workspace_stop_uses_the_existing_engine_stop_handler():
 		and any(keyword.arg == "exploration_stopped" for keyword in node.keywords)
 		for node in ast.walk(stop)
 	)
+
+
+def test_command_submission_clears_and_restores_edit_focus_for_every_outcome():
+	from types import SimpleNamespace
+
+	class Field:
+		value = "line 1(4)"
+		focused = False
+
+		def GetValue(self):
+			return self.value
+
+		def ChangeValue(self, value):
+			self.value = value
+
+		def SetFocus(self):
+			self.focused = True
+
+	for filename, method in (("workspace_dialog.py", "_on_command_enter"), ("spectator_dialogs.py", "_on_command")):
+		tree = ast.parse((UI / filename).read_text(encoding="utf-8"))
+		handler = next(node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name == method)
+		for accepted in (True, False):
+			namespace = {"wx": SimpleNamespace(CommandEvent=object)}
+			exec(compile(ast.Module(body=[handler], type_ignores=[]), filename, "exec"), namespace)  # noqa: S102 - local handler fixture
+			field = Field()
+			messages = []
+			remembered = []
+			history = SimpleNamespace(reset_navigation=lambda: None, remember=remembered.append)
+			dialog = SimpleNamespace(
+				command_input=field, _command_history=history, _announce=messages.append, _execute_command=object(),
+			)
+
+			def execute(text, _dispatch, accepted=accepted, field=field):
+				assert text == "line 1(4)"
+				assert field.value == ""
+				return SimpleNamespace(accepted=accepted, clear_input=False, message="Command result")
+
+			namespace["execute_board_command"] = execute
+			event = SimpleNamespace(StopPropagation=lambda: None, Skip=lambda _: None)
+			namespace[method](dialog, event)
+			assert field.value == "" and field.focused
+			assert messages == ["Command result"]
+			assert remembered == (["line 1(4)"] if accepted else [])

@@ -1741,12 +1741,14 @@ class WatchGameDialog(wx.Dialog):
 
 	def _on_command(self, _event: wx.CommandEvent) -> None:
 		command_text = self.command_input.GetValue()
+		self.command_input.ChangeValue("")
+		self._command_history.reset_navigation()
 		result = execute_board_command(command_text, self._execute_command)
+		if result.accepted:
+			self._command_history.remember(command_text)
+		self.command_input.SetFocus()
 		if result.message:
 			self._announce(result.message)
-		if result.clear_input:
-			self._command_history.remember(command_text)
-			self.command_input.SetValue("")
 
 	def _execute_command(self, command: BoardCommand) -> bool | CommandResult:
 		if command.name.startswith("inspect_") or command.name in {

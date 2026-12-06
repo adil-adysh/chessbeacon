@@ -76,7 +76,7 @@ Press **I**, type one command, then press Enter. Escape returns to the selected 
 | `parent`, `root`, `undo`, `redo`, `back` | Navigate the analysis tree; `back` restores the saved View position. |
 | `help` | Read the supported command forms. |
 
-After a command succeeds, the input is cleared and focus returns to the board. If the command is malformed, ambiguous, illegal, or rejected by the current game state, the text remains in the input so it can be corrected and resubmitted. An online move stays in the field while confirmation is pending and clears only after the server confirms that same move; a rejected move remains available for correction. Commands are submitted once when Enter is pressed.
+Enter submits the command once, clears the field even if the command is rejected, and keeps focus in the command field. Escape returns to the board. Online moves still wait for server confirmation before changing the board. A server confirmation or rejection leaves any new text you have typed in the field.
 
 ## Engine analysis controls
 
