@@ -46,3 +46,8 @@ Inspection commands run through the same authorization boundary and use bundled 
 Use `python scripts/benchmark_exploration.py ENGINE --trials 10` to compare cold and warm cache latency. Each pair uses one persistent engine with one thread, a 32 MB hash, and a 100 ms search limit. The script records median, p95, raw samples, and cache hit and miss counts. These measurements cover service delivery; live NVDA key handling and speech are validated separately.
 
 The plug-in retains separate online, offline, and review workspaces. Only the online workspace owns Lichess account and game streams. Public spectator analysis uses its own lazy UCI service and permits analysis independently of the online workspace. A watcher that identifies the viewed game as the user's own active game applies the online restrictions to that source.
+
+## Shared Render Projection and Round Identity
+
+- **Shared render projection (`apply_display_projection`)**: Both `workspace_dialog` and `spectator_dialogs` project `DisplayPosition` onto `BoardViewDriver` through `presentation.board_view.apply_display_projection`. Render passes update accessible square names without stealing focus (`focus_board=False` by default); `focus_board=True` is passed only for explicit user-initiated board-focus actions (such as Return Live when native square focus is already active), never on background stream updates or when command/button controls hold focus.
+- **Round identity invariant**: Broadcast round state and retries are keyed by the canonical round ID so round switches, reconnects, and retry timers cannot apply stale round data or mutate the wrong round's UI state.

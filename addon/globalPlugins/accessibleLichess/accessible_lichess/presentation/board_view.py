@@ -1,4 +1,8 @@
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
+
+from ..application.workspace import DisplayPosition
+from ..chess_core.board import BoardState
+from .announcements import square_accessible_name
 
 
 class BoardViewDriver:
@@ -37,3 +41,33 @@ class BoardViewDriver:
 
 	def reorder_squares(self, coordinates: Sequence[str]) -> None:
 		self._reorder_controls(coordinates)
+
+
+def apply_display_projection(
+	view: BoardViewDriver,
+	display: DisplayPosition,
+	*,
+	board: BoardState | None = None,
+	squares: Iterable[str] | None = None,
+	move_origin: str | None = None,
+	focus_board: bool = False,
+) -> BoardState:
+	"""Project a DisplayPosition onto a BoardViewDriver without unsolicited focus."""
+	resolved_board = board if board is not None else BoardState(display.position.fen)
+	target_squares = (
+		tuple(squares)
+		if squares is not None
+		else resolved_board.ordered_squares(display.white_at_bottom)
+	)
+	names = {
+		square: square_accessible_name(
+			resolved_board,
+			square,
+			is_move_origin=(square == move_origin),
+		)
+		for square in target_squares
+	}
+	view.update_squares(names)
+	if focus_board:
+		view.focus_square(display.focused_square)
+	return resolved_board

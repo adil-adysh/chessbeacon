@@ -404,3 +404,193 @@ def test_watch_dialog_restores_focus_before_disabling_retry_button(monkeypatch):
 	dlg.set_broadcast_connection_status("Waiting for live updates.", retry_available=False, retry_connecting=True)
 	assert focused == ["e4"]
 	assert dlg.retry_broadcast_button.IsEnabled() is False
+
+
+def test_selection_and_filter_retire_round_stream_and_prevent_stale_refill(monkeypatch):
+	dlg = _make_bare_broadcast_dialog()
+	created: list[_FakeRoundService] = []
+
+	def _factory(client, round_id):
+		svc = _FakeRoundService(client, round_id, [])
+		created.append(svc)
+		return svc
+
+	monkeypatch.setattr(spectator_dialogs, "BroadcastRoundStreamService", _factory)
+	wx_mod = sys.modules["wx"]
+	dlg.search_input = SimpleNamespace(GetValue=lambda: "")
+	dlg.tournament_list = wx_mod.ListBox()
+	dlg.round_list = wx_mod.ListBox()
+	dlg.load_round_button = wx_mod.Button(label="Load round")
+	dlg._all_tournaments = (
+		SimpleNamespace(id="t1", name="Event 1", description=None, label="Event 1", rounds=()),
+		SimpleNamespace(
+			id="t2",
+			name="Event 2",
+			description=None,
+			label="Event 2",
+			rounds=(SimpleNamespace(id="r2", name="Round 2", label="Round 2"),),
+		),
+	)
+	dlg._tournaments = dlg._all_tournaments
+	dlg._result_source = "public list"
+
+	assert dlg._start_round_stream(object(), "round-1") is True
+	svc1 = created[0]
+	game = BroadcastGame(
+		game_id="g1",
+		white="White",
+		black="Black",
+		fen="rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1",
+		fens=("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",),
+		uci_moves=("e2e4",),
+		last_move_san="e4",
+		result="*",
+		pgn="1. e4 *",
+		revision=1,
+	)
+
+	# Selecting another tournament detaches _round_service and clears active round/games
+	dlg.tournament_list.SetSelection(1)
+	dlg._on_tournament_selected(None)
+	assert dlg._round_service is None
+	assert dlg._active_round_id is None
+	assert dlg._games == {}
+	assert dlg.game_list.GetCount() == 0
+	svc1.events.append(SimpleNamespace(kind="game", game=game))
+	dlg._poll_round_stream(None)
+	assert dlg._games == {}
+	assert dlg.game_list.GetCount() == 0
+
+	# Filtering also retires an active round stream and prevents stale refill
+	assert dlg._start_round_stream(object(), "round-2") is True
+	svc2 = created[1]
+	dlg._apply_local_filter()
+	assert dlg._round_service is None
+	assert dlg._active_round_id is None
+	svc2.events.append(SimpleNamespace(kind="game", game=game))
+	dlg._poll_round_stream(None)
+	assert dlg._games == {}
+	assert dlg.game_list.GetCount() == 0
+
+	# Selecting another round retires the active stream while enabling Load round
+	assert dlg._start_round_stream(object(), "round-3") is True
+	svc3 = created[2]
+	dlg.round_list.Set(["Round 2"])
+	dlg.round_list.SetSelection(0)
+	dlg._on_round_selected(None)
+	assert dlg._round_service is None
+	assert dlg._active_round_id is None
+	assert dlg.load_round_button.IsEnabled() is True
+	svc3.events.append(SimpleNamespace(kind="game", game=game))
+	dlg._poll_round_stream(None)
+	assert dlg._games == {}
+	assert dlg.game_list.GetCount() == 0
+
+
+def test_official_broadcasts_dialog_reconnecting_preserves_last_confirmed_state(monkeypatch) -> None:
+	_ensure_fake_wx_and_nvda()
+	from accessible_lichess.ui import spectator_dialogs
+
+	class FakeService:
+		def __init__(self, _client, _round_id):
+			self.events = []
+			self.closed = False
+
+		def start(self):
+			pass
+
+		def drain_events(self):
+			out = tuple(self.events)
+			self.events.clear()
+			return out
+
+		def close(self):
+			self.closed = True
+
+	monkeypatch.setattr(spectator_dialogs, "BroadcastRoundStreamService", FakeService)
+	dlg = _make_bare_broadcast_dialog()
+	assert dlg._start_round_stream(object(), "round-1") is True
+	svc = dlg._round_service
+
+	game = BroadcastGame(
+		game_id="game-1",
+		white="White",
+		black="Black",
+		result="*",
+		fen="rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1",
+		fens=("rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1",),
+		last_move_san="e4",
+		pgn='[Event "E"]\n\n1. e4 *',
+		uci_moves=("e2e4",),
+		revision=1,
+	)
+	svc.events.append(SimpleNamespace(kind="game", game=game))
+	dlg._poll_round_stream(None)
+	assert "game-1" in dlg._games
+	assert dlg.game_list.GetCount() == 1
+
+	svc.events.append(SimpleNamespace(kind="reconnecting", message="Reconnecting to broadcast stream (attempt 1 of 3)..."))
+	dlg._poll_round_stream(None)
+	assert "Reconnecting." in dlg._round_connection_status
+	assert "game-1" in dlg._games
+	assert dlg.game_list.GetCount() == 1
+
+	svc.events.append(SimpleNamespace(kind="complete"))
+	dlg._poll_round_stream(None)
+	assert "Stream ended." in dlg._round_connection_status
+	assert "game-1" in dlg._games
+
+
+def test_official_broadcasts_dialog_reconnected_restores_connected_status_without_duplicate_game_update(
+	monkeypatch,
+) -> None:
+	_ensure_fake_wx_and_nvda()
+	from accessible_lichess.ui import spectator_dialogs
+
+	class FakeService:
+		def __init__(self, _client, _round_id):
+			self.events = []
+			self.closed = False
+
+		def start(self):
+			pass
+
+		def drain_events(self):
+			out = tuple(self.events)
+			self.events.clear()
+			return out
+
+		def close(self):
+			self.closed = True
+
+	monkeypatch.setattr(spectator_dialogs, "BroadcastRoundStreamService", FakeService)
+	dlg = _make_bare_broadcast_dialog()
+	assert dlg._start_round_stream(object(), "round-1") is True
+	svc = dlg._round_service
+
+	game = BroadcastGame(
+		game_id="game-1",
+		white="White",
+		black="Black",
+		result="*",
+		fen="rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1",
+		fens=("rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1",),
+		last_move_san="e4",
+		pgn='[Event "E"]\n\n1. e4 *',
+		uci_moves=("e2e4",),
+		revision=1,
+	)
+	svc.events.append(SimpleNamespace(kind="game", game=game))
+	dlg._poll_round_stream(None)
+	assert dlg._broadcast_game_revision == 1
+
+	svc.events.append(SimpleNamespace(kind="reconnecting", message="Reconnecting to broadcast stream (attempt 1 of 3)..."))
+	dlg._poll_round_stream(None)
+	assert "Reconnecting." in dlg._round_connection_status
+
+	svc.events.append(SimpleNamespace(kind="reconnected", message="Reconnected to broadcast stream."))
+	dlg._poll_round_stream(None)
+	assert dlg._round_connection_status == "Connected."
+	assert dlg._broadcast_game_revision == 1
+	assert dlg._round_retry_connecting is False
+	assert dlg._round_retry_available is False

@@ -70,6 +70,60 @@ def test_live_updates_notify_viewed_source_only_while_following_or_on_return_to_
 	source.close()
 
 
+def test_spectator_cursor_install_snapshot_with_history_is_atomic_and_preserves_cursor():
+	from globalPlugins.accessibleLichess.accessible_lichess.sessions.spectator import (
+		SpectatorCursor,
+		SpectatorHistory,
+	)
+
+	cursor = SpectatorCursor("abcd1234")
+	observed: list[tuple[bool, int, bool, int]] = []
+	cursor.subscribe_position_changes(
+		lambda: observed.append(
+			(
+				cursor.view.history_available,
+				cursor.view.ply,
+				cursor.view.following_live,
+				cursor.view.plies_behind_live,
+			)
+		)
+	)
+	history_1 = SpectatorHistory((START, AFTER_E4, AFTER_E5), ("e2e4", "e7e5"), None)
+	assert cursor.install_snapshot_with_history(_snapshot(AFTER_E5, 2, revision=2), history_1) is True
+	assert observed == [(True, 2, True, 0)]
+
+	assert cursor.previous_move() is True
+	assert cursor.view.ply == 1
+	assert cursor.view.following_live is False
+
+	after_nf3 = "rnbqkbnr/pppp1ppp/8/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R b KQkq - 1 2"
+	history_2 = SpectatorHistory((START, AFTER_E4, AFTER_E5, after_nf3), ("e2e4", "e7e5", "g1f3"), None)
+	observed.clear()
+	assert cursor.install_snapshot_with_history(_snapshot(after_nf3, 3, revision=3), history_2) is True
+	assert cursor.view.ply == 1
+	assert cursor.view.following_live is False
+	assert cursor.view.plies_behind_live == 2
+	assert observed == []
+
+
+def test_spectator_cursor_install_snapshot_with_history_rejects_stale_shorter_updates():
+	from globalPlugins.accessibleLichess.accessible_lichess.sessions.spectator import (
+		SpectatorCursor,
+		SpectatorHistory,
+	)
+
+	cursor = SpectatorCursor("abcd1234")
+	history_2 = SpectatorHistory((START, AFTER_E4, AFTER_E5), ("e2e4", "e7e5"), None)
+	assert cursor.install_snapshot_with_history(_snapshot(AFTER_E5, 2, revision=5), history_2) is True
+
+	history_1 = SpectatorHistory((START, AFTER_E4), ("e2e4",), None)
+	assert cursor.install_snapshot_with_history(_snapshot(AFTER_E4, 1, revision=4), history_1) is False
+	assert cursor.install_snapshot_with_history(_snapshot(AFTER_E4, 1, revision=6), history_1) is False
+	assert cursor.view.ply == 2
+	assert cursor.view.fen == AFTER_E5
+	assert cursor.view.revision == 5
+
+
 def test_pinned_live_update_does_not_change_an_independent_analysis_branch() -> None:
 	from globalPlugins.accessibleLichess.accessible_lichess.engine.branch import AnalysisBranch
 

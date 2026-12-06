@@ -101,12 +101,19 @@ class BoardCommand:
 		return kind.category if kind is not None else None
 
 
+class NavigationEffect(StrEnum):
+	CHANGED = "changed"
+	UNCHANGED = "unchanged"
+	REJECTED = "rejected"
+
+
 @dataclass(frozen=True)
 class CommandResult:
 	accepted: bool
 	clear_input: bool
 	message: str | None = None
 	focus_target: str | None = None
+	navigation_effect: NavigationEffect | None = None
 
 	@property
 	def succeeded(self) -> bool:

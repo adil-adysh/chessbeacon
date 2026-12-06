@@ -660,7 +660,7 @@ class SpectatorPositionSource:
 
 	@property
 	def default_mode_intent(self) -> InteractionMode:
-		return InteractionMode.ANALYZE
+		return InteractionMode.VIEW
 
 	@property
 	def play_ready(self) -> bool:

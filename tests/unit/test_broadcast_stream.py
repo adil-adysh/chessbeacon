@@ -112,3 +112,306 @@ def test_broadcast_stream_closes_response_and_stops_worker_on_cancel() -> None:
 	assert stream.closed
 	assert service.finished
 
+
+def test_broadcast_stream_recovers_from_transient_errors_and_preserves_revisions() -> None:
+	module = stream_module()
+	client_mod = import_module("globalPlugins.accessibleLichess.accessible_lichess.lichess.client")
+
+	class FailingReadStream(FakeTextStream):
+		def iter_lines(self):
+			yield from super().iter_lines()
+			raise OSError("temporary drop")
+
+	first_stream = FailingReadStream((PGN + "\n").splitlines())
+	second_stream = FakeTextStream(
+		(PGN + "\n" + PGN.replace("1. e4 e5", "1. d4 d5") + "\n").splitlines()
+	)
+	outcomes = [
+		client_mod.LichessHTTPError(503),
+		first_stream,
+		second_stream,
+	]
+
+	class SequenceClient:
+		def __init__(self):
+			self.calls = 0
+
+		def open_text_stream(self, path, *, accept):
+			outcome = outcomes[self.calls]
+			self.calls += 1
+			if isinstance(outcome, Exception):
+				raise outcome
+			return outcome
+
+	service = module.BroadcastRoundStreamService(
+		SequenceClient(),
+		"round001",
+		max_reconnect_attempts=3,
+		retry_delay_seconds=0.0,
+		max_retry_delay_seconds=0.0,
+	)
+	service.start()
+	_wait(service)
+	events = service.drain_events()
+	service.close()
+
+	assert [e.kind for e in events] == [
+		"reconnecting",
+		"reconnected",
+		"game",
+		"reconnecting",
+		"reconnected",
+		"game",
+		"complete",
+	]
+	games = [e.game for e in events if e.game is not None]
+	assert [g.revision for g in games] == [1, 2]
+	assert games[1].uci_moves == ("d2d4", "d7d5")
+
+
+def test_broadcast_stream_stops_cleanly_when_cancelled_during_retry_backoff() -> None:
+	module = stream_module()
+	client_mod = import_module("globalPlugins.accessibleLichess.accessible_lichess.lichess.client")
+
+	class AlwaysTimeoutClient:
+		def open_text_stream(self, path, *, accept):
+			raise client_mod.LichessTimeoutError("timed out")
+
+	service = module.BroadcastRoundStreamService(
+		AlwaysTimeoutClient(),
+		"round001",
+		max_reconnect_attempts=2,
+		retry_delay_seconds=5.0,
+		max_retry_delay_seconds=5.0,
+	)
+	service.start()
+	deadline = time.monotonic() + 1.0
+	events = []
+	while time.monotonic() < deadline:
+		events.extend(service.drain_events())
+		if any(e.kind == "reconnecting" for e in events):
+			break
+		time.sleep(0.005)
+	assert any(e.kind == "reconnecting" for e in events)
+
+	service.close()
+	assert service.finished
+	remaining = service.drain_events()
+	assert all(e.kind != "error" for e in events + list(remaining))
+
+
+def test_broadcast_stream_emits_error_after_retry_exhaustion() -> None:
+	module = stream_module()
+	client_mod = import_module("globalPlugins.accessibleLichess.accessible_lichess.lichess.client")
+
+	class AlwaysRateLimitClient:
+		def __init__(self):
+			self.calls = 0
+
+		def open_text_stream(self, path, *, accept):
+			self.calls += 1
+			raise client_mod.LichessHTTPError(503)
+
+	client = AlwaysRateLimitClient()
+	service = module.BroadcastRoundStreamService(
+		client,
+		"round001",
+		max_reconnect_attempts=2,
+		retry_delay_seconds=0.0,
+		max_retry_delay_seconds=0.0,
+	)
+	service.start()
+	_wait(service)
+	events = service.drain_events()
+	service.close()
+
+	assert client.calls == 3
+	assert [e.kind for e in events] == ["reconnecting", "reconnecting", "error"]
+
+
+@pytest.mark.parametrize("status_code", [401, 403])
+def test_broadcast_stream_does_not_retry_terminal_auth_errors(status_code: int) -> None:
+	module = stream_module()
+	client_mod = import_module("globalPlugins.accessibleLichess.accessible_lichess.lichess.client")
+
+	class AuthErrorClient:
+		def __init__(self):
+			self.calls = 0
+
+		def open_text_stream(self, path, *, accept):
+			self.calls += 1
+			raise client_mod.LichessHTTPError(status_code)
+
+	client = AuthErrorClient()
+	service = module.BroadcastRoundStreamService(
+		client,
+		"round001",
+		max_reconnect_attempts=3,
+		retry_delay_seconds=0.0,
+		max_retry_delay_seconds=0.0,
+	)
+	service.start()
+	_wait(service)
+	events = service.drain_events()
+	service.close()
+
+	assert client.calls == 1
+	assert [e.kind for e in events] == ["error"]
+
+
+
+def test_broadcast_stream_does_not_retry_parse_errors() -> None:
+	module = stream_module()
+
+	class BadPgnStream(FakeTextStream):
+		def iter_lines(self):
+			raise ValueError("invalid pgn")
+
+	class CountingClient:
+		def __init__(self):
+			self.calls = 0
+
+		def open_text_stream(self, path, *, accept):
+			self.calls += 1
+			return BadPgnStream(())
+
+	client = CountingClient()
+	service = module.BroadcastRoundStreamService(
+		client,
+		"round001",
+		max_reconnect_attempts=3,
+		retry_delay_seconds=0.0,
+		max_retry_delay_seconds=0.0,
+	)
+	service.start()
+	_wait(service)
+	events = service.drain_events()
+	service.close()
+
+	assert client.calls == 1
+	assert [e.kind for e in events] == ["error"]
+
+
+def test_broadcast_stream_releases_old_stream_before_retry_backoff_and_cancels_on_close() -> None:
+	module = stream_module()
+	first_stream_closed = threading.Event()
+	backoff_started = threading.Event()
+
+	class FailingStream(FakeTextStream):
+		def iter_lines(self):
+			yield from ()
+			raise ConnectionResetError("connection dropped")
+
+		def close(self):
+			super().close()
+			first_stream_closed.set()
+
+	class DeterministicClient:
+		def __init__(self):
+			self.calls = 0
+
+		def open_text_stream(self, path, *, accept):
+			self.calls += 1
+			return FailingStream(())
+
+	service = module.BroadcastRoundStreamService(
+		DeterministicClient(),
+		"round001",
+		max_reconnect_attempts=1,
+		retry_delay_seconds=5.0,
+		max_retry_delay_seconds=5.0,
+	)
+
+	orig_wait = service._cancel.wait
+
+	def checking_wait(timeout: float) -> bool:
+		assert first_stream_closed.is_set()
+		assert service._stream is None
+		backoff_started.set()
+		return orig_wait(timeout)
+
+	service._cancel.wait = checking_wait  # type: ignore[method-assign]
+	service.start()
+	assert backoff_started.wait(1.0)
+	service.close(join_timeout=1.0)
+	assert service.finished
+
+
+def test_broadcast_stream_does_not_retry_permission_error() -> None:
+	module = stream_module()
+
+	class PermissionErrorClient:
+		def __init__(self):
+			self.calls = 0
+
+		def open_text_stream(self, path, *, accept):
+			self.calls += 1
+			raise PermissionError("access denied")
+
+	client = PermissionErrorClient()
+	service = module.BroadcastRoundStreamService(
+		client,
+		"round001",
+		max_reconnect_attempts=3,
+		retry_delay_seconds=0.0,
+		max_retry_delay_seconds=0.0,
+	)
+	service.start()
+	_wait(service)
+	events = service.drain_events()
+	service.close()
+
+	assert client.calls == 1
+	assert [e.kind for e in events] == ["error"]
+
+
+@pytest.mark.parametrize("retry_after", [None, "abc", "nan", "inf", "-inf"])
+def test_broadcast_stream_rate_limit_cooldown_handles_missing_malformed_and_non_finite_retry_after(
+	retry_after: str | None,
+) -> None:
+	module = stream_module()
+	client_mod = import_module("globalPlugins.accessibleLichess.accessible_lichess.lichess.client")
+	delay = module._retry_delay_seconds(
+		client_mod.LichessRateLimitError(retry_after),
+		attempt=1,
+		base_delay=1.0,
+		max_delay=8.0,
+	)
+	assert delay == 60.0
+
+
+def test_broadcast_stream_emits_reconnected_when_reconnect_returns_only_duplicate_games() -> None:
+	module = stream_module()
+
+	class DropAfterFirstGameStream(FakeTextStream):
+		def iter_lines(self):
+			yield from (PGN + "\n").splitlines()
+			raise ConnectionResetError("transient drop")
+
+	class ReconnectDuplicateClient:
+		def __init__(self):
+			self.calls = 0
+
+		def open_text_stream(self, path, *, accept):
+			self.calls += 1
+			if self.calls == 1:
+				return DropAfterFirstGameStream(())
+			return FakeTextStream(PGN.splitlines())
+
+	client = ReconnectDuplicateClient()
+	service = module.BroadcastRoundStreamService(
+		client,
+		"round001",
+		max_reconnect_attempts=2,
+		retry_delay_seconds=0.0,
+		max_retry_delay_seconds=0.0,
+	)
+	service.start()
+	_wait(service)
+	events = service.drain_events()
+	service.close()
+
+	assert client.calls == 2
+	assert [e.kind for e in events] == ["game", "reconnecting", "reconnected", "complete"]
+	assert events[0].game is not None
+	assert events[0].game.revision == 1

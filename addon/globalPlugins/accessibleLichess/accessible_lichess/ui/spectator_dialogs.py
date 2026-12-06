@@ -77,6 +77,7 @@ from ..presentation.announcements import (
 	format_square,
 	square_accessible_name,
 )
+from ..presentation.board_view import BoardViewDriver, apply_display_projection
 from ..presentation.speech import (
 	AnnouncementCategory,
 	AnnouncementPriority,
@@ -634,11 +635,9 @@ class OfficialBroadcastsDialog(wx.Dialog):
 		)
 		self.tournament_list.Set([tournament.label for tournament in self._tournaments])
 		self.round_list.Clear()
-		self.game_list.Clear()
 		self._rounds = ()
-		self._games.clear()
 		self.load_round_button.Disable()
-		self.watch_button.Disable()
+		self._retire_round_stream(clear_active_round=True)
 		if not self._all_tournaments:
 			if self._result_source == "public list":
 				message = "The public list contains no official broadcasts. Refresh the public list or search all broadcasts."
@@ -748,10 +747,8 @@ class OfficialBroadcastsDialog(wx.Dialog):
 		index = self.tournament_list.GetSelection()
 		self._rounds = self._tournaments[index].rounds if 0 <= index < len(self._tournaments) else ()
 		self.round_list.Set([round_item.label for round_item in self._rounds])
-		self.game_list.Clear()
-		self._games.clear()
 		self.load_round_button.Disable()
-		self.watch_button.Disable()
+		self._retire_round_stream(clear_active_round=True)
 		if self._rounds:
 			self._set_status(f"Selected {self._tournaments[index].name}. Choose a round, then load its games.")
 		else:
@@ -762,6 +759,7 @@ class OfficialBroadcastsDialog(wx.Dialog):
 
 	def _on_round_selected(self, _event: wx.CommandEvent) -> None:
 		self._cancel_filter_announcement()
+		self._retire_round_stream(clear_active_round=True)
 		self.load_round_button.Enable(self.round_list.GetSelection() != wx.NOT_FOUND)
 
 	def _on_game_selected(self, _event: wx.CommandEvent) -> None:
@@ -790,14 +788,36 @@ class OfficialBroadcastsDialog(wx.Dialog):
 			return
 		self._set_status(f"Following live PGN updates for {round_item.name}…", announce=True)
 
-	def _start_round_stream(self, client: AuthenticatedLichessClient, round_id: str) -> bool:
-		if self._round_service is not None:
-			previous, self._round_service = self._round_service, None
+	def _retire_round_stream(
+		self,
+		*,
+		clear_active_round: bool = False,
+		thread_name: str = "ChessBeaconBroadcastRoundClose",
+	) -> None:
+		service = self._round_service
+		if service is not None:
+			self._round_service = None
 			threading.Thread(
-				target=previous.close,
-				name="ChessBeaconBroadcastRoundSwitch",
+				target=service.close,
+				name=thread_name,
 				daemon=True,
 			).start()
+		if clear_active_round:
+			self._active_round_id = None
+			self._games.clear()
+			self.game_list.Clear()
+			self.watch_button.Disable()
+			self._set_round_connection_status(
+				"Waiting for live updates.",
+				retry_available=False,
+				retry_connecting=False,
+			)
+
+	def _start_round_stream(self, client: AuthenticatedLichessClient, round_id: str) -> bool:
+		self._retire_round_stream(
+			clear_active_round=False,
+			thread_name="ChessBeaconBroadcastRoundSwitch",
+		)
 		self._active_round_id = round_id
 		self._round_service = BroadcastRoundStreamService(client, round_id)
 		self._set_round_connection_status(
@@ -877,6 +897,24 @@ class OfficialBroadcastsDialog(wx.Dialog):
 					retry_connecting=False,
 				)
 				self._set_status(f"Received live update for {game.white} versus {game.black}.")
+			elif event.kind == "reconnected":
+				self._set_round_connection_status(
+					"Connected.",
+					retry_available=False,
+					retry_connecting=False,
+				)
+				self._set_status(
+					event.message or "Reconnected to broadcast stream.",
+				)
+			elif event.kind == "reconnecting":
+				self._set_round_connection_status(
+					"Reconnecting. Last confirmed position is available.",
+					retry_available=False,
+					retry_connecting=True,
+				)
+				self._set_status(
+					event.message or "Reconnecting to broadcast stream...",
+				)
 			elif event.kind == "error":
 				self._set_round_connection_status(
 					"Disconnected. Last confirmed position is available.",
@@ -975,9 +1013,10 @@ class OfficialBroadcastsDialog(wx.Dialog):
 		self._cancel_filter_announcement()
 		if self._watcher is not None:
 			self._watcher.Close()
-		if self._round_service is not None:
-			service, self._round_service = self._round_service, None
-			threading.Thread(target=service.close, name="ChessBeaconBroadcastShutdown", daemon=True).start()
+		self._retire_round_stream(
+			clear_active_round=False,
+			thread_name="ChessBeaconBroadcastShutdown",
+		)
 
 	def _dismiss(self) -> None:
 		self._begin_close()
@@ -1316,10 +1355,10 @@ class WatchGameDialog(wx.Dialog):
 			return
 		snapshot = broadcast_game_snapshot(game)
 		previous = self._last_snapshot
-		followed_live = previous is None or self.cursor.view.following_live
-		self.cursor.update_live(snapshot)
+		was_displaying_live = previous is not None and self._is_displaying_live_source()
 		history = SpectatorHistory(game.fens, game.uci_moves, None)
-		self.cursor.load_history(history, expected_fen=game.fen)
+		if not self.cursor.install_snapshot_with_history(snapshot, history):
+			return
 		self._ensure_position_source()
 		self._spectator_history = history
 		self._pgn_text = game.pgn
@@ -1335,7 +1374,12 @@ class WatchGameDialog(wx.Dialog):
 				event_id=f"broadcast-game-loaded:{game.game_id}",
 				revision=game.revision,
 			)
-		elif followed_live and snapshot.turns > previous.turns and game.last_move_san:
+		elif (
+			was_displaying_live
+			and self._is_displaying_live_source()
+			and snapshot.turns > previous.turns
+			and game.last_move_san
+		):
 			color = "White" if snapshot.turns % 2 else "Black"
 			self._announce(
 				f"{color} played {game.last_move_san}.",
@@ -1378,10 +1422,7 @@ class WatchGameDialog(wx.Dialog):
 	def _poll_stream(self, _event: wx.TimerEvent) -> None:
 		while self.stream is not None and (snapshot := self.stream.get_snapshot(timeout=0)) is not None:
 			previous = self._last_snapshot
-			followed_live = (
-				(self._last_snapshot is None or self.cursor.view.following_live)
-				and self._variation_navigator is None
-			)
+			was_displaying_live = previous is not None and self._is_displaying_live_source()
 			self.cursor.update_live(snapshot)
 			self._ensure_position_source()
 			self._last_snapshot = snapshot
@@ -1396,7 +1437,12 @@ class WatchGameDialog(wx.Dialog):
 					event_id="spectator-game-loaded",
 					revision=snapshot.revision,
 				)
-			elif followed_live and snapshot.turns > previous.turns and snapshot.last_move:
+			elif (
+				was_displaying_live
+				and self._is_displaying_live_source()
+				and snapshot.turns > previous.turns
+				and snapshot.last_move
+			):
 				color = "White" if snapshot.turns % 2 else "Black"
 				move = self.cursor.last_move_record
 				move_text = speak_san_move(move.san) if move is not None else snapshot.last_move
@@ -1478,30 +1524,102 @@ class WatchGameDialog(wx.Dialog):
 					event_id="spectator-analysis-unavailable",
 				)
 
-	def _render_position(self) -> None:
+	def _focused_button_coordinate(self) -> str | None:
+		focused = wx.Window.FindFocus()
+		return next((square for square, button in self.square_buttons.items() if button is focused), None)
+
+	def _focus_square_button(self, coordinate: str) -> None:
+		self.square_buttons[coordinate].SetFocus()
+
+	def _set_square_accessible_name(self, coordinate: str, name: str) -> None:
+		button = self.square_buttons[coordinate]
+		button.SetName(name)
+		if hasattr(button, "SetAccessibleName"):
+			button.SetAccessibleName(name)
+		elif coordinate in self._square_accessibility:
+			self._square_accessibility[coordinate].name = name
+
+	def _board_view(self) -> BoardViewDriver:
+		view = getattr(self, "_view", None)
+		if view is None:
+			view = BoardViewDriver(
+				self._focused_button_coordinate,
+				self._focus_square_button,
+				self._set_square_accessible_name,
+				lambda text: self.position_info.SetLabel(text),
+			)
+			self._view = view
+		return view
+
+	def _derive_display_position(self) -> DisplayPosition:
+		source_id = SourceIdentity(
+			self.position_source.source_identity.source_id
+			if self.position_source is not None
+			else self._speech_session_id
+		)
+		if self._variation_navigator is not None:
+			variation = self._variation_navigator.selected_variation
+			display_cursor = f"{self._variation_root_position_id}:pv:{variation.rank}:{self._variation_navigator.current_ply}"
+			display_kind = DisplayKind.ENGINE_PREVIEW
+			fen = BoardState(self._variation_navigator.board).fen
+		elif self._analysis_branch is not None and self._analysis_mode_state.mode is InteractionMode.ANALYZE:
+			display_cursor = self._analysis_branch.current_node.position_id
+			display_kind = DisplayKind.ANALYSIS_BRANCH
+			fen = BoardState(self._analysis_branch.board).fen
+		elif self._view_snapshot_override is not None:
+			display_cursor = self._view_snapshot_override.position_id
+			display_kind = DisplayKind.SOURCE
+			fen = self._view_snapshot_override.fen
+		elif self.analysis_source.position_id != self.cursor.position_id:
+			display_cursor = self.analysis_source.position_id
+			display_kind = DisplayKind.SOURCE
+			fen = self.analysis_source.fen
+		else:
+			view = self.cursor.view
+			display_cursor = view.position_id
+			display_kind = DisplayKind.SOURCE
+			fen = view.fen
+		return DisplayPosition(
+			PositionRef(source_id, display_cursor, fen),
+			self._focused_square,
+			self._white_at_bottom,
+			display_kind,
+		)
+
+	def _is_displaying_live_source(self) -> bool:
+		if not self.cursor.position_available:
+			return False
+		if self._analysis_mode_state.mode is not InteractionMode.VIEW:
+			return False
+		if not self.cursor.view.following_live:
+			return False
+		if self._variation_navigator is not None:
+			return False
+		if self._view_snapshot_override is not None:
+			return False
+		return self.analysis_source.position_id == self.cursor.position_id
+
+	def _render_position(self, *, focus_board: bool = False) -> None:
 		try:
 			view = self.cursor.view
 		except RuntimeError:
 			return
+		display = self._derive_display_position()
+		self._display_board = BoardState(display.position.fen)
 		if self._variation_navigator is not None:
-			self._display_board = BoardState(self._variation_navigator.board)
 			view_text = f"Temporary engine variation, ply {self._variation_navigator.current_ply}. "
 		elif self._analysis_branch is not None and self._analysis_mode_state.mode is InteractionMode.ANALYZE:
-			self._display_board = BoardState(self._analysis_branch.board)
 			board = self._display_board.board
 			view_text = (
 				f"Analyze branch, move {board.fullmove_number}, "
 				f"{'white' if board.turn else 'black'} to move."
 			)
 		elif self._view_snapshot_override is not None:
-			self._display_board = BoardState(self._view_snapshot_override.fen)
 			view_text = "Restored viewed source position."
 		elif self.analysis_source.position_id != self.cursor.position_id:
-			self._display_board = BoardState(self.analysis_source.fen)
 			board = self._display_board.board
 			view_text = f"Engine analysis position, move {board.fullmove_number}, {'white' if board.turn else 'black'} to move."
 		else:
-			self._display_board = BoardState(view.fen)
 			move = self.cursor.last_move_record
 			if move is not None:
 				move_number = self._position_move_number(view.fen)
@@ -1520,14 +1638,14 @@ class WatchGameDialog(wx.Dialog):
 				f" | {self._time_control or snapshot.speed or 'Time control unavailable'}"
 				f" | {snapshot.status or 'Status unavailable'}{clock_text}"
 			)
-		for square, button in self.square_buttons.items():
-			name = square_accessible_name(self._display_board, square)
-			button.SetName(name)
-			if hasattr(button, "SetAccessibleName"):
-				button.SetAccessibleName(name)
-			elif square in self._square_accessibility:
-				self._square_accessibility[square].name = name
-		self.position_info.SetLabel(view_text)
+		apply_display_projection(
+			self._board_view(),
+			display,
+			board=self._display_board,
+			squares=self.square_buttons,
+			focus_board=focus_board,
+		)
+		self._board_view().update_summary(view_text)
 		self._update_workspace_availability_controls()
 
 	def _update_workspace_availability_controls(self) -> None:
@@ -1569,22 +1687,11 @@ class WatchGameDialog(wx.Dialog):
 			else self._speech_session_id
 		)
 		source = PositionRef(source_id, source_cursor, source_fen)
-		if self._variation_navigator is not None:
-			variation = self._variation_navigator.selected_variation
-			display_cursor = f"{self._variation_root_position_id}:pv:{variation.rank}:{self._variation_navigator.current_ply}"
-			display_kind = DisplayKind.ENGINE_PREVIEW
-		elif self._analysis_branch is not None and self._analysis_mode_state.mode is InteractionMode.ANALYZE:
-			display_cursor = self._analysis_branch.current_node.position_id
-			display_kind = DisplayKind.ANALYSIS_BRANCH
-		else:
-			display_cursor = self.analysis_source.position_id
-			display_kind = DisplayKind.SOURCE
-		display = PositionRef(source_id, display_cursor, self._display_board.fen)
 		return WorkspaceSnapshot(
 			self._speech_session_id,
 			revision,
 			source,
-			DisplayPosition(display, self._focused_square, self._white_at_bottom, display_kind),
+			self._derive_display_position(),
 			self._analysis_mode_state.mode,
 		)
 
@@ -1898,7 +2005,8 @@ class WatchGameDialog(wx.Dialog):
 		self._leave_variation()
 		if command.name == "return_live":
 			self.analysis_source.set_analysis_position(None, None)
-		self._render_position()
+		focus_board = command.name == "return_live" and self._focused_button_coordinate() is not None
+		self._render_position(focus_board=focus_board)
 		if command.name == "return_live":
 			self._announce(
 				"Following the latest available position."
@@ -2364,7 +2472,7 @@ class WatchGameDialog(wx.Dialog):
 		was_reviewing = not self.cursor.view.following_live
 		if self.cursor.return_to_live():
 			self._leave_variation()
-			self._render_position()
+			self._render_position(focus_board=self._focused_button_coordinate() is not None)
 			self._announce("Returned to live position." if was_reviewing else "Following the latest available position.")
 			return True
 		self._announce("Live position is unavailable.")

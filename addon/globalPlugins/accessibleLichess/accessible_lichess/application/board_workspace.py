@@ -9,7 +9,7 @@ from ..policies.capabilities import Capability, GameContext, PolicyError
 from ..presentation.inspection import describe_inspection
 from ..presentation.speech import format_line_details
 from .analysis_modes import AnalysisModeCoordinator
-from .commands import INSPECTION_ARITY, BoardCommand, CommandKind, CommandResult
+from .commands import INSPECTION_ARITY, BoardCommand, CommandKind, CommandResult, NavigationEffect
 from .diagnostics import DiagnosticEvent, DiagnosticKind, DiagnosticSink, record_diagnostic
 from .exploration_dsl import ExplorationRequest
 from .interaction_mode import InteractionMode
@@ -287,10 +287,42 @@ class BoardWorkspaceSession:
 			and self._position_reader.policy_context is GameContext.LIVE_SPECTATOR
 		)
 		if kind is CommandKind.RETURN_LIVE and history.live_available and history.following_live:
-			if not returning_to_spectator_live:
-				return CommandResult(True, True, "Following the latest live position.")
-			self._show_spectator_live(command, was_following_live=True)
-			return CommandResult(True, True)
+			raw_snapshot = self._snapshot_provider(self._revision)
+			source_position = self._position_reader.current_position
+			displaying_live = (
+				raw_snapshot.display_position.kind is DisplayKind.SOURCE
+				and raw_snapshot.display_position.position.fen == source_position.fen
+				and raw_snapshot.mode is not InteractionMode.ANALYZE
+				and self.analysis_modes.engine_line_viewer is None
+			)
+			if returning_to_spectator_live:
+				if displaying_live:
+					return self._navigation_outcome(True, False, "Following the latest live position.")
+				self._show_spectator_live(command, was_following_live=True)
+				return self._navigation_outcome(True, True)
+			is_online_source = (
+				self._position_reader.policy_context is GameContext.ACTIVE_COMPETITIVE_GAME
+				and Capability.MOVE_SUBMISSION in self._position_reader.capabilities
+			)
+			needs_play_recovery = (
+				is_online_source
+				and raw_snapshot.mode is InteractionMode.VIEW
+				and self._position_reader.play_ready
+			)
+			if displaying_live and not needs_play_recovery:
+				return self._navigation_outcome(True, False, "Following the latest live position.")
+			self._before_branch_change()
+			self.analysis_modes.clear_exploration_lines()
+			if raw_snapshot.mode is InteractionMode.ANALYZE:
+				target_mode = (
+					InteractionMode.PLAY
+					if is_online_source and self._position_reader.play_ready
+					else InteractionMode.VIEW
+				)
+				self._change_mode(target_mode)
+			elif needs_play_recovery:
+				self._change_mode(InteractionMode.PLAY)
+			return self._navigation_outcome(True, True, "Following the latest live position.")
 		can_navigate = {
 			CommandKind.PREVIOUS_MOVE: history.can_previous,
 			CommandKind.NEXT_MOVE: history.can_next,
@@ -307,10 +339,10 @@ class BoardWorkspaceSession:
 				CommandKind.LATEST_POSITION: "The latest history position is unavailable.",
 				CommandKind.RETURN_LIVE: "The latest live position is unavailable.",
 			}[kind]
-			return CommandResult(False, False, message)
+			return self._navigation_outcome(False, False, message)
 		if returning_to_spectator_live:
 			self._show_spectator_live(command, was_following_live)
-			return CommandResult(True, True)
+			return self._navigation_outcome(True, True)
 		self._before_branch_change()
 		position = self._position_reader.current_position
 		if self._on_source_position_changed is not None:
@@ -337,7 +369,7 @@ class BoardWorkspaceSession:
 			except PolicyError:
 				if self.analysis_modes.mode_state.mode is InteractionMode.ANALYZE:
 					self._change_mode(InteractionMode.VIEW)
-		return CommandResult(True, True)
+		return self._navigation_outcome(True, True)
 
 	def _show_spectator_live(self, command: BoardCommand, was_following_live: bool) -> None:
 		self._before_branch_change()
@@ -623,6 +655,7 @@ class BoardWorkspaceSession:
 		branch = self.analysis_modes.active_branch
 		if branch is None:
 			return CommandResult(False, False, "Enter Analyze mode first.")
+		previous_node = branch.current_node
 		if action == "analysis_branch" or action == "analysis_redo" and argument:
 			children = branch.current_children
 			index = int(argument or "1") - 1
@@ -637,11 +670,23 @@ class BoardWorkspaceSession:
 				"analysis_redo": lambda: self.analysis_modes.analysis_workspace.redo(branch),
 			}[action]()
 		if node is None:
-			return CommandResult(False, False, "No branch move is available in that direction.")
+			return self._navigation_outcome(False, False, "No branch move is available in that direction.")
+		if node.node_id == previous_node.node_id:
+			return self._navigation_outcome(True, False, node.san or "Analysis branch root.")
 		self._before_branch_change()
 		self.analysis_modes.clear_exploration_lines()
 		self._on_branch_position_changed(node)
-		return CommandResult(True, True, node.san or "Analysis branch root.")
+		return self._navigation_outcome(True, True, node.san or "Analysis branch root.")
+
+	@staticmethod
+	def _navigation_outcome(accepted: bool, changed: bool, message: str | None = None) -> CommandResult:
+		if not accepted:
+			effect = NavigationEffect.REJECTED
+		elif changed:
+			effect = NavigationEffect.CHANGED
+		else:
+			effect = NavigationEffect.UNCHANGED
+		return CommandResult(accepted, accepted, message, navigation_effect=effect)
 
 	@staticmethod
 	def _as_result(result: _CommandOutcome) -> CommandResult:

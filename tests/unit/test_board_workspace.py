@@ -1316,3 +1316,134 @@ def test_documented_rank_commands_through_workspace_with_real_uci():
 	finally:
 		exploration.close()
 		engine.shutdown()
+
+
+def test_analysis_root_at_root_is_noop_without_cancelling_engine() -> None:
+	workspace, _source, _mode, _views, _shown, _updates, stops, *_ = _workspace()
+	assert workspace.dispatch(BoardCommand("mode_analyze")).accepted
+	stops.clear()
+	result = workspace.dispatch(BoardCommand("analysis_root"))
+	assert result.accepted
+	assert stops == []
+
+
+def test_return_live_when_already_following_and_displaying_live_is_noop() -> None:
+	cursor = SpectatorCursor("abcd1234")
+	cursor.update_live(SpectatorSnapshot(
+		"abcd1234", _START_FEN, _START_FEN, 0, "started", None, None, SpectatorPlayer(), SpectatorPlayer(),
+		"standard", None, False, None, None, 1,
+	))
+	source = SpectatorPositionSource(cursor, source_id="session-1")
+	changes = []
+	workspace, *_ = _workspace(
+		position_reader=source, history_navigator=source,
+		on_source_position_changed=lambda *args: changes.append(args),
+	)
+	try:
+		result = workspace.dispatch(BoardCommand("return_live"))
+		assert result.accepted
+		assert changes == []
+	finally:
+		source.close()
+
+
+def test_return_live_while_following_clears_engine_line_overlay() -> None:
+	cursor = SpectatorCursor("abcd1234")
+	cursor.update_live(SpectatorSnapshot(
+		"abcd1234", _START_FEN, _START_FEN, 0, "started", None, None, SpectatorPlayer(), SpectatorPlayer(),
+		"standard", None, False, None, None, 1,
+	))
+	source = SpectatorPositionSource(cursor, source_id="session-1")
+	changes = []
+	workspace, *_ = _workspace(
+		position_reader=source, history_navigator=source,
+		on_source_position_changed=lambda *args: changes.append(args),
+	)
+	try:
+		from types import SimpleNamespace
+
+		workspace.analysis_modes.set_exploration_lines(
+			(SimpleNamespace(rank_path=(1,), uci_moves=("e2e4", "e7e5"), san_moves=("e4", "e5"), final_fen=_START_FEN),),
+			root_fen=_START_FEN,
+			position_id=source.current_position.cursor_id,
+		)
+		assert execute_board_command("selectline", workspace.dispatch).accepted
+		result = workspace.dispatch(BoardCommand("return_live"))
+		assert result.accepted
+		assert result.clear_input is True
+		assert result.navigation_effect is not None
+		assert result.navigation_effect.value == "changed"
+		assert workspace.analysis_modes.engine_line_viewer is None
+		assert len(changes) == 1
+	finally:
+		source.close()
+
+
+def test_return_live_while_following_detects_pinned_source_vs_unchanged_noop() -> None:
+	from dataclasses import replace
+
+	from globalPlugins.accessibleLichess.accessible_lichess.application.commands import NavigationEffect
+
+	cursor = SpectatorCursor("abcd1234")
+	cursor.update_live(SpectatorSnapshot(
+		"abcd1234", _START_FEN, _START_FEN, 0, "started", None, None, SpectatorPlayer(), SpectatorPlayer(),
+		"standard", None, False, None, None, 1,
+	))
+	source = SpectatorPositionSource(cursor, source_id="session-1")
+	changes = []
+	pinned_display = [True]
+	after_e4_fen = "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1"
+	try:
+		cursor.update_live(SpectatorSnapshot(
+			"abcd1234", after_e4_fen, _START_FEN, 1, "started", "e2e4", False, SpectatorPlayer(), SpectatorPlayer(),
+			"standard", None, False, None, None, 2,
+		))
+		workspace, *_ = _workspace(
+			position_reader=source,
+			history_navigator=source,
+			on_source_position_changed=lambda *args: changes.append(args),
+		)
+		original_provider = workspace._snapshot_provider
+
+		pinned_calls = [0]
+
+		def _provider(revision: int):
+			snap = original_provider(revision)
+			if pinned_display[0]:
+				pinned_calls[0] += 1
+				if pinned_calls[0] <= 3:
+					return replace(
+						snap,
+						display_position=replace(
+							snap.display_position,
+							kind=DisplayKind.SOURCE,
+							position=PositionRef(snap.source_position.source_id, "pinned", _START_FEN),
+						),
+					)
+			return snap
+
+		workspace._snapshot_provider = _provider
+
+		pinned_result = workspace.dispatch(BoardCommand("return_live"))
+		assert pinned_result.accepted is True
+		assert pinned_result.clear_input is True
+		assert pinned_result.navigation_effect is NavigationEffect.CHANGED
+		assert len(changes) == 1
+
+		pinned_display[0] = False
+		noop_result = workspace.dispatch(BoardCommand("return_live"))
+		assert noop_result.accepted is True
+		assert noop_result.clear_input is True
+		assert noop_result.navigation_effect is NavigationEffect.UNCHANGED
+		assert noop_result.message == "Following the latest live position."
+		assert len(changes) == 1
+
+		rejected_result = workspace.dispatch(BoardCommand("next_move"))
+		assert rejected_result.accepted is False
+		assert rejected_result.clear_input is False
+		assert rejected_result.navigation_effect is NavigationEffect.REJECTED
+
+		non_nav_result = workspace.dispatch(BoardCommand("help"))
+		assert non_nav_result.navigation_effect is None
+	finally:
+		source.close()

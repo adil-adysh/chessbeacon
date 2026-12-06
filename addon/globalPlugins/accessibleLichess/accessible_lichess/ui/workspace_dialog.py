@@ -114,7 +114,7 @@ from ..presentation.announcements import (
 	square_accessible_name,
 	summary_announcement,
 )
-from ..presentation.board_view import BoardViewDriver
+from ..presentation.board_view import BoardViewDriver, apply_display_projection
 from ..presentation.speech import (
 	AnnouncementCategory,
 	AnnouncementPriority,
@@ -506,10 +506,8 @@ class ChessDialog(wx.Dialog):
 			self.controller.white_at_bottom,
 		)
 
-	def _workspace_snapshot(self, revision: int) -> WorkspaceSnapshot:
-		source_fen, source_cursor = self._mode_source_position()
+	def _derive_display_position(self) -> DisplayPosition:
 		source_id = SourceIdentity(self._mode_source_session_id())
-		source = PositionRef(source_id, source_cursor, source_fen)
 		if self._variation_navigator is not None:
 			variation = self._variation_navigator.selected_variation
 			display_cursor = f"{self._variation_root_position_id}:pv:{variation.rank}:{self._variation_navigator.current_ply}"
@@ -521,11 +519,17 @@ class ChessDialog(wx.Dialog):
 			display_cursor = self.controller.position_id
 			display_kind = DisplayKind.SOURCE
 		display = PositionRef(source_id, display_cursor, self._display_board.fen)
+		return DisplayPosition(display, self._display_square, self.controller.white_at_bottom, display_kind)
+
+	def _workspace_snapshot(self, revision: int) -> WorkspaceSnapshot:
+		source_fen, source_cursor = self._mode_source_position()
+		source_id = SourceIdentity(self._mode_source_session_id())
+		source = PositionRef(source_id, source_cursor, source_fen)
 		return WorkspaceSnapshot(
 			self._speech_session_id,
 			revision,
 			source,
-			DisplayPosition(display, self._display_square, self.controller.white_at_bottom, display_kind),
+			self._derive_display_position(),
 			self.controller.interaction_mode,
 		)
 
@@ -583,8 +587,7 @@ class ChessDialog(wx.Dialog):
 			elif command.name == "next_move" and index > 0:
 				self.controller.select_square(moves[index - 1].to_square)
 			self._reset_ray_cycle()
-			self._render_all()
-			self.focus_selected_square()
+			self._render_all(focus_board=True)
 			if command.name == "previous_move" and index < len(moves):
 				move = moves[index]
 				move_number = (index + 2) // 2
@@ -608,8 +611,7 @@ class ChessDialog(wx.Dialog):
 				while self.controller.next_move() is not None:
 					pass
 			self._reset_ray_cycle()
-			self._render_all()
-			self.focus_selected_square()
+			self._render_all(focus_board=True)
 			if move is not None:
 				index = self._position_source.history_state.current_index
 				move_number = (index + 1) // 2 if command.name == "next_move" else (index + 2) // 2
@@ -1134,7 +1136,7 @@ class ChessDialog(wx.Dialog):
 		if result.message:
 			self._announce(result.message, category=AnnouncementCategory.USER_REQUESTED)
 
-	def _render_all(self) -> None:
+	def _render_all(self, *, focus_board: bool = False) -> None:
 		self._update_workspace_availability_controls()
 		if self._variation_navigator is not None:
 			try:
@@ -1146,8 +1148,23 @@ class ChessDialog(wx.Dialog):
 				self._variation_navigator.assert_current(position_id)
 			except StaleVariationError:
 				self._variation_navigator = None
+		display = self._derive_display_position()
 		board = self._display_board
-		self.view.update_squares({square: self._square_accessible_name(square) for square in self.square_buttons})
+		move_origin = None
+		if self._variation_navigator is None:
+			move_origin = (
+				self._analysis_move_origin
+				if self._analysis_branch is not None and self.controller.interaction_mode is InteractionMode.ANALYZE
+				else self.controller.move_origin
+			)
+		apply_display_projection(
+			self.view,
+			display,
+			board=board,
+			squares=self.square_buttons,
+			move_origin=move_origin,
+			focus_board=focus_board,
+		)
 		self.view.update_summary(summary_announcement(board))
 
 	def _update_workspace_availability_controls(self) -> None:

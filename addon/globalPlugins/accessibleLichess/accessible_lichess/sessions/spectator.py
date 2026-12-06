@@ -158,6 +158,35 @@ class SpectatorCursor:
 		self._notify(listeners)
 		return True
 
+	def install_snapshot_with_history(self, snapshot: SpectatorSnapshot, history: SpectatorHistory) -> bool:
+		if snapshot.game_id != self.game_id:
+			raise ValueError("Spectator snapshot belongs to a different game")
+		confirmed_fen = BoardState(snapshot.fen).fen
+		try:
+			confirmed_ply = max(index for index, fen in enumerate(history.fens) if fen == confirmed_fen)
+		except ValueError:
+			return False
+		with self._lock:
+			previous = self._snapshot
+			if previous is not None:
+				if snapshot.revision < previous.revision:
+					return False
+				if snapshot.turns < previous.turns:
+					return False
+				if self._history_available and confirmed_ply + 1 < len(self._fens):
+					return False
+			before = self._current_position_id_locked()
+			self._fens = list(history.fens[: confirmed_ply + 1])
+			self._moves = list(history.moves[:confirmed_ply])
+			self._history_available = True
+			self._snapshot = snapshot
+			after = self._current_position_id_locked()
+			listeners = tuple(self._listeners) if before != after else ()
+			source_listeners = tuple(self._source_listeners)
+		self._notify(listeners)
+		self._notify(source_listeners)
+		return True
+
 	def update_live(self, snapshot: SpectatorSnapshot) -> None:
 		if snapshot.game_id != self.game_id:
 			raise ValueError("Spectator snapshot belongs to a different game")

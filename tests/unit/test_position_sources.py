@@ -438,7 +438,7 @@ def test_spectator_and_broadcast_adapters_share_navigation_but_not_move_submissi
 	assert isinstance(source, HistoryNavigator)
 	assert not isinstance(source, MoveSubmitter)
 	assert source.source_identity.source_id == f"lichess:{namespace}:abcd1234"
-	assert source.default_mode_intent is InteractionMode.ANALYZE
+	assert source.default_mode_intent is InteractionMode.VIEW
 	assert source.play_ready is False
 	assert source.history_state.following_live is True
 	assert source.previous_position() is True
