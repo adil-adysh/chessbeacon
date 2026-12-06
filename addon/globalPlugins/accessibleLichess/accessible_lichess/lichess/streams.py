@@ -348,6 +348,7 @@ class OnlineGameStreamService:
 			stream = self._client.open_stream(path)
 			with self._lock:
 				self._active_stream = stream
+			self._session.begin_connection()
 			return stream
 
 		def close_stream(stream: EventStream) -> None:

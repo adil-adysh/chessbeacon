@@ -187,6 +187,20 @@ class OnlineGameSession:
 		self._state = OnlineSessionState.DISCONNECTED
 		self._lock = threading.RLock()
 		self._snapshot_listeners: list[Callable[[OnlineGameSnapshot], None]] = []
+		self._connection_generation = 0
+		self._fresh_full_pending = False
+
+	@property
+	def connection_generation(self) -> int:
+		with self._lock:
+			return self._connection_generation
+
+	def begin_connection(self) -> int:
+		"""Start a new stream connection; its first gameFull may correct prior history."""
+		with self._lock:
+			self._connection_generation += 1
+			self._fresh_full_pending = True
+			return self._connection_generation
 
 	@property
 	def state(self) -> OnlineSessionState:
@@ -422,7 +436,12 @@ class OnlineGameSession:
 		if self._snapshot is not None and self._snapshot.game_id == game_id:
 			if self._snapshot.status != "started":
 				return False
-			if incoming_moves[: len(self._snapshot.moves)] != self._snapshot.moves:
+			# A shorter or divergent history is only authoritative as the first
+			# full snapshot of a new connection. A replayed stale gameFull is not.
+			if (
+				incoming_moves[: len(self._snapshot.moves)] != self._snapshot.moves
+				and not self._fresh_full_pending
+			):
 				return False
 			previous_revision = self._snapshot.revision
 		white_id, black_id = white.get("id"), black.get("id")
@@ -476,6 +495,7 @@ class OnlineGameSession:
 			return False
 		self._initial_fen = initial_fen_value
 		self._increment_seconds = float(increment)
+		self._fresh_full_pending = False
 		self._commit_state(*updated, increment_seconds=self._increment_seconds)
 		return True
 
@@ -572,6 +592,10 @@ class OnlineGameSession:
 				and snapshot.moves[len(base)] == self._pending.uci
 			):
 				self._replace_pending_state(self._pending, MoveSubmissionState.CONFIRMED)
-			elif len(snapshot.moves) > len(base) or snapshot.status != "started":
+			elif (
+				snapshot.moves[: len(base)] != base
+				or len(snapshot.moves) > len(base)
+				or snapshot.status != "started"
+			):
 				self._replace_pending_state(self._pending, MoveSubmissionState.REJECTED)
 		self._state = OnlineSessionState.PLAYING if snapshot.status == "started" else OnlineSessionState.COMPLETED

@@ -410,6 +410,55 @@ def test_replayed_stale_game_full_does_not_roll_back_authoritative_moves() -> No
 	assert session.snapshot.moves == ("e2e4",)
 
 
+def test_new_connection_game_full_may_roll_back_authoritative_history() -> None:
+	session = OnlineGameSession(FakeAPI(), "me", ChessController())
+	session.apply_event(game_full())
+	session.apply_event(
+		{"type": "gameState", "moves": "e2e4 e7e5", "wtime": 299000, "btime": 299000, "status": "started"}
+	)
+	previous = session.snapshot
+
+	session.begin_connection()
+	reconnected = game_full()
+	reconnected["state"].update(moves="e2e4", wtime=298000, btime=299000)
+
+	assert session.apply_event(reconnected) is True
+	snapshot = session.snapshot
+	assert snapshot.moves == ("e2e4",)
+	assert snapshot.fen == "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1"
+	assert previous is not None and snapshot.revision > previous.revision
+
+
+def test_rollback_rejects_pending_move_that_no_longer_applies() -> None:
+	session = OnlineGameSession(FakeAPI(), "me", ChessController())
+	session.apply_event(game_full())
+	session.apply_event(
+		{"type": "gameState", "moves": "e2e4 e7e5", "wtime": 299000, "btime": 299000, "status": "started"}
+	)
+	assert session.submit_move("g1f3").state is MoveSubmissionState.PENDING_CONFIRMATION
+
+	session.begin_connection()
+	rollback = game_full()
+	rollback["state"].update(moves="e2e4", wtime=298000, btime=299000)
+
+	assert session.apply_event(rollback) is True
+	assert session.pending_move is not None
+	assert session.pending_move.state is MoveSubmissionState.REJECTED
+
+
+def test_divergent_game_full_without_a_new_connection_is_still_rejected() -> None:
+	session = OnlineGameSession(FakeAPI(), "me", ChessController())
+	session.apply_event(game_full())
+	session.apply_event(
+		{"type": "gameState", "moves": "e2e4 e7e5", "wtime": 299000, "btime": 299000, "status": "started"}
+	)
+	divergent = game_full()
+	divergent["state"].update(moves="d2d4", wtime=298000, btime=299000)
+
+	assert session.apply_event(divergent) is False
+	assert session.snapshot.moves == ("e2e4", "e7e5")
+
+
 def test_terminal_and_closed_sessions_reject_late_stream_events() -> None:
 	session = OnlineGameSession(FakeAPI(), "me", ChessController())
 	session.apply_event(game_full())
