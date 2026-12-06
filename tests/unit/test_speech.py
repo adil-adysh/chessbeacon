@@ -184,3 +184,11 @@ def test_same_text_with_distinct_semantic_events_is_announced_twice() -> None:
 def test_board_line_speech_accepts_an_ordinary_engine_variation():
 	line = Variation(1, 34, None, ("e2e4",), ("e4",), 18)
 	assert "e4" in format_exploration_line(line)
+
+
+def test_exploration_failure_speech_distinguishes_stage_and_command_deadlines():
+	stage = ExplorationResult("job", "source", (), 4, False, "stage_timeout")
+	command = ExplorationResult("job", "source", (), 4, False, "overall_timeout")
+	assert format_exploration_summary(stage) == "An engine search timed out. Try a lower depth, node limit, or search time."
+	assert format_exploration_summary(command) == "Exploration timed out. Try fewer ranks, fewer lines, or a shorter continuation."
+	assert format_exploration_request((1,), 1) == "Exploring rank 1 for 1 ply."

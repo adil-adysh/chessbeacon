@@ -101,8 +101,12 @@ def format_interaction_mode(mode: str) -> str:
 
 
 def format_exploration_summary(result: ExplorationResult) -> str:
+	if result.error == "stage_timeout":
+		return "An engine search timed out. Try a lower depth, node limit, or search time."
+	if result.error == "overall_timeout":
+		return "Exploration timed out. Try fewer ranks, fewer lines, or a shorter continuation."
 	if result.error:
-		return f"Engine line exploration stopped: {result.error}."
+		return f"Engine line exploration stopped. {result.error.rstrip('.')}."
 	count = len(result.lines)
 	if result.requested_count is not None and result.available_count < result.requested_count:
 		summary = f"Found {result.available_count} of {result.requested_count} requested engine lines."
@@ -120,14 +124,15 @@ def format_exploration_request(
 ) -> str:
 	if requested_plies < 1:
 		raise ValueError("Requested exploration length must be positive")
+	length = f"{requested_plies} {'ply' if requested_plies == 1 else 'plies'}"
 	if line_count is not None:
 		if line_count < 1:
 			raise ValueError("Requested line count must be positive")
-		return f"Exploring up to {line_count} engine lines for {requested_plies} plies."
+		return f"Exploring up to {line_count} engine {'line' if line_count == 1 else 'lines'} for {length}."
 	if not rank_path or any(rank < 1 for rank in rank_path):
 		raise ValueError("Exploration rank path must contain positive ranks")
 	path = " then ".join(f"rank {rank}" for rank in rank_path)
-	return f"Exploring {path} for {requested_plies} plies."
+	return f"Exploring {path} for {length}."
 
 
 def format_exploration_line(line: ExplorationLineResult | Variation) -> str:
