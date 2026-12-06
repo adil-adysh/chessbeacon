@@ -464,3 +464,31 @@ def test_pv_stops_at_automatic_draw_even_when_later_moves_are_legal(multiple):
 	assert results[0].complete
 	assert results[0].lines[0].uci_moves == ("a1a2",)
 	assert results[0].lines[0].terminal_result == "1/2-1/2"
+
+
+@pytest.mark.parametrize(
+	("multiple", "selectors", "plies", "seconds"),
+	[
+		(False, (True,), 2, 1),
+		(True, True, 2, 1),
+		(False, (1,), True, 1),
+		(False, (1,), "2", 1),
+		(True, 1, 2, float("inf")),
+		(True, 1, 2, float("nan")),
+	],
+)
+def test_direct_exploration_rejects_invalid_limits_before_starting_engine(multiple, selectors, plies, seconds):
+	EngineExplorationService, ExplorationBudgets = _exploration_types()
+	engine = ScriptedEngineService([])
+	service = EngineExplorationService(engine)
+	try:
+		explore = service.explore_lines if multiple else service.explore_line
+		with pytest.raises(ValueError):
+			explore(
+				BoardState().fen, "root", selectors, plies, EngineOptions(),
+				budgets=ExplorationBudgets(overall_seconds=seconds),
+				authorize=lambda: True, is_current=lambda _: True, callback=lambda _: None,
+			)
+		assert not engine.calls
+	finally:
+		service.close()

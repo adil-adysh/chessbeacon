@@ -69,13 +69,13 @@ class EngineExplorationService:
 		authorization_context: GameContext | str = GameContext.OFFLINE_ANALYSIS,
 		policy_revision: int | None = None,
 	) -> str:
+		budgets = budgets or _DEFAULT_BUDGETS
+		self._validate_length(requested_plies, budgets)
 		rank_path = tuple(rank_path)
 		if not rank_path or len(rank_path) > MAX_RANK_DEPTH or len(rank_path) > requested_plies:
 			raise ValueError("Rank path must contain 1 to 8 ranks")
-		if any(not isinstance(rank, int) or rank < 1 or rank > MAX_CANDIDATES for rank in rank_path):
-			raise ValueError("Ranks must be between 1 and 4")
-		budgets = budgets or _DEFAULT_BUDGETS
-		self._validate_length(requested_plies, budgets)
+		if any(type(rank) is not int or not 1 <= rank <= MAX_CANDIDATES for rank in rank_path):
+			raise ValueError("Ranks must be integers between 1 and 4")
 		return self._start(
 			fen, source_position_id, requested_plies, options, budgets, authorize, is_current, callback,
 			kind="line", rank_path=rank_path, source_identity=source_identity,
@@ -98,7 +98,7 @@ class EngineExplorationService:
 		authorization_context: GameContext | str = GameContext.OFFLINE_ANALYSIS,
 		policy_revision: int | None = None,
 	) -> str:
-		if not isinstance(requested_count, int) or not 1 <= requested_count <= MAX_CANDIDATES:
+		if type(requested_count) is not int or not 1 <= requested_count <= MAX_CANDIDATES:
 			raise ValueError("Candidate count must be between 1 and 4")
 		budgets = budgets or _DEFAULT_BUDGETS
 		self._validate_length(requested_plies, budgets)
@@ -110,10 +110,14 @@ class EngineExplorationService:
 
 	@staticmethod
 	def _validate_length(plies: int, budgets: ExplorationBudgets) -> None:
-		if not isinstance(plies, int) or not 1 <= plies <= MAX_PLIES:
+		if type(plies) is not int or not 1 <= plies <= MAX_PLIES:
 			raise ValueError("Exploration length must be between 1 and 20 plies")
-		if budgets.per_stage_seconds <= 0 or budgets.overall_seconds <= 0:
-			raise ValueError("Exploration time budgets must be positive")
+		for seconds in (budgets.per_stage_seconds, budgets.overall_seconds):
+			if (
+				isinstance(seconds, bool) or not isinstance(seconds, (float, int))
+				or not 0 < seconds <= threading.TIMEOUT_MAX
+			):
+				raise ValueError("Exploration time budgets must be finite positive numbers")
 
 	def _start(
 		self,
