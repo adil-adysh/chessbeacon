@@ -757,6 +757,29 @@ def test_source_history_boundary_failure_preserves_analyze_branch_and_pending_wo
 	reader.close()
 
 
+def test_board_history_keys_step_hypothetical_moves_without_moving_the_pgn_cursor() -> None:
+	from globalPlugins.accessibleLichess.accessible_lichess.chess_core.pgn import PGNReview
+
+	review = PGNReview.from_text('[Event "Board navigation"]\n\n1. d4 *\n')
+	reader = PGNReviewPositionSource(review, source_id="session-1")
+	workspace, *_ = _workspace(position_reader=reader, history_navigator=reader)
+	try:
+		workspace.dispatch(BoardCommand("mode_analyze"))
+		branch = workspace.analysis_modes.active_branch
+		assert branch is not None
+		assert workspace.dispatch(BoardCommand("move", "e2e4")).accepted
+		assert workspace.dispatch(BoardCommand("previous_board_move")).accepted
+		assert branch.current_node == branch.root_node
+		assert workspace.dispatch(BoardCommand("next_board_move")).accepted
+		assert branch.current_node.uci == "e2e4"
+		assert reader.history_state.current_index == 0
+		workspace.dispatch(BoardCommand("mode_view"))
+		assert workspace.dispatch(BoardCommand("next_board_move")).accepted
+		assert reader.history_state.current_index == 1
+	finally:
+		reader.close()
+
+
 def test_source_identity_change_rejects_old_analysis_branch_before_engine_request() -> None:
 	workspace, source, mode, _views, _shown, _updates, _stop, _explore, analysis = _workspace()
 	workspace.dispatch(BoardCommand("mode_analyze"))

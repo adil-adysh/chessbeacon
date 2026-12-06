@@ -100,6 +100,17 @@ class BoardWorkspaceSession:
 		before_source = self.snapshot().source_position
 		reason_code = None
 		try:
+			if command.name in {"previous_board_move", "next_board_move"}:
+				backward = command.name == "previous_board_move"
+				branch = self.analysis_modes.active_branch
+				if (
+					self.analysis_modes.mode_state.mode is InteractionMode.ANALYZE
+					and branch is not None
+					and (branch.current_node.parent_node_id is not None or branch.current_node.child_ids)
+				):
+					command = BoardCommand("analysis_undo" if backward else "analysis_redo")
+				else:
+					command = BoardCommand("previous_move" if backward else "next_move")
 			result = self._dispatch_common(command)
 			if result is None:
 				if command.name in {"previous_move", "next_move", "first_position", "return_live", "latest_position"}:

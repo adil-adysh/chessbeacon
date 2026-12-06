@@ -90,7 +90,7 @@ def map_board_gesture(
 	if key == "D" and gesture.shift:
 		return BoardKeyAction("next_move")
 	if key in ("PAGEUP", "PAGEDOWN") and not gesture.shift:
-		return BoardKeyAction("previous_move" if key == "PAGEUP" else "next_move")
+		return BoardKeyAction("previous_board_move" if key == "PAGEUP" else "next_board_move")
 	if len(key) == 1 and key in "12345678":
 		return BoardKeyAction("navigate_file" if gesture.shift else "navigate_rank", key)
 	if key == "X":

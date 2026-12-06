@@ -987,6 +987,7 @@ class ChessDialog(wx.Dialog):
 					"previous_move" if action.name in {"previous_move", "previous_pgn"} else "next_move"
 				)
 			elif action.name in {
+				"previous_board_move", "next_board_move",
 				"announce_clock", "analysis_eval", "analysis_best", "analysis_play_best",
 				"analysis_prev_line", "analysis_next_line", "toggle_engine_analysis",
 				"analysis_select_line", "analysis_return_line",

@@ -1718,6 +1718,7 @@ class WatchGameDialog(wx.Dialog):
 		elif action.name in {"next_move", "next_pgn"}:
 			self._execute_semantic_action("next_move")
 		elif action.name in {
+			"previous_board_move", "next_board_move",
 			"analysis_eval", "analysis_best", "analysis_play_best", "analysis_prev_line", "analysis_next_line",
 			"return_live", "latest_position", "toggle_engine_analysis",
 			"analysis_select_line", "analysis_return_line",

@@ -28,8 +28,8 @@ from globalPlugins.accessibleLichess.accessible_lichess.controller.keyboard impo
 		(KeyGesture("G", shift=True), "analysis_play_best", None),
 		(KeyGesture("A", shift=True), "previous_move", None),
 		(KeyGesture("D", shift=True), "next_move", None),
-		(KeyGesture("PAGEUP"), "previous_move", None),
-		(KeyGesture("PAGEDOWN"), "next_move", None),
+		(KeyGesture("PAGEUP"), "previous_board_move", None),
+		(KeyGesture("PAGEDOWN"), "next_board_move", None),
 		(KeyGesture("3"), "navigate_rank", "3"),
 		(KeyGesture("#", shift=True), "navigate_file", "3"),
 		(KeyGesture("X"), "diagonal_ray", None),
@@ -64,8 +64,8 @@ def test_lichess_board_commands_and_supported_shortcuts_map_once() -> None:
 	assert map_board_gesture(KeyGesture("F"), board_focused=True, command_focused=False).name == "flip"
 	assert map_board_gesture(KeyGesture("O"), board_focused=True, command_focused=False).name == "announce_square"
 	assert map_board_gesture(KeyGesture("A", shift=True), board_focused=True, command_focused=False).name == "previous_move"
-	assert map_board_gesture(KeyGesture("PAGEUP"), board_focused=True, command_focused=False).name == "previous_move"
-	assert map_board_gesture(KeyGesture("PAGEDOWN"), board_focused=True, command_focused=False).name == "next_move"
+	assert map_board_gesture(KeyGesture("PAGEUP"), board_focused=True, command_focused=False).name == "previous_board_move"
+	assert map_board_gesture(KeyGesture("PAGEDOWN"), board_focused=True, command_focused=False).name == "next_board_move"
 	assert map_board_gesture(KeyGesture("X", alt=True, shift=True), board_focused=True, command_focused=False).name == "reverse_ray"
 	assert map_board_gesture(KeyGesture("!", shift=True), board_focused=True, command_focused=False).argument == "1"
 
@@ -153,8 +153,8 @@ def test_played_moves_and_engine_moves_have_distinct_shortcuts_in_review_and_spe
 	for spectator in (False, True):
 		options = {"board_focused": True, "command_focused": False, "spectator_mode": spectator}
 		for key, played, preview in (
-			("PAGEUP", "previous_move", "analysis_prev_line"),
-			("PAGEDOWN", "next_move", "analysis_next_line"),
+			("PAGEUP", "previous_board_move", "analysis_prev_line"),
+			("PAGEDOWN", "next_board_move", "analysis_next_line"),
 		):
 			assert map_board_gesture(KeyGesture(key), **options).name == played
 			assert map_board_gesture(KeyGesture(key, control=True), **options).name == preview
