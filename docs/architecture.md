@@ -51,3 +51,24 @@ The plug-in retains separate online, offline, and review workspaces. Only the on
 
 - **Shared render projection (`apply_display_projection`)**: Both `workspace_dialog` and `spectator_dialogs` project `DisplayPosition` onto `BoardViewDriver` through `presentation.board_view.apply_display_projection`. Render passes update accessible square names without stealing focus (`focus_board=False` by default); `focus_board=True` is passed only for explicit user-initiated board-focus actions (such as Return Live when native square focus is already active), never on background stream updates or when command/button controls hold focus.
 - **Round identity invariant**: Broadcast round state and retries are keyed by the canonical round ID so round switches, reconnects, and retry timers cannot apply stale round data or mutate the wrong round's UI state.
+
+## Second-pass reliability consolidation (2026-12-07)
+
+Stream recovery is now owned by one lifecycle. `lichess.streaming` provides `rate_limit` (finite `Retry-After` parsing), `retry_policy` (failure classification, consecutive-failure budget, fixed/exponential backoff) and `lifecycle.StreamRunner` (open, consume, classify, retry, cancel and cleanup). `AccountEventService`, `OnlineGameStreamService`, `SpectatorStreamService` and `BroadcastRoundStreamService` keep their public types and constructor arguments but delegate the worker loop to the shared runner.
+
+Behavioral rules:
+
+- Retryable: HTTP 408/425/5xx, HTTP 429 with a sanitized cooldown, timeouts, connection errors and other transport failures.
+- Terminal: HTTP 401, 403, 404, other 4xx and malformed protocol data. Terminal reasons are exposed for player-facing messages.
+- The failure budget counts consecutive failures and resets only after a connection stayed healthy for `healthy_connection_seconds` (default 30); it is no longer a lifetime counter.
+- Clean EOF reconnects for account, game and spectator streams; a broadcast round EOF remains terminal (`complete`) and offers manual retry, as before.
+- Rate-limit cooldowns are finite and capped at 300 seconds; the authenticated client can no longer retain an infinite cooldown.
+- Read timeouts remain limited to the broadcast PGN stream. The account, game and spectator NDJSON streams are legitimately silent between events, so a short read timeout would cause false reconnects; dead-socket detection there remains a documented limitation.
+
+`SpectatorSession.synchronized` separates transport connectivity from an authoritative position: a reconnect resets it, and only a validated position marks it true. The watcher speaks "Connected. Waiting for the first confirmed position." until that point.
+
+Online reconciliation uses connection generations. `OnlineGameSession.begin_connection()` allows the first `gameFull` of a new connection to rebuild a corrected or shortened authoritative history, while a replayed or divergent `gameFull` in the same generation is still rejected. A pending move whose base history no longer applies becomes `REJECTED`.
+
+`application.operations.OperationCoordinator` validates asynchronous results against workspace identity, source generation and request identity for completed-game import and offline PGN save. A source change advances the generation and makes in-flight tickets invalid.
+
+PGN writes are atomic: `offline.persistence.write_pgn_atomically` writes a same-directory temporary file, flushes and fsyncs it, then replaces the destination with `os.replace`; the original file survives any failure. Offline save captures `OfflineGameSession.persistence_state()` on the UI thread, serializes that immutable snapshot on the worker, and updates saved-state bookkeeping only after a successful replace. Clock comments round to integer centiseconds before splitting hours, minutes and seconds, so 59.999 seconds serializes as `0:01:00.00`.

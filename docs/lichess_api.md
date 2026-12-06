@@ -5,3 +5,22 @@ M0 implements public unauthenticated `GET https://lichess.org/api/user/{username
 The client also includes a cancellable NDJSON iterator with bounded reconnect attempts. The official broadcasts index returns NDJSON, with one broadcast object per line, and is public. The browser locally filters that index. Remote event search uses `/api/broadcast/search?q=...&page=...`; its results are paginated and grouped by tournament so their rounds remain selectable. Broadcast game endpoints such as [`/api/stream/broadcast/round/{roundId}.pgn`](https://github.com/lichess-org/api/blob/master/doc/specs/tags/broadcasts/api-stream-broadcast-round-broadcastRoundId-pgn.yaml) return PGN (`application/x-chess-pgn`) chunks, not NDJSON; round PGN export and streaming require OAuth `study:read`, including public broadcasts. The browser parses these updates on a worker, validates standard-chess moves with bundled python-chess, assigns per-game revisions and presents games read-only. A bounded event queue drops no silent excess updates: overflow ends that round with an explicit error. Stream cancellation closes the response. Lichess may update whole-game PGNs, so live positions can lag the playing site; the UI reports only the latest received PGN position.
 
 Remote broadcast search and the round stream use the existing OAuth Authorization Code with PKCE flow. The requested scopes include `study:read`; the existing scope validation detects old tokens and reopens authorization when needed. Tokens remain in Windows Credential Manager. Network operations and PGN parsing belong on worker threads, not NVDA's main thread. Official broadcasts are a separate Lichess feature from Arena tournaments, which continue to use Watch Live's public spectator endpoints.
+
+## Stream failure and rate-limit policy
+
+All four Lichess streams share the policy in `accessible_lichess.lichess.streaming`:
+
+| Response | Class | Action |
+| --- | --- | --- |
+| 401 | `authentication` | Stop and tell the user to sign in again |
+| 403 | `permission` | Stop and report missing access |
+| 404 | `not_found` | Stop and report the resource is gone |
+| 408, 425, 5xx | `transient` | Retry with bounded backoff |
+| 429 | `rate_limit` | Retry after a finite cooldown derived from `Retry-After` (default 60s, minimum per stream, capped at 300s) |
+| other 4xx | `protocol` | Stop |
+| malformed payload | `protocol` | Stop |
+| timeout/OSError | `transient` | Retry |
+
+A missing, malformed, negative, NaN or infinite `Retry-After` is treated as the 60-second default. The authenticated client stores only finite cooldown deadlines, so a hostile header cannot make every later request raise `OverflowError`.
+
+The failure budget is consecutive: it resets after a connection stays healthy for 30 seconds, so transient infrastructure failures spread across a long session do not exhaust automatic recovery.

@@ -248,3 +248,17 @@ Phase 10 and engine-cancellation follow-up verification on Python 3.13.17: archi
 - Account-wide fair-play tracking and service-level authorization remain in force.
 - Offline boards and PGN review remain usable without network, credentials or an engine.
 - `accessibleLichess`, `accessible_lichess`, add-on metadata and vendored chess code keep their current identities and contents.
+
+## Second-pass reliability consolidation — 2026-12-07
+
+This pass consolidated behaviors that previously had separate implementations, and corrected the earlier assumption that directory-level modularity was sufficient.
+
+- `lichess/streaming/` owns `rate_limit`, `retry_policy` and `lifecycle`; the four stream services are thin adapters over one runner. Consecutive-failure budgets replace lifetime counters, and HTTP 401/403/404/5xx/429 are classified once.
+- `presentation/connection_status.py` owns account, game, spectator and PGN-export announcement planning, used by both large dialogs.
+- `application/operations.py` extends the analysis-job ticket idea to completed-game import and PGN save; `BoardWorkspaceSession` now receives its inspection/line formatters by injection, keeping `application` free of `presentation` imports.
+- `SpectatorSession.synchronized` separates transport connectivity from an authoritative position.
+- `OnlineGameSession` connection generations distinguish a stale replay from an authoritative correction after reconnect; same-generation rollback remains rejected.
+- `offline.persistence` is the single PGN writer: atomic replace, immutable pre-serialization snapshot, and centisecond clock rounding.
+- Tests added: shared lifecycle and failure classification, per-service transient recovery and terminal reasons, contract tests for non-finite `Retry-After` across all four streams, operation-ticket supersession, seeded stateful ticket sequences, spectator synchronization and archive-safe persistence.
+
+Known limits: account, game and spectator NDJSON streams still have no read timeout because they are legitimately idle between events; live Lichess rollback and NVDA runtime behavior remain unverified.
