@@ -88,9 +88,9 @@ class SpectatorSession:
 			return self._synchronized
 
 	def mark_synchronized(self) -> None:
+		"""Record an authoritative position supplied by the owning adapter."""
 		with self._lock:
-			if self._snapshot is not None:
-				self._synchronized = True
+			self._synchronized = True
 
 	@property
 	def game_status(self) -> str | None:
