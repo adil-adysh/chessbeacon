@@ -310,9 +310,12 @@ class EngineExplorationService:
 				remaining = job["plies"] - len(job["moves_uci"])
 				moves, sans = variation.uci_moves[:remaining], variation.san_moves[:remaining]
 			decision = ExplorationDecision(len(job["moves_uci"]) + 1, fen, variation, result.cache_hit)
-			if not self._apply_moves(job, moves, sans):
+			count = self._apply_pv(job["board"], moves, sans)
+			if count is None:
 				self._finish(job, "Engine returned an illegal variation")
 				return
+			job["moves_uci"].extend(moves[:count])
+			job["moves_san"].extend(sans[:count])
 			job["decisions"].append(decision)
 			if result.depth is not None:
 				job["depths"].append(result.depth)
@@ -340,17 +343,18 @@ class EngineExplorationService:
 			variation = variations[0] if variations else None
 			board = job["candidate_board"]
 			if stage == "candidate_continue" and variation is not None and variation.uci_moves:
-				if not self._variation_is_legal(board, variation):
-					self._finish(job, "Engine returned an illegal variation")
-					return
 				remaining = job["plies"] - len(job["candidate_moves"])
 				moves = variation.uci_moves[:remaining]
+				sans = variation.san_moves[:remaining]
+				count = self._apply_pv(board, moves, sans)
+				if count is None:
+					self._finish(job, "Engine returned an illegal variation")
+					return
 				job["decisions"].append(
 					ExplorationDecision(len(job["candidate_moves"]) + 1, fen, variation, result.cache_hit)
 				)
-				self._apply_to_board(board, moves)
-				job["candidate_moves"] += moves
-				job["candidate_sans"] += variation.san_moves[:remaining]
+				job["candidate_moves"] += moves[:count]
+				job["candidate_sans"] += sans[:count]
 				self._continue_candidate(job)
 			else:
 				self._finish_candidate(job, variation)
@@ -370,13 +374,14 @@ class EngineExplorationService:
 		board = job["board"].copy(stack=True)
 		moves = candidate.uci_moves[:job["plies"]]
 		sans = candidate.san_moves[:len(moves)]
-		if not self._apply_to_board(board, moves):
+		count = self._apply_pv(board, moves, sans)
+		if count is None:
 			self._finish(job, "Engine returned an illegal variation")
 			return
 		job["candidate_board"] = board
-		job["candidate_moves"] = moves
+		job["candidate_moves"] = moves[:count]
 		job["decisions"] = [ExplorationDecision(1, job["board"].fen(), candidate, job["root_cache_hit"])]
-		job["candidate_sans"] = sans
+		job["candidate_sans"] = sans[:count]
 		self._continue_candidate(job)
 
 	def _continue_candidate(self, job):
@@ -425,48 +430,26 @@ class EngineExplorationService:
 			explanation=None if complete else f"Engine returned {count} of {job['plies']} requested plies",
 		)
 
-	def _apply_moves(self, job, moves, sans):
+	@staticmethod
+	def _apply_pv(board, moves, sans) -> int | None:
+		"""Apply a legal SAN/UCI prefix through the first terminal position."""
 		if len(moves) != len(sans):
-			return False
-		board = job["board"]
-		for uci, san in zip(moves, sans):
+			return None
+		for index, (uci, san) in enumerate(zip(moves, sans, strict=True)):
+			if board.is_game_over():
+				return index
 			try:
 				move = chess.Move.from_uci(uci)
 				if move not in board.legal_moves or board.san(move) != san:
-					return False
+					return None
 			except (ValueError, TypeError):
-				return False
+				return None
 			board.push(move)
-		job["moves_uci"].extend(moves)
-		job["moves_san"].extend(sans)
-		return True
-
-	@staticmethod
-	def _apply_to_board(board, moves):
-		try:
-			for uci in moves:
-				move = chess.Move.from_uci(uci)
-				if move not in board.legal_moves:
-					return False
-				board.push(move)
-		except (ValueError, TypeError):
-			return False
-		return True
+		return len(moves)
 
 	@classmethod
 	def _variation_is_legal(cls, board, variation: Variation):
-		if len(variation.uci_moves) != len(variation.san_moves):
-			return False
-		copy = board.copy(stack=True)
-		for uci, san in zip(variation.uci_moves, variation.san_moves):
-			try:
-				move = chess.Move.from_uci(uci)
-				if move not in copy.legal_moves or copy.san(move) != san:
-					return False
-				copy.push(move)
-			except (ValueError, TypeError):
-				return False
-		return True
+		return cls._apply_pv(board.copy(stack=True), variation.uci_moves, variation.san_moves) is not None
 
 	def _allowed(self, job):
 		if not self._job_manager.is_current(job["analysis_ticket"]):

@@ -859,7 +859,7 @@ class EngineService:
 		san_moves: list[str] = []
 		variation_board = board.copy(stack=True)
 		for move in info.get("pv", ())[:pv_length]:
-			if move not in variation_board.legal_moves:
+			if variation_board.is_game_over() or move not in variation_board.legal_moves:
 				break
 			san_moves.append(variation_board.san(move))
 			uci_moves.append(move.uci())

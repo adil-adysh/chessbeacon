@@ -447,3 +447,20 @@ def test_terminal_child_ends_line_without_another_engine_search():
 	assert results[0].lines[0].san_moves == ("Qh4#",)
 	assert results[0].lines[0].terminal_result == "0-1"
 	assert results[0].complete
+
+
+@pytest.mark.parametrize("multiple", [False, True])
+def test_pv_stops_at_automatic_draw_even_when_later_moves_are_legal(multiple):
+	EngineExplorationService, _ = _exploration_types()
+	engine = ScriptedEngineService([[_variation(1, ("a1a2", "h8g8"), ("Ra2", "Kg8"), 0)]])
+	results = []
+	service = EngineExplorationService(engine)
+	explore = service.explore_lines if multiple else service.explore_line
+	explore(
+		"7k/8/8/8/8/8/8/R3K3 w - - 149 75", "root", 1 if multiple else (1,), 2, EngineOptions(),
+		authorize=lambda: True, is_current=lambda _: True, callback=results.append,
+	)
+	assert len(engine.calls) == 1
+	assert results[0].complete
+	assert results[0].lines[0].uci_moves == ("a1a2",)
+	assert results[0].lines[0].terminal_result == "1/2-1/2"
