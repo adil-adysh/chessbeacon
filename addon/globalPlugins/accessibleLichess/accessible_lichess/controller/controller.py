@@ -182,7 +182,10 @@ class ChessController:
 	@_controller_locked
 	def set_context(self, context: GameContext | str) -> None:
 		new_context = GameContext(context)
-		if self._policy_service.active_competitive_game_ids and new_context is not GameContext.ACTIVE_COMPETITIVE_GAME:
+		if (
+			self._context is GameContext.ACTIVE_COMPETITIVE_GAME and self._policy_service.active_competitive_game_ids
+			and new_context is not GameContext.ACTIVE_COMPETITIVE_GAME
+		):
 			raise PolicyError("Game context cannot change during an active online game or account game")
 		if new_context is self._context:
 			return
@@ -344,7 +347,7 @@ class ChessController:
 		preserve_focus: bool = False,
 	) -> None:
 		"""Render one authoritative session snapshot while retaining board navigation state."""
-		if self._policy_service.active_competitive_game_ids:
+		if self._context is GameContext.ACTIVE_COMPETITIVE_GAME and self._policy_service.active_competitive_game_ids:
 			raise PolicyError("Cannot replace the board while an online or account game is active")
 		new_context = self._context if context is None else GameContext(context)
 		key = (
@@ -536,14 +539,14 @@ class ChessController:
 
 	@_controller_locked
 	def load_pgn(self, text: str) -> None:
-		if self._policy_service.active_competitive_game_ids:
+		if self._context is GameContext.ACTIVE_COMPETITIVE_GAME and self._policy_service.active_competitive_game_ids:
 			raise ValueError("Cannot replace the board during an active online game")
 		review = PGNReview.from_text(text)
 		self.load_review(review)
 
 	@_controller_locked
 	def load_review(self, review: PGNReview) -> None:
-		if self._policy_service.active_competitive_game_ids:
+		if self._context is GameContext.ACTIVE_COMPETITIVE_GAME and self._policy_service.active_competitive_game_ids:
 			raise PolicyError("Cannot open PGN review while an online or account game is active")
 		if not isinstance(review, PGNReview):
 			raise TypeError("Review must be a PGNReview")

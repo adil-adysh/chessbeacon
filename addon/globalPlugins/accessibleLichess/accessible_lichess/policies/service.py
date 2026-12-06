@@ -190,23 +190,21 @@ class PolicyService:
 			return decision.policy_revision == self._revision
 
 	def engine_authorization_revision(self, context: GameContext | str) -> int:
-		"""Return the account-wide revision used by engine jobs."""
-		GameContext(context)
-		return self.revision
+		"""Only an online-playing source follows account activity revisions."""
+		return self.revision if self.engine_authorization_uses_account_activity(context) else 0
 
 	@staticmethod
 	def engine_authorization_uses_account_activity(context: GameContext | str) -> bool:
-		"""Engine authorization depends on account activity in every context."""
-		GameContext(context)
-		return True
+		return GameContext(context) in {GameContext.ACTIVE_COMPETITIVE_GAME, GameContext.CORRESPONDENCE_GAME}
 
 	def is_engine_decision_current(
 		self,
 		decision: PolicyDecision,
 		context: GameContext | str,
 	) -> bool:
-		GameContext(context)
-		return self.is_current(decision)
+		if not isinstance(decision, PolicyDecision):
+			return False
+		return not self.engine_authorization_uses_account_activity(context) or self.is_current(decision)
 
 	def subscribe_revision_changes(self, listener: Callable[[int], None]) -> Callable[[], None]:
 		with self._lock:
@@ -315,21 +313,17 @@ class PolicyService:
 				return self._deny(PolicyReasonCode.CORRESPONDENCE_RESTRICTED)
 			if request.context is GameContext.ACTIVE_COMPETITIVE_GAME:
 				return self._deny(PolicyReasonCode.CONTEXT_RESTRICTED)
-			if request.context is GameContext.LIVE_SPECTATOR:
-				if self._active_game_ids:
-					return self._deny(PolicyReasonCode.ACCOUNT_ACTIVE_COMPETITIVE_GAME)
-				if self._account_relevant and not self._account_authoritative:
-					return self._deny(PolicyReasonCode.ACCOUNT_ACTIVITY_UNKNOWN)
 
 		if action in _ENGINE_ACTIONS or capability in _ASSISTANCE_CAPABILITIES:
 			if not request.authorization_fresh:
 				return self._deny(PolicyReasonCode.AUTHORIZATION_STALE)
 			if request.context is GameContext.CORRESPONDENCE_GAME:
 				return self._deny(PolicyReasonCode.CORRESPONDENCE_RESTRICTED)
-			if self._active_game_ids:
-				return self._deny(PolicyReasonCode.ACCOUNT_ACTIVE_COMPETITIVE_GAME)
-			if self._account_relevant and not self._account_authoritative:
-				return self._deny(PolicyReasonCode.ACCOUNT_ACTIVITY_UNKNOWN)
+			if self.engine_authorization_uses_account_activity(request.context):
+				if self._active_game_ids:
+					return self._deny(PolicyReasonCode.ACCOUNT_ACTIVE_COMPETITIVE_GAME)
+				if self._account_relevant and not self._account_authoritative:
+					return self._deny(PolicyReasonCode.ACCOUNT_ACTIVITY_UNKNOWN)
 
 		if capability is not None and not capability_allowed(request.context, capability):
 			return self._deny(PolicyReasonCode.CONTEXT_RESTRICTED)

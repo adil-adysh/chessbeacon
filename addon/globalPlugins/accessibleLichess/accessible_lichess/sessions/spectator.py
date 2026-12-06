@@ -275,9 +275,8 @@ class SpectatorCursor:
 
 
 class SpectatorAnalysisPositionSource:
-	"""Engine position adapter that also consults the user's account activity guard."""
+	"""Authorize spectator analysis by the actual watched source."""
 
-	context = GameContext.LIVE_SPECTATOR
 	capabilities = frozenset(
 		{
 			Capability.BOARD_INSPECTION,
@@ -296,6 +295,12 @@ class SpectatorAnalysisPositionSource:
 		self._analysis_position_id: str | None = None
 		self._listeners: list[Callable[[], None]] = []
 		self._unsubscribe_cursor = cursor.subscribe_position_changes(self._on_cursor_changed)
+
+	@property
+	def context(self) -> GameContext:
+		if self._cursor.game_id in self._policy_service.active_competitive_game_ids:
+			return GameContext.ACTIVE_COMPETITIVE_GAME
+		return GameContext.LIVE_SPECTATOR
 
 	@property
 	def fen(self) -> str:

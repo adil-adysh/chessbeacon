@@ -134,7 +134,6 @@ def _restore_modal_focus(owner: wx.Window, initiating: wx.Window | None, fallbac
 
 class OfficialBroadcastWorkspace(Protocol):
 	controller: ChessController
-	engine_service: EngineService
 	analysis_job_manager: AnalysisJobManager
 	account_control_state: AccountControlState
 	account_id: str | None
@@ -157,7 +156,6 @@ class WatchLiveDialog(wx.Dialog):
 		self,
 		parent: wx.Window,
 		account_guard: ChessController,
-		engine_service: EngineService,
 		engine_options: EngineOptions,
 		speech: SpeechCoordinator | None = None,
 		analysis_job_manager: AnalysisJobManager | None = None,
@@ -165,7 +163,6 @@ class WatchLiveDialog(wx.Dialog):
 	):
 		super().__init__(parent, title="ChessBeacon — Watch Live", size=(760, 640))
 		self._account_guard = account_guard
-		self._engine_service = engine_service
 		self._engine_options = engine_options
 		self._speech = speech or SpeechCoordinator()
 		self._analysis_job_manager = analysis_job_manager or AnalysisJobManager()
@@ -391,7 +388,6 @@ class WatchLiveDialog(wx.Dialog):
 			self,
 			game_id,
 			self._account_guard,
-			self._engine_service,
 			self._engine_options,
 			self._speech,
 			analysis_job_manager=self._analysis_job_manager,
@@ -854,7 +850,6 @@ class OfficialBroadcastsDialog(wx.Dialog):
 			self,
 			game.game_id,
 			self._workspace.controller,
-			self._workspace.engine_service,
 			self._workspace.engine_options,
 			self._speech,
 			broadcast_game=game,
@@ -910,7 +905,6 @@ class WatchGameDialog(wx.Dialog):
 		parent,
 		game_id: str,
 		account_guard: ChessController,
-		engine_service: EngineService,
 		engine_options: EngineOptions,
 		speech: SpeechCoordinator | None = None,
 		broadcast_game: BroadcastGame | None = None,
@@ -919,7 +913,6 @@ class WatchGameDialog(wx.Dialog):
 		title = "Watch Official Broadcast Game" if broadcast_game is not None else "Watch Lichess Game"
 		super().__init__(parent, title=title, size=(1120, 760), style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER)
 		self._account_guard = account_guard
-		self._engine_service = engine_service
 		self._engine_options = engine_options
 		self._speech = speech or SpeechCoordinator()
 		self._broadcast_mode = broadcast_game is not None
@@ -937,22 +930,25 @@ class WatchGameDialog(wx.Dialog):
 			else SpectatorStreamService(self._client, self.session, game_id)
 		)
 		self.analysis_source = SpectatorAnalysisPositionSource(self.cursor, account_guard)
+		self._engine_service = EngineService(
+			authorize=lambda: self.analysis_source.require_capability(Capability.ENGINE_RECOMMENDATIONS),
+		)
 		self.engine_controller = EngineAnalysisController(
 			self.analysis_source,
-			engine_service,
+			self._engine_service,
 			job_manager=self.analysis_job_manager,
 			workspace_id=self._analysis_job_workspace_id,
 			source_identity=self.analysis_source.source_identity,
 		)
 		self.engine_exploration = EngineExplorationService(
-			engine_service,
+			self._engine_service,
 			job_manager=self.analysis_job_manager,
 			workspace_id=self._analysis_job_workspace_id,
 		)
 		self.analysis_orchestrator = AnalysisOrchestrator(
 			self.analysis_job_manager,
 			self._analysis_job_workspace_id,
-			engine_service,
+			self._engine_service,
 			self.engine_exploration,
 		)
 		initial_view = SpectatorBoardViewState()
@@ -2692,6 +2688,9 @@ class WatchGameDialog(wx.Dialog):
 			self.engine_exploration.close()
 			self._stop_branch_analysis()
 			self.engine_controller.release()
+			threading.Thread(
+				target=self._engine_service.shutdown, name="ChessBeaconSpectatorEngineShutdown", daemon=True,
+			).start()
 			self.analysis_source.close()
 			if self.stream is not None:
 				threading.Thread(target=self.stream.close, name="ChessBeaconSpectatorShutdown", daemon=True).start()

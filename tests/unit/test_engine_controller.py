@@ -228,7 +228,7 @@ def test_context_change_during_search_registration_cancels_the_new_search() -> N
 	assert results == []
 
 
-def test_account_activity_change_cancels_offline_search_and_discards_late_result() -> None:
+def test_account_activity_change_does_not_cancel_offline_search() -> None:
 	service = FakeService()
 	controller = ChessController()
 	engine_controller = EngineAnalysisController(controller, service)
@@ -240,11 +240,11 @@ def test_account_activity_change_cancels_offline_search_and_discards_late_result
 	result = AnalysisResult(fen, search_id, position_id, 8, 20, None, (), AnalysisStatus.COMPLETE)
 	deliver(result)
 
-	assert service.stop_calls == 1
-	assert results == []
+	assert service.stop_calls == 0
+	assert results == [result]
 
 
-def test_retained_offline_engine_is_cancelled_by_shared_account_activity_revision() -> None:
+def test_retained_offline_engine_is_independent_of_shared_account_activity_revision() -> None:
 	from globalPlugins.accessibleLichess.accessible_lichess.policies.service import PolicyService
 
 	policy = PolicyService()
@@ -260,8 +260,8 @@ def test_retained_offline_engine_is_cancelled_by_shared_account_activity_revisio
 	result = AnalysisResult(fen, search_id, position_id, 10, 30, None, (), AnalysisStatus.COMPLETE)
 	deliver(result)
 
-	assert service.stop_calls == 1
-	assert results == []
+	assert service.stop_calls == 0
+	assert results == [result]
 
 
 def test_shared_job_manager_rejects_old_workspace_callback_at_the_same_fen() -> None:

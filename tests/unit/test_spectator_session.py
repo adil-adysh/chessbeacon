@@ -135,7 +135,7 @@ def test_first_position_and_next_move_navigate_only_validated_export_history() -
 	assert cursor.view.fen == AFTER_E4
 
 
-def test_spectator_analysis_checks_account_guard_and_tracks_only_viewed_position() -> None:
+def test_spectator_analysis_checks_ownership_and_tracks_only_viewed_position() -> None:
 	cursor = SpectatorCursor("abcd1234")
 	cursor.load_pgn(PGN, expected_fen=AFTER_E5)
 	cursor.update_live(_snapshot(AFTER_E5, 2))
@@ -151,15 +151,14 @@ def test_spectator_analysis_checks_account_guard_and_tracks_only_viewed_position
 	cursor.update_live(_snapshot(AFTER_E5, 2, revision=3))
 	assert fired == []
 	guard.policy_service.mark_account_activity_unknown()
-	with pytest.raises(PolicyError) as error:
-		source.require_capability(Capability.ENGINE_RECOMMENDATIONS)
-	assert error.value.reason_code is PolicyReasonCode.ACCOUNT_ACTIVITY_UNKNOWN
-	guard.reconcile_active_competitive_games(())
-	guard.register_active_competitive_game("other1ab")
+	source.require_capability(Capability.ENGINE_RECOMMENDATIONS)
+	guard.policy_service.register_active_competitive_game("other1ab")
+	source.require_capability(Capability.ENGINE_RECOMMENDATIONS)
+	guard.policy_service.register_active_competitive_game("abcd1234")
 	with pytest.raises(PolicyError) as error:
 		source.require_capability(Capability.ENGINE_RECOMMENDATIONS)
 	assert error.value.reason_code is PolicyReasonCode.ACCOUNT_ACTIVE_COMPETITIVE_GAME
-	assert source.engine_position_is_current(source.position_id) is False
+	assert not source.engine_position_is_current(source.position_id)
 	source.close()
 
 

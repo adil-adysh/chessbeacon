@@ -255,7 +255,7 @@ class EngineExplorationService:
 			search_id = self._engine.start_analysis(
 				board, stage_options, position_id=stage_id, callback=receive, use_cache=True
 			)
-		except (RuntimeError, ValueError) as error:
+		except (PolicyError, RuntimeError, ValueError) as error:
 			self._finish(job, str(error))
 			return
 		with self._lock:

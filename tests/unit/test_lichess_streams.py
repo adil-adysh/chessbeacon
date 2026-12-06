@@ -252,7 +252,7 @@ def test_stream_reconnect_invalidates_older_account_refresh_and_preserves_unknow
 
 	decision = policy.evaluate(PolicyRequest(
 		action=PolicyAction.ENGINE_ANALYSIS,
-		context=GameContext.OFFLINE_ANALYSIS,
+		context=GameContext.ACTIVE_COMPETITIVE_GAME,
 		source_capabilities=frozenset({Capability.ENGINE_RECOMMENDATIONS}),
 	))
 	assert not fence.accepts(old_refresh)
@@ -282,7 +282,7 @@ def test_disconnect_after_empty_reconcile_saves_unknown_before_restart() -> None
 	restored_policy.restore_active_games(restored_activity.active_game_ids)
 	decision = restored_policy.evaluate(PolicyRequest(
 		action=PolicyAction.ENGINE_ANALYSIS,
-		context=GameContext.OFFLINE_ANALYSIS,
+		context=GameContext.ACTIVE_COMPETITIVE_GAME,
 		source_capabilities=frozenset({Capability.ENGINE_RECOMMENDATIONS}),
 	))
 	assert not decision.allowed

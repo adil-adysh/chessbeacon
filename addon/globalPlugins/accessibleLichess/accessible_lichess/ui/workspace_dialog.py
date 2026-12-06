@@ -162,6 +162,7 @@ class ChessDialog(wx.Dialog):
 		diagnostic_sink: DiagnosticSink | None = None,
 		*,
 		review_only: bool = False,
+		offline_only: bool = False,
 		policy_service: PolicyService | None = None,
 	):
 		display = wx.GetDisplaySize()
@@ -169,6 +170,8 @@ class ChessDialog(wx.Dialog):
 		title = "ChessBeacon — Review & Analyze" if review_only else "ChessBeacon"
 		super().__init__(parent, title=title, size=size, style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER)
 		self._review_only = review_only
+		self._offline_only = offline_only
+		account_enabled = not (review_only or offline_only)
 		self.SetMinSize((min(size[0], 960), min(size[1], 640)))
 		self.Centre()
 		self._diagnostic_sink = diagnostic_sink
@@ -241,7 +244,7 @@ class ChessDialog(wx.Dialog):
 		)
 		self._ray_indexes = {True: 0, False: 0}
 		self._ray_square = self.controller.focused_square
-		self._online_closed = review_only
+		self._online_closed = not account_enabled
 		self._lichess_data_cache = LichessDataCache()
 		self._online_oauth: LichessOAuth | None = None
 		self._online_api: AuthenticatedLichessClient | None = None
@@ -276,7 +279,7 @@ class ChessDialog(wx.Dialog):
 		self._account_status_notice: str | None = None
 		self._last_account_list_update: datetime | None = None
 		self._challenge_streams_lock = threading.Lock()
-		active_game_id = self._restore_active_game_guard() if not review_only else None
+		active_game_id = self._restore_active_game_guard() if account_enabled else None
 		panel = wx.Panel(self)
 		layout = wx.BoxSizer(wx.HORIZONTAL)
 		board_container = wx.Panel(panel)
@@ -338,11 +341,13 @@ class ChessDialog(wx.Dialog):
 			self._build_game_controls(self.offline_panel, offline_layout)
 			self.offline_panel.SetSizer(offline_layout)
 			self.offline_panel.FitInside()
-			self.online_panel = self._new_activity_page("Play Online")
-			online_layout = wx.BoxSizer(wx.VERTICAL)
-			self._build_online_controls(self.online_panel, online_layout)
-			self.online_panel.SetSizer(online_layout)
-			self.online_panel.FitInside()
+			if account_enabled:
+				self.online_panel = self._new_activity_page("Play Online")
+				online_layout = wx.BoxSizer(wx.VERTICAL)
+				self._build_online_controls(self.online_panel, online_layout)
+				self.online_panel.SetSizer(online_layout)
+				self.online_panel.FitInside()
+		self._review_page_index = self.activity_notebook.GetPageCount()
 		self.review_panel = self._new_activity_page("Review & Analyze")
 		review_layout = wx.BoxSizer(wx.VERTICAL)
 		self._build_review_controls(self.review_panel, review_layout)
@@ -426,7 +431,7 @@ class ChessDialog(wx.Dialog):
 			self._on_policy_revision_changed
 		)
 		self._clock_timer.Start(1000)
-		if not review_only:
+		if account_enabled:
 			self._update_account_controls()
 			self._online_timer.Start(250)
 		if active_game_id:
@@ -843,12 +848,10 @@ class ChessDialog(wx.Dialog):
 				raise ValueError("The review workspace only supports Review & Analyze")
 			return
 		page = workspace_page_for(activity)
-		self.activity_notebook.SetSelection({
-			WorkspacePage.OFFLINE: 0,
-			WorkspacePage.ONLINE: 1,
-			WorkspacePage.REVIEW_ANALYZE: 2,
-			WorkspacePage.SETTINGS: 3,
-		}[page])
+		pages = [WorkspacePage.OFFLINE, WorkspacePage.REVIEW_ANALYZE, WorkspacePage.SETTINGS]
+		if not self._offline_only:
+			pages.insert(1, WorkspacePage.ONLINE)
+		self.activity_notebook.SetSelection(pages.index(page))
 		self._activity = activity
 
 	@property
@@ -2559,7 +2562,7 @@ class ChessDialog(wx.Dialog):
 		self.engine_depth = self._add_spin(box, "Analysis depth; zero uses time only", settings["depthLimit"], 0, 256)
 		self.engine_nodes = self._add_spin(box, "Analysis node limit, zero disables it", settings["nodeLimit"], 0, 100000000)
 		self.engine_pv_length = self._add_spin(box, "Principal variation move limit", settings["pvLength"], 1, 256)
-		settings_row = wx.FlexGridSizer(rows=3, cols=5, vgap=3, hgap=8)
+		settings_row = wx.FlexGridSizer(cols=4, vgap=3, hgap=8)
 		for label, control in (
 			("Threads", self.engine_threads),
 			("Hash MB", self.engine_hash),
@@ -2688,7 +2691,7 @@ class ChessDialog(wx.Dialog):
 			self._announce("Engine settings saved.")
 
 	def _open_engine_settings(self) -> None:
-		self.activity_notebook.SetSelection(2)
+		self.activity_notebook.SetSelection(self._review_page_index)
 		self.engine_path.SetFocus()
 
 	def _build_online_controls(self, parent: wx.Window, layout: wx.BoxSizer) -> None:
@@ -4308,7 +4311,7 @@ class ChessDialog(wx.Dialog):
 	def _on_close(self, event: wx.CloseEvent) -> None:
 		self._prepare_account_activity_for_shutdown()
 		activity = self.controller.policy_service.account_activity
-		marker_required = not self._review_only and (
+		marker_required = not (self._review_only or self._offline_only) and (
 			bool(activity.active_game_ids) or (activity.relevant and not activity.authoritative)
 		)
 		if not event.CanVeto():

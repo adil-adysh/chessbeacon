@@ -47,6 +47,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		_register_engine_config()
 		self._dialog: ChessDialog | None = None
 		self._review_dialog: ChessDialog | None = None
+		self._offline_dialog: ChessDialog | None = None
 		self._menu: MainMenuDialog | None = None
 		self._watch_live_window: WatchLiveDialog | None = None
 		self._broadcast_window: OfficialBroadcastsDialog | None = None
@@ -146,7 +147,6 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			browser = WatchLiveDialog(
 				gui.mainFrame,
 				self._dialog.controller,
-				self._dialog.engine_service,
 				self._dialog.engine_options,
 				self._speech,
 				analysis_job_manager=self._dialog.analysis_job_manager,
@@ -210,7 +210,8 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			return False
 		try:
 			review_only = activity is Activity.REVIEW_ANALYZE
-			workspace = self._review_dialog if review_only else self._dialog
+			offline_only = activity in {Activity.OFFLINE, Activity.SETTINGS}
+			workspace = self._offline_dialog if offline_only else self._review_dialog if review_only else self._dialog
 			if workspace is None:
 				workspace = ChessDialog(
 					gui.mainFrame,
@@ -219,10 +220,13 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 					self._show_context_help,
 					self._speech,
 					diagnostic_sink=self._diagnostics,
-					policy_service=self._account_policy(),
+					policy_service=None if review_only or offline_only else self._account_policy(),
 					review_only=review_only,
+					offline_only=offline_only,
 				)
-				if review_only:
+				if offline_only:
+					self._offline_dialog = workspace
+				elif review_only:
 					self._review_dialog = workspace
 				else:
 					self._dialog = workspace
@@ -265,13 +269,14 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		active_online_game_id = None
 		account_connected = False
 		online_games: tuple[OngoingGameSummary, ...] = ()
+		if self._offline_dialog is not None:
+			local = self._offline_dialog.session
+			offline_session_available = (
+				not local.settings.analysis_only
+				and local.snapshot.status.value in ("active", "paused", "engineError")
+			)
 		if dialog is not None:
 			account_connected = dialog.account_username is not None
-			snapshot = dialog.session.snapshot
-			offline_session_available = (
-				not dialog.session.settings.analysis_only
-				and snapshot.status.value in ("active", "paused", "engineError")
-			)
 			if (
 				dialog._current_game_id is not None
 				and dialog._game_session is not None
@@ -323,8 +328,8 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			return
 		if choice.source is ContinueSource.ONLINE_GAME and choice.game_id is not None and self._dialog is not None:
 			self._dialog.continue_online_game(choice.game_id)
-		elif choice.source is ContinueSource.SAVED_PGN and self._dialog is not None:
-			self._dialog._resume_pgn()
+		elif choice.source is ContinueSource.SAVED_PGN and self._offline_dialog is not None:
+			self._offline_dialog._resume_pgn()
 		elif choice.source is ContinueSource.CHECK_ONLINE_GAMES and self._dialog is not None:
 			self._dialog.refresh_account_lists()
 	def _on_dialog_destroy(self, dialog: ChessDialog) -> None:
@@ -332,6 +337,8 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			self._dialog = None
 		elif self._review_dialog is dialog:
 			self._review_dialog = None
+		elif self._offline_dialog is dialog:
+			self._offline_dialog = None
 		if self._coordinator is not None and self._coordinator.workspace is dialog:
 			self._navigation.close_current_dialog()
 			self._coordinator.set_workspace(None)
@@ -361,7 +368,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		if self._menu is not None:
 			menu, self._menu = self._menu, None
 			wx.CallAfter(menu.Destroy)
-		for dialog in (self._dialog, self._review_dialog):
+		for dialog in (self._dialog, self._review_dialog, self._offline_dialog):
 			if dialog is not None:
 				try:
 					dialog._shutdown_engine()

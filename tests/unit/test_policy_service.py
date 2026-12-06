@@ -131,7 +131,7 @@ def test_hypothetical_branch_editing_is_denied_for_competitive_sources(
 	assert decision.reason_code is reason
 
 
-def test_spectator_branch_editing_requires_authoritatively_clear_account_activity() -> None:
+def test_public_spectator_branch_editing_is_independent_of_account_activity() -> None:
 	service = PolicyService()
 	request_value = request(
 		PolicyAction.HYPOTHETICAL_BRANCH_EDITING,
@@ -142,15 +142,13 @@ def test_spectator_branch_editing_requires_authoritatively_clear_account_activit
 	assert service.evaluate(request_value).allowed
 	service.mark_account_activity_unknown()
 	unknown = service.evaluate(request_value)
-	assert not unknown.allowed
-	assert unknown.reason_code is PolicyReasonCode.ACCOUNT_ACTIVITY_UNKNOWN
+	assert unknown.allowed
 
 	service.reconcile_active_competitive_games(())
 	assert service.evaluate(request_value).allowed
 	service.register_active_competitive_game("playing-game")
 	active = service.evaluate(request_value)
-	assert not active.allowed
-	assert active.reason_code is PolicyReasonCode.ACCOUNT_ACTIVE_COMPETITIVE_GAME
+	assert active.allowed
 
 
 def test_engine_recommendations_still_require_the_engine_capability() -> None:
@@ -194,7 +192,7 @@ def test_protected_account_marker_rejects_empty_id_segments() -> None:
 		decode_protected_account_marker("game-a,,game-b")
 
 
-def test_engine_account_checks_cover_offline_review_and_spectator_sources() -> None:
+def test_engine_account_checks_are_scoped_to_online_playing_sources() -> None:
 	service = PolicyService()
 	service.reconcile_active_competitive_games({"correspondence-1"})
 
@@ -204,8 +202,7 @@ def test_engine_account_checks_cover_offline_review_and_spectator_sources() -> N
 		GameContext.LIVE_SPECTATOR,
 	):
 		decision = service.evaluate(request(context=context))
-		assert not decision.allowed
-		assert decision.reason_code is PolicyReasonCode.ACCOUNT_ACTIVE_COMPETITIVE_GAME
+		assert decision.allowed
 
 	competitive = service.evaluate(request(context=GameContext.ACTIVE_COMPETITIVE_GAME))
 	assert not competitive.allowed
@@ -286,33 +283,21 @@ def test_require_preserves_reason_code_on_policy_error() -> None:
 	service.register_active_competitive_game("game-1")
 
 	with pytest.raises(PermissionError) as error:
-		service.require(request())
+		service.require(request(context=GameContext.ACTIVE_COMPETITIVE_GAME))
 
 	assert error.value.reason_code is PolicyReasonCode.ACCOUNT_ACTIVE_COMPETITIVE_GAME
 
 
-def test_shared_service_guards_offline_pgn_and_retained_workspaces() -> None:
+def test_shared_account_state_does_not_block_independent_workspaces() -> None:
 	service = PolicyService()
 	offline = ChessController(policy_service=service)
 	pgn = ChessController(policy_service=service)
-	pgn.load_pgn('[Event "Review"]\n\n1. e4 *')
-	retained = ChessController(policy_service=service)
 	service.mark_account_activity_unknown()
-
-	for controller in (offline, pgn, retained):
-		with pytest.raises(PermissionError) as error:
-			controller.require_capability(Capability.ENGINE_RECOMMENDATIONS)
-		assert error.value.reason_code is PolicyReasonCode.ACCOUNT_ACTIVITY_UNKNOWN
-
-	service.reconcile_active_competitive_games(())
-	for controller in (offline, pgn, retained):
-		controller.require_capability(Capability.ENGINE_RECOMMENDATIONS)
-
+	offline.require_capability(Capability.ENGINE_RECOMMENDATIONS)
 	service.register_active_competitive_game("saved-correspondence-game")
-	for controller in (offline, pgn, retained):
-		with pytest.raises(PermissionError) as error:
-			controller.require_capability(Capability.ENGINE_RECOMMENDATIONS)
-		assert error.value.reason_code is PolicyReasonCode.ACCOUNT_ACTIVE_COMPETITIVE_GAME
+	pgn.load_pgn('[Event "Review"]\n\n1. e4 *')
+	offline.require_capability(Capability.ENGINE_RECOMMENDATIONS)
+	pgn.require_capability(Capability.ENGINE_RECOMMENDATIONS)
 
 
 def test_branch_and_preview_engine_actions_share_engine_analysis_rule() -> None:
@@ -323,6 +308,6 @@ def test_branch_and_preview_engine_actions_share_engine_analysis_rule() -> None:
 		PolicyAction.ANALYSIS_MUTATION,
 		PolicyAction.ENGINE_RESULT_PRESENTATION,
 	):
-		decision = service.evaluate(request(action))
+		decision = service.evaluate(request(action, context=GameContext.ACTIVE_COMPETITIVE_GAME))
 		assert not decision.allowed
 		assert decision.reason_code is PolicyReasonCode.ACCOUNT_ACTIVE_COMPETITIVE_GAME

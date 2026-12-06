@@ -43,4 +43,4 @@ Inspection commands run through the same authorization boundary and use bundled 
 
 Use `python scripts/benchmark_exploration.py ENGINE --trials 10` to compare cold and warm cache latency. Each pair uses one persistent engine with one thread, a 32 MB hash, and a 100 ms search limit. The script records median, p95, raw samples, and cache hit and miss counts. These measurements cover service delivery; live NVDA key handling and speech are validated separately.
 
-The plug-in shares one account policy service across its main and review workspaces. The read-only review workspace initializes that authorization from the protected account marker without opening an account stream. A live account status change invalidates policy-bound results in either workspace.
+The plug-in retains separate online, offline, and review workspaces. Only the online workspace owns Lichess account and game streams. Public spectator analysis uses its own lazy UCI service and permits analysis independently of the online workspace. A watcher that identifies the viewed game as the user's own active game applies the online restrictions to that source.
