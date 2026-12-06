@@ -8,6 +8,12 @@ _MATERIAL = {chess.PAWN: 1, chess.KNIGHT: 3, chess.BISHOP: 3, chess.ROOK: 5, che
 
 
 @dataclass(frozen=True)
+class CaptureExchange:
+	capture: str
+	recaptures: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class PieceActivity:
 	square: chess.Square
 	piece: chess.Piece
@@ -15,7 +21,7 @@ class PieceActivity:
 	attackers: tuple[chess.Square, ...]
 	defenders: tuple[chess.Square, ...]
 	legal_moves: tuple[str, ...] | None
-	captures_against: tuple[str, ...]
+	exchanges: tuple[CaptureExchange, ...]
 	pinned: bool
 
 	@property
@@ -32,7 +38,7 @@ class PieceActivity:
 		return _MATERIAL.get(self.piece.piece_type)
 
 
-def inspect_piece(board: chess.Board, square: chess.Square) -> PieceActivity:
+def inspect_piece(board: chess.Board, square: chess.Square, *, include_exchanges: bool = False) -> PieceActivity:
 	piece = board.piece_at(square)
 	if piece is None:
 		raise ValueError(f"No piece on {chess.square_name(square)}.")
@@ -44,11 +50,28 @@ def inspect_piece(board: chess.Board, square: chess.Square) -> PieceActivity:
 		tuple(board.attackers(piece.color, square)),
 		tuple(board.san(move) for move in legal_moves if move.from_square == square)
 		if piece.color == board.turn else None,
-		tuple(
-			board.san(move)
-			for move in legal_moves
-			if move.to_square == square and board.is_capture(move)
-			or (board.is_en_passant(move) and square == move.to_square + (-8 if board.turn else 8))
-		) if piece.color != board.turn else (),
+		_capture_exchanges(board, square, legal_moves) if include_exchanges and piece.color != board.turn else (),
 		board.is_pinned(piece.color, square),
 	)
+
+
+def _capture_exchanges(
+	board: chess.Board, square: chess.Square, moves: tuple[chess.Move, ...],
+) -> tuple[CaptureExchange, ...]:
+	exchanges = []
+	for capture in moves:
+		if not board.is_capture(capture):
+			continue
+		captured = capture.to_square
+		if board.is_en_passant(capture):
+			captured += -8 if board.turn else 8
+		if captured != square:
+			continue
+		child = board.copy(stack=True)
+		child.push(capture)
+		recaptures = () if child.is_game_over() else tuple(
+			child.san(move) for move in child.legal_moves
+			if move.to_square == capture.to_square and child.is_capture(move)
+		)
+		exchanges.append(CaptureExchange(board.san(capture), recaptures))
+	return tuple(exchanges)

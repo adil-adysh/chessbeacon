@@ -125,3 +125,5 @@ Enter these commands in the board command field to inspect the displayed source,
 | `weakpieces` | Potential vulnerabilities based on the attacked and undefended heuristic, excluding kings. |
 
 Geometric attacks include attacks from pinned pieces. Legal moves obey turn, pins, check, and king safety. Conventional material points and the vulnerability heuristic are independent of engine evaluation.
+
+`threats` reports legal captures against the selected piece and any immediate legal recaptures on each capture destination. This includes en passant, where the captured pawn occupies a different square. These are chess-rule facts about one exchange step. Geometric attackers can still be listed when a pin prevents a legal capture.

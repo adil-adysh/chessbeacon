@@ -37,15 +37,22 @@ def describe_inspection(fen: str, action: str, squares: tuple[str, ...]) -> str:
 			f"{sum(not piece.piece.color for piece in activities)} black pieces. "
 			f"{sum(piece.pinned for piece in activities)} pinned, {len(exposed)} attacked and undefended."
 		)
-	pieces = tuple(inspect_piece(board, chess.parse_square(square)) for square in squares)
+	pieces = tuple(
+		inspect_piece(board, chess.parse_square(square), include_exchanges=action == "threats")
+		for square in squares
+	)
 	piece = pieces[0]
 	if action in {"value", "compare"}:
 		return " ".join(_summary(item) for item in pieces)
 	if action == "threats":
-		captures = ", ".join(piece.captures_against) or "none for the side to move"
+		captures = ", ".join(exchange.capture for exchange in piece.exchanges) or "none for the side to move"
+		exchanges = " ".join(
+			f"After {exchange.capture}, legal recaptures: {', '.join(exchange.recaptures) or 'none'}."
+			for exchange in piece.exchanges
+		)
 		return (
 			f"{piece.name}. Attacks from {_squares(piece.attackers)}. Defenders from {_squares(piece.defenders)}. "
-			f"Legal captures against it, {captures}. {'Pinned.' if piece.pinned else ''}"
+			f"Legal captures against it, {captures}. {exchanges} {'Pinned.' if piece.pinned else ''}"
 		).strip()
 	moves = ", ".join(piece.legal_moves or ()) or "none"
 	legal = f"Legal moves, {moves}" if piece.legal_moves is not None else _mobility(piece).capitalize()
