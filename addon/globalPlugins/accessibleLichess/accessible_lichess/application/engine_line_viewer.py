@@ -204,7 +204,7 @@ class PreviewCursor:
 		return cls(viewer, viewer.selected_line, viewer.current_ply, viewer.revision)
 
 	def is_current(self, viewer: EngineLineViewer | None) -> bool:
-		return viewer is self.viewer and viewer.revision == self.revision
+		return viewer is not None and viewer is self.viewer and viewer.revision == self.revision
 
 	def attach_continuation(self, result: ExplorationResult) -> ExplorationResult:
 		"""Keep the preview rooted at the same source and preserve the followed prefix."""

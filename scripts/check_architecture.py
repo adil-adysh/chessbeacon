@@ -630,6 +630,16 @@ def _git_paths(repo_root: Path, *arguments: str) -> list[str]:
 	return [line for line in result.stdout.splitlines() if line]
 
 
+def _normalize_base_ref(base_ref: str | None) -> str | None:
+	"""Treat empty and all-zero event SHAs as 'no base comparison'."""
+	if base_ref is None:
+		return None
+	value = base_ref.strip()
+	if not value or set(value) <= {"0"}:
+		return None
+	return value
+
+
 def check_vendor_changes(repo_root: Path, base_ref: str | None = None) -> list[ArchitectureViolation]:
 	paths = set(_git_paths(repo_root, "diff", "--name-only", "HEAD"))
 	paths.update(_git_paths(
@@ -662,11 +672,12 @@ def main(argv: list[str] | None = None) -> int:
 	parser.add_argument("--base-ref", help="Compare vendored chess changes against this Git ref.")
 	args = parser.parse_args(argv)
 	repo_root = Path(__file__).resolve().parents[1]
+	base_ref = _normalize_base_ref(args.base_ref)
 	violations = check_source_boundaries(_runtime_sources(repo_root))
 	violations.extend(check_workspace_contracts(_runtime_sources(repo_root)))
 	violations.extend(check_package_identity(repo_root))
 	try:
-		violations.extend(check_vendor_changes(repo_root, args.base_ref or None))
+		violations.extend(check_vendor_changes(repo_root, base_ref))
 	except (OSError, subprocess.CalledProcessError, ValueError) as error:
 		print(f"Architecture check could not inspect Git changes: {error}", file=sys.stderr)
 		return 2

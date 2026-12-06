@@ -17,6 +17,8 @@ from .client import (
 	LichessTimeoutError,
 )
 
+BROADCAST_STREAM_READ_TIMEOUT_SECONDS = 75.0
+
 
 @dataclass(frozen=True)
 class BroadcastStreamEvent:
@@ -37,6 +39,7 @@ class BroadcastRoundStreamService:
 		max_reconnect_attempts: int = 3,
 		retry_delay_seconds: float = 1.0,
 		max_retry_delay_seconds: float = 8.0,
+		read_timeout_seconds: float = BROADCAST_STREAM_READ_TIMEOUT_SECONDS,
 	):
 		if not isinstance(round_id, str) or not _BROADCAST_ID.fullmatch(round_id):
 			raise ValueError("Lichess broadcast round id is invalid")
@@ -48,6 +51,8 @@ class BroadcastRoundStreamService:
 			raise ValueError("retry_delay_seconds cannot be negative")
 		if max_retry_delay_seconds < 0:
 			raise ValueError("max_retry_delay_seconds cannot be negative")
+		if read_timeout_seconds <= 0:
+			raise ValueError("read_timeout_seconds must be greater than zero")
 		self._client = client
 		self.round_id = round_id
 		self._queue: queue.Queue[BroadcastStreamEvent] = queue.Queue(queue_capacity)
@@ -61,6 +66,7 @@ class BroadcastRoundStreamService:
 		self._max_reconnect_attempts = max_reconnect_attempts
 		self._retry_delay_seconds = retry_delay_seconds
 		self._max_retry_delay_seconds = max_retry_delay_seconds
+		self._read_timeout_seconds = read_timeout_seconds
 
 	@property
 	def finished(self) -> bool:
@@ -109,7 +115,11 @@ class BroadcastRoundStreamService:
 			while not self._cancel.is_set():
 				stream = None
 				try:
-					stream = self._client.open_text_stream(path, accept="application/x-chess-pgn")
+					stream = self._client.open_text_stream(
+						path,
+						accept="application/x-chess-pgn",
+						read_timeout=self._read_timeout_seconds,
+					)
 					with self._lock:
 						if self._cancel.is_set():
 							stream.close()

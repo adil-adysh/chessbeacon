@@ -115,6 +115,7 @@ from ..presentation.announcements import (
 	summary_announcement,
 )
 from ..presentation.board_view import BoardViewDriver, apply_display_projection
+from ..presentation.inspection import describe_inspection
 from ..presentation.speech import (
 	AnnouncementCategory,
 	AnnouncementPriority,
@@ -124,6 +125,7 @@ from ..presentation.speech import (
 	format_exploration_request,
 	format_exploration_summary,
 	format_interaction_mode,
+	format_line_details,
 )
 from ..sessions.models import MoveRejected, SessionStatus
 from ..sessions.offline import OfflineGameSession
@@ -408,6 +410,8 @@ class ChessDialog(wx.Dialog):
 			stop_analysis=self._stop_workspace_analysis,
 			leave_line_preview=self._return_from_line_preview,
 			format_line_summary=format_exploration_line,
+			format_inspection=describe_inspection,
+			format_line_details=format_line_details,
 			fallback=self._execute_source_semantic_action,
 			position_reader=self._position_source,
 			move_submitter=self._position_source,
@@ -1367,8 +1371,7 @@ class ChessDialog(wx.Dialog):
 				else:
 					self.controller.select_square(command.argument)
 			self._reset_ray_cycle()
-			self.focus_selected_square()
-			return True
+			return CommandResult(True, True, focus_target="board")
 		elif kind is CommandKind.PIECES:
 			self._announce_pieces(command.argument)
 			return True

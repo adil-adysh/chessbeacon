@@ -46,11 +46,15 @@ class CommandField:
 		text = self.control.GetValue()
 		self.control.ChangeValue("")
 		self._history.reset_navigation()
+		result = CommandResult(False, False)
 		try:
 			result = execute_board_command(text, self._dispatch)
 			if result.accepted:
 				self._history.remember(text)
 		finally:
-			self.control.SetFocus()
+			if result.accepted and result.focus_target == "board":
+				self._focus_board()
+			else:
+				self.control.SetFocus()
 		if result.message:
 			self._announce(result.message)

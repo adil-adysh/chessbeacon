@@ -239,6 +239,37 @@ def test_spectator_analysis_can_target_a_temporary_variation_position() -> None:
 	source.close()
 
 
+def test_replace_snapshot_with_history_clamps_removed_ply_and_preserves_analysis_freeze() -> None:
+	from globalPlugins.accessibleLichess.accessible_lichess.policies.service import PolicyService
+	from globalPlugins.accessibleLichess.accessible_lichess.sessions.spectator import (
+		SpectatorAnalysisPositionSource,
+		SpectatorCursor,
+		SpectatorHistory,
+	)
+
+	after_nf3 = "rnbqkbnr/pppp1ppp/8/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R b KQkq - 1 2"
+	cursor = SpectatorCursor("abcd1234")
+	initial_history = SpectatorHistory((START, AFTER_E4, AFTER_E5, after_nf3), ("e2e4", "e7e5", "g1f3"), None)
+	assert cursor.install_snapshot_with_history(_snapshot(after_nf3, 3, revision=1), initial_history) is True
+	assert cursor.previous_move() is True
+	assert cursor.view.ply == 2  # AFTER_E5
+
+	source = SpectatorAnalysisPositionSource(cursor, PolicyService())
+	variation_id = "abcd1234:variation:1"
+	source.set_analysis_position(AFTER_E4, variation_id)
+
+	# Authoritative replacement truncates/diverges at ply 1 (AFTER_E4 -> c5 instead of e5)
+	after_c5 = "rnbqkbnr/pp1ppppp/8/2p5/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2"
+	corrected_history = SpectatorHistory((START, AFTER_E4, after_c5), ("e2e4", "c7c5"), None)
+	assert cursor.replace_snapshot_with_history(_snapshot(after_c5, 2, revision=2), corrected_history) is True
+
+	# Reviewed ply 2 was on removed line (e7e5), so it clamps to shared prefix ply 1 (AFTER_E4)
+	assert cursor.view.ply == 1
+	assert cursor.view.fen == AFTER_E4
+	assert source.engine_position_snapshot() == (AFTER_E4, cursor.position_id)
+	source.close()
+
+
 def _snapshot(fen: str, turns: int, revision: int = 1):
 	from globalPlugins.accessibleLichess.accessible_lichess.lichess.spectator import SpectatorPlayer
 	from globalPlugins.accessibleLichess.accessible_lichess.lichess.spectator_stream import SpectatorSnapshot

@@ -29,7 +29,25 @@ jobs:
           python -m pytest
           python -m ruff check addon/globalPlugins/accessibleLichess tests scripts
       - name: Check architecture boundaries
-        run: python scripts/check_architecture.py --base-ref "${{ github.event.pull_request.base.sha }}"
+        shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          $baseRef = ""
+          if ($env:EVENT_NAME -eq "pull_request" -and $env:PR_BASE_SHA) {
+            $baseRef = $env:PR_BASE_SHA
+          } elseif ($env:EVENT_NAME -eq "push" -and $env:PUSH_BEFORE_SHA -and $env:PUSH_BEFORE_SHA -notmatch '^0+$') {
+            $baseRef = $env:PUSH_BEFORE_SHA
+          } elseif (git rev-parse --verify HEAD~1 2>$null) {
+            $baseRef = "HEAD~1"
+          }
+          if ($baseRef) {
+            python scripts/check_architecture.py --base-ref $baseRef
+          } else {
+            python scripts/check_architecture.py
+          }
       - name: Type-check application contracts
         run: python -m pyright addon/globalPlugins/accessibleLichess/accessible_lichess/application
       - name: Build NVDA add-on

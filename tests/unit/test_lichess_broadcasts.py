@@ -231,3 +231,48 @@ def test_remote_search_requires_auth_and_validates_page_and_query() -> None:
 	with pytest.raises(ValueError, match="page"):
 		client.search("World Chess Championship", page=21)
 
+
+def test_classify_broadcast_update_distinguishes_continuation_metadata_and_ambiguous() -> None:
+	module = broadcasts_module()
+	initial = module.parse_broadcast_pgn(
+		'[Event "Round 1"]\n[Site "https://lichess.org/broadcast/r1/game0001"]\n[White "A"]\n[Black "B"]\n[Result "*"]\n\n1. e4 e5 *\n'
+	)
+	continuation = module.parse_broadcast_pgn(
+		'[Event "Round 1"]\n[Site "https://lichess.org/broadcast/r1/game0001"]\n[White "A"]\n[Black "B"]\n[Result "*"]\n\n1. e4 e5 2. Nf3 *\n'
+	)
+	metadata = module.parse_broadcast_pgn(
+		'[Event "Round 1"]\n[Site "https://lichess.org/broadcast/r1/game0001"]\n[White "A"]\n[Black "B"]\n[Result "1-0"]\n\n1. e4 e5 1-0\n'
+	)
+	shorter = module.parse_broadcast_pgn(
+		'[Event "Round 1"]\n[Site "https://lichess.org/broadcast/r1/game0001"]\n[White "A"]\n[Black "B"]\n[Result "*"]\n\n1. e4 *\n'
+	)
+	divergent = module.parse_broadcast_pgn(
+		'[Event "Round 1"]\n[Site "https://lichess.org/broadcast/r1/game0001"]\n[White "A"]\n[Black "B"]\n[Result "*"]\n\n1. d4 d5 *\n'
+	)
+
+	assert module.classify_broadcast_update(None, initial) == "initial"
+	assert module.classify_broadcast_update(initial, continuation) == "continuation"
+	assert module.classify_broadcast_update(initial, metadata) == "metadata"
+	assert module.classify_broadcast_update(initial, shorter) == "ambiguous"
+	assert module.classify_broadcast_update(initial, divergent) == "ambiguous"
+
+
+def test_confirm_broadcast_correction_requires_exact_game_id_and_moves() -> None:
+	module = broadcasts_module()
+	candidate = module.parse_broadcast_pgn(
+		'[Event "Round 1"]\n[Site "https://lichess.org/broadcast/r1/game0001"]\n[White "A"]\n[Black "B"]\n[Result "*"]\n\n1. d4 d5 *\n'
+	)
+	round_pgn_match = (
+		'[Event "Round 1"]\n[Site "https://lichess.org/broadcast/r1/game0002"]\n[White "C"]\n[Black "D"]\n[Result "*"]\n\n1. c4 *\n\n'
+		'[Event "Round 1"]\n[Site "https://lichess.org/broadcast/r1/game0001"]\n[White "A"]\n[Black "B"]\n[Result "*"]\n\n1. d4 d5 *\n'
+	)
+	round_pgn_mismatch = (
+		'[Event "Round 1"]\n[Site "https://lichess.org/broadcast/r1/game0001"]\n[White "A"]\n[Black "B"]\n[Result "*"]\n\n1. e4 e5 *\n'
+	)
+
+	confirmed = module.confirm_broadcast_correction(round_pgn_match, candidate)
+	assert confirmed is not None
+	assert confirmed.game_id == "game0001"
+	assert confirmed.uci_moves == candidate.uci_moves
+	assert module.confirm_broadcast_correction(round_pgn_mismatch, candidate) is None
+

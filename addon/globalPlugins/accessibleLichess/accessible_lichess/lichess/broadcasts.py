@@ -228,6 +228,29 @@ def iter_broadcast_pgn_games(lines):
 			yield game
 
 
+def classify_broadcast_update(existing: BroadcastGame | None, incoming: BroadcastGame) -> str:
+	"""Classify a streamed broadcast game update relative to the current game."""
+	if existing is None:
+		return "initial"
+	if incoming.game_id != existing.game_id:
+		raise ValueError("Broadcast game update belongs to a different game")
+	existing_len = len(existing.uci_moves)
+	incoming_len = len(incoming.uci_moves)
+	if incoming_len >= existing_len and incoming.uci_moves[:existing_len] == existing.uci_moves:
+		if incoming_len > existing_len:
+			return "continuation"
+		return "metadata"
+	return "ambiguous"
+
+
+def confirm_broadcast_correction(round_pgn_text: str, candidate: BroadcastGame) -> BroadcastGame | None:
+	"""Confirm an ambiguous broadcast game update against an authoritative round PGN."""
+	for game in iter_broadcast_pgn_games(round_pgn_text.splitlines()):
+		if game.game_id == candidate.game_id and game.uci_moves == candidate.uci_moves:
+			return game
+	return None
+
+
 class LichessBroadcastClient:
 	"""Official broadcast discovery and authenticated search."""
 

@@ -238,3 +238,180 @@ def test_stream_rate_limit_closes_response_and_applies_client_cooldown() -> None
 		client.get_json("/api/account")
 	assert exc.value.retry_after == "30"
 	assert len(responses) == 1
+
+
+def test_urllib_streaming_transport_sets_read_timeout_after_connect(monkeypatch):
+	import http.client
+
+	from globalPlugins.accessibleLichess.accessible_lichess.lichess.transport import (
+		urllib_streaming_transport,
+	)
+
+	events = []
+
+	class FakeSock:
+		def settimeout(self, timeout):
+			events.append(("settimeout", timeout))
+
+		def close(self):
+			pass
+
+	class FakeRawResponse:
+		def __init__(self):
+			self.status = 200
+			self.code = 200
+			self.reason = "OK"
+			self.headers = {"Content-Type": "application/x-chess-pgn"}
+			self.msg = self.headers
+			self._lines = [b"\n", b'[Event "Round 1"]\n']
+
+		def info(self):
+			return self.headers
+
+		def __iter__(self):
+			return iter(self._lines)
+
+		def read(self):
+			return b"".join(self._lines)
+
+		def close(self):
+			events.append(("resp_close",))
+
+	class FakeHTTPSConnection:
+		debuglevel = 0
+		_http_vsn = 11
+
+		def __init__(self, host, port=None, timeout=None, context=None):
+			events.append(("connect_init", host, port, timeout))
+			self.sock = FakeSock()
+
+		def set_debuglevel(self, level):
+			pass
+
+		def request(self, method, target, body=None, headers=None, *, encode_chunked=False):
+			events.append(("request", method, target))
+
+		def getresponse(self):
+			events.append(("getresponse",))
+			return FakeRawResponse()
+
+		def close(self):
+			events.append(("conn_close",))
+
+	monkeypatch.setattr(http.client, "HTTPSConnection", FakeHTTPSConnection)
+	response = urllib_streaming_transport(
+		"https://lichess.org/api/stream/broadcast/round/round001.pgn",
+		5.0,
+		{"Accept": "application/x-chess-pgn"},
+		"GET",
+		None,
+		read_timeout=75.0,
+	)
+	assert list(response.iter_lines()) == [b"\n", b'[Event "Round 1"]\n']
+	response.close()
+	assert events == [
+		("connect_init", "lichess.org", None, 5.0),
+		("request", "GET", "/api/stream/broadcast/round/round001.pgn"),
+		("getresponse",),
+		("settimeout", 75.0),
+		("resp_close",),
+	]
+
+
+def test_urllib_streaming_transport_applies_read_timeout_when_getresponse_clears_sock(monkeypatch):
+	import http.client
+
+	from globalPlugins.accessibleLichess.accessible_lichess.lichess.transport import (
+		urllib_streaming_transport,
+	)
+
+	events = []
+
+	class FakeSock:
+		def settimeout(self, timeout):
+			events.append(("settimeout", timeout))
+
+		def close(self):
+			pass
+
+	class FakeRawResponse:
+		def __init__(self):
+			self.status = 200
+			self.code = 200
+			self.reason = "OK"
+			self.headers = {"Content-Type": "application/x-chess-pgn", "Connection": "close"}
+			self.msg = self.headers
+			self._lines = [b'[Event "Round 1"]\n']
+
+		def info(self):
+			return self.headers
+
+		def __iter__(self):
+			return iter(self._lines)
+
+		def read(self):
+			return b"".join(self._lines)
+
+		def close(self):
+			events.append(("resp_close",))
+
+	class FakeHTTPConnection:
+		debuglevel = 0
+
+		def __init__(self, host, port=None, timeout=None):
+			events.append(("open_budget", timeout))
+			self.sock = FakeSock()
+
+		def set_debuglevel(self, level):
+			pass
+
+		def request(self, method, target, body=None, headers=None, *, encode_chunked=False):
+			events.append(("request", method, target))
+
+		def getresponse(self):
+			events.append(("getresponse",))
+			# Simulate Connection: close clearing connection.sock during getresponse().
+			self.sock = None
+			return FakeRawResponse()
+
+		def close(self):
+			events.append(("conn_close",))
+
+	monkeypatch.setattr(http.client, "HTTPConnection", FakeHTTPConnection)
+	response = urllib_streaming_transport(
+		"http://lichess.org/api/stream/broadcast/round/round001.pgn",
+		3.5,
+		{"Accept": "application/x-chess-pgn"},
+		"GET",
+		None,
+		read_timeout=75.0,
+	)
+	assert list(response.iter_lines()) == [b'[Event "Round 1"]\n']
+	response.close()
+	assert events == [
+		("open_budget", 3.5),
+		("request", "GET", "/api/stream/broadcast/round/round001.pgn"),
+		("getresponse",),
+		("settimeout", 75.0),
+		("resp_close",),
+	]
+
+
+def test_authenticated_client_open_text_stream_uses_streaming_transport_for_read_timeout(monkeypatch):
+	from globalPlugins.accessibleLichess.accessible_lichess.lichess import client as client_module
+	from globalPlugins.accessibleLichess.accessible_lichess.lichess.transport import HTTPResponse
+
+	calls = []
+
+	def fake_streaming_transport(url, connect_timeout, headers, method, body, *, read_timeout=None):
+		calls.append((url, connect_timeout, method, read_timeout))
+		return HTTPResponse(200, {}, b'[Event "Round 1"]\n')
+
+	monkeypatch.setattr(client_module, "urllib_streaming_transport", fake_streaming_transport)
+	client = AuthenticatedLichessClient("token-123", timeout=5.0)
+	stream = client.open_text_stream("/api/stream/broadcast/round/round001.pgn", read_timeout=75.0)
+	assert list(stream.iter_lines()) == ['[Event "Round 1"]']
+	stream.close()
+	assert calls == [
+		("https://lichess.org/api/stream/broadcast/round/round001.pgn", 5.0, "GET", 75.0)
+	]

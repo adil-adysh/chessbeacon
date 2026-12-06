@@ -10,7 +10,14 @@ from time import monotonic
 from typing import Any, Self
 from urllib.parse import quote, urlencode
 
-from .transport import HTTPResponse, RequestTransport, Transport, urllib_request_transport, urllib_transport
+from .transport import (
+	HTTPResponse,
+	RequestTransport,
+	Transport,
+	urllib_request_transport,
+	urllib_streaming_transport,
+	urllib_transport,
+)
 
 log = logging.getLogger("nvda.accessible_lichess")
 BASE_URL = "https://lichess.org"
@@ -343,9 +350,24 @@ class AuthenticatedLichessClient:
 		response = self._open_stream_request(path, method, body, accept, content_type)
 		return LichessStream(response)
 
-	def open_text_stream(self, path: str, *, accept: str = "application/x-chess-pgn") -> LichessTextStream:
+	def open_text_stream(
+		self,
+		path: str,
+		*,
+		accept: str = "application/x-chess-pgn",
+		read_timeout: float | None = None,
+	) -> LichessTextStream:
 		self._validate_path(path)
-		response = self._open_stream_request(path, "GET", None, accept, None)
+		if read_timeout is not None and read_timeout <= 0:
+			raise ValueError("read_timeout must be greater than zero")
+		response = self._open_stream_request(
+			path,
+			"GET",
+			None,
+			accept,
+			None,
+			read_timeout=read_timeout,
+		)
 		return LichessTextStream(response)
 
 	def _open_stream_request(
@@ -355,6 +377,8 @@ class AuthenticatedLichessClient:
 		body: bytes | None,
 		accept: str,
 		content_type: str | None,
+		*,
+		read_timeout: float | None = None,
 	) -> HTTPResponse:
 		"""Serialize only stream establishment; the returned response owns a separate connection."""
 		if not self._request_lock.acquire(timeout=self._timeout):
@@ -365,13 +389,23 @@ class AuthenticatedLichessClient:
 			if remaining > 0:
 				raise LichessRateLimitError(str(max(1, int(remaining + 0.999))))
 			try:
-				response = self._transport(
-					BASE_URL + path,
-					self._timeout,
-					self._headers(accept, content_type),
-					method,
-					body,
-				)
+				if read_timeout is not None and self._transport is urllib_request_transport:
+					response = urllib_streaming_transport(
+						BASE_URL + path,
+						self._timeout,
+						self._headers(accept, content_type),
+						method,
+						body,
+						read_timeout=read_timeout,
+					)
+				else:
+					response = self._transport(
+						BASE_URL + path,
+						self._timeout,
+						self._headers(accept, content_type),
+						method,
+						body,
+					)
 			except TimeoutError as error:
 				raise LichessTimeoutError("Lichess stream request timed out") from error
 			except OSError as error:

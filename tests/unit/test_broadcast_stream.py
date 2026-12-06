@@ -45,7 +45,7 @@ class FakeClient:
 		self.stream = stream
 		self.paths = []
 
-	def open_text_stream(self, path, *, accept):
+	def open_text_stream(self, path, *, accept, read_timeout=None):
 		self.paths.append((path, accept))
 		return self.stream
 
@@ -136,7 +136,7 @@ def test_broadcast_stream_recovers_from_transient_errors_and_preserves_revisions
 		def __init__(self):
 			self.calls = 0
 
-		def open_text_stream(self, path, *, accept):
+		def open_text_stream(self, path, *, accept, read_timeout=None):
 			outcome = outcomes[self.calls]
 			self.calls += 1
 			if isinstance(outcome, Exception):
@@ -174,7 +174,7 @@ def test_broadcast_stream_stops_cleanly_when_cancelled_during_retry_backoff() ->
 	client_mod = import_module("globalPlugins.accessibleLichess.accessible_lichess.lichess.client")
 
 	class AlwaysTimeoutClient:
-		def open_text_stream(self, path, *, accept):
+		def open_text_stream(self, path, *, accept, read_timeout=None):
 			raise client_mod.LichessTimeoutError("timed out")
 
 	service = module.BroadcastRoundStreamService(
@@ -208,7 +208,7 @@ def test_broadcast_stream_emits_error_after_retry_exhaustion() -> None:
 		def __init__(self):
 			self.calls = 0
 
-		def open_text_stream(self, path, *, accept):
+		def open_text_stream(self, path, *, accept, read_timeout=None):
 			self.calls += 1
 			raise client_mod.LichessHTTPError(503)
 
@@ -238,7 +238,7 @@ def test_broadcast_stream_does_not_retry_terminal_auth_errors(status_code: int) 
 		def __init__(self):
 			self.calls = 0
 
-		def open_text_stream(self, path, *, accept):
+		def open_text_stream(self, path, *, accept, read_timeout=None):
 			self.calls += 1
 			raise client_mod.LichessHTTPError(status_code)
 
@@ -271,7 +271,7 @@ def test_broadcast_stream_does_not_retry_parse_errors() -> None:
 		def __init__(self):
 			self.calls = 0
 
-		def open_text_stream(self, path, *, accept):
+		def open_text_stream(self, path, *, accept, read_timeout=None):
 			self.calls += 1
 			return BadPgnStream(())
 
@@ -310,7 +310,7 @@ def test_broadcast_stream_releases_old_stream_before_retry_backoff_and_cancels_o
 		def __init__(self):
 			self.calls = 0
 
-		def open_text_stream(self, path, *, accept):
+		def open_text_stream(self, path, *, accept, read_timeout=None):
 			self.calls += 1
 			return FailingStream(())
 
@@ -344,7 +344,7 @@ def test_broadcast_stream_does_not_retry_permission_error() -> None:
 		def __init__(self):
 			self.calls = 0
 
-		def open_text_stream(self, path, *, accept):
+		def open_text_stream(self, path, *, accept, read_timeout=None):
 			self.calls += 1
 			raise PermissionError("access denied")
 
@@ -392,7 +392,7 @@ def test_broadcast_stream_emits_reconnected_when_reconnect_returns_only_duplicat
 		def __init__(self):
 			self.calls = 0
 
-		def open_text_stream(self, path, *, accept):
+		def open_text_stream(self, path, *, accept, read_timeout=None):
 			self.calls += 1
 			if self.calls == 1:
 				return DropAfterFirstGameStream(())
@@ -415,3 +415,61 @@ def test_broadcast_stream_emits_reconnected_when_reconnect_returns_only_duplicat
 	assert [e.kind for e in events] == ["game", "reconnecting", "reconnected", "complete"]
 	assert events[0].game is not None
 	assert events[0].game.revision == 1
+
+
+def test_broadcast_stream_passes_longer_read_timeout():
+	module = stream_module()
+	seen_timeouts = []
+
+	class RecordingClient:
+		def open_text_stream(self, path, *, accept, read_timeout=None):
+			seen_timeouts.append((path, accept, read_timeout))
+			return FakeTextStream([PGN])
+
+	service = module.BroadcastRoundStreamService(RecordingClient(), "round001")
+	service.start()
+	_wait(service)
+	events = service.drain_events()
+	service.close()
+
+	assert seen_timeouts == [
+		(
+			"/api/stream/broadcast/round/round001.pgn",
+			"application/x-chess-pgn",
+			module.BROADCAST_STREAM_READ_TIMEOUT_SECONDS,
+		)
+	]
+	assert [e.kind for e in events] == ["game", "complete"]
+
+
+def test_broadcast_stream_handles_quiet_heartbeat_then_valid_move():
+	module = stream_module()
+	updated_pgn = PGN.replace("1. e4 e5 *", "1. e4 e5 2. Nf3 *")
+	lines = [
+		*PGN.splitlines(),
+		"",
+		"   ",
+		"",
+		*updated_pgn.splitlines(),
+	]
+
+	class HeartbeatClient:
+		def __init__(self):
+			self.calls = 0
+
+		def open_text_stream(self, path, *, accept, read_timeout=None):
+			self.calls += 1
+			return FakeTextStream(lines)
+
+	client = HeartbeatClient()
+	service = module.BroadcastRoundStreamService(client, "round001")
+	service.start()
+	_wait(service)
+	events = service.drain_events()
+	service.close()
+
+	assert client.calls == 1
+	assert [e.kind for e in events] == ["game", "game", "complete"]
+	assert events[0].game is not None and events[0].game.revision == 1
+	assert events[1].game is not None and events[1].game.revision == 2
+	assert "2. Nf3" in events[1].game.pgn

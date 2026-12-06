@@ -187,6 +187,55 @@ class SpectatorCursor:
 		self._notify(source_listeners)
 		return True
 
+	def replace_snapshot_with_history(self, snapshot: SpectatorSnapshot, history: SpectatorHistory) -> bool:
+		"""Atomically replace the authoritative snapshot and history, preserving or clamping reviewed ply."""
+		if snapshot.game_id != self.game_id:
+			raise ValueError("Spectator snapshot belongs to a different game")
+		confirmed_fen = BoardState(snapshot.fen).fen
+		try:
+			confirmed_ply = max(index for index, fen in enumerate(history.fens) if fen == confirmed_fen)
+		except ValueError:
+			return False
+		new_fens = list(history.fens[: confirmed_ply + 1])
+		new_moves = list(history.moves[:confirmed_ply])
+		with self._lock:
+			previous = self._snapshot
+			if previous is not None and snapshot.revision < previous.revision:
+				return False
+			before = self._current_position_id_locked()
+			if self._viewed_ply is not None:
+				old_fens = self._fens
+				old_moves = self._moves
+				shared_prefix = 0
+				while (
+					shared_prefix < len(old_moves)
+					and shared_prefix < len(new_moves)
+					and old_moves[shared_prefix] == new_moves[shared_prefix]
+					and old_fens[shared_prefix + 1] == new_fens[shared_prefix + 1]
+				):
+					shared_prefix += 1
+				if self._viewed_ply > shared_prefix:
+					if (
+						self._viewed_ply < len(old_fens)
+						and self._viewed_ply < len(new_fens)
+						and old_fens[self._viewed_ply] == new_fens[self._viewed_ply]
+					):
+						pass
+					else:
+						self._viewed_ply = shared_prefix
+				if self._viewed_ply >= len(new_fens):
+					self._viewed_ply = len(new_fens) - 1
+			self._fens = new_fens
+			self._moves = new_moves
+			self._history_available = True
+			self._snapshot = snapshot
+			after = self._current_position_id_locked()
+			listeners = tuple(self._listeners) if before != after else ()
+			source_listeners = tuple(self._source_listeners)
+		self._notify(listeners)
+		self._notify(source_listeners)
+		return True
+
 	def update_live(self, snapshot: SpectatorSnapshot) -> None:
 		if snapshot.game_id != self.game_id:
 			raise ValueError("Spectator snapshot belongs to a different game")

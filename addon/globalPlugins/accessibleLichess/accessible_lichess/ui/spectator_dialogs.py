@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import dataclasses
 import threading
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Protocol
@@ -57,6 +58,8 @@ from ..lichess.broadcasts import (
 	BroadcastTournament,
 	LichessBroadcastClient,
 	broadcast_game_snapshot,
+	classify_broadcast_update,
+	confirm_broadcast_correction,
 )
 from ..lichess.cache import LichessDataCache
 from ..lichess.client import AuthenticatedLichessClient, LichessAPIError, LichessClient
@@ -78,6 +81,8 @@ from ..presentation.announcements import (
 	square_accessible_name,
 )
 from ..presentation.board_view import BoardViewDriver, apply_display_projection
+from ..presentation.inspection import describe_inspection
+from ..presentation.spectator_live import plan_spectator_live_announcement
 from ..presentation.speech import (
 	AnnouncementCategory,
 	AnnouncementPriority,
@@ -87,6 +92,7 @@ from ..presentation.speech import (
 	format_exploration_request,
 	format_exploration_summary,
 	format_interaction_mode,
+	format_line_details,
 )
 from ..sessions.spectator import (
 	SpectatorAnalysisPositionSource,
@@ -457,8 +463,12 @@ class OfficialBroadcastsDialog(wx.Dialog):
 		self._search_page = 1
 		self._list_accessibility: list[wx.Accessible] = []
 		self._round_service: BroadcastRoundStreamService | None = None
+		self._round_client: AuthenticatedLichessClient | None = None
 		self._active_round_id: str | None = None
 		self._broadcast_game_revision = 0
+		self._resync_in_flight: set[str] = set()
+		self._pending_resync: dict[str, BroadcastGame] = {}
+		self._last_resync_at: dict[str, float] = {}
 		self._round_connection_status = "Waiting for live updates."
 		self._round_retry_available = False
 		self._round_retry_connecting = False
@@ -802,6 +812,9 @@ class OfficialBroadcastsDialog(wx.Dialog):
 				name=thread_name,
 				daemon=True,
 			).start()
+		self._round_client = None
+		self._resync_in_flight.clear()
+		self._pending_resync.clear()
 		if clear_active_round:
 			self._active_round_id = None
 			self._games.clear()
@@ -819,6 +832,7 @@ class OfficialBroadcastsDialog(wx.Dialog):
 			thread_name="ChessBeaconBroadcastRoundSwitch",
 		)
 		self._active_round_id = round_id
+		self._round_client = client
 		self._round_service = BroadcastRoundStreamService(client, round_id)
 		self._set_round_connection_status(
 			"Waiting for live updates.",
@@ -876,27 +890,11 @@ class OfficialBroadcastsDialog(wx.Dialog):
 				return
 			if event.kind == "game" and event.game is not None:
 				existing = self._games.get(event.game.game_id)
-				if existing is not None and len(event.game.uci_moves) < len(existing.uci_moves):
+				classification = classify_broadcast_update(existing, event.game)
+				if classification == "ambiguous":
+					self._schedule_broadcast_resync(service, event.game)
 					continue
-				self._broadcast_game_revision += 1
-				game = dataclasses.replace(event.game, revision=self._broadcast_game_revision)
-				self._games[game.game_id] = game
-				selected = self.game_list.GetSelection()
-				selected_id = self._game_id_at(selected)
-				self.game_list.Set([g.label for g in self._games.values()])
-				if selected_id in self._games:
-					self.game_list.SetSelection(list(self._games).index(selected_id))
-				elif self.game_list.GetCount() == 1:
-					self.game_list.SetSelection(0)
-				self.watch_button.Enable(self.game_list.GetSelection() != wx.NOT_FOUND)
-				if self._watcher is not None:
-					self._watcher.apply_broadcast_game(game)
-				self._set_round_connection_status(
-					"Connected.",
-					retry_available=False,
-					retry_connecting=False,
-				)
-				self._set_status(f"Received live update for {game.white} versus {game.black}.")
+				self._apply_confirmed_broadcast_game(event.game, authoritative_correction=False)
 			elif event.kind == "reconnected":
 				self._set_round_connection_status(
 					"Connected.",
@@ -945,6 +943,101 @@ class OfficialBroadcastsDialog(wx.Dialog):
 					f"Broadcast round stream ended. {retry_hint}",
 					announce=True,
 				)
+
+	def _apply_confirmed_broadcast_game(
+		self,
+		incoming: BroadcastGame,
+		*,
+		authoritative_correction: bool,
+	) -> None:
+		self._broadcast_game_revision += 1
+		game = dataclasses.replace(incoming, revision=self._broadcast_game_revision)
+		self._games[game.game_id] = game
+		selected = self.game_list.GetSelection()
+		selected_id = self._game_id_at(selected)
+		self.game_list.Set([g.label for g in self._games.values()])
+		if selected_id in self._games:
+			self.game_list.SetSelection(list(self._games).index(selected_id))
+		elif self.game_list.GetCount() == 1:
+			self.game_list.SetSelection(0)
+		self.watch_button.Enable(self.game_list.GetSelection() != wx.NOT_FOUND)
+		if self._watcher is not None:
+			self._watcher.apply_broadcast_game(
+				game,
+				authoritative_correction=authoritative_correction,
+			)
+		self._set_round_connection_status(
+			"Connected.",
+			retry_available=False,
+			retry_connecting=False,
+		)
+		self._set_status(f"Received live update for {game.white} versus {game.black}.")
+
+	def _schedule_broadcast_resync(
+		self,
+		service: BroadcastRoundStreamService,
+		candidate: BroadcastGame,
+	) -> None:
+		client = self._round_client
+		round_id = self._active_round_id
+		if client is None or not round_id:
+			return
+		game_id = candidate.game_id
+		if game_id in self._resync_in_flight:
+			self._pending_resync[game_id] = candidate
+			return
+		now = time.monotonic()
+		last_at = self._last_resync_at.get(game_id)
+		if last_at is not None and (now - last_at) < 2.0:
+			self._pending_resync[game_id] = candidate
+			return
+		self._resync_in_flight.add(game_id)
+		self._last_resync_at[game_id] = now
+
+		def _worker() -> None:
+			confirmed: BroadcastGame | None = None
+			try:
+				round_pgn = client.get_text(
+					f"/api/broadcast/round/{round_id}.pgn",
+					accept="application/x-chess-pgn",
+				)
+				confirmed = confirm_broadcast_correction(round_pgn, candidate)
+			except (LichessAPIError, OSError, ValueError):
+				confirmed = None
+			except Exception:  # noqa: BLE001 - a background worker must never leak into NVDA
+				log.warning("Broadcast resync request failed")
+				confirmed = None
+			wx.CallAfter(
+				self._on_broadcast_resync_complete,
+				service,
+				round_id,
+				game_id,
+				confirmed,
+			)
+
+		threading.Thread(
+			target=_worker,
+			name=f"ChessBeaconBroadcastResync-{game_id}",
+			daemon=True,
+		).start()
+
+	def _on_broadcast_resync_complete(
+		self,
+		service: BroadcastRoundStreamService,
+		round_id: str,
+		game_id: str,
+		confirmed_game: BroadcastGame | None,
+	) -> None:
+		if self._closing or self._round_service is not service or self._active_round_id != round_id:
+			return
+		self._resync_in_flight.discard(game_id)
+		if confirmed_game is not None:
+			self._apply_confirmed_broadcast_game(confirmed_game, authoritative_correction=True)
+		pending = self._pending_resync.pop(game_id, None)
+		if pending is not None:
+			existing = self._games.get(game_id)
+			if classify_broadcast_update(existing, pending) == "ambiguous":
+				self._schedule_broadcast_resync(service, pending)
 
 	def _set_round_connection_status(
 		self,
@@ -1312,6 +1405,8 @@ class WatchGameDialog(wx.Dialog):
 			stop_analysis=self._stop_workspace_analysis,
 			leave_line_preview=self._return_from_line_preview,
 			format_line_summary=format_exploration_line,
+			format_inspection=describe_inspection,
+			format_line_details=format_line_details,
 			fallback=self._execute_source_semantic_action,
 			policy_revision=lambda: self.analysis_source.policy_service.revision,
 			diagnostic_sink=self.analysis_job_manager.diagnostic_sink,
@@ -1348,7 +1443,12 @@ class WatchGameDialog(wx.Dialog):
 		self._time_control = history.time_control
 		self._reconcile_export_history()
 
-	def apply_broadcast_game(self, game: BroadcastGame) -> None:
+	def apply_broadcast_game(
+		self,
+		game: BroadcastGame,
+		*,
+		authoritative_correction: bool = False,
+	) -> None:
 		if not self._broadcast_mode or self._closing or game.game_id != self.session.game_id:
 			return
 		if self._last_snapshot is not None and game.revision <= self._last_snapshot.revision:
@@ -1357,7 +1457,12 @@ class WatchGameDialog(wx.Dialog):
 		previous = self._last_snapshot
 		was_displaying_live = previous is not None and self._is_displaying_live_source()
 		history = SpectatorHistory(game.fens, game.uci_moves, None)
-		if not self.cursor.install_snapshot_with_history(snapshot, history):
+		installed = (
+			self.cursor.replace_snapshot_with_history(snapshot, history)
+			if authoritative_correction
+			else self.cursor.install_snapshot_with_history(snapshot, history)
+		)
+		if not installed:
 			return
 		self._ensure_position_source()
 		self._spectator_history = history
@@ -1374,18 +1479,26 @@ class WatchGameDialog(wx.Dialog):
 				event_id=f"broadcast-game-loaded:{game.game_id}",
 				revision=game.revision,
 			)
-		elif (
-			was_displaying_live
-			and self._is_displaying_live_source()
-			and snapshot.turns > previous.turns
-			and game.last_move_san
-		):
-			color = "White" if snapshot.turns % 2 else "Black"
-			self._announce(
-				f"{color} played {game.last_move_san}.",
-				event_id=f"broadcast-move:{game.game_id}:{game.revision}",
+		else:
+			announcement = plan_spectator_live_announcement(
+				game_id=game.game_id,
 				revision=game.revision,
+				previous_turns=previous.turns,
+				previous_fen=previous.fen,
+				current_turns=snapshot.turns,
+				current_fen=snapshot.fen,
+				current_move_number=snapshot.move_number,
+				following_live=was_displaying_live and self._is_displaying_live_source(),
+				move_text=game.last_move_san or None,
+				source_prefix="broadcast",
 			)
+			if announcement is not None:
+				self._announce(
+					announcement.text,
+					category=announcement.category,
+					event_id=announcement.event_id,
+					revision=game.revision,
+				)
 
 	def _on_retry_broadcast_clicked(self, _event: wx.CommandEvent) -> None:
 		if self._closing or self._on_retry_broadcast is None:
@@ -1420,6 +1533,12 @@ class WatchGameDialog(wx.Dialog):
 		self._render_position()
 
 	def _poll_stream(self, _event: wx.TimerEvent) -> None:
+		connection = self.session.connection_state
+		reconnected = (
+			self._last_connection is SpectatorConnectionState.RECONNECTING
+			and connection is SpectatorConnectionState.CONNECTED
+		)
+		announced_sync = False
 		while self.stream is not None and (snapshot := self.stream.get_snapshot(timeout=0)) is not None:
 			previous = self._last_snapshot
 			was_displaying_live = previous is not None and self._is_displaying_live_source()
@@ -1437,20 +1556,31 @@ class WatchGameDialog(wx.Dialog):
 					event_id="spectator-game-loaded",
 					revision=snapshot.revision,
 				)
-			elif (
-				was_displaying_live
-				and self._is_displaying_live_source()
-				and snapshot.turns > previous.turns
-				and snapshot.last_move
-			):
-				color = "White" if snapshot.turns % 2 else "Black"
+			else:
 				move = self.cursor.last_move_record
-				move_text = speak_san_move(move.san) if move is not None else snapshot.last_move
-				self._announce(
-					f"{color} played {move_text}.",
-					event_id=f"spectator-move:{snapshot.game_id}:{snapshot.last_move}",
+				move_text = speak_san_move(move.san) if move is not None else (snapshot.last_move or None)
+				announcement = plan_spectator_live_announcement(
+					game_id=snapshot.game_id,
 					revision=snapshot.revision,
+					previous_turns=previous.turns,
+					previous_fen=previous.fen,
+					current_turns=snapshot.turns,
+					current_fen=snapshot.fen,
+					current_move_number=snapshot.move_number,
+					following_live=was_displaying_live and self._is_displaying_live_source(),
+					reconnected=reconnected,
+					move_text=move_text,
+					source_prefix="spectator",
 				)
+				if announcement is not None:
+					if reconnected:
+						announced_sync = True
+					self._announce(
+						announcement.text,
+						category=announcement.category,
+						event_id=announcement.event_id,
+						revision=snapshot.revision,
+					)
 		connection = self.session.connection_state
 		if connection is not self._last_connection:
 			self._connection_revision += 1
@@ -1462,12 +1592,13 @@ class WatchGameDialog(wx.Dialog):
 					revision=self._connection_revision,
 				)
 			elif connection is SpectatorConnectionState.CONNECTED and self._last_connection is SpectatorConnectionState.RECONNECTING:
-				self._announce(
-					"Connected. Game position synchronized.",
-					category=AnnouncementCategory.APPLICATION_STATE,
-					event_id="spectator-connection-transition",
-					revision=self._connection_revision,
-				)
+				if not announced_sync:
+					self._announce(
+						"Connected. Game position synchronized.",
+						category=AnnouncementCategory.APPLICATION_STATE,
+						event_id="spectator-connection-transition",
+						revision=self._connection_revision,
+					)
 			elif connection is SpectatorConnectionState.ENDED:
 				self._announce(
 					"Game finished. The spectator stream has ended.",
@@ -1952,6 +2083,14 @@ class WatchGameDialog(wx.Dialog):
 				self._announce(format_square(self._display_board, target))
 
 	def _execute_command(self, command: BoardCommand) -> bool | CommandResult:
+		if command.kind is CommandKind.BOARD:
+			if command.argument is not None:
+				if command.argument not in self.square_buttons:
+					raise ValueError("Board square must be a1 through h8")
+				self._focused_square = command.argument
+				if self._analysis_branch is not None and self._analysis_mode_state.mode is InteractionMode.ANALYZE:
+					self._analysis_square = command.argument
+			return CommandResult(True, True, focus_target="board")
 		if command.kind is CommandKind.HELP:
 			self._announce("Commands: value, threats, mobility, compare, pieces, weakpieces, view, analyze, line, lines, nextline, selectline, readline, returnline, insertline, branch, parent, root, back, undo, redo, prev, next, live, eval, best, or stop.")
 			return True

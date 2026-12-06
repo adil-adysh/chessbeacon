@@ -1,0 +1,181 @@
+from __future__ import annotations
+
+from accessible_lichess.presentation.spectator_live import plan_spectator_live_announcement
+from accessible_lichess.presentation.speech import (
+	AnnouncementCategory,
+	AnnouncementPriority,
+	SpeechCoordinator,
+	SpeechEvent,
+)
+
+
+def test_single_ply_synchronized_live_announces_move() -> None:
+	announcement = plan_spectator_live_announcement(
+		game_id="game1",
+		revision=2,
+		previous_turns=0,
+		previous_fen="fen0",
+		current_turns=1,
+		current_fen="fen1",
+		current_move_number=1,
+		following_live=True,
+		reconnected=False,
+		move_text="e4",
+		source_prefix="broadcast",
+	)
+	assert announcement is not None
+	assert announcement.text == "White played e4."
+	assert announcement.category is AnnouncementCategory.GAME_EVENT
+	assert announcement.event_id == "broadcast-move:game1:2"
+
+
+def test_repeated_history_and_metadata_only_updates_are_suppressed() -> None:
+	# Repeated PGN / same turns and FEN
+	assert (
+		plan_spectator_live_announcement(
+			game_id="game1",
+			revision=3,
+			previous_turns=4,
+			previous_fen="fen4",
+			current_turns=4,
+			current_fen="fen4",
+			current_move_number=2,
+			following_live=True,
+			move_text="Nf6",
+		)
+		is None
+	)
+	# Metadata-only (turns incremented in error or same FEN)
+	assert (
+		plan_spectator_live_announcement(
+			game_id="game1",
+			revision=4,
+			previous_turns=4,
+			previous_fen="fen4",
+			current_turns=5,
+			current_fen="fen4",
+			current_move_number=3,
+			following_live=True,
+			move_text="d4",
+		)
+		is None
+	)
+
+
+def test_reconnect_one_ply_and_multiple_plies_announce_latest_confirmed_position() -> None:
+	one_ply = plan_spectator_live_announcement(
+		game_id="game1",
+		revision=5,
+		previous_turns=4,
+		previous_fen="fen4",
+		current_turns=5,
+		current_fen="fen5",
+		current_move_number=3,
+		following_live=True,
+		reconnected=True,
+		move_text="d4",
+	)
+	assert one_ply is not None
+	assert one_ply.text == "Synchronized. Latest confirmed position: move 3."
+	assert one_ply.category is AnnouncementCategory.APPLICATION_STATE
+
+	multi_ply = plan_spectator_live_announcement(
+		game_id="game1",
+		revision=6,
+		previous_turns=4,
+		previous_fen="fen4",
+		current_turns=8,
+		current_fen="fen8",
+		current_move_number=4,
+		following_live=True,
+		reconnected=True,
+		move_text="Bg4",
+	)
+	assert multi_ply is not None
+	assert multi_ply.text == "Synchronized. Latest confirmed position: move 4."
+	assert multi_ply.category is AnnouncementCategory.APPLICATION_STATE
+
+
+def test_multi_ply_catchup_without_reconnect_announces_latest_confirmed_position() -> None:
+	announcement = plan_spectator_live_announcement(
+		game_id="game1",
+		revision=7,
+		previous_turns=2,
+		previous_fen="fen2",
+		current_turns=5,
+		current_fen="fen5",
+		current_move_number=3,
+		following_live=True,
+		reconnected=False,
+		move_text="d4",
+	)
+	assert announcement is not None
+	assert announcement.text == "Latest confirmed position: move 3."
+	assert announcement.category is AnnouncementCategory.APPLICATION_STATE
+
+
+def test_historical_analysis_and_preview_suppress_all_unsolicited_speech() -> None:
+	for reconnected in (False, True):
+		for current_turns in (1, 4):
+			assert (
+				plan_spectator_live_announcement(
+					game_id="game1",
+					revision=10,
+					previous_turns=0,
+					previous_fen="fen0",
+					current_turns=current_turns,
+					current_fen=f"fen{current_turns}",
+					current_move_number=1,
+					following_live=False,
+					reconnected=reconnected,
+					move_text="e4",
+				)
+				is None
+			)
+
+
+def test_initial_load_returns_none() -> None:
+	assert (
+		plan_spectator_live_announcement(
+			game_id="game1",
+			revision=1,
+			previous_turns=None,
+			previous_fen=None,
+			current_turns=1,
+			current_fen="fen1",
+			current_move_number=1,
+			following_live=True,
+			move_text="e4",
+		)
+		is None
+	)
+
+
+def test_speech_coordinator_deduplicates_planned_announcement() -> None:
+	coordinator = SpeechCoordinator()
+	spoken: list[str] = []
+	announcement = plan_spectator_live_announcement(
+		game_id="game1",
+		revision=2,
+		previous_turns=0,
+		previous_fen="fen0",
+		current_turns=1,
+		current_fen="fen1",
+		current_move_number=1,
+		following_live=True,
+		move_text="e4",
+		source_prefix="broadcast",
+	)
+	assert announcement is not None
+	event = SpeechEvent(
+		text=announcement.text,
+		category=announcement.category,
+		priority=AnnouncementPriority.NORMAL,
+		source="spectator-workspace",
+		session_id=None,
+		revision=2,
+		event_id=announcement.event_id,
+	)
+	assert coordinator.announce(event, spoken.append) is True
+	assert coordinator.announce(event, spoken.append) is False
+	assert spoken == ["White played e4."]

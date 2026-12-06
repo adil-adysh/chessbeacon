@@ -241,8 +241,12 @@ def _make_bare_broadcast_dialog():
 	dlg._games = {}
 	dlg._rounds = (SimpleNamespace(id="round-1", name="Round 1"),)
 	dlg._round_service = None
+	dlg._round_client = None
 	dlg._active_round_id = None
 	dlg._broadcast_game_revision = 0
+	dlg._resync_in_flight = set()
+	dlg._pending_resync = {}
+	dlg._last_resync_at = {}
 	dlg._round_connection_status = "Waiting for live updates."
 	dlg._round_retry_available = False
 	dlg._round_retry_connecting = False
@@ -345,7 +349,7 @@ def test_broadcast_rejects_shorter_stale_pgn_history(monkeypatch):
 	monkeypatch.setattr(spectator_dialogs, "BroadcastRoundStreamService", _factory)
 	applied: list[BroadcastGame] = []
 	dlg._watcher = SimpleNamespace(
-		apply_broadcast_game=lambda g: applied.append(g),
+		apply_broadcast_game=lambda g, **_kwargs: applied.append(g),
 		set_broadcast_connection_status=lambda *_a, **_kw: None,
 	)
 

@@ -181,3 +181,83 @@ def test_shared_command_field_dispatches_once_clears_input_and_restores_focus(mo
 		assert field.name == "Command input"
 	finally:
 		modules.pop(module_name, None)
+
+
+def test_command_field_transfers_focus_only_for_board_target(monkeypatch):
+	from importlib import import_module
+	from sys import modules
+	from types import SimpleNamespace
+
+	fake_wx = SimpleNamespace(TextCtrl=object, KeyEvent=object, CommandEvent=object, EVT_TEXT_ENTER=object())
+	monkeypatch.setitem(modules, "wx", fake_wx)
+	module_name = "globalPlugins.accessibleLichess.accessible_lichess.ui.command_field"
+	module = import_module(module_name)
+	try:
+		class Field:
+			def __init__(self):
+				self.value = ""
+				self.focus_count = 0
+
+			def Bind(self, _event, handler):
+				self.enter = handler
+
+			def SetName(self, _name):
+				pass
+
+			def SetHint(self, _hint):
+				pass
+
+			def GetValue(self):
+				return self.value
+
+			def ChangeValue(self, value):
+				self.value = value
+
+			def SetFocus(self):
+				self.focus_count += 1
+
+		field = Field()
+		dispatched = []
+		board_focus_calls = 0
+
+		def focus_board():
+			nonlocal board_focus_calls
+			board_focus_calls += 1
+
+		def dispatch(command):
+			dispatched.append((command.name, command.argument))
+			if command.name == "board":
+				return module.CommandResult(True, True, focus_target="board")
+			return module.CommandResult(True, True)
+
+		adapter = module.CommandField(field, dispatch, focus_board, lambda _msg: None)
+		event = SimpleNamespace(StopPropagation=lambda: None)
+
+		for text in ("b", "board", "b e4", "board e4"):
+			dispatched.clear()
+			field.focus_count = 0
+			board_focus_calls = 0
+			field.value = text
+			field.enter(event)
+			assert field.value == ""
+			assert len(dispatched) == 1
+			assert board_focus_calls == 1
+			assert field.focus_count == 0
+
+		for text in ("e4", "definitely unknown"):
+			dispatched.clear()
+			field.focus_count = 0
+			board_focus_calls = 0
+			field.value = text
+			field.enter(event)
+			assert field.value == ""
+			assert board_focus_calls == 0
+			assert field.focus_count == 1
+			if text == "e4":
+				assert len(dispatched) == 1
+			else:
+				assert dispatched == []
+
+		assert adapter._history.recall("", previous=True) == "e4"
+	finally:
+		modules.pop(module_name, None)

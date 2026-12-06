@@ -6,8 +6,6 @@ from ..chess_core.board import BoardState, resolve_move_notation
 from ..engine.branch import AnalysisNode
 from ..engine.presentation import speak_san_move
 from ..policies.capabilities import Capability, GameContext, PolicyError
-from ..presentation.inspection import describe_inspection
-from ..presentation.speech import format_line_details
 from .analysis_modes import AnalysisModeCoordinator
 from .commands import INSPECTION_ARITY, BoardCommand, CommandKind, CommandResult, NavigationEffect
 from .diagnostics import DiagnosticEvent, DiagnosticKind, DiagnosticSink, record_diagnostic
@@ -46,6 +44,8 @@ class BoardWorkspaceSession:
 		cycle_engine_variation: Callable[[bool], _CommandOutcome],
 		stop_analysis: Callable[[], _CommandOutcome],
 		format_line_summary: Callable[[object], str],
+		format_inspection: Callable[[str, str, tuple[str, ...]], str],
+		format_line_details: Callable[[object], str],
 		fallback: Callable[[BoardCommand], _CommandOutcome],
 		position_reader: PositionReader | None = None,
 		history_navigator: HistoryNavigator | None = None,
@@ -68,6 +68,8 @@ class BoardWorkspaceSession:
 		self._cycle_engine_variation = cycle_engine_variation
 		self._stop_analysis = stop_analysis
 		self._format_line_summary = format_line_summary
+		self._format_inspection = format_inspection
+		self._format_line_details = format_line_details
 		self._fallback = fallback
 		self._position_reader = position_reader
 		self._history_navigator = history_navigator
@@ -269,6 +271,8 @@ class BoardWorkspaceSession:
 		if self._history_navigator is None:
 			return None
 		kind = command.kind
+		if kind is None:
+			return None
 		method_name = {
 			CommandKind.PREVIOUS_MOVE: "previous_position",
 			CommandKind.NEXT_MOVE: "next_position",
@@ -376,7 +380,7 @@ class BoardWorkspaceSession:
 		self.analysis_modes.clear_exploration_lines()
 		if self.analysis_modes.mode_state.mode is InteractionMode.ANALYZE:
 			self._change_mode(InteractionMode.VIEW)
-		if self._on_source_position_changed is not None:
+		if self._on_source_position_changed is not None and self._position_reader is not None:
 			self._on_source_position_changed(command, self._position_reader.current_position, was_following_live)
 
 	def subscribe(self, listener: _WorkspaceListener) -> Callable[[], None]:
@@ -425,7 +429,7 @@ class BoardWorkspaceSession:
 				return CommandResult(False, False, "Enter a valid inspection command.")
 			self.analysis_modes.require_engine_access()
 			fen = self.snapshot().display_position.position.fen
-			return CommandResult(True, True, describe_inspection(fen, action, command.inspection_squares))
+			return CommandResult(True, True, self._format_inspection(fen, action, command.inspection_squares))
 		if (
 			name == "move"
 			and self.analysis_modes.mode_state.mode is InteractionMode.PLAY
@@ -510,7 +514,7 @@ class BoardWorkspaceSession:
 				return CommandResult(False, False, "No engine line is selected.")
 			self._require_valid_engine_line_context()
 			if command.argument == "details":
-				return CommandResult(True, True, format_line_details(line))
+				return CommandResult(True, True, self._format_line_details(line))
 			return CommandResult(True, True, " ".join(viewer.selected_san_moves))
 		if name == "analysis_insert_line":
 			if self.analysis_modes.mode_state.mode is not InteractionMode.ANALYZE:

@@ -61,6 +61,8 @@ from globalPlugins.accessibleLichess.accessible_lichess.policies.capabilities im
 	PolicyError,
 	PolicyReasonCode,
 )
+from globalPlugins.accessibleLichess.accessible_lichess.presentation.inspection import describe_inspection
+from globalPlugins.accessibleLichess.accessible_lichess.presentation.speech import format_line_details
 from globalPlugins.accessibleLichess.accessible_lichess.sessions.offline import OfflineGameSession
 from globalPlugins.accessibleLichess.accessible_lichess.sessions.spectator import SpectatorCursor
 
@@ -160,6 +162,8 @@ def _workspace(
 		cycle_engine_variation=lambda _forward: True,
 		stop_analysis=lambda: stop_calls.append("stop") or True,
 		format_line_summary=lambda line: f"line {line.rank_path[0]}: {line.san_moves[0]}",
+		format_inspection=describe_inspection,
+		format_line_details=format_line_details,
 		fallback=fallback or (lambda _command: CommandResult(True, False)),
 		position_reader=position_reader,
 		history_navigator=history_navigator,

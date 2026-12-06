@@ -11,6 +11,16 @@ from scripts.check_architecture import (
 PACKAGE = "addon/globalPlugins/accessibleLichess/accessible_lichess"
 
 
+def test_event_sha_normalization_skips_empty_and_zero_refs() -> None:
+	from scripts.check_architecture import _normalize_base_ref
+
+	assert _normalize_base_ref(None) is None
+	assert _normalize_base_ref("") is None
+	assert _normalize_base_ref("   ") is None
+	assert _normalize_base_ref("0" * 40) is None
+	assert _normalize_base_ref("0a7bab08") == "0a7bab08"
+
+
 def test_existing_architecture_sources_respect_import_boundaries() -> None:
 	assert check_source_boundaries(
 		{

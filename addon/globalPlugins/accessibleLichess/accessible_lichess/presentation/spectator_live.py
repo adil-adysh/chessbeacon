@@ -1,0 +1,64 @@
+"""Pure planning helpers for live spectator and broadcast speech announcements."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from .speech import AnnouncementCategory
+
+
+@dataclass(frozen=True)
+class SpectatorLiveAnnouncement:
+	"""Planned speech announcement for a live spectator or broadcast update."""
+
+	text: str
+	category: AnnouncementCategory
+	event_id: str
+
+
+def plan_spectator_live_announcement(
+	*,
+	game_id: str,
+	revision: int | str,
+	previous_turns: int | None,
+	previous_fen: str | None,
+	current_turns: int,
+	current_fen: str,
+	current_move_number: int,
+	following_live: bool,
+	reconnected: bool = False,
+	move_text: str | None = None,
+	source_prefix: str = "spectator",
+) -> SpectatorLiveAnnouncement | None:
+	"""Return at most one concise announcement for a live spectator/broadcast update.
+
+	- Initial loads (`previous_turns is None`) are handled by the caller.
+	- Historical review, analysis, and preview modes suppress all unsolicited move speech.
+	- Repeated or metadata-only updates (`ply_delta <= 0` or unchanged position) are suppressed.
+	- Single-ply updates on a synchronized stream announce the single move.
+	- Reconnects with new plies or multi-ply catch-up announce one concise latest confirmed position.
+	"""
+	if previous_turns is None or not following_live:
+		return None
+
+	ply_delta = current_turns - previous_turns
+	if ply_delta <= 0 or current_fen == previous_fen:
+		return None
+
+	if reconnected or ply_delta > 1:
+		prefix = "Synchronized. " if reconnected else ""
+		return SpectatorLiveAnnouncement(
+			text=f"{prefix}Latest confirmed position: move {current_move_number}.",
+			category=AnnouncementCategory.APPLICATION_STATE,
+			event_id=f"{source_prefix}-sync:{game_id}:{revision}",
+		)
+
+	if not move_text:
+		return None
+
+	color = "White" if current_turns % 2 else "Black"
+	return SpectatorLiveAnnouncement(
+		text=f"{color} played {move_text}.",
+		category=AnnouncementCategory.GAME_EVENT,
+		event_id=f"{source_prefix}-move:{game_id}:{revision}",
+	)
