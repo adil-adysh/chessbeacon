@@ -12,10 +12,16 @@ from types import MappingProxyType
 from typing import Any, Protocol
 
 from ..policies.service import PolicyService
-from .client import LichessHTTPError, LichessRateLimitError
+from .client import LichessRateLimitError
 from .models import OnlineGameSnapshot
 from .online_session import AccountRefreshFence, OnlineGameSession
+from .streaming.lifecycle import (
+	StreamRunner,
+	StreamTerminal,
+	StreamTerminalReason,
+)
 from .streaming.rate_limit import rate_limit_cooldown
+from .streaming.retry_policy import Backoff, RetryPolicy
 
 log = logging.getLogger(__name__)
 
@@ -129,11 +135,17 @@ class AccountEventService:
 		self._active_stream: EventStream | None = None
 		self._thread: threading.Thread | None = None
 		self._state = AccountConnectionState.DISCONNECTED
+		self._terminal_reason: StreamTerminalReason | None = None
 
 	@property
 	def state(self) -> AccountConnectionState:
 		with self._lock:
 			return self._state
+
+	@property
+	def terminal_reason(self) -> StreamTerminalReason | None:
+		with self._lock:
+			return self._terminal_reason
 
 	def start(self) -> None:
 		with self._lock:
@@ -166,50 +178,62 @@ class AccountEventService:
 			thread.join(self._join_timeout)
 
 	def _run(self) -> None:
-		reconnects = 0
-		while not self._cancel.is_set():
-			stream: EventStream | None = None
-			reconnect_delay = self._reconnect_delay
-			try:
-				stream = self._client.open_stream("/api/stream/event")
-				with self._lock:
-					self._active_stream = stream
-					changed = self._set_state_locked(AccountConnectionState.CONNECTED)
-				if changed:
-					self._notify_state_change(AccountConnectionState.CONNECTED)
-				for data in stream.iter_events(self._cancel):
-					if self._cancel.is_set():
-						return
-					try:
-						event = parse_account_event(data)
-					except ValueError:
-						continue
-					if event is not None:
-						self._publish(event)
+		policy = RetryPolicy(
+			max_consecutive_failures=self._max_reconnects,
+			base_delay=self._reconnect_delay,
+			backoff=Backoff.FIXED,
+			rate_limit_floor=1.0,
+		)
+
+		def open_stream() -> EventStream:
+			stream = self._client.open_stream("/api/stream/event")
+			with self._lock:
+				self._active_stream = stream
+			return stream
+
+		def close_stream(stream: EventStream) -> None:
+			stream.close()
+			with self._lock:
+				if self._active_stream is stream:
+					self._active_stream = None
+
+		def on_opened() -> None:
+			with self._lock:
+				changed = self._set_state_locked(AccountConnectionState.CONNECTED)
+			if changed:
+				self._notify_state_change(AccountConnectionState.CONNECTED)
+
+		def consume(stream: EventStream) -> bool:
+			for data in stream.iter_events(self._cancel):
 				if self._cancel.is_set():
-					return
-			except LichessRateLimitError as error:
-				reconnect_delay = _rate_limit_delay(error, self._reconnect_delay)
-			except LichessHTTPError:
-				self._set_state(AccountConnectionState.FAILED)
-				return
-			except (OSError, TimeoutError, RuntimeError):
-				pass
-			finally:
-				if stream is not None:
-					stream.close()
-				with self._lock:
-					if self._active_stream is stream:
-						self._active_stream = None
-			if self._cancel.is_set():
-				return
-			reconnects += 1
-			if self._max_reconnects is not None and reconnects > self._max_reconnects:
-				self._set_state(AccountConnectionState.FAILED)
-				return
+					return False
+				try:
+					event = parse_account_event(data)
+				except ValueError:
+					continue
+				if event is not None:
+					self._publish(event)
+			return False
+
+		def on_retrying(_attempt: int, _delay: float, _failure) -> None:
 			self._set_state(AccountConnectionState.RECONNECTING)
-			if self._cancel.wait(reconnect_delay):
-				return
+
+		def on_terminal(terminal: StreamTerminal) -> None:
+			with self._lock:
+				self._terminal_reason = terminal.reason
+			self._set_state(AccountConnectionState.FAILED)
+
+		StreamRunner(
+			cancel=self._cancel,
+			policy=policy,
+			open_stream=open_stream,
+			consume=consume,
+			close_stream=close_stream,
+			on_opened=on_opened,
+			on_retrying=on_retrying,
+			on_terminal=on_terminal,
+			sleep=self._cancel.wait,
+		).run()
 
 	def _set_state(self, state: AccountConnectionState) -> None:
 		with self._lock:
@@ -278,6 +302,12 @@ class OnlineGameStreamService:
 		self._lock = threading.Lock()
 		self._active_stream: EventStream | None = None
 		self._thread: threading.Thread | None = None
+		self._terminal_reason: StreamTerminalReason | None = None
+
+	@property
+	def terminal_reason(self) -> StreamTerminalReason | None:
+		with self._lock:
+			return self._terminal_reason
 
 	def start(self) -> None:
 		with self._lock:
@@ -306,52 +336,57 @@ class OnlineGameStreamService:
 		self._session.close()
 
 	def _run(self) -> None:
-		reconnects = 0
 		path = f"/api/board/game/stream/{self._game_id}"
-		while not self._cancel.is_set():
-			stream: EventStream | None = None
-			reconnect_delay = self._reconnect_delay
-			try:
-				stream = self._client.open_stream(path)
-				with self._lock:
-					self._active_stream = stream
-				for event in stream.iter_events(self._cancel):
-					if self._cancel.is_set():
-						return
-					if event.get("type") == "gameFull" and event.get("id") != self._game_id:
-						raise ValueError("Lichess game stream returned a different game id")
-					if self._session.apply_event(event):
-						snapshot = self._session.snapshot
-						if snapshot is not None:
-							self._publish(snapshot)
+		policy = RetryPolicy(
+			max_consecutive_failures=self._max_reconnects,
+			base_delay=self._reconnect_delay,
+			backoff=Backoff.FIXED,
+			rate_limit_floor=1.0,
+		)
+
+		def open_stream() -> EventStream:
+			stream = self._client.open_stream(path)
+			with self._lock:
+				self._active_stream = stream
+			return stream
+
+		def close_stream(stream: EventStream) -> None:
+			stream.close()
+			with self._lock:
+				if self._active_stream is stream:
+					self._active_stream = None
+
+		def consume(stream: EventStream) -> bool:
+			for event in stream.iter_events(self._cancel):
 				if self._cancel.is_set():
-					return
-			except ValueError:
-				self._session.mark_error()
-				return
-			except LichessRateLimitError as error:
-				self._session.mark_reconnecting()
-				reconnect_delay = _rate_limit_delay(error, self._reconnect_delay)
-			except LichessHTTPError:
-				self._session.mark_error()
-				return
-			except (OSError, TimeoutError, RuntimeError):
-				self._session.mark_reconnecting()
-			finally:
-				if stream is not None:
-					stream.close()
-				with self._lock:
-					if self._active_stream is stream:
-						self._active_stream = None
-			if self._cancel.is_set():
-				return
-			reconnects += 1
-			if self._max_reconnects is not None and reconnects > self._max_reconnects:
-				self._session.mark_error()
-				return
+					return False
+				if event.get("type") == "gameFull" and event.get("id") != self._game_id:
+					raise ValueError("Lichess game stream returned a different game id")
+				if self._session.apply_event(event):
+					snapshot = self._session.snapshot
+					if snapshot is not None:
+						self._publish(snapshot)
+			return False
+
+		def on_retrying(_attempt: int, _delay: float, _failure) -> None:
 			self._session.mark_reconnecting()
-			if self._cancel.wait(reconnect_delay):
-				return
+
+		def on_terminal(terminal: StreamTerminal) -> None:
+			with self._lock:
+				self._terminal_reason = terminal.reason
+			self._session.mark_error()
+
+		StreamRunner(
+			cancel=self._cancel,
+			policy=policy,
+			open_stream=open_stream,
+			consume=consume,
+			close_stream=close_stream,
+			on_opened=lambda: None,
+			on_retrying=on_retrying,
+			on_terminal=on_terminal,
+			sleep=self._cancel.wait,
+		).run()
 
 	def _publish(self, snapshot: OnlineGameSnapshot) -> None:
 		while not self._cancel.is_set():

@@ -5,9 +5,13 @@ import threading
 
 import pytest
 from globalPlugins.accessibleLichess.accessible_lichess.controller.controller import ChessController
+from globalPlugins.accessibleLichess.accessible_lichess.lichess.client import LichessHTTPError
 from globalPlugins.accessibleLichess.accessible_lichess.lichess.online_session import (
 	AccountRefreshFence,
 	OnlineGameSession,
+)
+from globalPlugins.accessibleLichess.accessible_lichess.lichess.streaming.lifecycle import (
+	StreamTerminalReason,
 )
 from globalPlugins.accessibleLichess.accessible_lichess.lichess.streams import (
 	AccountConnectionState,
@@ -375,3 +379,87 @@ def test_account_stream_reports_connectivity_changes_off_thread() -> None:
 		AccountConnectionState.FAILED,
 		AccountConnectionState.CLOSED,
 	]
+
+
+def test_account_stream_recovers_from_transient_http_error() -> None:
+	class FlakyClient:
+		def __init__(self) -> None:
+			self.calls = 0
+
+		def open_stream(self, _path):
+			self.calls += 1
+			if self.calls == 1:
+				raise LichessHTTPError(503)
+
+			class Response:
+				def iter_events(self, _cancel=None):
+					yield {"type": "challengeCanceled", "challenge": {"id": "challenge-1"}}
+
+				def close(self):
+					pass
+
+			return Response()
+
+	client = FlakyClient()
+	service = AccountEventService(client, reconnect_delay=0, max_reconnects=1)
+	service.start()
+	event = service.get_event(timeout=2)
+	service.close()
+
+	assert client.calls == 2
+	assert event is not None and event.entity_id == "challenge-1"
+
+
+def test_account_stream_reports_authentication_terminal_reason() -> None:
+	class UnauthorizedClient:
+		def open_stream(self, _path):
+			raise LichessHTTPError(401)
+
+	service = AccountEventService(UnauthorizedClient(), max_reconnects=3)
+	service.start()
+	service._thread.join(2)
+	service.close()
+
+	assert service.terminal_reason is StreamTerminalReason.AUTHENTICATION
+	assert service.state is AccountConnectionState.CLOSED
+
+
+def test_online_game_stream_recovers_from_transient_http_error() -> None:
+	class FakeResponse:
+		closed = False
+
+		def iter_events(self, _cancel=None):
+			yield {
+				"type": "gameFull",
+				"id": "game-1",
+				"variant": {"key": "standard"},
+				"rated": False,
+				"clock": {"initial": 60, "increment": 0},
+				"white": {"id": "me", "name": "Local"},
+				"black": {"id": "opponent", "name": "Other"},
+				"state": {"moves": "", "wtime": 60000, "btime": 60000, "status": "started"},
+			}
+
+		def close(self):
+			self.closed = True
+
+	class FlakyClient:
+		def __init__(self) -> None:
+			self.calls = 0
+
+		def open_stream(self, _path):
+			self.calls += 1
+			if self.calls == 1:
+				raise LichessHTTPError(503)
+			return FakeResponse()
+
+	client = FlakyClient()
+	session = OnlineGameSession(object(), "me")
+	service = OnlineGameStreamService(client, session, "game-1", reconnect_delay=0, max_reconnects=1)
+	service.start()
+	snapshot = service.get_snapshot(timeout=2)
+	service.close()
+
+	assert client.calls == 2
+	assert snapshot is not None and snapshot.moves == ()
+

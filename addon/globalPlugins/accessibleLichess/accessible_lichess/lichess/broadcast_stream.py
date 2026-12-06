@@ -7,15 +7,9 @@ from hashlib import sha256
 from urllib.parse import quote
 
 from .broadcasts import _BROADCAST_ID, BroadcastGame, iter_broadcast_pgn_games
-from .client import (
-	AuthenticatedLichessClient,
-	LichessAPIError,
-	LichessConnectionError,
-	LichessHTTPError,
-	LichessRateLimitError,
-	LichessTimeoutError,
-)
-from .streaming.retry_policy import Backoff, RetryPolicy, classify_stream_failure
+from .client import AuthenticatedLichessClient
+from .streaming.lifecycle import StreamRunner, StreamTerminal, StreamTerminalReason
+from .streaming.retry_policy import Backoff, RetryPolicy, StreamFailure, classify_stream_failure
 
 BROADCAST_STREAM_READ_TIMEOUT_SECONDS = 75.0
 
@@ -67,10 +61,17 @@ class BroadcastRoundStreamService:
 		self._retry_delay_seconds = retry_delay_seconds
 		self._max_retry_delay_seconds = max_retry_delay_seconds
 		self._read_timeout_seconds = read_timeout_seconds
+		self._terminal_reason: StreamTerminalReason | None = None
+		self._reconnected_pending = False
 
 	@property
 	def finished(self) -> bool:
 		return self._finished.is_set()
+
+	@property
+	def terminal_reason(self) -> StreamTerminalReason | None:
+		with self._lock:
+			return self._terminal_reason
 
 	def start(self) -> None:
 		with self._lock:
@@ -110,74 +111,76 @@ class BroadcastRoundStreamService:
 
 	def _run(self) -> None:
 		path = f"/api/stream/broadcast/round/{quote(self.round_id, safe='')}.pgn"
-		attempt = 0
-		try:
-			while not self._cancel.is_set():
-				stream = None
-				try:
-					stream = self._client.open_text_stream(
-						path,
-						accept="application/x-chess-pgn",
-						read_timeout=self._read_timeout_seconds,
-					)
-					with self._lock:
-						if self._cancel.is_set():
-							stream.close()
-							return
-						self._stream = stream
-					reconnected_emitted = False
-					for game in iter_broadcast_pgn_games(stream.iter_lines()):
-						if self._cancel.is_set():
-							return
-						if attempt > 0 and not reconnected_emitted:
-							reconnected_emitted = True
-							if not self._publish(
-								BroadcastStreamEvent(
-									"reconnected",
-									message="Reconnected to broadcast stream.",
-								)
-							):
-								return
-						if not self._publish_game(game):
-							return
-					if not self._cancel.is_set():
-						self._publish(BroadcastStreamEvent("complete"))
-					return
-				except (LichessAPIError, OSError, TimeoutError, ValueError, PermissionError) as error:
-					if self._cancel.is_set():
-						return
-					if not _is_recoverable_stream_error(error) or attempt >= self._max_reconnect_attempts:
-						self._publish(BroadcastStreamEvent("error", message=str(error)))
-						return
-					attempt += 1
+		policy = RetryPolicy(
+			max_consecutive_failures=self._max_reconnect_attempts,
+			base_delay=self._retry_delay_seconds,
+			max_delay=self._max_retry_delay_seconds,
+			backoff=Backoff.EXPONENTIAL,
+			rate_limit_floor=1.0,
+		)
+
+		def open_stream():
+			stream = self._client.open_text_stream(
+				path,
+				accept="application/x-chess-pgn",
+				read_timeout=self._read_timeout_seconds,
+			)
+			with self._lock:
+				self._stream = stream
+			return stream
+
+		def close_stream(stream) -> None:
+			stream.close()
+			with self._lock:
+				if self._stream is stream:
+					self._stream = None
+
+		def consume(stream) -> bool:
+			reconnected_emitted = False
+			for game in iter_broadcast_pgn_games(stream.iter_lines()):
+				if self._cancel.is_set():
+					return True
+				if self._reconnected_pending and not reconnected_emitted:
+					reconnected_emitted = True
 					if not self._publish(
-						BroadcastStreamEvent(
-							"reconnecting",
-							message=(
-								f"Reconnecting to broadcast stream "
-								f"(attempt {attempt} of {self._max_reconnect_attempts})..."
-							),
-						)
+						BroadcastStreamEvent("reconnected", message="Reconnected to broadcast stream.")
 					):
-						return
-					delay = _retry_delay_seconds(
-						error,
-						attempt=attempt,
-						base_delay=self._retry_delay_seconds,
-						max_delay=self._max_retry_delay_seconds,
-					)
-					if stream is not None:
-						stream.close()
-						stream = None
-					with self._lock:
-						self._stream = None
-					if self._cancel.wait(delay):
-						return
-				finally:
-					if stream is not None:
-						stream.close()
-					with self._lock:
-						self._stream = None
+						return True
+				if not self._publish_game(game):
+					return True
+			if not self._cancel.is_set():
+				self._publish(BroadcastStreamEvent("complete"))
+			return True
+
+		def on_retrying(attempt: int, _delay: float, _failure) -> None:
+			self._reconnected_pending = True
+			self._publish(
+				BroadcastStreamEvent(
+					"reconnecting",
+					message=(
+						f"Reconnecting to broadcast stream "
+						f"(attempt {attempt} of {self._max_reconnect_attempts})..."
+					),
+				)
+			)
+
+		def on_terminal(terminal: StreamTerminal) -> None:
+			with self._lock:
+				self._terminal_reason = terminal.reason
+			self._publish(BroadcastStreamEvent("error", message=_terminal_message(terminal)))
+
+		try:
+			StreamRunner(
+				cancel=self._cancel,
+				policy=policy,
+				open_stream=open_stream,
+				consume=consume,
+				close_stream=close_stream,
+				on_opened=lambda: None,
+				on_retrying=on_retrying,
+				on_terminal=on_terminal,
+				sleep=self._cancel.wait,
+			).run()
 		finally:
 			self._finished.set()
 
@@ -207,14 +210,19 @@ class BroadcastRoundStreamService:
 			return False
 
 
-def _is_recoverable_stream_error(error: Exception) -> bool:
-	if isinstance(error, PermissionError):
-		return False
-	if isinstance(error, (LichessTimeoutError, LichessConnectionError, LichessRateLimitError, TimeoutError, OSError)):
-		return True
-	if isinstance(error, LichessHTTPError):
-		return 500 <= error.status_code < 600
-	return False
+def _terminal_message(terminal: StreamTerminal) -> str:
+	if terminal.reason is StreamTerminalReason.AUTHENTICATION:
+		return "Authentication failed. Sign in again to follow this broadcast."
+	if terminal.reason is StreamTerminalReason.PERMISSION:
+		return "This account is not allowed to follow that broadcast round."
+	if terminal.reason is StreamTerminalReason.NOT_FOUND:
+		return "That broadcast round was not found."
+	if terminal.reason is StreamTerminalReason.RETRIES_EXHAUSTED:
+		detail = f" {terminal.error}" if terminal.error is not None else ""
+		return f"Could not reconnect to the broadcast stream.{detail}"
+	if terminal.failure is StreamFailure.PROTOCOL and terminal.error is not None:
+		return str(terminal.error)
+	return "The broadcast stream failed."
 
 
 def _retry_delay_seconds(

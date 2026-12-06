@@ -83,6 +83,7 @@ from ..lichess.online_session import (
 	AccountRefreshFence,
 	OnlineGameSession,
 )
+from ..lichess.streaming.lifecycle import StreamTerminalReason
 from ..lichess.streams import (
 	AccountConnectionState,
 	AccountEvent,
@@ -3423,8 +3424,15 @@ class ChessDialog(wx.Dialog):
 			elif account_state is AccountConnectionState.FAILED and self._last_account_connection is not account_state:
 				self.controller.policy_service.mark_account_activity_unknown()
 				self._schedule_active_game_marker_persist()
+				reason = self._account_events.terminal_reason
+				if reason is StreamTerminalReason.AUTHENTICATION:
+					message = "Lichess sign-in is no longer valid. Sign in again, then refresh challenges and games."
+				elif reason is StreamTerminalReason.PERMISSION:
+					message = "Lichess refused access to account events for this token. Sign in again with the required scope."
+				else:
+					message = "Lichess account stream could not reconnect. Refresh challenges and games manually."
 				self._announce(
-					"Lichess account stream could not reconnect. Refresh challenges and games manually.",
+					message,
 					category=AnnouncementCategory.APPLICATION_STATE,
 					event_id="account-connection",
 					revision=self._online_event_revision,
@@ -3449,8 +3457,17 @@ class ChessDialog(wx.Dialog):
 					revision=self._online_event_revision,
 				)
 			elif game_state is OnlineSessionState.ERROR and self._last_game_connection is not game_state:
+				reason = self._game_stream.terminal_reason if self._game_stream is not None else None
+				if reason is StreamTerminalReason.AUTHENTICATION:
+					message = "Lichess sign-in is no longer valid for this game. Sign in again, then refresh games."
+				elif reason is StreamTerminalReason.NOT_FOUND:
+					message = "That Lichess game is no longer available. Refresh games to see your current games."
+				elif reason is StreamTerminalReason.PROTOCOL:
+					message = "The Lichess game stream sent an unsupported update. Refresh games to retry."
+				else:
+					message = "Could not reconnect to the Lichess game stream. Refresh games to retry."
 				self._announce(
-					"Could not reconnect to the Lichess game stream. Refresh games to retry.",
+					message,
 					category=AnnouncementCategory.APPLICATION_STATE,
 					event_id="game-connection",
 					revision=self._online_event_revision,

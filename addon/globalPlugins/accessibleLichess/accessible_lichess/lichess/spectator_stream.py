@@ -8,7 +8,7 @@ from dataclasses import dataclass, replace
 from enum import Enum
 from typing import Any
 
-from .client import LichessHTTPError, LichessRateLimitError
+from .client import LichessRateLimitError
 from .spectator import (
 	LichessSpectator,
 	SpectatorDescription,
@@ -16,7 +16,9 @@ from .spectator import (
 	parse_game_id,
 	parse_spectator_event,
 )
+from .streaming.lifecycle import StreamRunner, StreamTerminal, StreamTerminalReason
 from .streaming.rate_limit import rate_limit_cooldown
+from .streaming.retry_policy import Backoff, RetryPolicy
 
 
 class SpectatorConnectionState(str, Enum):
@@ -245,6 +247,7 @@ class SpectatorStreamService:
 		self._lock = threading.Lock()
 		self._active_stream = None
 		self._thread: threading.Thread | None = None
+		self._terminal_reason: StreamTerminalReason | None = None
 
 	def start(self) -> None:
 		with self._lock:
@@ -253,6 +256,11 @@ class SpectatorStreamService:
 			self.session.mark_connecting()
 			self._thread = threading.Thread(target=self._run, name="ChessBeacon-LichessSpectator", daemon=True)
 			self._thread.start()
+
+	@property
+	def terminal_reason(self) -> StreamTerminalReason | None:
+		with self._lock:
+			return self._terminal_reason
 
 	def get_snapshot(self, timeout: float | None = None) -> SpectatorSnapshot | None:
 		try:
@@ -275,56 +283,58 @@ class SpectatorStreamService:
 		self.session.close()
 
 	def _run(self) -> None:
-		reconnects = 0
-		try:
-			while not self._cancel.is_set():
-				stream = None
-				delay = self._reconnect_delay
-				try:
-					stream = self._client.stream(self._game_id, self._cancel)
-					with self._lock:
-						self._active_stream = stream
-					self.session.mark_connected()
-					for event in _stream_events(stream, self._cancel):
-						if self._cancel.is_set():
-							return
-						if self.session.apply_event(event):
-							snapshot = self.session.snapshot
-							if snapshot is not None:
-								self._publish(snapshot)
-							if self.session.game_status not in (None, "started"):
-								self.session.mark_ended()
-								return
-					if self._cancel.is_set():
-						return
-				except LichessRateLimitError as error:
-					self.session.mark_reconnecting()
-					delay = _rate_limit_delay(error, self._reconnect_delay)
-				except LichessHTTPError:
-					self.session.mark_failed()
-					return
-				except ValueError:
-					self.session.mark_failed()
-					return
-				except (OSError, TimeoutError, RuntimeError):
-					if self._cancel.is_set():
-						return
-					self.session.mark_reconnecting()
-				finally:
-					if stream is not None:
-						stream.close()
-					with self._lock:
-						if self._active_stream is stream:
-							self._active_stream = None
+		policy = RetryPolicy(
+			max_consecutive_failures=self._max_reconnects,
+			base_delay=self._reconnect_delay,
+			backoff=Backoff.FIXED,
+			rate_limit_floor=60.0,
+		)
+
+		def open_stream():
+			stream = self._client.stream(self._game_id, self._cancel)
+			with self._lock:
+				self._active_stream = stream
+			return stream
+
+		def close_stream(stream) -> None:
+			stream.close()
+			with self._lock:
+				if self._active_stream is stream:
+					self._active_stream = None
+
+		def consume(stream) -> bool:
+			for event in _stream_events(stream, self._cancel):
 				if self._cancel.is_set():
-					return
-				reconnects += 1
-				if self._max_reconnects is not None and reconnects > self._max_reconnects:
-					self.session.mark_failed()
-					return
-				self.session.mark_reconnecting()
-				if self._wait_for_retry(delay):
-					return
+					return False
+				if self.session.apply_event(event):
+					snapshot = self.session.snapshot
+					if snapshot is not None:
+						self._publish(snapshot)
+					if self.session.game_status not in (None, "started"):
+						self.session.mark_ended()
+						return True
+			return False
+
+		def on_retrying(_attempt: int, _delay: float, _failure) -> None:
+			self.session.mark_reconnecting()
+
+		def on_terminal(terminal: StreamTerminal) -> None:
+			with self._lock:
+				self._terminal_reason = terminal.reason
+			self.session.mark_failed()
+
+		try:
+			StreamRunner(
+				cancel=self._cancel,
+				policy=policy,
+				open_stream=open_stream,
+				consume=consume,
+				close_stream=close_stream,
+				on_opened=self.session.mark_connected,
+				on_retrying=on_retrying,
+				on_terminal=on_terminal,
+				sleep=self._wait_for_retry,
+			).run()
 		finally:
 			self._done.set()
 

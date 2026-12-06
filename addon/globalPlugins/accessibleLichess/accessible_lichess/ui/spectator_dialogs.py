@@ -70,6 +70,7 @@ from ..lichess.spectator_stream import (
 	SpectatorSnapshot,
 	SpectatorStreamService,
 )
+from ..lichess.streaming.lifecycle import StreamTerminalReason
 from ..lichess.tournament_watch import LichessTournamentClient, TournamentDiscoveryService, TournamentGame
 from ..policies.capabilities import Capability, GameContext, PolicyAction, PolicyError, PolicyReasonCode
 from ..policies.service import PolicyRequest
@@ -1607,8 +1608,17 @@ class WatchGameDialog(wx.Dialog):
 					revision=self._connection_revision,
 				)
 			elif connection is SpectatorConnectionState.FAILED:
+				reason = self.stream.terminal_reason if self.stream is not None else None
+				if reason is StreamTerminalReason.NOT_FOUND:
+					message = "That Lichess game was not found or is no longer available."
+				elif reason is StreamTerminalReason.AUTHENTICATION:
+					message = "Lichess rejected the spectator connection. The last confirmed position is preserved."
+				elif reason is StreamTerminalReason.PROTOCOL:
+					message = "The spectator stream sent an unsupported update. The last confirmed position is preserved."
+				else:
+					message = "Could not reconnect. The last confirmed position is preserved."
 				self._announce(
-					"Could not reconnect. The last confirmed position is preserved.",
+					message,
 					category=AnnouncementCategory.APPLICATION_STATE,
 					priority=AnnouncementPriority.CRITICAL,
 					event_id="spectator-connection-transition",

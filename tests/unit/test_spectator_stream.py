@@ -2,11 +2,17 @@ from __future__ import annotations
 
 import threading
 
-from globalPlugins.accessibleLichess.accessible_lichess.lichess.client import LichessRateLimitError
+from globalPlugins.accessibleLichess.accessible_lichess.lichess.client import (
+	LichessHTTPError,
+	LichessRateLimitError,
+)
 from globalPlugins.accessibleLichess.accessible_lichess.lichess.spectator_stream import (
 	SpectatorConnectionState,
 	SpectatorSession,
 	SpectatorStreamService,
+)
+from globalPlugins.accessibleLichess.accessible_lichess.lichess.streaming.lifecycle import (
+	StreamTerminalReason,
 )
 
 START = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
@@ -162,6 +168,48 @@ def test_spectator_stream_uses_at_least_one_minute_after_any_429() -> None:
 	from globalPlugins.accessibleLichess.accessible_lichess.lichess.spectator_stream import _rate_limit_delay
 
 	assert _rate_limit_delay(LichessRateLimitError("10"), 0) == 60
+
+
+def test_spectator_stream_recovers_from_transient_http_error() -> None:
+	class Stream:
+		def __iter__(self):
+			yield event()
+
+		def close(self):
+			pass
+
+	class API:
+		def __init__(self):
+			self.calls = 0
+
+		def stream(self, _game_id, _cancel):
+			self.calls += 1
+			if self.calls == 1:
+				raise LichessHTTPError(504)
+			return Stream()
+
+	api = API()
+	session = SpectatorSession("abcd1234")
+	service = SpectatorStreamService(api, session, "abcd1234", reconnect_delay=0, max_reconnects=1)
+	service.start()
+	snapshot = service.get_snapshot(timeout=2)
+	service.close()
+
+	assert api.calls == 2
+	assert snapshot is not None and snapshot.fen == START
+
+
+def test_spectator_stream_reports_authentication_terminal_reason() -> None:
+	class API:
+		def stream(self, _game_id, _cancel):
+			raise LichessHTTPError(401)
+
+	session = SpectatorSession("abcd1234")
+	service = SpectatorStreamService(API(), session, "abcd1234", max_reconnects=3)
+	service.start()
+	assert service.wait(2)
+	assert service.terminal_reason is StreamTerminalReason.AUTHENTICATION
+	service.close()
 
 
 def test_spectator_stream_close_cancels_and_closes_blocked_response() -> None:
