@@ -2,10 +2,19 @@
 import argparse
 import json
 import queue
+import threading
 import time
 from pathlib import Path
 
-from benchmark_exploration import Capability, ChessController, EngineOptions, EngineService, chess, summarize
+from benchmark_exploration import (
+	Capability,
+	ChessController,
+	EngineExplorationService,
+	EngineOptions,
+	EngineService,
+	chess,
+	summarize,
+)
 from globalPlugins.accessibleLichess.accessible_lichess.engine.controller import EngineAnalysisController
 from globalPlugins.accessibleLichess.accessible_lichess.engine.models import AnalysisStatus
 from globalPlugins.accessibleLichess.accessible_lichess.policies.capabilities import GameContext, PolicyError
@@ -23,9 +32,10 @@ def measure(engine_path: Path, trials: int) -> dict:
 	position = ChessController()
 	engine = EngineService(authorize=lambda: position.require_capability(Capability.ENGINE_RECOMMENDATIONS))
 	workspace = EngineAnalysisController(position, engine)
+	exploration = EngineExplorationService(engine)
 	long = EngineOptions(path=str(engine_path), time_limit=1.0, threads=1, hash_mb=32, multipv=2)
 	quick = EngineOptions(path=str(engine_path), time_limit=0.15, threads=1, hash_mb=32, multipv=2)
-	samples = {name: [] for name in ("coalesced_cancel", "stop", "position_change", "authorization_change")}
+	samples = {name: [] for name in ("coalesced_cancel", "stop", "position_change", "authorization_change", "preview_change")}
 
 	def elapsed(started: float) -> float:
 		return round(1000 * (time.perf_counter() - started), 3)
@@ -96,7 +106,21 @@ def measure(engine_path: Path, trials: int) -> dict:
 				raise RuntimeError("An engine request was accepted under competitive policy")
 			position.policy_service.reconcile_active_competitive_games([])
 			position.set_context(GameContext.OFFLINE_ANALYSIS)
+			current = threading.Event()
+			current.set()
+			exploration.explore_line(
+				position.fen, "preview", (1,), 4, long, authorize=lambda: True,
+				is_current=lambda _, event=current: event.is_set(), callback=stale_results.put,
+			)
+			wait_for_status(engine, AnalysisStatus.ANALYZING)
+			started = time.perf_counter()
+			current.clear()
+			wait_for_status(engine, AnalysisStatus.CANCELLED)
+			if not stale_results.empty():
+				raise RuntimeError("An abandoned preview delivered a continuation")
+			samples["preview_change"].append({"ms": elapsed(started)})
 	finally:
+		exploration.close()
 		workspace.release()
 		engine.shutdown()
 
