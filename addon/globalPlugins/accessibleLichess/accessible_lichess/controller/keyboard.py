@@ -1,5 +1,7 @@
 from dataclasses import dataclass
 
+from ..application.commands import BoardCommand, CommandCategory, CommandKind
+
 
 @dataclass(frozen=True)
 class KeyGesture:
@@ -13,6 +15,16 @@ class KeyGesture:
 class BoardKeyAction:
 	name: str
 	argument: str | None = None
+
+	@property
+	def workspace_command(self) -> BoardCommand | None:
+		"""Combine shared move navigation and analysis gestures with typed workspace dispatch."""
+		command = BoardCommand(self.name, self.argument)
+		if command.category in {CommandCategory.NAVIGATION, CommandCategory.ANALYSIS}:
+			return command
+		if command.kind is CommandKind.ANNOUNCE_CLOCK:
+			return command
+		return None
 
 
 def map_board_gesture(

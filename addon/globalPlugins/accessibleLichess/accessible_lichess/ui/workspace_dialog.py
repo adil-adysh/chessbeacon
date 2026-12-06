@@ -19,8 +19,7 @@ from ..application.analysis_jobs import (
 from ..application.analysis_modes import AnalysisModeCoordinator, ViewSnapshot
 from ..application.analysis_orchestrator import AnalysisOrchestrator, AnalysisResultDisposition
 from ..application.board_workspace import BoardWorkspaceSession
-from ..application.command_history import CommandHistory
-from ..application.commands import BoardCommand, CommandResult, execute_board_command
+from ..application.commands import BoardCommand, CommandKind, CommandResult
 from ..application.diagnostics import DiagnosticSink
 from ..application.engine_line_viewer import EngineLineViewer, PreviewCursor
 from ..application.exploration_dsl import ExplorationRequest
@@ -139,6 +138,7 @@ from ..ui.navigation import (
 	workspace_page_for,
 )
 from .accessibility import NamedAccessible as _NamedAccessible
+from .command_field import CommandField
 from .keyboard_adapter import key_gesture_from_event, wx_special_key_map
 from .nvda_speech import deliver_speech_message as _deliver_speech_message
 from .settings_adapter import (
@@ -326,10 +326,10 @@ class ChessDialog(wx.Dialog):
 		self.board_panel.SetSizer(self.board_grid)
 		board_layout.Add(self.board_panel, 1, wx.ALL | wx.EXPAND, 8)
 		board_layout.Add(wx.StaticText(board_container, label="Command input"), 0, wx.LEFT | wx.RIGHT | wx.TOP, 8)
-		self._command_history = CommandHistory()
-		self.command_input = wx.TextCtrl(board_container)
-		self.command_input.SetName("Command input")
-		self.command_input.SetHint("Commands: view, analyze, play, line 1(4), lines 3(6), selectline 1, readline, or insertline")
+		self.command_input = wx.TextCtrl(board_container, style=wx.TE_PROCESS_ENTER)
+		self._command_field = CommandField(
+			self.command_input, self._execute_command, self.focus_selected_square, self._announce,
+		)
 		board_layout.Add(self.command_input, 0, wx.ALL | wx.EXPAND, 8)
 		board_container.SetSizer(board_layout)
 		self.activity_notebook = wx.Notebook(panel)
@@ -904,24 +904,7 @@ class ChessDialog(wx.Dialog):
 
 	def _on_key(self, event: wx.KeyEvent) -> None:
 		if self.FindFocus() is self.command_input:
-			if (
-				event.AltDown() and not event.ControlDown() and not event.ShiftDown()
-				and event.GetKeyCode() in (wx.WXK_UP, wx.WXK_DOWN)
-			):
-				text = self._command_history.recall(
-					self.command_input.GetValue(), previous=event.GetKeyCode() == wx.WXK_UP,
-				)
-				self.command_input.ChangeValue(text)
-				self.command_input.SetInsertionPointEnd()
-				return
-			if event.GetKeyCode() in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER):
-				self._on_command_enter(event)
-			elif event.GetKeyCode() == wx.WXK_ESCAPE:
-				self._command_history.reset_navigation()
-				self.command_input.SetValue("")
-				self.focus_selected_square()
-			else:
-				event.Skip()
+			self._command_field.on_key(event)
 			return
 		if isinstance(self.FindFocus(), wx.TextCtrl):
 			event.Skip()
@@ -982,17 +965,8 @@ class ChessDialog(wx.Dialog):
 				self._announce_legal_moves(captures_only=action.name == "announce_legal_captures")
 			elif action.name == "flip":
 				self._flip_board()
-			elif action.name in {"previous_move", "previous_pgn", "next_move", "next_pgn"}:
-				self._execute_semantic_action(
-					"previous_move" if action.name in {"previous_move", "previous_pgn"} else "next_move"
-				)
-			elif action.name in {
-				"previous_board_move", "next_board_move",
-				"announce_clock", "analysis_eval", "analysis_best", "analysis_play_best",
-				"analysis_prev_line", "analysis_next_line", "toggle_engine_analysis",
-				"analysis_select_line", "analysis_return_line",
-			}:
-				self._execute_semantic_action(action.name, action.argument)
+			elif (command := action.workspace_command) is not None:
+				self._run_workspace_command(command)
 			elif action.name in ("navigate_rank", "navigate_file"):
 				self._navigate_rank_or_file(action.argument, action.name == "navigate_file")
 			elif action.name in ("diagonal_ray", "reverse_diagonal_ray", "rank_file_ray", "reverse_ray"):
@@ -1371,32 +1345,9 @@ class ChessDialog(wx.Dialog):
 		self._ray_indexes = {True: 0, False: 0}
 		self._ray_square = self._display_square
 
-	def _on_command_enter(self, _event: wx.CommandEvent) -> None:
-		_event.StopPropagation()
-		_event.Skip(False)
-		command_text = self.command_input.GetValue()
-		self.command_input.ChangeValue("")
-		self._command_history.reset_navigation()
-		result = execute_board_command(command_text, self._execute_command)
-		if result.accepted:
-			self._command_history.remember(command_text)
-		self.command_input.SetFocus()
-		if result.message:
-			self._announce(result.message)
-
 	def _execute_command(self, command: BoardCommand) -> bool | CommandResult:
-		if command.name.startswith("inspect_") or command.name in {
-			"move",
-			"previous_move", "next_move", "analysis_eval", "analysis_best",
-			"analysis_prev_line", "analysis_next_line", "announce_clock", "announce_last_move",
-			"announce_opponent", "return_live", "analysis_stop", "mode_view", "mode_analyze", "mode_play",
-			"first_position", "latest_position",
-			"analysis_line", "analysis_lines", "analysis_nextline", "analysis_select_line", "analysis_return_line",
-			"analysis_read_line", "analysis_insert_line", "analysis_branch", "analysis_parent", "analysis_root", "analysis_back",
-			"analysis_undo", "analysis_redo",
-		}:
-			return self.workspace_session.dispatch(command)
-		if command.name == "board":
+		kind = command.kind
+		if kind is CommandKind.BOARD:
 			if command.argument is not None:
 				if self._variation_navigator is not None:
 					self._variation_square = command.argument
@@ -1405,13 +1356,13 @@ class ChessDialog(wx.Dialog):
 			self._reset_ray_cycle()
 			self.focus_selected_square()
 			return True
-		elif command.name == "pieces":
+		elif kind is CommandKind.PIECES:
 			self._announce_pieces(command.argument)
 			return True
-		elif command.name == "scan":
+		elif kind is CommandKind.SCAN:
 			self._announce_rank_or_file(command.argument)
 			return True
-		elif command.name == "help":
+		elif kind is CommandKind.HELP:
 			self._announce(
 				"Commands: SAN or UCI moves, b <square>, p <piece>, s <rank or file>, "
 				"value, threats, mobility, compare, pieces, weakpieces, "
@@ -1419,10 +1370,13 @@ class ChessDialog(wx.Dialog):
 				"selectline, readline, returnline, insertline, branch, parent, root, back, undo, redo, prev, next, or help."
 			)
 			return True
-		return False
+		return self.workspace_session.dispatch(command) if kind is not None else False
 
 	def _execute_semantic_action(self, name: str, argument: str | None = None) -> bool:
-		result = self.workspace_session.dispatch(BoardCommand(name, argument))
+		return self._run_workspace_command(BoardCommand(name, argument))
+
+	def _run_workspace_command(self, command: BoardCommand) -> bool:
+		result = self.workspace_session.dispatch(command)
 		if result.message:
 			self._announce(result.message)
 		return result.accepted

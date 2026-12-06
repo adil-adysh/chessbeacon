@@ -1,6 +1,7 @@
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
+from enum import StrEnum
 
 from ..chess_core.board import parse_square
 from .exploration_dsl import EXPLORATION_ACTIONS, ExplorationRequest, parse_exploration
@@ -15,12 +16,89 @@ _SAN_MOVE = re.compile(
 INSPECTION_ARITY = {"value": 1, "threats": 1, "mobility": 1, "compare": 2, "pieces": 0, "weakpieces": 0}
 
 
+class CommandCategory(StrEnum):
+	MOVE = "move"
+	NAVIGATION = "navigation"
+	ANALYSIS = "analysis"
+	INSPECTION = "inspection"
+	GAME_INFORMATION = "game_information"
+	WORKSPACE = "workspace"
+
+
+class CommandKind(StrEnum):
+	category: CommandCategory
+
+	def __new__(cls, value: str, category: CommandCategory):
+		kind = str.__new__(cls, value)
+		kind._value_ = value
+		kind.category = category
+		return kind
+
+	MOVE = "move", CommandCategory.MOVE
+	BOARD = "board", CommandCategory.NAVIGATION
+	PREVIOUS_BOARD_MOVE = "previous_board_move", CommandCategory.NAVIGATION
+	NEXT_BOARD_MOVE = "next_board_move", CommandCategory.NAVIGATION
+	PREVIOUS_MOVE = "previous_move", CommandCategory.NAVIGATION
+	NEXT_MOVE = "next_move", CommandCategory.NAVIGATION
+	FIRST_POSITION = "first_position", CommandCategory.NAVIGATION
+	LATEST_POSITION = "latest_position", CommandCategory.NAVIGATION
+	RETURN_LIVE = "return_live", CommandCategory.NAVIGATION
+	ANALYSIS_READ_LINE = "analysis_read_line", CommandCategory.ANALYSIS
+	ANALYSIS_BRANCH = "analysis_branch", CommandCategory.ANALYSIS
+	ANALYSIS_SELECT_LINE = "analysis_select_line", CommandCategory.ANALYSIS
+	ANALYSIS_RETURN_LINE = "analysis_return_line", CommandCategory.ANALYSIS
+	ANALYSIS_INSERT_LINE = "analysis_insert_line", CommandCategory.ANALYSIS
+	ANALYSIS_PARENT = "analysis_parent", CommandCategory.ANALYSIS
+	ANALYSIS_ROOT = "analysis_root", CommandCategory.ANALYSIS
+	ANALYSIS_BACK = "analysis_back", CommandCategory.ANALYSIS
+	ANALYSIS_UNDO = "analysis_undo", CommandCategory.ANALYSIS
+	ANALYSIS_REDO = "analysis_redo", CommandCategory.ANALYSIS
+	ANALYSIS_LINE = "analysis_line", CommandCategory.ANALYSIS
+	ANALYSIS_LINES = "analysis_lines", CommandCategory.ANALYSIS
+	ANALYSIS_NEXTLINE = "analysis_nextline", CommandCategory.ANALYSIS
+	ANALYSIS_BEST = "analysis_best", CommandCategory.ANALYSIS
+	ANALYSIS_EVAL = "analysis_eval", CommandCategory.ANALYSIS
+	ANALYSIS_STOP = "analysis_stop", CommandCategory.ANALYSIS
+	ANALYSIS_PREV_LINE = "analysis_prev_line", CommandCategory.ANALYSIS
+	ANALYSIS_NEXT_LINE = "analysis_next_line", CommandCategory.ANALYSIS
+	ANALYSIS_PLAY_BEST = "analysis_play_best", CommandCategory.ANALYSIS
+	ANALYSIS_ENGINE_MOVE = "analysis_engine_move", CommandCategory.ANALYSIS
+	TOGGLE_ENGINE_ANALYSIS = "toggle_engine_analysis", CommandCategory.ANALYSIS
+	PIECES = "pieces", CommandCategory.INSPECTION
+	SCAN = "scan", CommandCategory.INSPECTION
+	INSPECT_VALUE = "inspect_value", CommandCategory.INSPECTION
+	INSPECT_THREATS = "inspect_threats", CommandCategory.INSPECTION
+	INSPECT_MOBILITY = "inspect_mobility", CommandCategory.INSPECTION
+	INSPECT_COMPARE = "inspect_compare", CommandCategory.INSPECTION
+	INSPECT_PIECES = "inspect_pieces", CommandCategory.INSPECTION
+	INSPECT_WEAKPIECES = "inspect_weakpieces", CommandCategory.INSPECTION
+	ANNOUNCE_CLOCK = "announce_clock", CommandCategory.GAME_INFORMATION
+	ANNOUNCE_LAST_MOVE = "announce_last_move", CommandCategory.GAME_INFORMATION
+	ANNOUNCE_OPPONENT = "announce_opponent", CommandCategory.GAME_INFORMATION
+	MODE_VIEW = "mode_view", CommandCategory.WORKSPACE
+	MODE_ANALYZE = "mode_analyze", CommandCategory.WORKSPACE
+	MODE_PLAY = "mode_play", CommandCategory.WORKSPACE
+	HELP = "help", CommandCategory.WORKSPACE
+
+
 @dataclass(frozen=True)
 class BoardCommand:
 	name: str
 	argument: str | None = None
 	exploration: ExplorationRequest | None = None
 	inspection_squares: tuple[str, ...] = ()
+
+	@property
+	def kind(self) -> CommandKind | None:
+		try:
+			return CommandKind(self.name)
+		except ValueError:
+			return None
+
+	@property
+	def category(self) -> CommandCategory | None:
+		kind = self.kind
+		return kind.category if kind is not None else None
 
 
 @dataclass(frozen=True)
@@ -69,7 +147,7 @@ def parse_board_command(text: str) -> BoardCommand:
 		raise ValueError("Enter a board command")
 	name = parts[0].lower()
 	if name == "readline" and len(parts) == 2 and parts[1].lower() == "details":
-		return BoardCommand("analysis_read_line", "details")
+		return BoardCommand(CommandKind.ANALYSIS_READ_LINE, "details")
 	if name in INSPECTION_ARITY:
 		arity = INSPECTION_ARITY[name]
 		if len(parts) != arity + 1:
@@ -92,9 +170,9 @@ def parse_board_command(text: str) -> BoardCommand:
 			return BoardCommand(mode_actions[name])
 	if name in ("branch", "redo"):
 		if len(parts) == 1:
-			return BoardCommand("analysis_branch" if name == "branch" else "analysis_redo")
+			return BoardCommand(CommandKind.ANALYSIS_BRANCH if name == "branch" else "analysis_redo")
 		if len(parts) == 2 and parts[1].isdigit() and 1 <= int(parts[1]) <= 4:
-			return BoardCommand("analysis_branch" if name == "branch" else "analysis_redo", parts[1])
+			return BoardCommand(CommandKind.ANALYSIS_BRANCH if name == "branch" else "analysis_redo", parts[1])
 		if len(parts) == 2:
 			raise ValueError(f"{name.capitalize()} branch choice must be between 1 and 4")
 	if name in EXPLORATION_ACTIONS:
@@ -103,36 +181,36 @@ def parse_board_command(text: str) -> BoardCommand:
 	if name == "selectline" and len(parts) == 2 and parts[1].isdigit():
 		rank = int(parts[1])
 		if 1 <= rank <= 4:
-			return BoardCommand("analysis_select_line", str(rank))
+			return BoardCommand(CommandKind.ANALYSIS_SELECT_LINE, str(rank))
 		raise ValueError("Line rank must be between 1 and 4")
 	if name in ("b", "board"):
 		if len(parts) == 1:
-			return BoardCommand("board")
+			return BoardCommand(CommandKind.BOARD)
 		if len(parts) == 2:
 			coordinate = parts[1].lower()
 			parse_square(coordinate)
-			return BoardCommand("board", coordinate)
+			return BoardCommand(CommandKind.BOARD, coordinate)
 	if name == "p" and len(parts) == 2 and len(parts[1]) == 1 and parts[1].lower() in "kqrbnpa":
-		return BoardCommand("pieces", parts[1])
+		return BoardCommand(CommandKind.PIECES, parts[1])
 	if name == "s" and len(parts) == 2:
 		value = parts[1].lower()
 		if value in "12345678abcdefgh" and len(value) == 1:
-			return BoardCommand("scan", value)
+			return BoardCommand(CommandKind.SCAN, value)
 	if name == "help" and len(parts) == 1:
-		return BoardCommand("help")
+		return BoardCommand(CommandKind.HELP)
 	if (name in {"c", "clock"} and (len(parts) == 1 or len(parts) == 2 and parts[1].lower() == "clock")):
-		return BoardCommand("announce_clock")
+		return BoardCommand(CommandKind.ANNOUNCE_CLOCK)
 	if (name in {"l", "last"} and (len(parts) == 1 or len(parts) == 2 and parts[1].lower() == "last")):
-		return BoardCommand("announce_last_move")
+		return BoardCommand(CommandKind.ANNOUNCE_LAST_MOVE)
 	if name == "o" and len(parts) == 1:
-		return BoardCommand("announce_opponent")
+		return BoardCommand(CommandKind.ANNOUNCE_OPPONENT)
 	if name == "best":
 		if len(parts) == 1:
-			return BoardCommand("analysis_best")
+			return BoardCommand(CommandKind.ANALYSIS_BEST)
 		if len(parts) == 2 and re.fullmatch(r"\d+", parts[1]):
 			rank = int(parts[1])
 			if 1 <= rank <= 128:
-				return BoardCommand("analysis_best", str(rank))
+				return BoardCommand(CommandKind.ANALYSIS_BEST, str(rank))
 	if len(parts) == 1:
 		analysis_actions = {
 			"eval": "analysis_eval",
@@ -145,9 +223,9 @@ def parse_board_command(text: str) -> BoardCommand:
 		if name in analysis_actions:
 			return BoardCommand(analysis_actions[name])
 	if len(parts) == 2 and name in ("prev", "previous", "next") and parts[1].lower() == "line":
-		return BoardCommand("analysis_prev_line" if name in ("prev", "previous") else "analysis_next_line")
+		return BoardCommand(CommandKind.ANALYSIS_PREV_LINE if name in ("prev", "previous") else "analysis_next_line")
 	if len(parts) == 1 and (_UCI_MOVE.fullmatch(parts[0]) or _SAN_MOVE.fullmatch(parts[0])):
-		return BoardCommand("move", parts[0])
+		return BoardCommand(CommandKind.MOVE, parts[0])
 	raise ValueError(
 		"Use b <square>, p <piece>, s <rank or file>, a SAN/UCI move, "
 		"c/clock, l/last, o, eval, best [1-128], prev, next, live, stop, "

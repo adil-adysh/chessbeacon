@@ -65,10 +65,10 @@ def game_full() -> dict:
 	}
 
 
-def spectator_snapshot(fen: str, turns: int, revision: int) -> SpectatorSnapshot:
+def spectator_snapshot(fen: str, turns: int, revision: int, *, last_move: str | None = None) -> SpectatorSnapshot:
 	return SpectatorSnapshot(
-		"abcd1234", fen, START, turns, "started", None, SpectatorPlayer(), SpectatorPlayer(),
-		"standard", None, False, None, None, None, revision,
+		"abcd1234", fen, START, turns, "started", last_move, False, SpectatorPlayer(), SpectatorPlayer(),
+		"standard", None, False, None, None, revision,
 	)
 
 
@@ -445,11 +445,12 @@ def test_spectator_and_broadcast_adapters_share_navigation_but_not_move_submissi
 	assert source.current_position.fen == AFTER_E4
 	assert source.history_state.following_live is False
 	assert source.history_state.can_return_to_live is True
-	cursor.update_live(spectator_snapshot(AFTER_E5, 2, 8))
+	after_nf3 = "rnbqkbnr/pppp1ppp/8/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R b KQkq - 1 2"
+	cursor.update_live(spectator_snapshot(after_nf3, 3, 8, last_move="g1f3"))
 	assert source.current_position.fen == AFTER_E4
 	assert source.current_position.cursor_id == changes[0].cursor_id
 	assert source.return_to_live() is True
-	assert source.current_position.fen == AFTER_E5
+	assert source.current_position.fen == after_nf3
 	assert len(changes) == 3
 	unsubscribe()
 	cursor.previous_move()

@@ -1,0 +1,56 @@
+"""Shared wx event handling for the board command field."""
+
+from collections.abc import Callable
+
+import wx
+
+from ..application.command_history import CommandHistory
+from ..application.commands import BoardCommand, CommandResult, execute_board_command
+
+
+class CommandField:
+	def __init__(
+		self,
+		control: wx.TextCtrl,
+		dispatch: Callable[[BoardCommand], bool | CommandResult],
+		focus_board: Callable[[], None],
+		announce: Callable[[str], None],
+	):
+		self.control = control
+		self._dispatch = dispatch
+		self._focus_board = focus_board
+		self._announce = announce
+		self._history = CommandHistory()
+		control.SetName("Command input")
+		control.SetHint("Enter a board command. Type help for commands.")
+		control.Bind(wx.EVT_TEXT_ENTER, self._on_enter)
+
+	def on_key(self, event: wx.KeyEvent) -> None:
+		key = event.GetKeyCode()
+		if (
+			event.AltDown() and not event.ControlDown() and not event.ShiftDown()
+			and key in (wx.WXK_UP, wx.WXK_DOWN)
+		):
+			text = self._history.recall(self.control.GetValue(), previous=key == wx.WXK_UP)
+			self.control.ChangeValue(text)
+			self.control.SetInsertionPointEnd()
+		elif key == wx.WXK_ESCAPE:
+			self._history.reset_navigation()
+			self.control.ChangeValue("")
+			self._focus_board()
+		else:
+			event.Skip()
+
+	def _on_enter(self, event: wx.CommandEvent) -> None:
+		event.StopPropagation()
+		text = self.control.GetValue()
+		self.control.ChangeValue("")
+		self._history.reset_navigation()
+		try:
+			result = execute_board_command(text, self._dispatch)
+			if result.accepted:
+				self._history.remember(text)
+		finally:
+			self.control.SetFocus()
+		if result.message:
+			self._announce(result.message)

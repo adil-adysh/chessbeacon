@@ -15,8 +15,7 @@ from ..application.analysis_jobs import (
 from ..application.analysis_modes import AnalysisModeCoordinator, ViewSnapshot
 from ..application.analysis_orchestrator import AnalysisOrchestrator, AnalysisResultDisposition
 from ..application.board_workspace import BoardWorkspaceSession
-from ..application.command_history import CommandHistory
-from ..application.commands import BoardCommand, CommandResult, execute_board_command
+from ..application.commands import BoardCommand, CommandCategory, CommandKind, CommandResult
 from ..application.engine_line_viewer import EngineLineViewer, PreviewCursor
 from ..application.exploration_dsl import ExplorationRequest
 from ..application.interaction_mode import InteractionMode, InteractionModeState
@@ -97,6 +96,7 @@ from ..ui.account_controls import LichessAccountControls
 from ..ui.dialog_lifecycle import dismiss_dialog
 from ..ui.spectator_view_state import SpectatorBoardViewState, TournamentGameListState
 from .accessibility import NamedAccessible as _NamedAccessible
+from .command_field import CommandField
 from .keyboard_adapter import key_gesture_from_event, wx_special_key_map
 from .nvda_speech import deliver_speech_message as _deliver_speech_message
 
@@ -1033,11 +1033,10 @@ class WatchGameDialog(wx.Dialog):
 			self.board_grid.Add(button, 1, wx.EXPAND)
 		self.board_panel.SetSizer(self.board_grid)
 		board_layout.Add(self.board_panel, 1, wx.ALL | wx.EXPAND, 5)
-		self._command_history = CommandHistory()
 		self.command_input = wx.TextCtrl(board_panel, style=wx.TE_PROCESS_ENTER)
-		self.command_input.SetName("Spectator command input")
-		self.command_input.SetHint("Commands: view, analyze, line 1(4), lines 3(6), selectline 1, readline, insertline, prev, next, live")
-		self.command_input.Bind(wx.EVT_TEXT_ENTER, self._on_command)
+		self._command_field = CommandField(
+			self.command_input, self._execute_command, lambda: self._focus_square(self._focused_square), self._announce,
+		)
 		board_layout.Add(self.command_input, 0, wx.ALL | wx.EXPAND, 5)
 		board_panel.SetSizer(board_layout)
 		columns.Add(board_panel, 3, wx.ALL | wx.EXPAND, 8)
@@ -1633,22 +1632,7 @@ class WatchGameDialog(wx.Dialog):
 
 	def _on_key(self, event: wx.KeyEvent) -> None:
 		if self.FindFocus() is self.command_input:
-			if (
-				event.AltDown() and not event.ControlDown() and not event.ShiftDown()
-				and event.GetKeyCode() in (wx.WXK_UP, wx.WXK_DOWN)
-			):
-				text = self._command_history.recall(
-					self.command_input.GetValue(), previous=event.GetKeyCode() == wx.WXK_UP,
-				)
-				self.command_input.ChangeValue(text)
-				self.command_input.SetInsertionPointEnd()
-				return
-			if event.GetKeyCode() == wx.WXK_ESCAPE:
-				self._command_history.reset_navigation()
-				self.command_input.SetValue("")
-				self._focus_square(self._focused_square)
-			else:
-				event.Skip()
+			self._command_field.on_key(event)
 			return
 		if isinstance(self.FindFocus(), wx.TextCtrl):
 			event.Skip()
@@ -1713,17 +1697,8 @@ class WatchGameDialog(wx.Dialog):
 			self._announce(f"FEN: {self._display_board.fen}")
 		elif action.name == "announce_clock":
 			self._announce_clock()
-		elif action.name in {"previous_move", "previous_pgn"}:
-			self._execute_semantic_action("previous_move")
-		elif action.name in {"next_move", "next_pgn"}:
-			self._execute_semantic_action("next_move")
-		elif action.name in {
-			"previous_board_move", "next_board_move",
-			"analysis_eval", "analysis_best", "analysis_play_best", "analysis_prev_line", "analysis_next_line",
-			"return_live", "latest_position", "toggle_engine_analysis",
-			"analysis_select_line", "analysis_return_line",
-		}:
-			self._execute_semantic_action(action.name, action.argument)
+		elif (command := action.workspace_command) is not None:
+			self._run_workspace_command(command)
 		elif action.name == "cycle_piece":
 			self._cycle_piece(action.argument, reverse=False)
 		elif action.name == "cycle_piece_reverse":
@@ -1741,36 +1716,23 @@ class WatchGameDialog(wx.Dialog):
 			if target == previous:
 				self._announce(format_square(self._display_board, target))
 
-	def _on_command(self, _event: wx.CommandEvent) -> None:
-		command_text = self.command_input.GetValue()
-		self.command_input.ChangeValue("")
-		self._command_history.reset_navigation()
-		result = execute_board_command(command_text, self._execute_command)
-		if result.accepted:
-			self._command_history.remember(command_text)
-		self.command_input.SetFocus()
-		if result.message:
-			self._announce(result.message)
-
 	def _execute_command(self, command: BoardCommand) -> bool | CommandResult:
-		if command.name.startswith("inspect_") or command.name in {
-			"move",
-			"previous_move", "next_move", "return_live", "analysis_stop", "analysis_eval", "analysis_best",
-			"analysis_prev_line", "analysis_next_line", "mode_view", "mode_analyze", "mode_play",
-			"analysis_line", "analysis_lines", "analysis_nextline", "analysis_select_line", "analysis_return_line",
-			"analysis_read_line", "analysis_insert_line", "analysis_branch", "analysis_parent", "analysis_root", "analysis_back",
-			"analysis_undo", "analysis_redo",
-		}:
-			return self.workspace_session.dispatch(command)
-		elif command.name == "help":
+		if command.kind is CommandKind.HELP:
 			self._announce("Commands: value, threats, mobility, compare, pieces, weakpieces, view, analyze, line, lines, nextline, selectline, readline, returnline, insertline, branch, parent, root, back, undo, redo, prev, next, live, eval, best, or stop.")
 			return True
-		else:
-			raise ValueError("That command is unavailable in the read-only spectator workspace.")
-		return False
+		if (
+			command.category is not None
+			and command.category is not CommandCategory.GAME_INFORMATION
+			and command.kind not in {CommandKind.BOARD, CommandKind.PIECES, CommandKind.SCAN}
+		):
+			return self.workspace_session.dispatch(command)
+		raise ValueError("That command is unavailable in the read-only spectator workspace.")
 
 	def _execute_semantic_action(self, name: str, argument: str | None = None) -> bool:
-		result = self.workspace_session.dispatch(BoardCommand(name, argument))
+		return self._run_workspace_command(BoardCommand(name, argument))
+
+	def _run_workspace_command(self, command: BoardCommand) -> bool:
+		result = self.workspace_session.dispatch(command)
 		if result.message:
 			self._announce(result.message)
 		return result.accepted

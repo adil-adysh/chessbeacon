@@ -111,7 +111,7 @@ See [the shortcut compatibility matrix](lichess_keyboard_compatibility.md) for c
 
 ### Position inspection
 
-With the command field focused, press Alt+Up or Alt+Down to recall accepted commands from this board session. Enter executes the recalled command.
+With **Command input** focused, press **Enter** to execute a command. The field clears and keeps focus for both accepted and rejected commands. Press **Alt+Up** or **Alt+Down** to recall accepted commands from this board session. **Escape** clears the field and returns focus to the board. Type `help` for commands available in the current activity.
 
 Enter these commands in the board command field to inspect the displayed source, analysis branch, or preview. They use the same account fair-play guard as engine analysis and compute their results from the board.
 

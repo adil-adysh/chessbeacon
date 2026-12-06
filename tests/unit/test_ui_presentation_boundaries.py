@@ -126,44 +126,58 @@ def test_workspace_stop_uses_the_existing_engine_stop_handler():
 	)
 
 
-def test_command_submission_clears_and_restores_edit_focus_for_every_outcome():
+def test_shared_command_field_dispatches_once_clears_input_and_restores_focus(monkeypatch):
+	from importlib import import_module
+	from sys import modules
 	from types import SimpleNamespace
 
-	class Field:
-		value = "line 1(4)"
-		focused = False
+	fake_wx = SimpleNamespace(TextCtrl=object, KeyEvent=object, CommandEvent=object, EVT_TEXT_ENTER=object())
+	monkeypatch.setitem(modules, "wx", fake_wx)
+	module_name = "globalPlugins.accessibleLichess.accessible_lichess.ui.command_field"
+	module = import_module(module_name)
+	try:
+		class Field:
+			focused = False
 
-		def GetValue(self):
-			return self.value
+			def SetName(self, name):
+				self.name = name
 
-		def ChangeValue(self, value):
-			self.value = value
+			def SetHint(self, hint):
+				self.hint = hint
 
-		def SetFocus(self):
-			self.focused = True
+			def Bind(self, event_type, handler):
+				assert event_type is fake_wx.EVT_TEXT_ENTER
+				self.enter = handler
 
-	for filename, method in (("workspace_dialog.py", "_on_command_enter"), ("spectator_dialogs.py", "_on_command")):
-		tree = ast.parse((UI / filename).read_text(encoding="utf-8"))
-		handler = next(node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name == method)
-		for accepted in (True, False):
-			namespace = {"wx": SimpleNamespace(CommandEvent=object)}
-			exec(compile(ast.Module(body=[handler], type_ignores=[]), filename, "exec"), namespace)  # noqa: S102 - local handler fixture
-			field = Field()
-			messages = []
-			remembered = []
-			history = SimpleNamespace(reset_navigation=lambda: None, remember=remembered.append)
-			dialog = SimpleNamespace(
-				command_input=field, _command_history=history, _announce=messages.append, _execute_command=object(),
-			)
+			def GetValue(self):
+				return self.value
 
-			def execute(text, _dispatch, accepted=accepted, field=field):
-				assert text == "line 1(4)"
-				assert field.value == ""
-				return SimpleNamespace(accepted=accepted, clear_input=False, message="Command result")
+			def ChangeValue(self, value):
+				self.value = value
 
-			namespace["execute_board_command"] = execute
-			event = SimpleNamespace(StopPropagation=lambda: None, Skip=lambda _: None)
-			namespace[method](dialog, event)
+			def SetFocus(self):
+				self.focused = True
+
+		field = Field()
+		commands = []
+		messages = []
+
+		def dispatch(command):
+			assert field.value == ""
+			commands.append(command.name)
+			return module.CommandResult(command.name == "move", False, "Command result")
+
+		adapter = module.CommandField(field, dispatch, lambda: None, messages.append)
+		event = SimpleNamespace(StopPropagation=lambda: None)
+		for value in ("e4", "eval", "definitely unknown"):
+			field.value = value
+			field.focused = False
+			field.enter(event)
 			assert field.value == "" and field.focused
-			assert messages == ["Command result"]
-			assert remembered == (["line 1(4)"] if accepted else [])
+
+		assert commands == ["move", "analysis_eval"]
+		assert len(messages) == 3
+		assert adapter._history.recall("", previous=True) == "e4"
+		assert field.name == "Command input"
+	finally:
+		modules.pop(module_name, None)

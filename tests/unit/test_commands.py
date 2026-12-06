@@ -1,7 +1,9 @@
 import pytest
 from globalPlugins.accessibleLichess.accessible_lichess.application.commands import (
 	BoardCommand,
+	CommandCategory,
 	CommandExecution,
+	CommandKind,
 	CommandResult,
 	execute_board_command,
 	parse_board_command,
@@ -12,6 +14,24 @@ from globalPlugins.accessibleLichess.accessible_lichess.chess_core.board import 
 	resolve_move_notation,
 )
 from globalPlugins.accessibleLichess.accessible_lichess.controller import commands as legacy_commands
+
+
+@pytest.mark.parametrize(
+	"text, kind, category",
+	[
+		("e2e4", CommandKind.MOVE, CommandCategory.MOVE),
+		("previous", CommandKind.PREVIOUS_MOVE, CommandCategory.NAVIGATION),
+		("next line", CommandKind.ANALYSIS_NEXT_LINE, CommandCategory.ANALYSIS),
+		("value e4", CommandKind.INSPECT_VALUE, CommandCategory.INSPECTION),
+		("clock", CommandKind.ANNOUNCE_CLOCK, CommandCategory.GAME_INFORMATION),
+		("analyze", CommandKind.MODE_ANALYZE, CommandCategory.WORKSPACE),
+	],
+)
+def test_parsed_commands_have_canonical_kinds_and_categories(text, kind, category):
+	command = parse_board_command(text)
+	assert command.kind is kind
+	assert command.category is category
+	assert command.name == kind.value
 
 
 @pytest.mark.parametrize(

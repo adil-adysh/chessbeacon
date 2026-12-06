@@ -24,8 +24,10 @@ from globalPlugins.accessibleLichess.accessible_lichess.application.interaction_
 )
 from globalPlugins.accessibleLichess.accessible_lichess.application.position_sources import (
 	HistoryState,
+	OfficialBroadcastPositionSource,
 	OfflineGamePositionSource,
 	PGNReviewPositionSource,
+	SpectatorPositionSource,
 )
 from globalPlugins.accessibleLichess.accessible_lichess.application.workspace import (
 	DisplayKind,
@@ -38,10 +40,16 @@ from globalPlugins.accessibleLichess.accessible_lichess.application.workspace im
 )
 from globalPlugins.accessibleLichess.accessible_lichess.chess_core.board import BoardState
 from globalPlugins.accessibleLichess.accessible_lichess.chess_core.pgn import PGNReview
+from globalPlugins.accessibleLichess.accessible_lichess.controller.keyboard import (
+	KeyGesture,
+	map_board_gesture,
+)
 from globalPlugins.accessibleLichess.accessible_lichess.engine.exploration import EngineExplorationService
 from globalPlugins.accessibleLichess.accessible_lichess.engine.models import EngineOptions, OpponentMoveResult
 from globalPlugins.accessibleLichess.accessible_lichess.engine.opponent import EngineOpponentController
 from globalPlugins.accessibleLichess.accessible_lichess.engine.service import EngineService
+from globalPlugins.accessibleLichess.accessible_lichess.lichess.spectator import SpectatorPlayer
+from globalPlugins.accessibleLichess.accessible_lichess.lichess.spectator_stream import SpectatorSnapshot
 from globalPlugins.accessibleLichess.accessible_lichess.offline.game_settings import (
 	GameSettings,
 	OpponentKind,
@@ -54,6 +62,7 @@ from globalPlugins.accessibleLichess.accessible_lichess.policies.capabilities im
 	PolicyReasonCode,
 )
 from globalPlugins.accessibleLichess.accessible_lichess.sessions.offline import OfflineGameSession
+from globalPlugins.accessibleLichess.accessible_lichess.sessions.spectator import SpectatorCursor
 
 _START_FEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
 _PROMOTION_FEN = "7k/P7/8/8/8/8/8/7K w - - 0 1"
@@ -757,25 +766,48 @@ def test_source_history_boundary_failure_preserves_analyze_branch_and_pending_wo
 	reader.close()
 
 
-def test_board_history_keys_step_hypothetical_moves_without_moving_the_pgn_cursor() -> None:
-	from globalPlugins.accessibleLichess.accessible_lichess.chess_core.pgn import PGNReview
-
-	review = PGNReview.from_text('[Event "Board navigation"]\n\n1. d4 *\n')
-	reader = PGNReviewPositionSource(review, source_id="session-1")
+@pytest.mark.parametrize(
+	"source_type", [PGNReviewPositionSource, SpectatorPositionSource, OfficialBroadcastPositionSource],
+)
+def test_board_history_keys_step_hypothetical_moves_without_moving_the_source_cursor(source_type) -> None:
+	pgn = '[Event "Board navigation"]\n\n1. d4 *\n'
+	spectator = source_type is not PGNReviewPositionSource
+	if spectator:
+		cursor = SpectatorCursor("abcd1234")
+		cursor.update_live(SpectatorSnapshot(
+			"abcd1234", _START_FEN, _START_FEN, 0, "started", None, SpectatorPlayer(), SpectatorPlayer(),
+			"standard", None, False, None, None, None, 1,
+		))
+		assert cursor.load_pgn(pgn, expected_fen=_START_FEN)
+		reader = source_type(cursor, source_id="session-1")
+	else:
+		reader = source_type(PGNReview.from_text(pgn), source_id="session-1")
 	workspace, *_ = _workspace(position_reader=reader, history_navigator=reader)
+
+	def press_page(key):
+		action = map_board_gesture(
+			KeyGesture(key), board_focused=True, command_focused=False, spectator_mode=spectator,
+		)
+		assert action is not None and action.workspace_command is not None
+		assert workspace.dispatch(action.workspace_command).accepted
+
+	def piece_on_e4():
+		return BoardState(workspace.snapshot().display_position.position.fen).describe_square("e4").piece
+
 	try:
+		original = reader.current_position
 		workspace.dispatch(BoardCommand("mode_analyze"))
-		branch = workspace.analysis_modes.active_branch
-		assert branch is not None
 		assert workspace.dispatch(BoardCommand("move", "e2e4")).accepted
-		assert workspace.dispatch(BoardCommand("previous_board_move")).accepted
-		assert branch.current_node == branch.root_node
-		assert workspace.dispatch(BoardCommand("next_board_move")).accepted
-		assert branch.current_node.uci == "e2e4"
-		assert reader.history_state.current_index == 0
-		workspace.dispatch(BoardCommand("mode_view"))
-		assert workspace.dispatch(BoardCommand("next_board_move")).accepted
-		assert reader.history_state.current_index == 1
+		assert piece_on_e4() == "white pawn"
+		press_page("PAGEUP")
+		assert piece_on_e4() is None
+		press_page("PAGEDOWN")
+		assert piece_on_e4() == "white pawn"
+		assert reader.current_position == original
+		if not spectator:
+			workspace.dispatch(BoardCommand("mode_view"))
+			press_page("PAGEDOWN")
+			assert reader.history_state.current_index == 1
 	finally:
 		reader.close()
 
@@ -1174,15 +1206,21 @@ def test_positional_dsl_describes_displayed_board_and_obeys_policy():
 	assert "e2" not in (result.message or "")
 
 
-def test_default_line_selection_and_return_leave_the_source_unchanged():
+@pytest.mark.parametrize("spectator_mode", [False, True])
+def test_default_line_selection_and_return_leave_the_source_unchanged(spectator_mode):
 	returns = []
 	workspace, source, *_ = _workspace(leave_line_preview=lambda: returns.append(True) or True)
 	line = type("Line", (), {"rank_path": (2,), "san_moves": ("d4",), "uci_moves": ("d2d4",)})()
 	workspace.analysis_modes.set_exploration_lines((line,), root_fen=source.fen, position_id=source.cursor_id)
 	first_position = workspace.snapshot().source_position
 	assert workspace.dispatch(parse_board_command("selectline")).message == "line 2: d4"
-	assert workspace.dispatch(parse_board_command("next line")).accepted
-	assert workspace.dispatch(parse_board_command("returnline")).accepted
+	for gesture in (KeyGesture("PAGEDOWN", control=True), KeyGesture("ESCAPE")):
+		action = map_board_gesture(
+			gesture, board_focused=True, command_focused=False,
+			spectator_mode=spectator_mode, line_preview_open=True,
+		)
+		assert action is not None and action.workspace_command is not None
+		assert workspace.dispatch(action.workspace_command).accepted
 	assert returns == [True]
 	assert workspace.snapshot().source_position == first_position
 	assert workspace.dispatch(parse_board_command("selectline")).accepted

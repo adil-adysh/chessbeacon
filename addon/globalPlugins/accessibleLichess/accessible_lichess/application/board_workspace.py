@@ -9,7 +9,7 @@ from ..policies.capabilities import Capability, GameContext, PolicyError
 from ..presentation.inspection import describe_inspection
 from ..presentation.speech import format_line_details
 from .analysis_modes import AnalysisModeCoordinator
-from .commands import INSPECTION_ARITY, BoardCommand, CommandResult
+from .commands import INSPECTION_ARITY, BoardCommand, CommandKind, CommandResult
 from .diagnostics import DiagnosticEvent, DiagnosticKind, DiagnosticSink, record_diagnostic
 from .exploration_dsl import ExplorationRequest
 from .interaction_mode import InteractionMode
@@ -100,21 +100,10 @@ class BoardWorkspaceSession:
 		before_source = self.snapshot().source_position
 		reason_code = None
 		try:
-			if command.name in {"previous_board_move", "next_board_move"}:
-				backward = command.name == "previous_board_move"
-				branch = self.analysis_modes.active_branch
-				if (
-					self.analysis_modes.mode_state.mode is InteractionMode.ANALYZE
-					and branch is not None
-					and (branch.current_node.parent_node_id is not None or branch.current_node.child_ids)
-				):
-					command = BoardCommand("analysis_undo" if backward else "analysis_redo")
-				else:
-					command = BoardCommand("previous_move" if backward else "next_move")
+			command = self._resolve_board_navigation(command)
 			result = self._dispatch_common(command)
 			if result is None:
-				if command.name in {"previous_move", "next_move", "first_position", "return_live", "latest_position"}:
-					result = self._navigate_source(command)
+				result = self._navigate_source(command)
 				if result is None:
 					result = self._as_result(self._fallback(command))
 		except PolicyError as error:
@@ -262,49 +251,54 @@ class BoardWorkspaceSession:
 			raise ValueError("Real moves can be submitted only from the source position")
 		return self._move_submitter.submit_move(uci, snapshot.source_position)
 
+	def _resolve_board_navigation(self, command: BoardCommand) -> BoardCommand:
+		kind = command.kind
+		if kind not in (CommandKind.PREVIOUS_BOARD_MOVE, CommandKind.NEXT_BOARD_MOVE):
+			return command
+		backward = kind is CommandKind.PREVIOUS_BOARD_MOVE
+		branch = self.analysis_modes.active_branch
+		if (
+			self.analysis_modes.mode_state.mode is InteractionMode.ANALYZE
+			and branch is not None
+			and (branch.current_node.parent_node_id is not None or branch.current_node.child_ids)
+		):
+			return BoardCommand(CommandKind.ANALYSIS_UNDO if backward else CommandKind.ANALYSIS_REDO)
+		return BoardCommand(CommandKind.PREVIOUS_MOVE if backward else CommandKind.NEXT_MOVE)
+
 	def _navigate_source(self, command: BoardCommand) -> CommandResult | None:
 		if self._history_navigator is None:
 			return None
+		kind = command.kind
 		method_name = {
-			"previous_move": "previous_position",
-			"next_move": "next_position",
-			"first_position": "first_position",
-			"latest_position": "latest_position",
-			"return_live": "return_to_live",
-		}.get(command.name)
+			CommandKind.PREVIOUS_MOVE: "previous_position",
+			CommandKind.NEXT_MOVE: "next_position",
+			CommandKind.FIRST_POSITION: "first_position",
+			CommandKind.LATEST_POSITION: "latest_position",
+			CommandKind.RETURN_LIVE: "return_to_live",
+		}.get(kind)
 		if method_name is None:
 			return None
 		if self._position_reader is None:
 			return CommandResult(False, False, "The source position reader is unavailable.")
 		history = self._history_navigator.history_state
-		if command.name == "return_live" and history.live_available and history.following_live:
+		if kind == CommandKind.RETURN_LIVE and history.live_available and history.following_live:
 			return CommandResult(True, True, "Following the latest live position.")
 		can_navigate = {
-			"previous_move": history.can_previous,
-			"next_move": history.can_next,
-			"first_position": history.available and history.current_index > 0,
-			"latest_position": history.available and history.current_index < history.last_index,
-			"return_live": history.can_return_to_live,
-		}[command.name]
-		if not can_navigate:
-			message = {
-				"previous_move": "At the beginning of game history.",
-				"next_move": "At the end of game history.",
-				"first_position": "The first history position is unavailable.",
-				"latest_position": "The latest history position is unavailable.",
-				"return_live": "The latest live position is unavailable.",
-			}[command.name]
-			return CommandResult(False, False, message)
+			CommandKind.PREVIOUS_MOVE: history.can_previous,
+			CommandKind.NEXT_MOVE: history.can_next,
+			CommandKind.FIRST_POSITION: history.available and history.current_index > 0,
+			CommandKind.LATEST_POSITION: history.available and history.current_index < history.last_index,
+			CommandKind.RETURN_LIVE: history.can_return_to_live,
+		}[kind]
 		was_following_live = history.following_live
-		moved = getattr(self._history_navigator, method_name)()
-		if not moved:
+		if not can_navigate or not getattr(self._history_navigator, method_name)():
 			message = {
-				"previous_move": "At the beginning of game history.",
-				"next_move": "At the end of game history.",
-				"first_position": "The first history position is unavailable.",
-				"latest_position": "The latest history position is unavailable.",
-				"return_live": "The latest live position is unavailable.",
-			}[command.name]
+				CommandKind.PREVIOUS_MOVE: "At the beginning of game history.",
+				CommandKind.NEXT_MOVE: "At the end of game history.",
+				CommandKind.FIRST_POSITION: "The first history position is unavailable.",
+				CommandKind.LATEST_POSITION: "The latest history position is unavailable.",
+				CommandKind.RETURN_LIVE: "The latest live position is unavailable.",
+			}[kind]
 			return CommandResult(False, False, message)
 		self._before_branch_change()
 		position = self._position_reader.current_position
@@ -322,7 +316,7 @@ class BoardWorkspaceSession:
 			elif (
 				mode is InteractionMode.VIEW
 				and following_live
-				and command.name == "return_live"
+				and kind == CommandKind.RETURN_LIVE
 				and self._position_reader.play_ready
 			):
 				self._change_mode(InteractionMode.PLAY)
