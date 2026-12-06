@@ -1,6 +1,7 @@
 from dataclasses import dataclass
 
 from ..application.commands import BoardCommand, CommandCategory, CommandKind
+from ..chess_core.board import parse_square
 
 
 @dataclass(frozen=True)
@@ -15,6 +16,17 @@ class KeyGesture:
 class BoardKeyAction:
 	name: str
 	argument: str | None = None
+
+	def rank_or_file_target(self, square: str) -> str:
+		"""Resolve the numbered board shortcut against the current square."""
+		parse_square(square)
+		if self.argument not in tuple("12345678"):
+			raise ValueError("Board rank or file shortcuts require a number from 1 to 8")
+		if self.name == "navigate_rank":
+			return square[0] + self.argument
+		if self.name == "navigate_file":
+			return "abcdefgh"[int(self.argument) - 1] + square[1]
+		raise ValueError("Expected a board rank or file shortcut")
 
 	@property
 	def workspace_command(self) -> BoardCommand | None:

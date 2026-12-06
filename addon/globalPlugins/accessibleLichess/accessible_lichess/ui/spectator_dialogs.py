@@ -454,6 +454,7 @@ class OfficialBroadcastsDialog(wx.Dialog):
 		self._search_page = 1
 		self._list_accessibility: list[wx.Accessible] = []
 		self._round_service: BroadcastRoundStreamService | None = None
+		self._round_connection_status = "Waiting for live updates."
 		self._watcher: WatchGameDialog | None = None
 		self._loading = False
 		self._closing = False
@@ -787,9 +788,11 @@ class OfficialBroadcastsDialog(wx.Dialog):
 		self.game_list.Clear()
 		self.watch_button.Disable()
 		self._round_service = BroadcastRoundStreamService(client, round_item.id)
+		self._set_round_connection_status("Waiting for live updates.")
 		try:
 			self._round_service.start()
 		except RuntimeError as error:
+			self._set_round_connection_status("Could not start the broadcast stream.")
 			self._set_status(str(error), announce=True)
 			return
 		self._set_status(f"Following live PGN updates for {round_item.name}…", announce=True)
@@ -822,18 +825,27 @@ class OfficialBroadcastsDialog(wx.Dialog):
 				self.watch_button.Enable(self.game_list.GetSelection() != wx.NOT_FOUND)
 				if self._watcher is not None:
 					self._watcher.apply_broadcast_game(event.game)
+				self._set_round_connection_status("Connected.")
 				self._set_status(f"Received live update for {event.game.white} versus {event.game.black}.")
 			elif event.kind == "error":
+				self._set_round_connection_status("Disconnected. Last confirmed position is available.")
 				self._set_status(
 					f"Broadcast stream failed: {event.message or 'Lichess returned an error.'} "
 					"Load the selected round again to retry.",
 					announce=True,
 				)
 			elif event.kind == "complete":
+				self._set_round_connection_status("Stream ended. Last confirmed position is available.")
 				self._set_status(
 					"Broadcast round stream ended. Load the selected round again to reconnect.",
 					announce=True,
 				)
+
+	def _set_round_connection_status(self, status: str) -> None:
+		if self._round_connection_status != status:
+			self._round_connection_status = status
+			if self._watcher is not None:
+				self._watcher.set_broadcast_connection_status(status)
 
 	def _game_id_at(self, index: int) -> str | None:
 		ids = tuple(self._games)
@@ -856,6 +868,7 @@ class OfficialBroadcastsDialog(wx.Dialog):
 			analysis_job_manager=self._workspace.analysis_job_manager,
 		)
 		self._watcher = watcher
+		watcher.set_broadcast_connection_status(self._round_connection_status)
 		try:
 			watcher.ShowModal()
 		finally:
@@ -1215,7 +1228,6 @@ class WatchGameDialog(wx.Dialog):
 		self._last_snapshot = snapshot
 		self._render_position()
 		self.game_info.SetLabel(f"{game.white} versus {game.black}, official broadcast game {game.game_id}")
-		self.connection_info.SetLabel("Broadcast connection: connected")
 		self.status_info.SetLabel("Validated live broadcast PGN history is available through the latest update.")
 		if previous is None:
 			self._announce(
@@ -1232,6 +1244,10 @@ class WatchGameDialog(wx.Dialog):
 				event_id=f"broadcast-move:{game.game_id}:{game.revision}",
 				revision=game.revision,
 			)
+
+	def set_broadcast_connection_status(self, status: str) -> None:
+		if self._broadcast_mode and not self._closing:
+			self.connection_info.SetLabel(f"Broadcast connection: {status}")
 
 	def _reconcile_export_history(self) -> None:
 		if self._spectator_history is None or self._last_snapshot is None or self.cursor.view.history_available:
@@ -1625,10 +1641,11 @@ class WatchGameDialog(wx.Dialog):
 			self._announce(result.message, category=AnnouncementCategory.USER_REQUESTED)
 
 	def _focus_square(self, coordinate: str) -> None:
+		button = self.square_buttons[coordinate]
 		self._focused_square = coordinate
 		if self._analysis_branch is not None and self._analysis_mode_state.mode is InteractionMode.ANALYZE:
 			self._analysis_square = coordinate
-		self.square_buttons[coordinate].SetFocus()
+		button.SetFocus()
 
 	def _on_key(self, event: wx.KeyEvent) -> None:
 		if self.FindFocus() is self.command_input:
@@ -1703,15 +1720,9 @@ class WatchGameDialog(wx.Dialog):
 			self._cycle_piece(action.argument, reverse=False)
 		elif action.name == "cycle_piece_reverse":
 			self._cycle_piece(action.argument, reverse=True)
-		elif action.name == "navigate_rank":
+		elif action.name in {"navigate_rank", "navigate_file"}:
 			previous = self._focused_square
-			target = self._focused_square[0] + action.argument
-			self._focus_square(target)
-			if target == previous:
-				self._announce(format_square(self._display_board, target))
-		elif action.name == "navigate_file":
-			previous = self._focused_square
-			target = action.argument + self._focused_square[1]
+			target = action.rank_or_file_target(previous)
 			self._focus_square(target)
 			if target == previous:
 				self._announce(format_square(self._display_board, target))

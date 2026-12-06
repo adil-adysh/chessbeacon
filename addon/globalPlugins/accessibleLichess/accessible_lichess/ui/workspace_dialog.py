@@ -46,7 +46,7 @@ from ..chess_core.board import BoardState, resolve_move_notation
 from ..chess_core.pgn import PGNReview
 from ..controller.controller import AppMode, ChessController
 from ..controller.game_controller import OfflineGameController
-from ..controller.keyboard import KeyGesture, map_board_gesture
+from ..controller.keyboard import BoardKeyAction, KeyGesture, map_board_gesture
 from ..engine.branch import AnalysisBranch, AnalysisNode
 from ..engine.configuration import save_engine_options
 from ..engine.controller import EngineAnalysisController
@@ -968,7 +968,7 @@ class ChessDialog(wx.Dialog):
 			elif (command := action.workspace_command) is not None:
 				self._run_workspace_command(command)
 			elif action.name in ("navigate_rank", "navigate_file"):
-				self._navigate_rank_or_file(action.argument, action.name == "navigate_file")
+				self._navigate_rank_or_file(action)
 			elif action.name in ("diagonal_ray", "reverse_diagonal_ray", "rank_file_ray", "reverse_ray"):
 				self._announce_ray(diagonal=action.name in ("diagonal_ray", "reverse_diagonal_ray"), reverse=action.name in ("reverse_diagonal_ray", "reverse_ray"))
 			elif action.name in ("cycle_piece", "cycle_piece_reverse"):
@@ -1290,13 +1290,9 @@ class ChessDialog(wx.Dialog):
 			return
 		self.focus_selected_square()
 
-	def _navigate_rank_or_file(self, value: str, shift: bool) -> None:
-		value = chr(ord("a") + int(value) - 1) if shift else value
+	def _navigate_rank_or_file(self, action: BoardKeyAction) -> None:
 		current_square = self._display_square
-		if shift:
-			coordinate = f"{value}{current_square[1]}"
-		else:
-			coordinate = f"{current_square[0]}{int(value)}"
+		coordinate = action.rank_or_file_target(current_square)
 		if self._variation_navigator is not None:
 			self._variation_square = coordinate
 		elif self._analysis_branch is not None and self.controller.interaction_mode is InteractionMode.ANALYZE:

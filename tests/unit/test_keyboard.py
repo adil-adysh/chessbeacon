@@ -158,3 +158,16 @@ def test_played_moves_and_engine_moves_have_distinct_shortcuts_in_review_and_spe
 		):
 			assert map_board_gesture(KeyGesture(key), **options).name == played
 			assert map_board_gesture(KeyGesture(key, control=True), **options).name == preview
+
+
+@pytest.mark.parametrize("spectator_mode", [False, True])
+@pytest.mark.parametrize(
+	("gesture", "expected"),
+	[(KeyGesture("4", shift=True), "d5"), (KeyGesture("$", shift=True), "d5"), (KeyGesture("4"), "e4")],
+)
+def test_rank_and_file_shortcuts_resolve_to_valid_squares(gesture, expected, spectator_mode):
+	action = map_board_gesture(
+		gesture, board_focused=True, command_focused=False, spectator_mode=spectator_mode,
+	)
+	assert action is not None
+	assert action.rank_or_file_target("e5") == expected
