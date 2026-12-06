@@ -1089,8 +1089,9 @@ class WatchGameDialog(wx.Dialog):
 		self.analysis_status = wx.StaticText(analysis.GetStaticBox(), label="Engine analysis is not running")
 		self.analysis_status.SetName("Spectator engine analysis status")
 		analysis.Add(self.analysis_status, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 5)
-		self.engine_results = wx.ListBox(analysis.GetStaticBox(), name="Spectator engine candidate moves")
-		self.engine_results.SetName("Spectator engine candidate moves")
+		candidates_label = "Spectator engine candidate lines"
+		analysis.Add(wx.StaticText(analysis.GetStaticBox(), label=candidates_label), 0, wx.LEFT | wx.RIGHT, 5)
+		self.engine_results = wx.ListBox(analysis.GetStaticBox(), name=candidates_label)
 		self.engine_results.Bind(wx.EVT_LISTBOX, self._select_variation)
 		analysis.Add(self.engine_results, 0, wx.ALL | wx.EXPAND, 5)
 		pv_row = wx.BoxSizer(wx.HORIZONTAL)

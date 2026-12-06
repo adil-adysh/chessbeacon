@@ -2541,42 +2541,46 @@ class ChessDialog(wx.Dialog):
 	def _build_engine_controls(self, parent: wx.Window, layout: wx.BoxSizer) -> None:
 		self._engine_analysis_controls = []
 		self._engine_analysis_control_names = {}
+		self._engine_field_accessibility = []
+
+		def name_field(control: wx.Window, label: str) -> None:
+			accessible = _NamedAccessible(control, label)
+			control.SetAccessible(accessible)
+			self._engine_field_accessibility.append(accessible)
 		section = wx.StaticBoxSizer(wx.VERTICAL, parent, label="Engine analysis")
 		box = section.GetStaticBox()
 		settings = config.conf[_ENGINE_CONFIG_SECTION]
 		path_row = wx.BoxSizer(wx.HORIZONTAL)
-		path_row.Add(wx.StaticText(box, label="UCI executable"), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
-		self.engine_path = wx.TextCtrl(box, value=settings["path"])
-		self.engine_path.SetName("UCI engine executable path")
+		path_label = "UCI engine executable path"
+		section.Add(wx.StaticText(box, label=path_label), 0, wx.LEFT | wx.RIGHT | wx.TOP, 5)
+		self.engine_path = wx.TextCtrl(box, value=settings["path"], name=path_label)
+		name_field(self.engine_path, path_label)
 		path_row.Add(self.engine_path, 1, wx.RIGHT, 6)
-		self.engine_browse = wx.Button(box, label="Browse…")
+		self.engine_browse = wx.Button(box, label="Browse for UCI engine…")
 		self.engine_browse.SetName("Browse for UCI engine executable")
 		self.engine_browse.Bind(wx.EVT_BUTTON, self._browse_engine)
 		path_row.Add(self.engine_browse, 0)
 		section.Add(path_row, 0, wx.ALL | wx.EXPAND, 5)
-		self.engine_threads = self._add_spin(box, "Engine threads", settings["threads"], 1, 128)
-		self.engine_hash = self._add_spin(box, "Engine hash memory in MB", settings["hashMb"], 1, 65536)
-		self.engine_multipv = self._add_spin(box, "Number of candidate moves", settings["multipv"], 1, 128)
-		self.engine_time = self._add_spin(box, "Analysis time in seconds", int(settings["timeLimit"]), 1, 600)
-		self.engine_depth = self._add_spin(box, "Analysis depth; zero uses time only", settings["depthLimit"], 0, 256)
-		self.engine_nodes = self._add_spin(box, "Analysis node limit, zero disables it", settings["nodeLimit"], 0, 100000000)
-		self.engine_pv_length = self._add_spin(box, "Principal variation move limit", settings["pvLength"], 1, 256)
-		settings_row = wx.FlexGridSizer(cols=4, vgap=3, hgap=8)
-		for label, control in (
-			("Threads", self.engine_threads),
-			("Hash MB", self.engine_hash),
-			("Candidate lines", self.engine_multipv),
-			("Time seconds", self.engine_time),
-			("Depth, 0 = disabled", self.engine_depth),
-			("Nodes, 0 = disabled", self.engine_nodes),
-			("PV moves", self.engine_pv_length),
+		settings_row = wx.FlexGridSizer(cols=2, vgap=3, hgap=8)
+		for attribute, label, setting, minimum, maximum in (
+			("engine_threads", "Engine threads", "threads", 1, 128),
+			("engine_hash", "Engine hash memory in megabytes", "hashMb", 1, 65536),
+			("engine_multipv", "Number of candidate lines", "multipv", 1, 128),
+			("engine_time", "Analysis time in seconds", "timeLimit", 1, 600),
+			("engine_depth", "Analysis depth, zero disables it", "depthLimit", 0, 256),
+			("engine_nodes", "Analysis node limit, zero disables it", "nodeLimit", 0, 100000000),
+			("engine_pv_length", "Principal variation length in plies", "pvLength", 1, 256),
 		):
 			settings_row.Add(wx.StaticText(box, label=label), 0, wx.ALIGN_CENTER_VERTICAL)
+			control = self._add_spin(box, label, int(settings[setting]), minimum, maximum)
+			name_field(control, label)
+			setattr(self, attribute, control)
 			settings_row.Add(control, 0)
-		self.engine_verbosity = wx.Choice(box, choices=["Minimal", "Standard", "Detailed"])
-		self.engine_verbosity.SetName("Analysis speech verbosity")
+		verbosity_label = "Analysis speech verbosity"
+		settings_row.Add(wx.StaticText(box, label=verbosity_label), 0, wx.ALIGN_CENTER_VERTICAL)
+		self.engine_verbosity = wx.Choice(box, choices=["Minimal", "Standard", "Detailed"], name=verbosity_label)
+		name_field(self.engine_verbosity, verbosity_label)
 		self.engine_verbosity.SetSelection({"minimal": 0, "standard": 1, "detailed": 2}.get(settings["verbosity"], 1))
-		settings_row.Add(wx.StaticText(box, label="Speech verbosity"), 0, wx.ALIGN_CENTER_VERTICAL)
 		settings_row.Add(self.engine_verbosity, 0)
 		section.Add(settings_row, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 5)
 		self.engine_prefetch = wx.CheckBox(box, label="Prefetch one likely reply after exploration")
@@ -2605,8 +2609,9 @@ class ChessDialog(wx.Dialog):
 		self.engine_status = wx.StaticText(box, label="Engine not configured")
 		self.engine_status.SetName("Engine analysis status")
 		section.Add(self.engine_status, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 5)
-		self.engine_results = wx.ListBox(box, name="Engine candidate moves")
-		self.engine_results.SetName("Engine candidate moves")
+		candidates_label = "Engine candidate lines"
+		section.Add(wx.StaticText(box, label=candidates_label), 0, wx.LEFT | wx.RIGHT, 5)
+		self.engine_results = wx.ListBox(box, name=candidates_label)
 		self.engine_results.Bind(wx.EVT_LISTBOX, self._select_engine_variation)
 		section.Add(self.engine_results, 0, wx.ALL | wx.EXPAND, 5)
 		variation_row = wx.BoxSizer(wx.HORIZONTAL)

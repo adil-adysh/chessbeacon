@@ -10,7 +10,7 @@ The same configured UCI executable can play the engine-opponent side of an offli
 
 1. Download Stockfish from the [official Stockfish site](https://stockfishchess.org/download/) and extract it to a location you control.
 2. Open ChessBeacon with **NVDA+Alt+C** and go to the **Engine analysis** section.
-3. Activate **Browse…** and select `stockfish.exe`, or type its full path in the executable field.
+3. Activate **Browse for UCI engine…** and select `stockfish.exe`, or type its full path in the executable field.
 4. Set the requested Threads and Hash MB, then activate **Analyze current position**. This enables automatic analysis for each eligible position until stopped. Focus an engine control and press **L** to toggle it, or use the labeled controls.
 
 ChessBeacon checks that the selected path points to a file and waits for the UCI engine to initialize. Missing files, unsupported options, startup failures and engine crashes are reported in the dialog and through speech. The process starts only when automatic analysis is enabled or an engine move is requested. On Windows, it starts with `CREATE_NO_WINDOW`, so it does not open a console window.
