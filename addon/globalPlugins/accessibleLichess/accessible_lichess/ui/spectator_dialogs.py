@@ -17,7 +17,7 @@ from ..application.analysis_orchestrator import AnalysisOrchestrator, AnalysisRe
 from ..application.board_workspace import BoardWorkspaceSession
 from ..application.command_history import CommandHistory
 from ..application.commands import BoardCommand, CommandResult, execute_board_command
-from ..application.engine_line_viewer import EngineLineViewer
+from ..application.engine_line_viewer import EngineLineViewer, PreviewCursor
 from ..application.exploration_dsl import ExplorationRequest
 from ..application.interaction_mode import InteractionMode, InteractionModeState
 from ..application.position_sources import (
@@ -1822,7 +1822,10 @@ class WatchGameDialog(wx.Dialog):
 				raise ValueError("Engine lines can be inspected in View or Analyze mode")
 			if not self._guard_analysis_mode():
 				return False
-			self._leave_variation()
+			viewer = self._variation_navigator
+			preview = PreviewCursor.capture(viewer) if name == "analysis_nextline" and viewer is not None else None
+			if preview is None:
+				self._leave_variation()
 			branch = (
 				self.analysis_modes.active_branch
 				if self._analysis_mode_state.mode is InteractionMode.ANALYZE
@@ -1846,7 +1849,10 @@ class WatchGameDialog(wx.Dialog):
 				authorization_context
 			)
 			plies = request.plies
-			self.analysis_modes.clear_exploration_lines()
+			if preview is None:
+				self.analysis_modes.clear_exploration_lines()
+			else:
+				root_board = preview.viewer.board
 			self.engine_controller.stop_analysis()
 			is_current = lambda searched_position_id: (
 				self.analysis_source.context is authorization_context
@@ -1857,6 +1863,7 @@ class WatchGameDialog(wx.Dialog):
 					if branch is not None
 					else self.analysis_source.source_identity == source_identity
 				)
+				and (preview is None or preview.is_current(self._variation_navigator))
 				and self._exploration_origin_is_current(
 					branch, root_fen, position_id, searched_position_id
 				)
@@ -1871,6 +1878,7 @@ class WatchGameDialog(wx.Dialog):
 				source_identity,
 				authorization_context,
 				result,
+				preview,
 			)
 			if request.line_count is not None:
 				count = request.line_count
@@ -2078,6 +2086,7 @@ class WatchGameDialog(wx.Dialog):
 		source_identity: str,
 		authorization_context: GameContext,
 		result: ExplorationResult,
+		preview: PreviewCursor | None = None,
 	) -> None:
 		source_identity_is_current = (
 			branch.source_session_id == source_identity
@@ -2094,6 +2103,7 @@ class WatchGameDialog(wx.Dialog):
 		)
 		if (
 			self._closing or not job_is_current or not source_identity_is_current
+			or preview is not None and not preview.is_current(self._variation_navigator)
 			or result.source_position_id != position_id
 			or self.analysis_source.context is not authorization_context
 			or self._account_guard.policy_service.engine_authorization_revision(authorization_context)
@@ -2106,6 +2116,10 @@ class WatchGameDialog(wx.Dialog):
 		if result.error:
 			self._announce(format_exploration_summary(result))
 			return
+		if preview is not None:
+			result = preview.attach_continuation(result)
+			self._leave_variation()
+			self.analysis_modes.clear_exploration_lines()
 		self.analysis_modes.set_exploration_lines(
 			result,
 			root_fen=root_fen,

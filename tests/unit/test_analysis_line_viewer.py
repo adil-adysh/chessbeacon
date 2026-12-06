@@ -3,10 +3,17 @@ from __future__ import annotations
 import pytest
 from globalPlugins.accessibleLichess.accessible_lichess.application.engine_line_viewer import (
 	EngineLineViewer,
+	PreviewCursor,
 )
 from globalPlugins.accessibleLichess.accessible_lichess.chess_core.board import BoardState
 from globalPlugins.accessibleLichess.accessible_lichess.engine.branch import AnalysisBranch
-from globalPlugins.accessibleLichess.accessible_lichess.engine.models import Variation
+from globalPlugins.accessibleLichess.accessible_lichess.engine.models import (
+	EngineOptions,
+	ExplorationDecision,
+	ExplorationLineResult,
+	ExplorationResult,
+	Variation,
+)
 from globalPlugins.accessibleLichess.accessible_lichess.offline.game_settings import (
 	GameSettings,
 	OpponentKind,
@@ -73,3 +80,25 @@ def test_viewer_does_not_change_the_offline_game_session() -> None:
 	viewer.return_to_root()
 
 	assert session.snapshot == before
+
+
+def test_continuation_keeps_preview_prefix_and_rebases_decisions():
+	viewer = EngineLineViewer(START, (_variation(1, ("e2e4", "e7e5")),), "source")
+	viewer.move_forward()
+	cursor = PreviewCursor.capture(viewer)
+	board = viewer.board
+	fen = board.fen()
+	board.push_uci("c7c5")
+	line = ExplorationLineResult(
+		(1,), ("c7c5",), ("c5",), board.fen(), 5, None, 10, (10,), 15, EngineOptions(), True,
+		decisions=(ExplorationDecision(1, fen, _variation(1, ("c7c5",)), False),),
+	)
+	result = cursor.attach_continuation(ExplorationResult("job", "source", (line,), 1, True))
+	assert result.source_position_id == "source"
+	assert result.requested_plies == 2
+	assert result.lines[0].uci_moves == ("e2e4", "c7c5")
+	assert result.lines[0].decisions[0].ply == 2
+	assert viewer.board.fen() == fen and cursor.is_current(viewer)
+	viewer.move_backward()
+	viewer.move_forward()
+	assert viewer.board.fen() == fen and not cursor.is_current(viewer)

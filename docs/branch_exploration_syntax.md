@@ -9,7 +9,7 @@ These are ChessBeacon-specific commands, not Lichess website shortcuts or server
 | `line 2>1>2(6)` | Re-search each selector at its own current position, then continue for six total plies. |
 | `line 1(4m)` | Request four full moves (eight plies). |
 | `lines 4(8)` | Retain up to four engine-returned root candidates, each with an eight-ply PV. |
-| `nextline 2>1(4)` | Explore from the current analysis-branch node in Analyze mode or the current source position in View mode. |
+| `nextline 2>1(4)` | Explore from the displayed preview ply, or from the branch or source position when no preview is open. The result retains the followed prefix so you can replay it from the original board. |
 | `selectline` or `selectline 2` | Open the currently selected line or choose engine rank 2. Both begin at ply zero. |
 | `readline` | Read the selected line in full on request. |
 | `readline details` | Read each ranked decision, its evaluation and whether the search was cached, plus moves taken from a principal variation and the final evaluation. |

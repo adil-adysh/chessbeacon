@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import dataclass, replace
 
 import chess
 
 from ..chess_core.board import BoardState
-from ..engine.models import ExplorationLineResult, Variation
+from ..engine.models import ExplorationLineResult, ExplorationResult, Variation
 
 EngineLine = Variation | ExplorationLineResult
 
@@ -26,6 +27,7 @@ class EngineLineViewer:
 		self._lines: tuple[EngineLine, ...] = ()
 		self._selected_index = 0
 		self._current_ply = 0
+		self._revision = 0
 		self.replace_lines(self._root_fen, lines, source_position_id)
 
 	@property
@@ -61,6 +63,10 @@ class EngineLineViewer:
 	@property
 	def current_ply(self) -> int:
 		return self._current_ply
+
+	@property
+	def revision(self) -> int:
+		return self._revision
 
 	@property
 	def current_move_san(self) -> str | None:
@@ -107,6 +113,7 @@ class EngineLineViewer:
 				0,
 			)
 		self._current_ply = min(previous_ply, len(self.selected_line.uci_moves)) if preserve else 0
+		self._revision += 1
 
 	def select_line(self, rank: int) -> EngineLine:
 		if not isinstance(rank, int) or isinstance(rank, bool) or rank < 1:
@@ -115,6 +122,7 @@ class EngineLineViewer:
 			if self._line_rank(line) == rank:
 				self._selected_index = index
 				self._current_ply = 0
+				self._revision += 1
 				return line
 		raise ValueError(f"No engine line with rank {rank}")
 
@@ -130,6 +138,7 @@ class EngineLineViewer:
 		move = self._parse_legal_move(board, uci_moves[self._current_ply])
 		san = board.san(move)
 		self._current_ply += 1
+		self._revision += 1
 		return san
 
 	def move_backward(self) -> str | None:
@@ -137,12 +146,14 @@ class EngineLineViewer:
 			return None
 		move = self._san_moves()[self._current_ply - 1]
 		self._current_ply -= 1
+		self._revision += 1
 		return move
 
 	def return_to_root(self) -> bool:
 		if self._current_ply == 0:
 			return False
 		self._current_ply = 0
+		self._revision += 1
 		return True
 
 	def square_description(self, coordinate: str) -> str:
@@ -177,3 +188,39 @@ class EngineLineViewer:
 			return move
 		except (ValueError, chess.InvalidMoveError, chess.IllegalMoveError) as error:
 			raise ValueError(f"Engine line contains an illegal move: {uci}") from error
+
+
+@dataclass(frozen=True)
+class PreviewCursor:
+	"""A stable exploration origin tied to a particular displayed line and ply."""
+
+	viewer: EngineLineViewer
+	line: EngineLine
+	ply: int
+	revision: int
+
+	@classmethod
+	def capture(cls, viewer: EngineLineViewer) -> PreviewCursor:
+		return cls(viewer, viewer.selected_line, viewer.current_ply, viewer.revision)
+
+	def is_current(self, viewer: EngineLineViewer | None) -> bool:
+		return viewer is self.viewer and viewer.revision == self.revision
+
+	def attach_continuation(self, result: ExplorationResult) -> ExplorationResult:
+		"""Keep the preview rooted at the same source and preserve the followed prefix."""
+		decisions = (
+			tuple(decision for decision in self.line.decisions if decision.ply <= self.ply)
+			if isinstance(self.line, ExplorationLineResult) else ()
+		)
+		lines = tuple(
+			replace(
+				line,
+				uci_moves=self.line.uci_moves[:self.ply] + line.uci_moves,
+				san_moves=self.line.san_moves[:self.ply] + line.san_moves,
+				decisions=decisions + tuple(
+					replace(decision, ply=decision.ply + self.ply) for decision in line.decisions
+				),
+			)
+			for line in result.lines
+		)
+		return replace(result, lines=lines, requested_plies=result.requested_plies + self.ply)
