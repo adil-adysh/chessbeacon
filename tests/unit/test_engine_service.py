@@ -8,6 +8,7 @@ import chess.engine
 import pytest
 from globalPlugins.accessibleLichess.accessible_lichess.controller.controller import ChessController
 from globalPlugins.accessibleLichess.accessible_lichess.engine import service as engine_service
+from globalPlugins.accessibleLichess.accessible_lichess.engine.exploration import EngineExplorationService
 from globalPlugins.accessibleLichess.accessible_lichess.engine.models import AnalysisStatus, EngineOptions
 from globalPlugins.accessibleLichess.accessible_lichess.engine.service import EngineService
 from globalPlugins.accessibleLichess.accessible_lichess.policies.capabilities import (
@@ -876,4 +877,34 @@ def test_progressive_analysis_reports_one_preview_then_the_final_ranking(tmp_pat
 		assert len(results[1].variations) == 2
 		assert all(result.search_id == search_id for result in results)
 	finally:
+		service.shutdown()
+
+
+
+def test_active_exploration_stops_if_preview_cursor_changes(tmp_path):
+	engine = FakeEngine(block=True)
+	service = _service(engine_factory=lambda *_args, **_kwargs: engine)
+	exploration = EngineExplorationService(service)
+	cursor_current = threading.Event()
+	cursor_current.set()
+	results = []
+
+	try:
+		exploration.explore_line(
+			chess.STARTING_FEN, "preview", (1,), 2, _options(tmp_path),
+			authorize=lambda: True, is_current=lambda _: cursor_current.is_set(), callback=results.append,
+		)
+		deadline = time.monotonic() + 2
+		while engine.analysis_handle is None and time.monotonic() < deadline:
+			time.sleep(0.005)
+		assert engine.analysis_handle is not None
+		cursor_current.clear()
+		assert engine.analysis_handle.stopped.wait(1)
+		deadline = time.monotonic() + 2
+		while service.get_analysis_status() is AnalysisStatus.STOPPING and time.monotonic() < deadline:
+			time.sleep(0.005)
+		assert service.get_analysis_status() is AnalysisStatus.CANCELLED
+		assert not results
+	finally:
+		exploration.close()
 		service.shutdown()

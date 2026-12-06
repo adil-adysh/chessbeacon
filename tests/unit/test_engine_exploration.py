@@ -36,7 +36,7 @@ class ScriptedEngineService:
 		self.pending_callback = None
 		self.block = False
 
-	def start_analysis(self, board, options, *, position_id, callback=None, use_cache=False):
+	def start_analysis(self, board, options, *, position_id, callback=None, use_cache=False, request_current=None):
 		fen = board.fen()
 		if self.active:
 			raise AssertionError("overlapping engine calls")

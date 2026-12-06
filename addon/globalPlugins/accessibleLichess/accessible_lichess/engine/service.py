@@ -553,7 +553,7 @@ class EngineService:
 				threading.Thread(
 					target=self._watch_request,
 					args=(search_id, request_current, wait_finished),
-					name="ChessBeaconPrefetchGuard",
+					name="ChessBeaconSearchGuard",
 					daemon=True,
 				).start()
 			try:

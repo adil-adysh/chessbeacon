@@ -251,9 +251,15 @@ class EngineExplorationService:
 					return
 			self._on_result(job, generation, board.fen(), result)
 
+		def stage_is_current() -> bool:
+			with self._lock:
+				active = self._job is job and not job["done"] and job["generation"] == generation
+			return active and self._allowed(job)
+
 		try:
 			search_id = self._engine.start_analysis(
-				board, stage_options, position_id=stage_id, callback=receive, use_cache=True
+				board, stage_options, position_id=stage_id, callback=receive, use_cache=True,
+				request_current=stage_is_current,
 			)
 		except (PolicyError, RuntimeError, ValueError) as error:
 			self._finish(job, str(error))
