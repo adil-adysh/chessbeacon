@@ -244,6 +244,7 @@ def _make_bare_broadcast_dialog():
 	dlg._round_client = None
 	dlg._active_round_id = None
 	dlg._broadcast_game_revision = 0
+	dlg._round_generation = 0
 	dlg._resync_in_flight = set()
 	dlg._pending_resync = {}
 	dlg._last_resync_at = {}

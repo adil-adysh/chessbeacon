@@ -1,8 +1,12 @@
 from __future__ import annotations
 
 import math
+import os
+import stat
+import tempfile
 from dataclasses import dataclass, replace
 from io import StringIO
+from pathlib import Path
 
 import chess
 import chess.pgn
@@ -31,7 +35,16 @@ class LoadedGame:
 
 
 def serialize_session(session: OfflineGameSession, *, site: str = "ChessBeacon") -> str:
-	snapshot, settings, clock_history = session.persistence_state()
+	return serialize_session_state(session.persistence_state(), site=site)
+
+
+def serialize_session_state(
+	state: tuple,
+	*,
+	site: str = "ChessBeacon",
+) -> str:
+	"""Serialize one immutable persistence snapshot taken on the UI thread."""
+	snapshot, settings, clock_history = state
 	game = chess.pgn.Game()
 	initial_board = chess.Board(snapshot.initial_fen)
 	if initial_board.fen() != chess.STARTING_FEN:
@@ -279,7 +292,48 @@ def _number_header(headers: dict[str, str], key: str) -> float | None:
 
 
 def _format_pgn_clock(seconds: float) -> str:
-	hours = int(seconds // 3600)
-	minutes = int(seconds % 3600 // 60)
-	remaining = seconds % 60
-	return f"{hours}:{minutes:02}:{remaining:05.2f}"
+	total_centiseconds = max(0, round(seconds * 100))
+	hours, remainder = divmod(total_centiseconds, 360_000)
+	minutes, remainder = divmod(remainder, 6_000)
+	whole_seconds, centiseconds = divmod(remainder, 100)
+	return f"{hours}:{minutes:02}:{whole_seconds:02}.{centiseconds:02}"
+
+
+def write_pgn_atomically(
+	path: str | Path,
+	text: str,
+	*,
+	encoding: str = "utf-8",
+	newline: str = "\n",
+) -> Path:
+	"""Replace the destination only after the complete PGN is safely stored."""
+	destination = Path(path)
+	directory = destination.parent if str(destination.parent) else Path(".")
+	descriptor, temporary_name = tempfile.mkstemp(
+		prefix=f".{destination.name}.",
+		suffix=".tmp",
+		dir=directory,
+	)
+	temporary = Path(temporary_name)
+	try:
+		with os.fdopen(descriptor, "w", encoding=encoding, newline=newline) as handle:
+			handle.write(text)
+			handle.flush()
+			os.fsync(handle.fileno())
+		try:
+			mode = stat.S_IMODE(destination.stat().st_mode)
+		except OSError:
+			mode = None
+		if mode is not None:
+			try:
+				os.chmod(temporary, mode)
+			except OSError:
+				pass
+		os.replace(temporary, destination)
+	except BaseException:
+		try:
+			temporary.unlink()
+		except OSError:
+			pass
+		raise
+	return destination

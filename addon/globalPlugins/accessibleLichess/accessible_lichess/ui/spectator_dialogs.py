@@ -72,6 +72,7 @@ from ..lichess.spectator_stream import (
 )
 from ..lichess.streaming.lifecycle import StreamTerminalReason
 from ..lichess.tournament_watch import LichessTournamentClient, TournamentDiscoveryService, TournamentGame
+from ..offline.persistence import write_pgn_atomically
 from ..policies.capabilities import Capability, GameContext, PolicyAction, PolicyError, PolicyReasonCode
 from ..policies.service import PolicyRequest
 from ..presentation.announcements import (
@@ -467,6 +468,7 @@ class OfficialBroadcastsDialog(wx.Dialog):
 		self._round_client: AuthenticatedLichessClient | None = None
 		self._active_round_id: str | None = None
 		self._broadcast_game_revision = 0
+		self._round_generation = 0
 		self._resync_in_flight: set[str] = set()
 		self._pending_resync: dict[str, BroadcastGame] = {}
 		self._last_resync_at: dict[str, float] = {}
@@ -834,6 +836,7 @@ class OfficialBroadcastsDialog(wx.Dialog):
 		)
 		self._active_round_id = round_id
 		self._round_client = client
+		self._round_generation += 1
 		self._round_service = BroadcastRoundStreamService(client, round_id)
 		self._set_round_connection_status(
 			"Waiting for live updates.",
@@ -994,6 +997,7 @@ class OfficialBroadcastsDialog(wx.Dialog):
 			return
 		self._resync_in_flight.add(game_id)
 		self._last_resync_at[game_id] = now
+		generation = self._round_generation
 
 		def _worker() -> None:
 			confirmed: BroadcastGame | None = None
@@ -1012,6 +1016,7 @@ class OfficialBroadcastsDialog(wx.Dialog):
 				self._on_broadcast_resync_complete,
 				service,
 				round_id,
+				generation,
 				game_id,
 				confirmed,
 			)
@@ -1026,10 +1031,16 @@ class OfficialBroadcastsDialog(wx.Dialog):
 		self,
 		service: BroadcastRoundStreamService,
 		round_id: str,
+		generation: int,
 		game_id: str,
 		confirmed_game: BroadcastGame | None,
 	) -> None:
-		if self._closing or self._round_service is not service or self._active_round_id != round_id:
+		if (
+			self._closing
+			or self._round_service is not service
+			or self._active_round_id != round_id
+			or self._round_generation != generation
+		):
 			return
 		self._resync_in_flight.discard(game_id)
 		if confirmed_game is not None:
@@ -2984,7 +2995,7 @@ class WatchGameDialog(wx.Dialog):
 
 	def _write_pgn(self, path: Path, pgn: str, revision: int) -> None:
 		try:
-			path.write_text(pgn, encoding="utf-8")
+			write_pgn_atomically(path, pgn)
 		except OSError:
 			log.exception("Could not save spectator PGN")
 			wx.CallAfter(

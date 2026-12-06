@@ -6,6 +6,8 @@ from .persistence import (
 	parse_pgn_collection,
 	resume_game,
 	serialize_session,
+	serialize_session_state,
+	write_pgn_atomically,
 )
 
 __all__ = [
@@ -18,4 +20,6 @@ __all__ = [
 	"parse_pgn_collection",
 	"resume_game",
 	"serialize_session",
+	"serialize_session_state",
+	"write_pgn_atomically",
 ]

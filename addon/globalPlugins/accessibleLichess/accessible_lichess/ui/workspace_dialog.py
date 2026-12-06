@@ -27,6 +27,7 @@ from ..application.interaction_mode import (
 	InteractionMode,
 	historical_position_blocks_real_move,
 )
+from ..application.operations import OperationCoordinator, OperationKind
 from ..application.position_sources import (
 	MoveSubmitter,
 	OfflineGamePositionSource,
@@ -93,7 +94,13 @@ from ..lichess.streams import (
 	apply_account_stream_state,
 )
 from ..offline.game_settings import GameSettings, OpponentKind, PlayerColor
-from ..offline.persistence import LoadedGame, parse_pgn_collection, resume_game, serialize_session
+from ..offline.persistence import (
+	LoadedGame,
+	parse_pgn_collection,
+	resume_game,
+	serialize_session_state,
+	write_pgn_atomically,
+)
 from ..offline.preferences import save_game_preferences
 from ..policies.capabilities import Capability, GameContext, PolicyAction, PolicyError
 from ..policies.service import (
@@ -238,6 +245,7 @@ class ChessDialog(wx.Dialog):
 		self._focus_policy = FocusPolicy()
 		self._speech = speech or SpeechCoordinator()
 		self._speech_session_id = f"workspace-{uuid4().hex}"
+		self._operations = OperationCoordinator(self._speech_session_id)
 		self._position_source: OfflineGamePositionSource | OnlineGamePositionSource | PGNReviewPositionSource | None = (
 			OfflineGamePositionSource(
 				self.session,
@@ -543,6 +551,7 @@ class ChessDialog(wx.Dialog):
 		source: OfflineGamePositionSource | OnlineGamePositionSource | PGNReviewPositionSource | None,
 		history_navigator=None,
 	) -> None:
+		self._operations.advance_generation()
 		previous = self._position_source
 		self._position_source = source
 		if source is None:
@@ -2354,13 +2363,24 @@ class ChessDialog(wx.Dialog):
 		finally:
 			dialog.Destroy()
 		revision = session.snapshot.position_revision
+		ticket = self._operations.begin(OperationKind.PGN_SAVE, identity=str(path))
+		self._operations.start(ticket)
+		persistence_state = session.persistence_state()
 
 		def finish(success: bool, error_message: str | None = None) -> None:
 			if self._engine_shutdown:
 				return
-			still_current = session is not self.session or session.snapshot.position_revision == revision
-			if success and still_current and session is self.session:
+			still_current = (
+				session is self.session
+				and self._operations.is_valid(ticket)
+				and session.persistence_state() == persistence_state
+			)
+			if success and still_current:
+				self._operations.complete(ticket)
 				self._dirty = False
+				self._last_saved_revision = revision
+			elif not success:
+				self._operations.fail(ticket)
 			if error_message:
 				self._announce(error_message)
 			elif success and not still_current:
@@ -2369,16 +2389,14 @@ class ChessDialog(wx.Dialog):
 
 		def worker() -> None:
 			try:
-				pgn = serialize_session(session)
-				with open(path, "w", encoding="utf-8", newline="\n") as pgn_file:
-					pgn_file.write(pgn)
+				pgn = serialize_session_state(persistence_state)
+				write_pgn_atomically(path, pgn)
 				wx.CallAfter(finish, True)
 			except (OSError, ValueError) as error:
 				log.warning("Could not save offline game: %s", error)
 				wx.CallAfter(finish, False, "Unable to save the PGN file.")
 
 		threading.Thread(target=worker, name="ChessBeaconPgnSave", daemon=True).start()
-		self._last_saved_revision = revision
 
 	def _open_pgn_collection(self, action: Literal["review", "resume"]) -> None:
 		dialog = wx.FileDialog(
@@ -3316,31 +3334,46 @@ class ChessDialog(wx.Dialog):
 		if game_id is None or self._history is None:
 			return
 		history = self._history
+		ticket = self._operations.begin(OperationKind.GAME_IMPORT, identity=game_id)
+		self._operations.start(ticket)
 		self._announce("Importing completed game.")
 
 		def fetch() -> None:
 			try:
 				pgn = history.fetch_game(game_id)
 			except (LichessAPIError, OSError, ValueError) as error:
-				wx.CallAfter(self._announce_online_action, f"Could not import game. {error}")
+				wx.CallAfter(self._on_history_import_failed, ticket, str(error))
 				return
-			wx.CallAfter(self._load_history_pgn, pgn)
+			wx.CallAfter(self._load_history_pgn, ticket, pgn)
 
 		self._start_online_worker(fetch, "ChessBeaconHistoryImport")
 
-	def _load_history_pgn(self, pgn: str) -> None:
-		if self._online_closed:
+	def _on_history_import_failed(self, ticket, message: str) -> None:
+		if self._online_closed or self._engine_shutdown:
+			return
+		if not self._operations.is_valid(ticket):
+			return
+		self._operations.fail(ticket)
+		self._announce_online_action(f"Could not import game. {message}")
+
+	def _load_history_pgn(self, ticket, pgn: str) -> None:
+		if self._online_closed or self._engine_shutdown:
+			self._operations.cancel(OperationKind.GAME_IMPORT)
+			return
+		if not self._operations.is_valid(ticket):
 			return
 		try:
 			review = PGNReview.from_text(pgn)
 			self.controller.load_review(review)
 		except ValueError as error:
+			self._operations.fail(ticket)
 			self._announce(f"Could not open imported game. {error}")
 			return
 		pgn_source = PGNReviewPositionSource(
 			review,
 			fork_review=False,
 		)
+		self._operations.complete(ticket)
 		self._bind_position_source(pgn_source, pgn_source)
 		self._render_all()
 		self._announce("Completed game imported for offline review.")

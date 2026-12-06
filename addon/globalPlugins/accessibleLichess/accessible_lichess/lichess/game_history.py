@@ -6,6 +6,7 @@ from urllib.parse import quote
 
 from ..chess_core.pgn import PGNReview
 from ..controller.controller import ChessController
+from ..offline.persistence import write_pgn_atomically
 
 PGN_ACCEPT = "application/x-chess-pgn"
 
@@ -26,9 +27,7 @@ class LichessGameHistory:
 	def save_game(self, game_id: str, path: str | Path) -> Path:
 		pgn = self._fetch_game(game_id)
 		PGNReview.from_text(pgn)
-		destination = Path(path)
-		destination.write_text(pgn, encoding="utf-8")
-		return destination
+		return write_pgn_atomically(path, pgn)
 
 	def open_user_games(self, username: str, *, limit: int = 50):
 		if not username or not username.strip():

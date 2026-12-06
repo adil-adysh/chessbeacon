@@ -1,3 +1,5 @@
+import os
+
 import globalPlugins.accessibleLichess  # noqa: F401 - adds the bundled chess package to sys.path
 import pytest
 from globalPlugins.accessibleLichess.accessible_lichess.engine.models import EngineOptions
@@ -8,9 +10,12 @@ from globalPlugins.accessibleLichess.accessible_lichess.offline.game_settings im
 )
 from globalPlugins.accessibleLichess.accessible_lichess.offline.persistence import (
 	UnsupportedResumeError,
+	_format_pgn_clock,
 	parse_pgn_collection,
 	resume_game,
 	serialize_session,
+	serialize_session_state,
+	write_pgn_atomically,
 )
 from globalPlugins.accessibleLichess.accessible_lichess.sessions.models import SessionStatus
 from globalPlugins.accessibleLichess.accessible_lichess.sessions.offline import OfflineGameSession
@@ -208,3 +213,48 @@ def test_failed_parse_leaves_active_session_unchanged():
 
 	assert games[0].error is not None
 	assert session.snapshot == before
+
+@pytest.mark.parametrize(
+	("seconds", "expected"),
+	[
+		(0, "0:00:00.00"),
+		(0.006, "0:00:00.01"),
+		(59.999, "0:01:00.00"),
+		(60, "0:01:00.00"),
+		(3599.999, "1:00:00.00"),
+		(3600, "1:00:00.00"),
+		(-1, "0:00:00.00"),
+	],
+)
+def test_pgn_clock_rounds_centiseconds_before_splitting(seconds, expected):
+	assert _format_pgn_clock(seconds) == expected
+
+
+def test_serialize_session_state_matches_serialize_session():
+	session = OfflineGameSession(GameSettings(OpponentKind.HUMAN, PlayerColor.WHITE))
+	assert serialize_session_state(session.persistence_state()) == serialize_session(session)
+
+
+def test_atomic_pgn_write_replaces_destination_without_leftover_temp_files(tmp_path):
+	path = tmp_path / "game.pgn"
+	path.write_text("old", encoding="utf-8")
+
+	write_pgn_atomically(path, "new")
+
+	assert path.read_text(encoding="utf-8") == "new"
+	assert [entry.name for entry in tmp_path.iterdir()] == ["game.pgn"]
+
+
+def test_atomic_pgn_write_failure_preserves_the_previous_file(tmp_path, monkeypatch):
+	path = tmp_path / "game.pgn"
+	path.write_text("old", encoding="utf-8")
+
+	def fail_replace(*_args):
+		raise OSError("disk full")
+
+	monkeypatch.setattr(os, "replace", fail_replace)
+	with pytest.raises(OSError):
+		write_pgn_atomically(path, "new")
+
+	assert path.read_text(encoding="utf-8") == "old"
+	assert [entry.name for entry in tmp_path.iterdir()] == ["game.pgn"]
