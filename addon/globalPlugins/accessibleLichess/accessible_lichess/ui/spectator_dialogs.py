@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import dataclasses
 import threading
+from collections.abc import Callable
 from pathlib import Path
 from typing import Protocol
 from uuid import uuid4
@@ -454,7 +456,11 @@ class OfficialBroadcastsDialog(wx.Dialog):
 		self._search_page = 1
 		self._list_accessibility: list[wx.Accessible] = []
 		self._round_service: BroadcastRoundStreamService | None = None
+		self._active_round_id: str | None = None
+		self._broadcast_game_revision = 0
 		self._round_connection_status = "Waiting for live updates."
+		self._round_retry_available = False
+		self._round_retry_connecting = False
 		self._watcher: WatchGameDialog | None = None
 		self._loading = False
 		self._closing = False
@@ -776,6 +782,15 @@ class OfficialBroadcastsDialog(wx.Dialog):
 			)
 			self._workspace.connect_account()
 			return
+		round_item = self._rounds[index]
+		self._games.clear()
+		self.game_list.Clear()
+		self.watch_button.Disable()
+		if not self._start_round_stream(client, round_item.id):
+			return
+		self._set_status(f"Following live PGN updates for {round_item.name}…", announce=True)
+
+	def _start_round_stream(self, client: AuthenticatedLichessClient, round_id: str) -> bool:
 		if self._round_service is not None:
 			previous, self._round_service = self._round_service, None
 			threading.Thread(
@@ -783,19 +798,44 @@ class OfficialBroadcastsDialog(wx.Dialog):
 				name="ChessBeaconBroadcastRoundSwitch",
 				daemon=True,
 			).start()
-		round_item = self._rounds[index]
-		self._games.clear()
-		self.game_list.Clear()
-		self.watch_button.Disable()
-		self._round_service = BroadcastRoundStreamService(client, round_item.id)
-		self._set_round_connection_status("Waiting for live updates.")
+		self._active_round_id = round_id
+		self._round_service = BroadcastRoundStreamService(client, round_id)
+		self._set_round_connection_status(
+			"Waiting for live updates.",
+			retry_available=False,
+			retry_connecting=True,
+		)
 		try:
 			self._round_service.start()
 		except RuntimeError as error:
-			self._set_round_connection_status("Could not start the broadcast stream.")
+			self._set_round_connection_status(
+				"Could not start the broadcast stream.",
+				retry_available=True,
+				retry_connecting=False,
+			)
 			self._set_status(str(error), announce=True)
+			return False
+		return True
+
+	def _retry_round_stream(self) -> None:
+		if self._closing or self._active_round_id is None or not self._round_retry_available:
 			return
-		self._set_status(f"Following live PGN updates for {round_item.name}…", announce=True)
+		client = self._auth_client()
+		if client is None:
+			self._set_round_connection_status(
+				"Sign-in required to retry the broadcast stream.",
+				retry_available=True,
+				retry_connecting=False,
+			)
+			self._set_status(
+				"Retrying the broadcast stream requires a connected Lichess account with study:read.",
+				announce=True,
+			)
+			self._workspace.connect_account()
+			return
+		if not self._start_round_stream(client, self._active_round_id):
+			return
+		self._set_status("Reconnecting to the official broadcast round stream…", announce=True)
 
 	def _poll_round_stream(self, _event: wx.TimerEvent) -> None:
 		state = self._workspace.account_control_state
@@ -808,44 +848,88 @@ class OfficialBroadcastsDialog(wx.Dialog):
 				f"Lichess account: {account_control_presentation(state).status}.",
 				source="official-broadcast-account",
 			)
-		if self._round_service is None:
+		service = self._round_service
+		if service is None:
 			return
-		for event in self._round_service.drain_events():
-			if self._closing:
+		for event in service.drain_events():
+			if self._closing or self._round_service is not service:
 				return
 			if event.kind == "game" and event.game is not None:
-				self._games[event.game.game_id] = event.game
+				existing = self._games.get(event.game.game_id)
+				if existing is not None and len(event.game.uci_moves) < len(existing.uci_moves):
+					continue
+				self._broadcast_game_revision += 1
+				game = dataclasses.replace(event.game, revision=self._broadcast_game_revision)
+				self._games[game.game_id] = game
 				selected = self.game_list.GetSelection()
 				selected_id = self._game_id_at(selected)
-				self.game_list.Set([game.label for game in self._games.values()])
+				self.game_list.Set([g.label for g in self._games.values()])
 				if selected_id in self._games:
 					self.game_list.SetSelection(list(self._games).index(selected_id))
 				elif self.game_list.GetCount() == 1:
 					self.game_list.SetSelection(0)
 				self.watch_button.Enable(self.game_list.GetSelection() != wx.NOT_FOUND)
 				if self._watcher is not None:
-					self._watcher.apply_broadcast_game(event.game)
-				self._set_round_connection_status("Connected.")
-				self._set_status(f"Received live update for {event.game.white} versus {event.game.black}.")
+					self._watcher.apply_broadcast_game(game)
+				self._set_round_connection_status(
+					"Connected.",
+					retry_available=False,
+					retry_connecting=False,
+				)
+				self._set_status(f"Received live update for {game.white} versus {game.black}.")
 			elif event.kind == "error":
-				self._set_round_connection_status("Disconnected. Last confirmed position is available.")
+				self._set_round_connection_status(
+					"Disconnected. Last confirmed position is available.",
+					retry_available=True,
+					retry_connecting=False,
+				)
+				retry_hint = (
+					"Use Retry broadcast to reconnect."
+					if self._watcher is not None
+					else "Load the selected round again to retry."
+				)
 				self._set_status(
-					f"Broadcast stream failed: {event.message or 'Lichess returned an error.'} "
-					"Load the selected round again to retry.",
+					f"Broadcast stream failed: {event.message or 'Lichess returned an error.'} {retry_hint}",
 					announce=True,
 				)
 			elif event.kind == "complete":
-				self._set_round_connection_status("Stream ended. Last confirmed position is available.")
+				self._set_round_connection_status(
+					"Stream ended. Last confirmed position is available.",
+					retry_available=True,
+					retry_connecting=False,
+				)
+				retry_hint = (
+					"Use Retry broadcast to reconnect."
+					if self._watcher is not None
+					else "Load the selected round again to reconnect."
+				)
 				self._set_status(
-					"Broadcast round stream ended. Load the selected round again to reconnect.",
+					f"Broadcast round stream ended. {retry_hint}",
 					announce=True,
 				)
 
-	def _set_round_connection_status(self, status: str) -> None:
-		if self._round_connection_status != status:
+	def _set_round_connection_status(
+		self,
+		status: str,
+		*,
+		retry_available: bool | None = None,
+		retry_connecting: bool | None = None,
+	) -> None:
+		changed = self._round_connection_status != status
+		if retry_available is not None and self._round_retry_available != retry_available:
+			self._round_retry_available = retry_available
+			changed = True
+		if retry_connecting is not None and self._round_retry_connecting != retry_connecting:
+			self._round_retry_connecting = retry_connecting
+			changed = True
+		if changed:
 			self._round_connection_status = status
 			if self._watcher is not None:
-				self._watcher.set_broadcast_connection_status(status)
+				self._watcher.set_broadcast_connection_status(
+					status,
+					retry_available=self._round_retry_available,
+					retry_connecting=self._round_retry_connecting,
+				)
 
 	def _game_id_at(self, index: int) -> str | None:
 		ids = tuple(self._games)
@@ -866,9 +950,14 @@ class OfficialBroadcastsDialog(wx.Dialog):
 			self._speech,
 			broadcast_game=game,
 			analysis_job_manager=self._workspace.analysis_job_manager,
+			on_retry_broadcast=self._retry_round_stream,
 		)
 		self._watcher = watcher
-		watcher.set_broadcast_connection_status(self._round_connection_status)
+		watcher.set_broadcast_connection_status(
+			self._round_connection_status,
+			retry_available=self._round_retry_available,
+			retry_connecting=self._round_retry_connecting,
+		)
 		try:
 			watcher.ShowModal()
 		finally:
@@ -922,6 +1011,7 @@ class WatchGameDialog(wx.Dialog):
 		speech: SpeechCoordinator | None = None,
 		broadcast_game: BroadcastGame | None = None,
 		analysis_job_manager: AnalysisJobManager | None = None,
+		on_retry_broadcast: Callable[[], None] | None = None,
 	):
 		title = "Watch Official Broadcast Game" if broadcast_game is not None else "Watch Lichess Game"
 		super().__init__(parent, title=title, size=(1120, 760), style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER)
@@ -929,6 +1019,7 @@ class WatchGameDialog(wx.Dialog):
 		self._engine_options = engine_options
 		self._speech = speech or SpeechCoordinator()
 		self._broadcast_mode = broadcast_game is not None
+		self._on_retry_broadcast = on_retry_broadcast
 		self._speech_session_id = f"spectator-{game_id}-{uuid4().hex}"
 		self._analysis_job_workspace_id = self._speech_session_id
 		self.analysis_job_manager = analysis_job_manager or AnalysisJobManager()
@@ -1000,6 +1091,13 @@ class WatchGameDialog(wx.Dialog):
 		)
 		self.connection_info.SetName("Spectator connection state")
 		root.Add(self.connection_info, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 8)
+		self.retry_broadcast_button: wx.Button | None = None
+		if self._broadcast_mode:
+			self.retry_broadcast_button = wx.Button(self, label="Retry broadcast")
+			self.retry_broadcast_button.SetName("Retry official broadcast round stream")
+			self.retry_broadcast_button.Bind(wx.EVT_BUTTON, self._on_retry_broadcast_clicked)
+			self.retry_broadcast_button.Hide()
+			root.Add(self.retry_broadcast_button, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
 		self.position_info = wx.StaticText(self, label="Waiting for the first spectator position")
 		self.position_info.SetName("Currently viewed game position and live review state")
 		root.Add(self.position_info, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 8)
@@ -1245,9 +1343,28 @@ class WatchGameDialog(wx.Dialog):
 				revision=game.revision,
 			)
 
-	def set_broadcast_connection_status(self, status: str) -> None:
+	def _on_retry_broadcast_clicked(self, _event: wx.CommandEvent) -> None:
+		if self._closing or self._on_retry_broadcast is None:
+			return
+		self._on_retry_broadcast()
+
+	def set_broadcast_connection_status(
+		self,
+		status: str,
+		*,
+		retry_available: bool = False,
+		retry_connecting: bool = False,
+	) -> None:
 		if self._broadcast_mode and not self._closing:
 			self.connection_info.SetLabel(f"Broadcast connection: {status}")
+			if self.retry_broadcast_button is not None:
+				show_retry = retry_available or retry_connecting
+				enable_retry = retry_available and not retry_connecting
+				if (not show_retry or not enable_retry) and wx.Window.FindFocus() is self.retry_broadcast_button:
+					self.square_buttons[self._focused_square].SetFocus()
+				self.retry_broadcast_button.Show(show_retry)
+				self.retry_broadcast_button.Enable(enable_retry)
+				self.Layout()
 
 	def _reconcile_export_history(self) -> None:
 		if self._spectator_history is None or self._last_snapshot is None or self.cursor.view.history_available:
