@@ -240,6 +240,30 @@ def test_stream_rate_limit_closes_response_and_applies_client_cooldown() -> None
 	assert len(responses) == 1
 
 
+@pytest.mark.parametrize("retry_after", ["Infinity", "inf", "nan", "-1", "abc", ""])
+def test_non_finite_retry_after_cannot_poison_authenticated_client(retry_after: str) -> None:
+	clock = [10.0]
+	responses = [response(429, b"{}", {"Retry-After": retry_after}), response(200, b'{"ok":true}')]
+
+	def transport(*_args) -> HTTPResponse:
+		return responses.pop(0)
+
+	client = AuthenticatedLichessClient("secret-token", transport=transport, clock=lambda: clock[0])
+	with pytest.raises(LichessRateLimitError):
+		client.get_json("/api/account")
+
+	# The fallback cooldown is finite and the client recovers instead of raising OverflowError.
+	clock[0] = 10.0 + 60.5
+	assert client.get_json("/api/account") == {"ok": True}
+
+
+def test_infinite_stored_cooldown_is_repaired_before_the_next_request() -> None:
+	client = AuthenticatedLichessClient("secret-token", transport=lambda *_args: response(200, b"{}"))
+	client._cooldown_until = float("inf")
+	with pytest.raises(LichessRateLimitError):
+		client.get_json("/api/account")
+
+
 def test_urllib_streaming_transport_sets_read_timeout_after_connect(monkeypatch):
 	import http.client
 

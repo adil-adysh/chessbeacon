@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -10,6 +11,7 @@ from time import monotonic
 from typing import Any, Self
 from urllib.parse import quote, urlencode
 
+from .streaming.rate_limit import DEFAULT_RATE_LIMIT_COOLDOWN_SECONDS, rate_limit_cooldown
 from .transport import (
 	HTTPResponse,
 	RequestTransport,
@@ -385,9 +387,7 @@ class AuthenticatedLichessClient:
 			raise LichessTimeoutError("Timed out waiting to open a Lichess stream")
 		response: HTTPResponse | None = None
 		try:
-			remaining = self._cooldown_until - self._clock()
-			if remaining > 0:
-				raise LichessRateLimitError(str(max(1, int(remaining + 0.999))))
+			self._raise_if_cooling_down()
 			try:
 				if read_timeout is not None and self._transport is urllib_request_transport:
 					response = urllib_streaming_transport(
@@ -429,9 +429,7 @@ class AuthenticatedLichessClient:
 			raise LichessTimeoutError("Timed out waiting for another Lichess request to finish")
 		response: HTTPResponse | None = None
 		try:
-			remaining = self._cooldown_until - self._clock()
-			if remaining > 0:
-				raise LichessRateLimitError(str(max(1, int(remaining + 0.999))))
+			self._raise_if_cooling_down()
 			try:
 				response = self._transport(
 					BASE_URL + path,
@@ -465,12 +463,17 @@ class AuthenticatedLichessClient:
 	def _raise_http_error(self, response: HTTPResponse) -> None:
 		if response.status_code == 429:
 			retry_after = next((v for k, v in response.headers.items() if k.lower() == "retry-after"), None)
-			try:
-				cooldown = max(1.0, float(retry_after)) if retry_after is not None else 60.0
-			except ValueError:
-				cooldown = 60.0
-			self._cooldown_until = self._clock() + cooldown
+			self._cooldown_until = self._clock() + rate_limit_cooldown(retry_after, floor=1.0)
 		LichessClient._raise_http_error(response)
+
+	def _raise_if_cooling_down(self) -> None:
+		"""Reject requests during a rate-limit cooldown without ever doing unbounded math."""
+		remaining = self._cooldown_until - self._clock()
+		if not math.isfinite(remaining):
+			remaining = DEFAULT_RATE_LIMIT_COOLDOWN_SECONDS
+			self._cooldown_until = self._clock() + remaining
+		if remaining > 0:
+			raise LichessRateLimitError(str(max(1, math.ceil(remaining))))
 
 	@staticmethod
 	def _validate_path(path: str) -> None:

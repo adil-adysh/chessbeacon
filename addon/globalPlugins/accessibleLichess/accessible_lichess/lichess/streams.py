@@ -15,6 +15,7 @@ from ..policies.service import PolicyService
 from .client import LichessHTTPError, LichessRateLimitError
 from .models import OnlineGameSnapshot
 from .online_session import AccountRefreshFence, OnlineGameSession
+from .streaming.rate_limit import rate_limit_cooldown
 
 log = logging.getLogger(__name__)
 
@@ -362,7 +363,4 @@ class OnlineGameStreamService:
 
 
 def _rate_limit_delay(error: LichessRateLimitError, fallback: float) -> float:
-	try:
-		return max(fallback, float(error.retry_after)) if error.retry_after is not None else max(fallback, 60.0)
-	except ValueError:
-		return max(fallback, 60.0)
+	return rate_limit_cooldown(error.retry_after, floor=max(fallback, 1.0))

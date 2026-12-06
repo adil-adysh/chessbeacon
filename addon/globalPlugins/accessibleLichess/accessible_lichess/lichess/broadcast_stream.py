@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import math
 import queue
 import threading
 from dataclasses import dataclass, replace
@@ -16,6 +15,7 @@ from .client import (
 	LichessRateLimitError,
 	LichessTimeoutError,
 )
+from .streaming.retry_policy import Backoff, RetryPolicy, classify_stream_failure
 
 BROADCAST_STREAM_READ_TIMEOUT_SECONDS = 75.0
 
@@ -224,14 +224,14 @@ def _retry_delay_seconds(
 	base_delay: float,
 	max_delay: float,
 ) -> float:
-	delay = min(base_delay * (2 ** max(0, attempt - 1)), max_delay)
-	if isinstance(error, LichessRateLimitError):
-		try:
-			retry_after = float(error.retry_after) if error.retry_after is not None else 60.0
-		except (TypeError, ValueError):
-			retry_after = 60.0
-		if not math.isfinite(retry_after):
-			retry_after = 60.0
-		cooldown = max(1.0, retry_after)
-		delay = max(delay, cooldown)
-	return delay
+	policy = RetryPolicy(
+		base_delay=base_delay,
+		max_delay=max_delay,
+		backoff=Backoff.EXPONENTIAL,
+		rate_limit_floor=1.0,
+	)
+	return policy.failure_delay(
+		classify_stream_failure(error),
+		attempt=attempt,
+		retry_after=getattr(error, "retry_after", None),
+	)

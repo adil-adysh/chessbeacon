@@ -16,6 +16,7 @@ from .spectator import (
 	parse_game_id,
 	parse_spectator_event,
 )
+from .streaming.rate_limit import rate_limit_cooldown
 
 
 class SpectatorConnectionState(str, Enum):
@@ -377,7 +378,4 @@ def _capture_from_transition(previous_fen: str, last_move: str) -> bool | None:
 
 
 def _rate_limit_delay(error: LichessRateLimitError, fallback: float) -> float:
-	try:
-		return max(60.0, fallback, float(error.retry_after)) if error.retry_after is not None else max(fallback, 60.0)
-	except ValueError:
-		return max(fallback, 60.0)
+	return rate_limit_cooldown(error.retry_after, floor=max(60.0, fallback))
