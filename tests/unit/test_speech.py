@@ -1,3 +1,5 @@
+import pytest
+
 from addon.globalPlugins.accessibleLichess.accessible_lichess.controller.interaction_mode import (
 	InteractionMode,
 )
@@ -48,6 +50,17 @@ def test_mode_and_exploration_speech_is_concise_and_partial_is_explicit() -> Non
 	)
 	assert format_exploration_request((2, 1), 4) == "Exploring rank 2 then rank 1 for 4 plies."
 	assert format_exploration_request((), 8, line_count=4) == "Exploring up to 4 engine lines for 8 plies."
+
+
+def test_continued_exploration_speech_names_the_ply_it_continues_from() -> None:
+	assert format_exploration_request((1, 2), 4, continued_from_ply=6) == (
+		"Exploring rank 1 then rank 2 for 4 plies. Continuing from the current line position at ply 6."
+	)
+	assert format_exploration_request((), 8, line_count=2, continued_from_ply=3) == (
+		"Exploring up to 2 engine lines for 8 plies. Continuing from the current line position at ply 3."
+	)
+	with pytest.raises(ValueError, match="positive ply"):
+		format_exploration_request((1,), 4, continued_from_ply=0)
 
 
 def test_same_semantic_event_is_announced_once_per_session_revision() -> None:

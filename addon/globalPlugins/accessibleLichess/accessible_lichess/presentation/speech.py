@@ -120,19 +120,33 @@ def format_exploration_summary(result: ExplorationResult) -> str:
 
 
 def format_exploration_request(
-	rank_path: tuple[int, ...], requested_plies: int, *, line_count: int | None = None
+	rank_path: tuple[int, ...],
+	requested_plies: int,
+	*,
+	line_count: int | None = None,
+	continued_from_ply: int | None = None,
 ) -> str:
 	if requested_plies < 1:
 		raise ValueError("Requested exploration length must be positive")
+	if continued_from_ply is not None and continued_from_ply < 1:
+		raise ValueError("Continued exploration must start at a positive ply")
+	continuation = (
+		f" Continuing from the current line position at ply {continued_from_ply}."
+		if continued_from_ply is not None
+		else ""
+	)
 	length = f"{requested_plies} {'ply' if requested_plies == 1 else 'plies'}"
 	if line_count is not None:
 		if line_count < 1:
 			raise ValueError("Requested line count must be positive")
-		return f"Exploring up to {line_count} engine {'line' if line_count == 1 else 'lines'} for {length}."
+		return (
+			f"Exploring up to {line_count} engine {'line' if line_count == 1 else 'lines'} "
+			f"for {length}.{continuation}"
+		)
 	if not rank_path or any(rank < 1 for rank in rank_path):
 		raise ValueError("Exploration rank path must contain positive ranks")
 	path = " then ".join(f"rank {rank}" for rank in rank_path)
-	return f"Exploring {path} for {length}."
+	return f"Exploring {path} for {length}.{continuation}"
 
 
 def format_exploration_line(line: ExplorationLineResult | Variation) -> str:

@@ -69,7 +69,7 @@ Press **I**, type one command, then press Enter. Escape returns to the selected 
 | `prev`, `next` | Navigate one move backward / forward in PGN or online-game history. |
 | `prev line`, `next line` | In Analyze, step backward/forward through the selected staged line; otherwise select the previous / next engine PV variation. |
 | `view`, `analyze`, `play` | Switch interaction mode. Analyze creates or resumes a separate branch; View is read-only; Play routes moves through the owning game session. |
-| `line 2>1(4)`, `nextline 1(4)` | Search a rank path on successive positions, then search the remaining continuation. The `m` suffix counts full moves, e.g. `line 1(4m)`. |
+| `line 2>1(4)`, `nextline 1(4)` | Search a rank path on successive positions, then search the remaining continuation. With a line preview open, the search starts at the displayed ply instead of the original position. The `m` suffix counts full moves, e.g. `line 1(4m)`. |
 | `lines 4(8)` | Explore up to four returned MultiPV candidates for eight plies, with a separate final-position evaluation per line. |
 | `selectline 2`, `readline` | Select an available engine rank and explicitly read its full SAN line. Selection announces a concise summary only. |
 | `branch`, `branch 2`, `redo [N]` | Announce saved child SAN choices, select one, or continue through the preferred branch. |

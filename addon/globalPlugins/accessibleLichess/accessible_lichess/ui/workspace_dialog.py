@@ -23,6 +23,7 @@ from ..application.commands import BoardCommand, CommandKind, CommandResult
 from ..application.diagnostics import DiagnosticSink
 from ..application.engine_line_viewer import EngineLineViewer, PreviewCursor
 from ..application.exploration_dsl import ExplorationRequest
+from ..application.exploration_origin import resolve_exploration_origin
 from ..application.interaction_mode import (
 	InteractionMode,
 	historical_position_blocks_real_move,
@@ -1542,18 +1543,25 @@ class ChessDialog(wx.Dialog):
 			if not self._guard_analysis_mode():
 				return False
 			viewer = self._variation_navigator
-			preview = PreviewCursor.capture(viewer) if name == "analysis_nextline" and viewer is not None else None
-			if preview is None:
-				self._leave_variation()
 			branch = self.analysis_modes.active_branch if self.controller.interaction_mode is InteractionMode.ANALYZE else None
 			if self.controller.interaction_mode is InteractionMode.ANALYZE and branch is None:
 				raise ValueError("Analysis branch is unavailable")
 			if branch is not None and not self._can_edit_hypothetical():
 				raise self._source_capability_denial(Capability.HYPOTHETICAL_BRANCH_EDITING)
-			root_board = branch.board if branch is not None else self.controller.board.board.copy(stack=True)
-			root_fen = root_board.fen()
-			position_id = branch.position_id if branch is not None else self.controller.position_id
-			base_node_id = branch.current_node_id if branch is not None else None
+			origin = resolve_exploration_origin(
+				viewer=viewer,
+				branch=branch,
+				source_board=self.controller.board.board.copy(stack=True),
+				source_position_id=self.controller.position_id,
+			)
+			if origin.preview is None:
+				self._leave_variation()
+				self.analysis_modes.clear_exploration_lines()
+			preview = origin.preview
+			root_board = origin.board
+			root_fen = origin.root_fen
+			position_id = origin.position_id
+			base_node_id = origin.base_node_id
 			authorization_context = self.controller.context
 			policy_revision = self.controller.policy_service.engine_authorization_revision(
 				authorization_context
@@ -1562,10 +1570,6 @@ class ChessDialog(wx.Dialog):
 				branch.source_session_id if branch is not None else self._analysis_job_source_identity()
 			)
 			plies = request.plies
-			if preview is None:
-				self.analysis_modes.clear_exploration_lines()
-			else:
-				root_board = preview.viewer.board
 			self.engine_controller.stop_analysis()
 			is_current = lambda searched_position_id: (
 				self.controller.context is authorization_context
@@ -1595,7 +1599,9 @@ class ChessDialog(wx.Dialog):
 			)
 			if request.line_count is not None:
 				count = request.line_count
-				request_speech = format_exploration_request((), plies, line_count=count)
+				request_speech = format_exploration_request(
+					(), plies, line_count=count, continued_from_ply=origin.continued_from_ply
+				)
 				self.analysis_orchestrator.start_exploration(
 					root_board,
 					position_id,
@@ -1611,7 +1617,9 @@ class ChessDialog(wx.Dialog):
 				)
 			else:
 				rank_path = request.rank_path
-				request_speech = format_exploration_request(rank_path, plies)
+				request_speech = format_exploration_request(
+					rank_path, plies, continued_from_ply=origin.continued_from_ply
+				)
 				self.analysis_orchestrator.start_exploration(
 					root_board,
 					position_id,
