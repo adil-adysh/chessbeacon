@@ -84,7 +84,6 @@ from ..lichess.online_session import (
 	AccountRefreshFence,
 	OnlineGameSession,
 )
-from ..lichess.streaming.lifecycle import StreamTerminalReason
 from ..lichess.streams import (
 	AccountConnectionState,
 	AccountEvent,
@@ -123,6 +122,11 @@ from ..presentation.announcements import (
 	summary_announcement,
 )
 from ..presentation.board_view import BoardViewDriver, apply_display_projection
+from ..presentation.connection_status import (
+	plan_account_connection_announcement,
+	plan_game_connection_announcement,
+	plan_pgn_export_message,
+)
 from ..presentation.inspection import describe_inspection
 from ..presentation.speech import (
 	AnnouncementCategory,
@@ -1223,6 +1227,17 @@ class ChessDialog(wx.Dialog):
 	def _announce_if_open(self, text: str) -> None:
 		if not self._engine_shutdown:
 			self._announce(text)
+
+	def _announce_connection(self, announcement) -> None:
+		if announcement is None:
+			return
+		self._announce(
+			announcement.text,
+			category=announcement.category,
+			priority=announcement.priority,
+			event_id=announcement.event_id,
+			revision=self._online_event_revision,
+		)
 
 	def _announce_square(self) -> None:
 		self._announce(
@@ -2384,7 +2399,7 @@ class ChessDialog(wx.Dialog):
 			if error_message:
 				self._announce(error_message)
 			elif success and not still_current:
-				self._announce("The game changed while it was being saved. Save again before replacing it.")
+				self._announce(plan_pgn_export_message(saved=False, superseded=True))
 			on_complete(success and still_current)
 
 		def worker() -> None:
@@ -3438,37 +3453,32 @@ class ChessDialog(wx.Dialog):
 			if account_state is AccountConnectionState.RECONNECTING and self._last_account_connection is not account_state:
 				self.controller.policy_service.mark_account_activity_unknown()
 				self._schedule_active_game_marker_persist()
-				self._announce(
-					"Lichess account stream disconnected. Reconnecting.",
-					category=AnnouncementCategory.APPLICATION_STATE,
-					event_id="account-connection",
-					revision=self._online_event_revision,
+				self._announce_connection(
+					plan_account_connection_announcement(
+						self._last_account_connection.value if self._last_account_connection is not None else None,
+						account_state.value,
+					)
 				)
 			elif account_state is AccountConnectionState.CONNECTED and self._last_account_connection is AccountConnectionState.RECONNECTING:
 				self.controller.policy_service.mark_account_activity_unknown()
 				self._schedule_active_game_marker_persist()
-				self._announce(
-					"Lichess account stream reconnected.",
-					category=AnnouncementCategory.APPLICATION_STATE,
-					event_id="account-connection",
-					revision=self._online_event_revision,
+				self._announce_connection(
+					plan_account_connection_announcement(
+						AccountConnectionState.RECONNECTING.value,
+						account_state.value,
+					)
 				)
 				self._refresh_lichess_lists()
 			elif account_state is AccountConnectionState.FAILED and self._last_account_connection is not account_state:
 				self.controller.policy_service.mark_account_activity_unknown()
 				self._schedule_active_game_marker_persist()
 				reason = self._account_events.terminal_reason
-				if reason is StreamTerminalReason.AUTHENTICATION:
-					message = "Lichess sign-in is no longer valid. Sign in again, then refresh challenges and games."
-				elif reason is StreamTerminalReason.PERMISSION:
-					message = "Lichess refused access to account events for this token. Sign in again with the required scope."
-				else:
-					message = "Lichess account stream could not reconnect. Refresh challenges and games manually."
-				self._announce(
-					message,
-					category=AnnouncementCategory.APPLICATION_STATE,
-					event_id="account-connection",
-					revision=self._online_event_revision,
+				self._announce_connection(
+					plan_account_connection_announcement(
+						self._last_account_connection.value if self._last_account_connection is not None else None,
+						account_state.value,
+						terminal_reason=reason.value if reason is not None else None,
+					)
 				)
 			self._last_account_connection = account_state
 		if self._game_session is not None:
@@ -3476,34 +3486,27 @@ class ChessDialog(wx.Dialog):
 			if game_state is not self._last_game_connection:
 				self._online_event_revision += 1
 			if game_state is OnlineSessionState.RECONNECTING and self._last_game_connection is not game_state:
-				self._announce(
-					"Game connection lost. Waiting to reconnect; the server position is preserved.",
-					category=AnnouncementCategory.APPLICATION_STATE,
-					event_id="game-connection",
-					revision=self._online_event_revision,
+				self._announce_connection(
+					plan_game_connection_announcement(
+						self._last_game_connection.value if self._last_game_connection is not None else None,
+						game_state.value,
+					)
 				)
 			elif game_state is OnlineSessionState.PLAYING and self._last_game_connection is OnlineSessionState.RECONNECTING:
-				self._announce(
-					"Game connection restored.",
-					category=AnnouncementCategory.APPLICATION_STATE,
-					event_id="game-connection",
-					revision=self._online_event_revision,
+				self._announce_connection(
+					plan_game_connection_announcement(
+						OnlineSessionState.RECONNECTING.value,
+						game_state.value,
+					)
 				)
 			elif game_state is OnlineSessionState.ERROR and self._last_game_connection is not game_state:
 				reason = self._game_stream.terminal_reason if self._game_stream is not None else None
-				if reason is StreamTerminalReason.AUTHENTICATION:
-					message = "Lichess sign-in is no longer valid for this game. Sign in again, then refresh games."
-				elif reason is StreamTerminalReason.NOT_FOUND:
-					message = "That Lichess game is no longer available. Refresh games to see your current games."
-				elif reason is StreamTerminalReason.PROTOCOL:
-					message = "The Lichess game stream sent an unsupported update. Refresh games to retry."
-				else:
-					message = "Could not reconnect to the Lichess game stream. Refresh games to retry."
-				self._announce(
-					message,
-					category=AnnouncementCategory.APPLICATION_STATE,
-					event_id="game-connection",
-					revision=self._online_event_revision,
+				self._announce_connection(
+					plan_game_connection_announcement(
+						self._last_game_connection.value if self._last_game_connection is not None else None,
+						game_state.value,
+						terminal_reason=reason.value if reason is not None else None,
+					)
 				)
 			self._last_game_connection = game_state
 			pending = self._game_session.pending_move

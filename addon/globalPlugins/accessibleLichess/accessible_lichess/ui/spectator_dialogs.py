@@ -70,7 +70,6 @@ from ..lichess.spectator_stream import (
 	SpectatorSnapshot,
 	SpectatorStreamService,
 )
-from ..lichess.streaming.lifecycle import StreamTerminalReason
 from ..lichess.tournament_watch import LichessTournamentClient, TournamentDiscoveryService, TournamentGame
 from ..offline.persistence import write_pgn_atomically
 from ..policies.capabilities import Capability, GameContext, PolicyAction, PolicyError, PolicyReasonCode
@@ -83,6 +82,10 @@ from ..presentation.announcements import (
 	square_accessible_name,
 )
 from ..presentation.board_view import BoardViewDriver, apply_display_projection
+from ..presentation.connection_status import (
+	plan_pgn_export_message,
+	plan_spectator_connection_announcement,
+)
 from ..presentation.inspection import describe_inspection
 from ..presentation.spectator_live import plan_spectator_live_announcement
 from ..presentation.speech import (
@@ -1597,48 +1600,20 @@ class WatchGameDialog(wx.Dialog):
 		connection = self.session.connection_state
 		if connection is not self._last_connection:
 			self._connection_revision += 1
-			if connection is SpectatorConnectionState.RECONNECTING:
+			reason = self.stream.terminal_reason if self.stream is not None else None
+			announcement = plan_spectator_connection_announcement(
+				self._last_connection.value if self._last_connection is not None else None,
+				connection.value,
+				synchronized=self.session.synchronized,
+				terminal_reason=reason.value if reason is not None else None,
+				announced_sync=announced_sync,
+			)
+			if announcement is not None:
 				self._announce(
-					"Connection lost. Reconnecting.",
-					category=AnnouncementCategory.APPLICATION_STATE,
-					event_id="spectator-connection-transition",
-					revision=self._connection_revision,
-				)
-			elif connection is SpectatorConnectionState.CONNECTED and self._last_connection is SpectatorConnectionState.RECONNECTING:
-				if not announced_sync:
-					message = (
-						"Connected. Game position synchronized."
-						if self.session.synchronized
-						else "Connected. Waiting for the first confirmed position."
-					)
-					self._announce(
-						message,
-						category=AnnouncementCategory.APPLICATION_STATE,
-						event_id="spectator-connection-transition",
-						revision=self._connection_revision,
-					)
-			elif connection is SpectatorConnectionState.ENDED:
-				self._announce(
-					"Game finished. The spectator stream has ended.",
-					priority=AnnouncementPriority.CRITICAL,
-					event_id="spectator-game-finished",
-					revision=self._connection_revision,
-				)
-			elif connection is SpectatorConnectionState.FAILED:
-				reason = self.stream.terminal_reason if self.stream is not None else None
-				if reason is StreamTerminalReason.NOT_FOUND:
-					message = "That Lichess game was not found or is no longer available."
-				elif reason is StreamTerminalReason.AUTHENTICATION:
-					message = "Lichess rejected the spectator connection. The last confirmed position is preserved."
-				elif reason is StreamTerminalReason.PROTOCOL:
-					message = "The spectator stream sent an unsupported update. The last confirmed position is preserved."
-				else:
-					message = "Could not reconnect. The last confirmed position is preserved."
-				self._announce(
-					message,
-					category=AnnouncementCategory.APPLICATION_STATE,
-					priority=AnnouncementPriority.CRITICAL,
-					event_id="spectator-connection-transition",
+					announcement.text,
+					category=announcement.category,
+					priority=announcement.priority,
+					event_id=announcement.event_id,
 					revision=self._connection_revision,
 				)
 			self._last_connection = connection
@@ -3000,7 +2975,7 @@ class WatchGameDialog(wx.Dialog):
 			log.exception("Could not save spectator PGN")
 			wx.CallAfter(
 				self._announce,
-				"Unable to save the PGN file.",
+				plan_pgn_export_message(saved=False),
 				category=AnnouncementCategory.APPLICATION_STATE,
 				priority=AnnouncementPriority.NORMAL,
 				event_id="pgn-save-failed",
@@ -3009,7 +2984,7 @@ class WatchGameDialog(wx.Dialog):
 		else:
 			wx.CallAfter(
 				self._announce,
-				"PGN saved.",
+				plan_pgn_export_message(saved=True),
 				category=AnnouncementCategory.APPLICATION_STATE,
 				priority=AnnouncementPriority.NORMAL,
 				event_id="pgn-save-complete",
