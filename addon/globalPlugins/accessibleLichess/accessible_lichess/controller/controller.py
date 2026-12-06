@@ -6,7 +6,7 @@ from functools import wraps
 import chess
 
 from ..application.interaction_mode import InteractionMode, InteractionModeState
-from ..chess_core.board import BoardState, MoveRecord, parse_square
+from ..chess_core.board import BoardState, MoveRecord, parse_square, resolve_move_notation
 from ..chess_core.pgn import PGNReview
 from ..policies.capabilities import Capability, GameContext, PolicyAction, PolicyError
 from ..policies.service import PolicyRequest, PolicyService
@@ -480,11 +480,7 @@ class ChessController:
 	@_controller_locked
 	def play_notation(self, notation: str) -> MoveRecord:
 		self._require_offline_move_context()
-		is_uci = len(notation) in (4, 5) and all(character in "abcdefgh12345678" for character in notation[:4].lower())
-		if is_uci:
-			move = self._board.push_uci(notation.lower())
-		else:
-			move = self._board.push_san(notation)
+		move = self._board.push_uci(resolve_move_notation(self._board.board, notation).uci())
 		self._finish_local_move(move)
 		return move
 

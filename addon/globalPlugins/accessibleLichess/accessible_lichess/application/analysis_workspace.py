@@ -4,6 +4,7 @@ import uuid
 
 import chess
 
+from ..chess_core.board import resolve_uci_move
 from ..engine.branch import AnalysisBranch, AnalysisNode
 from ..engine.models import (
 	AnalysisResult,
@@ -108,10 +109,7 @@ class AnalysisWorkspace:
 		board = chess.Board(base.fen)
 		for uci in uci_moves:
 			try:
-				move = chess.Move.from_uci(uci)
-				if move not in board.legal_moves:
-					raise ValueError(f"illegal move: {uci}")
-				board.push(move)
+				board.push(resolve_uci_move(board, uci))
 			except (ValueError, chess.InvalidMoveError, chess.IllegalMoveError) as error:
 				raise ValueError(f"Engine line contains an illegal move: {uci}") from error
 		final_fen = line.final_fen if isinstance(line, ExplorationLineResult) else None

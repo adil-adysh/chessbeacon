@@ -10,6 +10,7 @@ from dataclasses import replace
 import chess
 
 from ..application.analysis_jobs import AnalysisJobManager, AnalysisJobTicket
+from ..chess_core.board import resolve_uci_move
 from ..policies.capabilities import GameContext, PolicyError
 from .models import (
 	AnalysisResult,
@@ -449,10 +450,10 @@ class EngineExplorationService:
 			if board.is_game_over():
 				return index
 			try:
-				move = chess.Move.from_uci(uci)
-				if move not in board.legal_moves or board.san(move) != san:
-					return None
+				move = resolve_uci_move(board, uci)
 			except (ValueError, TypeError):
+				return None
+			if board.san(move) != san:
 				return None
 			board.push(move)
 		return len(moves)

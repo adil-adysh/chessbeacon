@@ -1,15 +1,12 @@
 from __future__ import annotations
 
-import re
 import uuid
 from dataclasses import dataclass, replace
 
 import chess
 
-from ..chess_core.board import BoardState
+from ..chess_core.board import BoardState, resolve_move_notation
 from .models import AnalysisResult
-
-_UCI = re.compile(r"^[a-h][1-8][a-h][1-8][qrbn]?$", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -118,12 +115,9 @@ class AnalysisBranch:
 		if not isinstance(notation, str) or not notation:
 			raise ValueError("Analysis move must be SAN or UCI text")
 		board = self.board
-		try:
-			move = board.parse_uci(notation.lower()) if _UCI.fullmatch(notation) else board.parse_san(notation)
-			san = board.san(move)
-			board.push(move)
-		except (ValueError, chess.InvalidMoveError, chess.IllegalMoveError) as error:
-			raise ValueError(f"Illegal analysis move: {notation}") from error
+		move = resolve_move_notation(board, notation)
+		san = board.san(move)
+		board.push(move)
 		parent = self.current_node
 		node_id = uuid.uuid4().hex
 		node = AnalysisNode(

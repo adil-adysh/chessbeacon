@@ -5,6 +5,7 @@ from globalPlugins.accessibleLichess.accessible_lichess.chess_core.board import 
 from globalPlugins.accessibleLichess.accessible_lichess.sessions.base import SessionEventBus
 from globalPlugins.accessibleLichess.accessible_lichess.sessions.models import (
 	ClockSnapshot,
+	GameResult,
 	PlayerKind,
 	PlayerRole,
 	PositionChanged,
@@ -87,4 +88,32 @@ def test_snapshot_rebuilds_an_independent_board_with_move_stack() -> None:
 	assert board.last_move is not None and board.last_move.uci == "e2e4"
 	board.push_uci("e7e5")
 	assert snapshot.fen.endswith("b KQkq - 0 1")
+
+
+@pytest.mark.parametrize("seconds", [float("nan"), float("inf"), float("-inf"), True, "30"])
+def test_clock_snapshot_rejects_non_finite_values(seconds: object) -> None:
+	with pytest.raises(ValueError, match="finite"):
+		ClockSnapshot(seconds, 30.0, "white", False)
+
+
+@pytest.mark.parametrize(
+	("result", "winner"),
+	[
+		("1-0", None),
+		("1-0", "black"),
+		("0-1", "white"),
+		("1/2-1/2", "white"),
+	],
+)
+def test_game_result_rejects_a_winner_that_contradicts_the_score(result: str, winner: str | None) -> None:
+	with pytest.raises(ValueError, match="Winner"):
+		GameResult(result, "resignation", winner)
+
+
+@pytest.mark.parametrize(
+	("result", "winner"),
+	[("1-0", "white"), ("0-1", "black"), ("1/2-1/2", None)],
+)
+def test_game_result_accepts_consistent_scores(result: str, winner: str | None) -> None:
+	assert GameResult(result, "resignation", winner).result == result
 

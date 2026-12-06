@@ -5,7 +5,7 @@ from dataclasses import dataclass, replace
 
 import chess
 
-from ..chess_core.board import BoardState
+from ..chess_core.board import BoardState, resolve_uci_move
 from ..engine.models import ExplorationLineResult, ExplorationResult, Variation
 
 EngineLine = Variation | ExplorationLineResult
@@ -182,11 +182,8 @@ class EngineLineViewer:
 	@staticmethod
 	def _parse_legal_move(board: chess.Board, uci: str) -> chess.Move:
 		try:
-			move = chess.Move.from_uci(uci)
-			if move not in board.legal_moves:
-				raise ValueError(f"illegal move: {uci}")
-			return move
-		except (ValueError, chess.InvalidMoveError, chess.IllegalMoveError) as error:
+			return resolve_uci_move(board, uci)
+		except ValueError as error:
 			raise ValueError(f"Engine line contains an illegal move: {uci}") from error
 
 

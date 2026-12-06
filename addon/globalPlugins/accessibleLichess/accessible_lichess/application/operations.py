@@ -78,6 +78,9 @@ class OperationCoordinator:
 		"""Invalidate every in-flight operation bound to the previous source generation."""
 		with self._lock:
 			self._generation += 1
+			for ticket in tuple(self._active.values()):
+				self._supersede_locked(ticket)
+			self._active.clear()
 			return self._generation
 
 	def begin(self, operation: OperationKind, *, identity: str) -> OperationTicket:

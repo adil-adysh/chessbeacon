@@ -142,30 +142,38 @@ class BoardState:
 
 
 _UCI_NOTATION = re.compile(r"^[a-h][1-8][a-h][1-8][qrbn]?$")
+_NULL_NOTATIONS = frozenset({"--", "z0", "0000", "@@@@"})
+_CASTLING_NOTATIONS = frozenset({"o-o", "o-o-o"})
 
 
 def resolve_move_notation(board: chess.Board, notation: str) -> chess.Move:
-	"""Resolve SAN or UCI notation to one legal move without changing ``board``."""
-	if not isinstance(notation, str) or not notation:
+	"""Resolve SAN or UCI notation to one legal move without changing ``board``.
+
+	This is the single entry point for user move text. It owns case folding,
+	castling spellings, check/mate suffixes and null-move rejection so every
+	workspace accepts the same input.
+	"""
+	if not isinstance(notation, str) or not notation.strip():
 		raise ValueError(f"Enter a legal SAN or UCI move: {notation!r}")
+	notation = notation.strip()
+	if notation.lower() in _NULL_NOTATIONS:
+		raise ValueError("Null moves are not supported.")
 
 	if _UCI_NOTATION.fullmatch(notation.lower()):
-		try:
-			return board.parse_uci(notation.lower())
-		except ValueError as error:
-			raise ValueError(f"Illegal UCI move: {notation}") from error
+		return resolve_uci_move(board, notation)
 
 	candidates = [notation]
-	if notation.lower() in {"o-o", "o-o-o"}:
-		candidates.append(notation.upper())
+	castling, castling_suffix = (notation[:-1], notation[-1]) if notation[-1] in "+#" else (notation, "")
+	if castling.lower() in _CASTLING_NOTATIONS:
+		candidates.append(castling.upper() + castling_suffix)
 	if notation[0] in "kqrbn":
 		candidates.append(notation[0].upper() + notation[1:])
 	if "=" in notation:
-		prefix, suffix = notation.split("=", 1)
-		if suffix and suffix[0] in "qrbn":
-			candidates.append(f"{prefix}={suffix[0].upper()}{suffix[1:]}")
+		prefix, promotion = notation.split("=", 1)
+		if prefix and promotion and promotion[0] in "qrbn":
+			candidates.append(f"{prefix}={promotion[0].upper()}{promotion[1:]}")
 			if prefix[0] in "kqrbn":
-				candidates.append(f"{prefix[0].upper()}{prefix[1:]}={suffix[0].upper()}{suffix[1:]}")
+				candidates.append(f"{prefix[0].upper()}{prefix[1:]}={promotion[0].upper()}{promotion[1:]}")
 
 	moves: dict[str, chess.Move] = {}
 	for candidate in candidates:
@@ -180,6 +188,19 @@ def resolve_move_notation(board: chess.Board, notation: str) -> chess.Move:
 	if moves:
 		return next(iter(moves.values()))
 	raise ValueError(f"Invalid or illegal SAN or UCI move: {notation}")
+
+
+def resolve_uci_move(board: chess.Board, notation: str) -> chess.Move:
+	"""Resolve one UCI move and require it to be legal in ``board`` without changing it."""
+	if not isinstance(notation, str) or not _UCI_NOTATION.fullmatch(notation.strip().lower()):
+		raise ValueError(f"Invalid UCI move: {notation!r}")
+	try:
+		move = board.parse_uci(notation.strip().lower())
+	except ValueError as error:
+		raise ValueError(f"Illegal UCI move: {notation}") from error
+	if move not in board.legal_moves:
+		raise ValueError(f"Illegal UCI move: {notation}")
+	return move
 
 
 def _record_move(board: chess.Board, move: chess.Move) -> MoveRecord:

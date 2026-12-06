@@ -30,6 +30,19 @@ def test_source_generation_change_supersedes_in_flight_operations() -> None:
 	assert coordinator.complete(ticket) is False
 
 
+def test_generation_change_retires_operations_before_any_other_call() -> None:
+	coordinator = OperationCoordinator("workspace-1")
+	imported = coordinator.begin(OperationKind.GAME_IMPORT, identity="abcd1234")
+	saved = coordinator.begin(OperationKind.PGN_SAVE, identity="game.pgn")
+	coordinator.start(imported)
+	coordinator.start(saved)
+
+	coordinator.advance_generation()
+
+	assert coordinator.status(imported).state is OperationState.SUPERSEDED
+	assert coordinator.status(saved).state is OperationState.SUPERSEDED
+
+
 def test_newer_request_supersedes_the_previous_one_of_the_same_kind() -> None:
 	coordinator = OperationCoordinator("workspace-1")
 	first = coordinator.begin(OperationKind.GAME_IMPORT, identity="aaaaaaaa")

@@ -81,14 +81,21 @@ class FakeService:
 	def __init__(self):
 		self.requests = []
 		self.stop_calls = 0
+		self.stopped_ids = []
+		self.active_search_id = None
 
 	def start_opponent_move(self, fen, options, difficulty, *, session_id, position_revision, callback):
 		request_id = f"request-{len(self.requests) + 1}"
 		self.requests.append((fen, options, difficulty, session_id, position_revision, callback, request_id))
+		self.active_search_id = request_id
 		return request_id
 
-	def stop_analysis(self):
+	def stop_analysis(self, search_id=None):
 		self.stop_calls += 1
+		if search_id is not None:
+			self.stopped_ids.append(search_id)
+			if self.active_search_id == search_id:
+				self.active_search_id = None
 		return True
 
 
@@ -344,4 +351,112 @@ def test_opponent_controller_is_inert_for_local_human_games():
 	controller.start_if_engine_turn()
 	assert service.requests == []
 	controller.close()
+
+
+def test_controller_cancel_stops_only_its_own_request():
+	settings = GameSettings(
+		OpponentKind.ENGINE,
+		PlayerColor.WHITE,
+		engine_options=EngineOptions(path="stockfish.exe"),
+	)
+	session = OfflineGameSession(settings)
+	service = FakeService()
+	controller = EngineOpponentController(session, service)
+	session.request_move("e2e4", 0)
+	request_id = service.requests[0][6]
+
+	assert controller.cancel() is True
+	assert service.stopped_ids == [request_id]
+	assert service.stop_calls == 1
+	controller.close()
+
+
+def test_cancelled_engine_result_requests_a_fresh_move_instead_of_stalling():
+	settings = GameSettings(
+		OpponentKind.ENGINE,
+		PlayerColor.WHITE,
+		engine_options=EngineOptions(path="stockfish.exe"),
+	)
+	session = OfflineGameSession(settings)
+	service = FakeService()
+	controller = EngineOpponentController(session, service)
+	session.request_move("e2e4", 0)
+	first = service.requests[0]
+	first[5](OpponentMoveResult(first[3], first[6], first[4], None, "Medium", cancelled=True))
+
+	assert len(service.requests) == 2
+	assert service.requests[1][6] != first[6]
+	assert service.active_search_id == service.requests[1][6]
+	controller.close()
+
+
+def test_start_if_engine_turn_recovers_from_a_superseded_request():
+	settings = GameSettings(
+		OpponentKind.ENGINE,
+		PlayerColor.WHITE,
+		engine_options=EngineOptions(path="stockfish.exe"),
+	)
+	session = OfflineGameSession(settings)
+	service = FakeService()
+	controller = EngineOpponentController(session, service)
+	session.request_move("e2e4", 0)
+	first_request = service.requests[0][6]
+	service.active_search_id = "analysis-search"
+
+	controller.start_if_engine_turn()
+
+	assert len(service.requests) == 2
+	assert service.requests[1][6] != first_request
+	controller.close()
+
+
+def test_superseded_opponent_search_always_delivers_a_terminal_result(tmp_path):
+	class BlockingAnalysisEngine(FakeUciEngine):
+		def __init__(self):
+			super().__init__()
+			self.analysis_entered = threading.Event()
+			self.release_analysis = threading.Event()
+
+		def analysis(self, *_args, **_kwargs):
+			self.analysis_entered.set()
+			self.release_analysis.wait(2)
+			return type("Analysis", (), {
+				"multipv": [{
+					"score": chess.engine.PovScore(chess.engine.Cp(10), chess.WHITE),
+					"pv": [chess.Move.from_uci("e2e4")],
+				}],
+				"wait": lambda _self, _timeout=None: None,
+				"stop": lambda _self: None,
+			})()
+
+	engine = BlockingAnalysisEngine()
+	service = _opponent_service(engine_factory=lambda *_args, **_kwargs: engine)
+	# Occupy the single worker so the opponent request stays queued behind it.
+	service.start_analysis(chess.STARTING_FEN, _options(tmp_path), position_id="position-1")
+	assert engine.analysis_entered.wait(2)
+
+	terminal = threading.Event()
+	results = []
+
+	def record(result):
+		results.append(result)
+		terminal.set()
+
+	request_id = service.start_opponent_move(
+		chess.STARTING_FEN,
+		_options(tmp_path),
+		EngineDifficulty.MEDIUM,
+		session_id="game-1",
+		position_revision=0,
+		callback=record,
+	)
+	# Supersede the queued opponent request before its worker ever starts it.
+	service.start_analysis(chess.STARTING_FEN, _options(tmp_path), position_id="position-2")
+	engine.release_analysis.set()
+
+	assert terminal.wait(2)
+	assert results[0].request_id == request_id
+	assert results[0].cancelled is True
+	assert results[0].uci is None
+	service.shutdown()
 

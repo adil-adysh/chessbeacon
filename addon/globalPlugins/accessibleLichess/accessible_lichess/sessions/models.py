@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from enum import Enum
 
@@ -63,6 +64,9 @@ class GameResult:
 			raise ValueError("Winner must be white, black, or None")
 		if not self.termination:
 			raise ValueError("Termination must not be empty")
+		expected_winner = {"1-0": "white", "0-1": "black", "1/2-1/2": None}[self.result]
+		if self.winner != expected_winner:
+			raise ValueError("Winner must match the recorded game result")
 
 
 @dataclass(frozen=True)
@@ -74,6 +78,13 @@ class ClockSnapshot:
 	increment_seconds: float = 0
 
 	def __post_init__(self) -> None:
+		for name, seconds in (
+			("white_seconds", self.white_seconds),
+			("black_seconds", self.black_seconds),
+			("increment_seconds", self.increment_seconds),
+		):
+			if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not math.isfinite(seconds):
+				raise ValueError(f"Clock {name} must be a finite number")
 		if self.white_seconds < 0 or self.black_seconds < 0:
 			raise ValueError("Remaining clock times cannot be negative")
 		if self.active_side not in (None, "white", "black"):

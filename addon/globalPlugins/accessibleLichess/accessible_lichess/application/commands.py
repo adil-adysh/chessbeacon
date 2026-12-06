@@ -8,7 +8,7 @@ from .exploration_dsl import EXPLORATION_ACTIONS, ExplorationRequest, parse_expl
 
 _UCI_MOVE = re.compile(r"^[a-h][1-8][a-h][1-8][qrbn]?$", re.IGNORECASE)
 _SAN_MOVE = re.compile(
-	r"^(?:O-O(?:-O)?|0-0(?:-0)?|(?:[KQRBN](?:[a-h][1-8]|[a-h]|[1-8])?x?|[a-h]?x?)[a-h][1-8](?:=[QRBN])?[+#]?)$",
+	r"^(?:(?:O-O(?:-O)?|0-0(?:-0)?)[+#]?|(?:[KQRBN](?:[a-h][1-8]|[a-h]|[1-8])?x?|[a-h]?x?)[a-h][1-8](?:=[QRBN])?[+#]?)$",
 	re.IGNORECASE,
 )
 

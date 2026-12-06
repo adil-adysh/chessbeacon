@@ -28,6 +28,10 @@ class EngineOpponentController:
 
 	def start_if_engine_turn(self) -> str | None:
 		snapshot = self._session.snapshot
+		if self._request_id is not None and self._service.active_search_id != self._request_id:
+			# The engine request was superseded elsewhere; never wait on a dead request.
+			self._request_id = None
+			self._request_revision = None
 		if (
 			self._closed
 			or self._request_id is not None
@@ -62,11 +66,12 @@ class EngineOpponentController:
 		return request_id
 
 	def cancel(self) -> bool:
-		if self._request_id is None:
+		request_id = self._request_id
+		if request_id is None:
 			return False
 		self._request_id = None
 		self._request_revision = None
-		return self._service.stop_analysis()
+		return self._service.stop_analysis(request_id)
 
 	def retry(self) -> None:
 		if self._session.snapshot.status is SessionStatus.ENGINE_ERROR:
@@ -115,6 +120,7 @@ class EngineOpponentController:
 		if result.cancelled:
 			self._request_id = None
 			self._request_revision = None
+			self._restart_if_still_engine_turn()
 			return
 		if result.error is not None or result.uci is None:
 			self._request_id = None
@@ -132,3 +138,14 @@ class EngineOpponentController:
 		self._request_id = None
 		self._request_revision = None
 		self._session.request_move(result.uci, snapshot.position_revision, actor=PlayerKind.ENGINE)
+
+	def _restart_if_still_engine_turn(self) -> None:
+		"""Re-request the engine move a cancelled request left the game waiting for."""
+		if self._closed:
+			return
+		snapshot = self._session.snapshot
+		engine_turn = (
+			(snapshot.white if snapshot.turn == "white" else snapshot.black).kind is PlayerKind.ENGINE
+		)
+		if snapshot.status is SessionStatus.ACTIVE and engine_turn:
+			self.start_if_engine_turn()

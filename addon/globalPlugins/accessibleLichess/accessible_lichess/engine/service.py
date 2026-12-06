@@ -316,6 +316,12 @@ class EngineService:
 		with self._lock:
 			return self._status
 
+	@property
+	def active_search_id(self) -> str | None:
+		"""Identity of the search that currently owns the engine, if any."""
+		with self._lock:
+			return self._active_search_id
+
 	def shutdown(self, timeout: float | None = None) -> None:
 		with self._lock:
 			if self._shutdown:
@@ -681,9 +687,16 @@ class EngineService:
 		callback: Callable[[OpponentMoveResult], None] | None,
 	) -> None:
 		with self._lock:
-			if request_id != self._active_search_id:
-				return
+			current = request_id == self._active_search_id
 			cancelled = request_id in self._cancelled_searches
+		if not current:
+			# A queued or running request was superseded; every request must reach a
+			# terminal result or the owning game can wait for this move forever.
+			self._finish_opponent_move(
+				OpponentMoveResult(session_id, request_id, position_revision, None, "Cancelled", cancelled=True),
+				callback,
+			)
+			return
 		if cancelled:
 			self._finish_opponent_move(
 				OpponentMoveResult(session_id, request_id, position_revision, None, "Cancelled", cancelled=True),
