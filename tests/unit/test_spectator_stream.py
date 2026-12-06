@@ -80,6 +80,32 @@ def test_terminal_description_without_fen_preserves_last_confirmed_position() ->
 	assert session.snapshot.revision == 2
 
 
+def test_synchronized_tracks_only_authoritative_positions_per_connection() -> None:
+	session = SpectatorSession("abcd1234")
+	session.mark_connecting()
+	session.mark_connected()
+	assert session.synchronized is False
+
+	# A metadata-only description does not prove the board is synchronized.
+	session.apply_event({"id": "abcd1234", "status": "started"})
+	assert session.synchronized is False
+
+	session.apply_event(event())
+	assert session.synchronized is True
+
+	session.mark_reconnecting()
+	assert session.synchronized is False
+	session.mark_connected()
+	assert session.synchronized is False
+
+	# Reconnect metadata without a position must not claim synchronization.
+	session.apply_event({"id": "abcd1234", "status": "started", "turns": 1})
+	assert session.synchronized is False
+
+	session.apply_event({"fen": AFTER_E4, "lm": "e2e4"})
+	assert session.synchronized is True
+
+
 def test_stream_marks_completed_game_ended_without_reconnecting() -> None:
 	class API:
 		def __init__(self):

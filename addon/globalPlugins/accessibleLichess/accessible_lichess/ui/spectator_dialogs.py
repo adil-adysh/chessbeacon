@@ -1416,7 +1416,6 @@ class WatchGameDialog(wx.Dialog):
 		self._update_workspace_availability_controls()
 		if self._broadcast_mode:
 			self.session.mark_connecting()
-			self.session.mark_connected()
 			if broadcast_game is not None:
 				self.apply_broadcast_game(broadcast_game)
 		else:
@@ -1465,6 +1464,8 @@ class WatchGameDialog(wx.Dialog):
 		)
 		if not installed:
 			return
+		self.session.mark_connected()
+		self.session.mark_synchronized()
 		self._ensure_position_source()
 		self._spectator_history = history
 		self._pgn_text = game.pgn
@@ -1594,8 +1595,13 @@ class WatchGameDialog(wx.Dialog):
 				)
 			elif connection is SpectatorConnectionState.CONNECTED and self._last_connection is SpectatorConnectionState.RECONNECTING:
 				if not announced_sync:
+					message = (
+						"Connected. Game position synchronized."
+						if self.session.synchronized
+						else "Connected. Waiting for the first confirmed position."
+					)
 					self._announce(
-						"Connected. Game position synchronized.",
+						message,
 						category=AnnouncementCategory.APPLICATION_STATE,
 						event_id="spectator-connection-transition",
 						revision=self._connection_revision,
@@ -1625,7 +1631,10 @@ class WatchGameDialog(wx.Dialog):
 					revision=self._connection_revision,
 				)
 			self._last_connection = connection
-		self.connection_info.SetLabel(f"Spectator connection: {connection.value.replace('_', ' ')}")
+		status = connection.value.replace("_", " ")
+		if connection is SpectatorConnectionState.CONNECTED:
+			status += " and synchronized" if self.session.synchronized else " and awaiting the first confirmed position"
+		self.connection_info.SetLabel(f"Spectator connection: {status}")
 
 	@staticmethod
 	def _player_label(player, color: str) -> str:

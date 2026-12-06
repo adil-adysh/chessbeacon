@@ -67,6 +67,7 @@ class SpectatorSession:
 		self._snapshot: SpectatorSnapshot | None = None
 		self._description: SpectatorDescription | None = None
 		self._connection_state = SpectatorConnectionState.DISCONNECTED
+		self._synchronized = False
 		self._fingerprints: deque[str] = deque(maxlen=128)
 		self._fingerprint_set: set[str] = set()
 
@@ -79,6 +80,17 @@ class SpectatorSession:
 	def connection_state(self) -> SpectatorConnectionState:
 		with self._lock:
 			return self._connection_state
+
+	@property
+	def synchronized(self) -> bool:
+		"""Whether an authoritative position has arrived for the current connection."""
+		with self._lock:
+			return self._synchronized
+
+	def mark_synchronized(self) -> None:
+		with self._lock:
+			if self._snapshot is not None:
+				self._synchronized = True
 
 	@property
 	def game_status(self) -> str | None:
@@ -182,6 +194,7 @@ class SpectatorSession:
 						revision=1,
 					)
 					self._snapshot = snapshot
+					self._synchronized = True
 					self._remember_fingerprint(fingerprint)
 					return True
 				snapshot = replace(
@@ -203,6 +216,7 @@ class SpectatorSession:
 					revision=previous.revision + 1,
 				)
 			self._snapshot = snapshot
+			self._synchronized = True
 			self._remember_fingerprint(fingerprint)
 			return True
 
@@ -215,6 +229,8 @@ class SpectatorSession:
 	def _set_connection(self, state: SpectatorConnectionState) -> None:
 		with self._lock:
 			self._connection_state = state
+			if state is not SpectatorConnectionState.CONNECTED:
+				self._synchronized = False
 
 
 class SpectatorStreamService:
