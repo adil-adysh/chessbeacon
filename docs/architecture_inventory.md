@@ -262,3 +262,12 @@ This pass consolidated behaviors that previously had separate implementations, a
 - Tests added: shared lifecycle and failure classification, per-service transient recovery and terminal reasons, contract tests for non-finite `Retry-After` across all four streams, operation-ticket supersession, seeded stateful ticket sequences, spectator synchronization and archive-safe persistence.
 
 Known limits: account, game and spectator NDJSON streams still have no read timeout because they are legitimately idle between events; live Lichess rollback and NVDA runtime behavior remain unverified.
+
+## Domain consolidation — 2026-12-07
+
+- `chess_core.board.resolve_move_notation` is the only user move-text resolver; `resolve_uci_move` is the typed engine/line entry point. Play, Analyze branches, `ChessController.play_notation` and engine PV replay all use them, so case folding, castling `+`/`#` suffixes and null-move rejection behave identically. Undocumented per-workspace parsers were removed.
+- `sessions.models.ClockSnapshot` and `GameResult` reject non-finite values and scores that contradict their winner.
+- `EngineService.active_search_id` plus a terminal cancelled result for a superseded request: an engine opponent move can no longer be silently dropped. `EngineOpponentController.cancel()` stops only its own request and re-requests after an externally superseded one.
+- `OperationCoordinator.advance_generation()` retires its live tickets immediately instead of leaving them `RUNNING`.
+- `application/exploration_origin.py` is the single rule for where an exploration starts: `line`, `lines` and `nextline` continue from the displayed preview ply and keep the result rooted at the original position. The duplicated condition in both board dialogs was removed.
+- Tests added: `test_move_resolver_contract.py`, `test_exploration_origin.py`, castling-suffix and null-move cases, superseded-engine-request liveness, value-object validation, generation retirement, and `tests/conftest.py` so one test file can run in isolation.
