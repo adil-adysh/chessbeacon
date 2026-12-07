@@ -718,6 +718,30 @@ class ChessDialog(wx.Dialog):
 		self._variation_root_position_id = viewer.source_position_id
 		self._variation_from_branch = self.analysis_modes.engine_line_origin_branch is not None
 		self._render_all()
+		wx.CallAfter(self._reveal_engine_line_controls)
+
+	def _reveal_engine_line_controls(self) -> None:
+		"""Scroll the review page just enough to expose the line-navigation buttons."""
+		if not hasattr(self, "review_panel") or not hasattr(self, "engine_results"):
+			return
+		if self.activity_notebook.GetCurrentPage() is not self.review_panel:
+			return
+		panel = self.review_panel
+		panel.FitInside()
+		panel.Layout()
+		client_height = panel.GetClientSize().height
+		if client_height <= 0:
+			return
+		target_bottom = self.engine_results.GetScreenPosition().y + self.engine_results.GetSize().height + 160
+		panel_bottom = panel.GetScreenPosition().y + client_height
+		overflow = target_bottom - panel_bottom
+		if overflow <= 0:
+			return
+		_, units = panel.GetScrollPixelsPerUnit()
+		if units <= 0:
+			return
+		_, view_y = panel.GetViewStart()
+		panel.Scroll(0, view_y + max(1, overflow // units + 1))
 
 	def _can_analyze_mode(self) -> bool:
 		try:

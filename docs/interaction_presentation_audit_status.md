@@ -21,9 +21,9 @@ This file tracks the 16 acceptance criteria from the consolidated ChessBeacon UI
 | 4 | Command help is accurate and context-sensitive | Met | `help`, `help <topic>`, `help all` and command-name aliases are covered by tests; `help pieces` was live-verified as Board inspection. |
 | 5 | Rejected commands retain editable input | Met | `CommandField` preserves rejected text; live `line 2>1(40)` remained editable while accepted `e4` cleared once. |
 | 6 | No duplicated execution logic across interaction surfaces | Met | Keyboard, commands and buttons route through `BoardWorkspaceSession.dispatch()` and the shared command executor; architecture boundaries pass. |
-| 7 | Irrelevant controls are absent from keyboard navigation | Partial | Stop analysis and retry visibility are state-aware. The engine section still places some controls below the visible review viewport, requiring scrolling. |
+| 7 | Irrelevant controls are absent from keyboard navigation | Partial | Stop analysis and retry visibility are state-aware. Opening an engine line now fits and scrolls the review page, but the native line buttons still overlap the command field at the default window size. |
 | 8 | Engine configuration is consistently resolved | Partial | One `EngineSettingsSnapshot` path feeds analysis; earlier engine-audit concerns have not been fully revalidated in this pass. |
-| 9 | Engine and history controls reflect actual navigation state | Partial | History controls derive from `HistoryState` and disable with no navigator. Engine-line projection is correct (`ply=0 previous=False next=True`) but the offscreen UIA button still reports enabled. |
+| 9 | Engine and history controls reflect actual navigation state | Partial | History controls derive from `HistoryState` and disable with no navigator. Engine-line projection is correct (`ply=0 previous=False next=True`), but the native buttons remain partly hidden at the default window size. |
 | 10 | Settings do not expose irrelevant chessboard controls | Met | Settings activity is keyboard-isolated from board shortcuts; live settings isolation and focus restoration passed. |
 | 11 | Shared components replace duplicated workspace behavior | Met | Shared projections and adapters cover history, engine lines, analysis controls, clocks, focus, control visibility, command input and result presentation; architecture checker passes. |
 | 12 | NVDA announcements use consistent, natural chess language | Met | Shared move/engine/position presenters are used; duplicate engine-line summary feedback was removed and live-verified as a single announcement. |
@@ -35,7 +35,7 @@ This file tracks the 16 acceptance criteria from the consolidated ChessBeacon UI
 ## Remaining live gaps
 
 1. Online challenge accept/decline/cancel and active-game resign/draw actions need an eligible signed-in account and game.
-2. Engine-line native buttons sit below the review viewport; keyboard shortcuts work, but native-button focus after scrolling has not been exercised end to end.
+2. Engine-line native buttons are now fitted and scrolled into the review viewport (top 805), but still overlap the command field at the default window size; keyboard shortcuts work and manual scrolling remains possible.
 3. The full engine-configuration authority review from the earlier engine audit has not been revalidated in this pass.
 
 No criterion is claimed complete without the evidence listed above.
