@@ -74,7 +74,7 @@ Press **I**, type one command, then press Enter. Escape returns to the selected 
 | `selectline 2`, `readline` | Select an available engine choice, or open the selected line in NVDA's browseable move list (previous moves under one heading, the line under another, with a Copy button). N is validated against the engine lines actually returned, not a fixed four-choice limit. Each list item names the moving color and move number, for example "2. White knight to f3". Selection announces a concise summary only. |
 | `branch`, `branch 2`, `redo [N]` | Announce numbered saved alternatives as natural move descriptions, select one, or continue through the preferred branch. N is validated against the children actually available at the current branch position. |
 | `parent`, `root`, `undo`, `redo`, `back` | Navigate the analysis tree; `back` restores the saved View position. |
-| `help` | Read the supported command forms. |
+| `help`, `help <topic>`, `help all` | Read command topics, detailed syntax for one topic, or every documented example. |
 
 Enter submits the command once and keeps focus in the command field. Accepted commands clear the field according to their result policy; rejected commands keep the original text editable and speak a useful error, so a small syntax mistake does not require retyping. Escape returns to the board. Online moves still wait for server confirmation before changing the board. A server confirmation or rejection leaves any new text you have typed in the field.
 
@@ -111,7 +111,7 @@ See [the shortcut compatibility matrix](lichess_keyboard_compatibility.md) for c
 
 ### Position inspection
 
-With **Command input** focused, press **Enter** to execute a command. The field clears and keeps focus for both accepted and rejected commands, except `b` or `board` (and `b <square>` or `board <square>` where supported), which moves focus to the current or requested board square. Press **Alt+Up** or **Alt+Down** to recall accepted commands from this board session. **Escape** clears the field and returns focus to the board. Type `help` for commands available in the current activity.
+With **Command input** focused, press **Enter** to execute a command. Accepted commands clear the field according to their result policy; rejected commands keep the text editable so you can correct it. Focus stays in the command field except for `b` or `board` (and `b <square>` or `board <square>` where supported), which moves focus to the current or requested board square. Press **Alt+Up** or **Alt+Down** to recall accepted commands from this board session. **Escape** clears the field and returns focus to the board. Type `help` for topics, `help <topic>` for syntax, or `help all` for every documented example.
 
 Enter these commands in the board command field to inspect the displayed source, analysis branch, or preview. They use the same account fair-play guard as engine analysis and compute their results from the board.
 

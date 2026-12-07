@@ -206,8 +206,8 @@ def parse_board_command(text: str) -> BoardCommand:
 		value = parts[1].lower()
 		if value in "12345678abcdefgh" and len(value) == 1:
 			return BoardCommand(CommandKind.SCAN, value)
-	if name == "help" and len(parts) == 1:
-		return BoardCommand(CommandKind.HELP)
+	if name == "help" and len(parts) <= 2:
+		return BoardCommand(CommandKind.HELP, parts[1].lower() if len(parts) == 2 else None)
 	if (name in {"c", "clock"} and (len(parts) == 1 or len(parts) == 2 and parts[1].lower() == "clock")):
 		return BoardCommand(CommandKind.ANNOUNCE_CLOCK)
 	if (name in {"l", "last"} and (len(parts) == 1 or len(parts) == 2 and parts[1].lower() == "last")):

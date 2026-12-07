@@ -79,6 +79,7 @@ from ..presentation.announcements import (
 )
 from ..presentation.board_view import BoardViewDriver, apply_display_projection
 from ..presentation.command_feedback import describe_branch_choices, format_command_result
+from ..presentation.command_help import format_command_help
 from ..presentation.connection_status import (
 	plan_pgn_export_message,
 	plan_spectator_connection_announcement,
@@ -2202,7 +2203,7 @@ class WatchGameDialog(wx.Dialog):
 					self._analysis_square = command.argument
 			return CommandResult(True, True, focus_target="board")
 		if command.kind is CommandKind.HELP:
-			self._announce("Commands: value, threats, mobility, compare, pieces, weakpieces, view, analyze, line, lines, nextline, selectline, readline, returnline, insertline, branch, parent, root, back, undo, redo, prev, next, live, eval, best, or stop.")
+			self._announce(format_command_help(command.argument))
 			return True
 		if (
 			command.category is not None

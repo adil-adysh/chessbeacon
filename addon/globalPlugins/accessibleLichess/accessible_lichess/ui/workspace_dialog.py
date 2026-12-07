@@ -124,6 +124,7 @@ from ..presentation.announcements import (
 )
 from ..presentation.board_view import BoardViewDriver, apply_display_projection
 from ..presentation.command_feedback import describe_branch_choices, format_command_result
+from ..presentation.command_help import format_command_help
 from ..presentation.connection_status import (
 	plan_account_connection_announcement,
 	plan_game_connection_announcement,
@@ -1473,12 +1474,7 @@ class ChessDialog(wx.Dialog):
 			self._announce_rank_or_file(command.argument)
 			return True
 		elif kind is CommandKind.HELP:
-			self._announce(
-				"Commands: SAN or UCI moves, b <square>, p <piece>, s <rank or file>, "
-				"value, threats, mobility, compare, pieces, weakpieces, "
-				"c/clock, l/last, o, eval, best [1-128], view, analyze, play, line/lines/nextline, "
-				"selectline, readline, returnline, insertline, branch, parent, root, back, undo, redo, prev, next, or help."
-			)
+			self._announce(format_command_help(command.argument))
 			return True
 		return self.workspace_session.dispatch(command) if kind is not None else False
 
