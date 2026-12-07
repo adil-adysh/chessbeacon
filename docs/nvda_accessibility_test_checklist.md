@@ -231,6 +231,8 @@ Unit tests pin every wording and numbering rule. Live checks below must be recor
 
 Automated projection and contract tests cover the state rules below. Record installed-package NVDA results here when the next manual run is available.
 
+Status 2026-12-07: NVDA 2026.3.1 is running `accessibleLichess` from the normal per-user add-on directory, which is separate from the workspace build. The current branch is therefore not loaded in that running NVDA session; installing and restarting was deferred, so none of the rows below have been exercised against this branch yet.
+
 | Scenario | Action | Expected focus/speech | Automated coverage | Pass |
 | --- | --- | --- | --- | --- |
 | Finished offline game | Finish or resign an offline game | Resign and undo are disabled; Save stays available for a played game | `test_game_control_projection.py`, `test_interaction_projection_contracts.py` | Not run |
