@@ -136,3 +136,26 @@ def test_engine_stop_state_tracks_work_lifecycle() -> None:
 	assert idle.stop_enabled is False
 	assert running.stop_enabled is True
 	assert stopped.stop_enabled is False
+
+
+def test_stateful_offline_game_sequence_keeps_controls_consistent() -> None:
+	active_actions = frozenset({SessionAction.PAUSE, SessionAction.RESIGN, SessionAction.UNDO})
+	completed_actions = frozenset({SessionAction.RESTART})
+
+	active = project_offline_game_controls(
+		actions=active_actions, analysis_only=False, has_moves=True,
+	)
+	saving = project_offline_game_controls(
+		actions=active_actions, analysis_only=False, has_moves=True, save_pending=True,
+	)
+	finished = project_offline_game_controls(
+		actions=completed_actions, analysis_only=False, has_moves=True,
+	)
+	saved = project_offline_game_controls(
+		actions=completed_actions, analysis_only=False, has_moves=True, save_pending=False,
+	)
+
+	assert active.resign_enabled and active.save_enabled
+	assert saving.save_enabled is False and saving.resign_enabled is True
+	assert finished.resign_enabled is False and finished.undo_enabled is False
+	assert saved.save_enabled is True
