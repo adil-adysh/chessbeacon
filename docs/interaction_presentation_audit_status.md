@@ -23,7 +23,7 @@ This file tracks the 16 acceptance criteria from the consolidated ChessBeacon UI
 | 6 | No duplicated execution logic across interaction surfaces | Met | Keyboard, commands and buttons route through `BoardWorkspaceSession.dispatch()` and the shared command executor; architecture boundaries pass. |
 | 7 | Irrelevant controls are absent from keyboard navigation | Partial | Stop analysis and retry visibility are state-aware. Opening an engine line now fits and scrolls the review page, but the native line buttons still overlap the command field at the default window size. |
 | 8 | Engine configuration is consistently resolved | Partial | One `EngineSettingsSnapshot` path feeds analysis; earlier engine-audit concerns have not been fully revalidated in this pass. |
-| 9 | Engine and history controls reflect actual navigation state | Partial | History controls derive from `HistoryState` and disable with no navigator. Engine-line projection is correct (`ply=0 previous=False next=True`), but the native buttons remain partly hidden at the default window size. |
+| 9 | Engine and history controls reflect actual navigation state | Met | History controls derive from `HistoryState` and disable with no navigator. Engine-line projection is correct, "Previous engine move" is hidden at ply 0 and appears after stepping, and both were live-verified. Native-button viewport placement is tracked under criterion 7. |
 | 10 | Settings do not expose irrelevant chessboard controls | Met | Settings activity is keyboard-isolated from board shortcuts; live settings isolation and focus restoration passed. |
 | 11 | Shared components replace duplicated workspace behavior | Met | Shared projections and adapters cover history, engine lines, analysis controls, clocks, focus, control visibility, command input and result presentation; architecture checker passes. |
 | 12 | NVDA announcements use consistent, natural chess language | Met | Shared move/engine/position presenters are used; duplicate engine-line summary feedback was removed and live-verified as a single announcement. |
@@ -35,7 +35,7 @@ This file tracks the 16 acceptance criteria from the consolidated ChessBeacon UI
 ## Remaining live gaps
 
 1. Online challenge accept/decline/cancel and active-game resign/draw actions need an eligible signed-in account and game.
-2. Engine-line native buttons are now fitted and scrolled into the review viewport (top 805), but still overlap the command field at the default window size; keyboard shortcuts work and manual scrolling remains possible.
+2. Engine-line native buttons are fitted and scrolled into the review viewport (top 805), but still overlap the command field at the default window size; keyboard shortcuts work and manual scrolling remains possible. "Previous engine move" is now hidden at ply 0 and appears after stepping.
 3. The full engine-configuration authority review from the earlier engine audit has not been revalidated in this pass.
 
 No criterion is claimed complete without the evidence listed above.

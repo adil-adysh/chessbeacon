@@ -73,9 +73,11 @@ def test_engine_line_view_applies_projection_to_shared_buttons() -> None:
 	assert return_button.enabled is True
 
 	view.update(SimpleNamespace(current_ply=2, selected_line=SimpleNamespace(uci_moves=("e2e4", "e7e5"))))
+	assert previous.shown is True
 	assert next_button.enabled is False
 
 	view.update(SimpleNamespace(current_ply=0, selected_line=SimpleNamespace(uci_moves=("e2e4", "e7e5"))))
+	assert previous.shown is False
 	assert previous.enabled is False
 	assert next_button.enabled is True
 	assert return_button.enabled is False

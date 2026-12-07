@@ -40,7 +40,7 @@ class EngineLineControlView:
 		)
 		changed = False
 		for button, visible, enabled in (
-			(self._previous, controls.visible, controls.previous_enabled),
+			(self._previous, controls.visible and controls.previous_enabled, controls.previous_enabled),
 			(self._next, controls.visible, controls.next_enabled),
 			(self._return, controls.visible, controls.return_enabled),
 		):
