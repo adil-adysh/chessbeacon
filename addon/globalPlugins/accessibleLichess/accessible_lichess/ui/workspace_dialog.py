@@ -140,6 +140,7 @@ from ..presentation.game_controls import project_offline_game_controls
 from ..presentation.inspection import describe_inspection
 from ..presentation.move_confirmation import confirmed_move_record, describe_confirmation
 from ..presentation.move_speech import Verbosity, describe_move, describe_san, format_history_move
+from ..presentation.online_controls import project_challenge_controls, project_online_game_controls
 from ..presentation.position_subject import last_move_of_display
 from ..presentation.speech import (
 	AnnouncementCategory,
@@ -297,6 +298,7 @@ class ChessDialog(wx.Dialog):
 		self._online_event_revision = 0
 		self._announced_move_states: dict[str, MoveSubmissionState] = {}
 		self._challenge_ids: list[str] = []
+		self._incoming_challenge_ids: set[str] = set()
 		self._outgoing_challenge_ids: set[str] = set()
 		self._ongoing_games: list[OngoingGame] = []
 		self._online_timer = wx.Timer(self)
@@ -2102,12 +2104,16 @@ class ChessDialog(wx.Dialog):
 
 	def _set_optional_game_control(self, control: wx.Window, visible: bool, fallback: wx.Window) -> None:
 		"""Hide irrelevant actions without stranding focus on a hidden control."""
+		if self._set_control_visibility(control, visible, fallback):
+			control.GetParent().Layout()
+
+	def _set_control_visibility(self, control: wx.Window, visible: bool, fallback: wx.Window) -> bool:
 		if control.IsShown() == visible:
-			return
+			return False
 		if not visible and control.HasFocus():
 			fallback.SetFocus()
 		control.Show(visible)
-		control.GetParent().Layout()
+		return True
 
 	def _on_game_position_change(self) -> None:
 		if self._engine_shutdown:
@@ -2867,6 +2873,14 @@ class ChessDialog(wx.Dialog):
 			button.SetName(name)
 			button.Bind(wx.EVT_BUTTON, lambda _event, action=handler: action())
 			action_row.Add(button, 0, wx.RIGHT, 5)
+			if label == "Offer draw":
+				self.offer_draw_button = button
+			elif label == "Accept draw":
+				self.accept_draw_button = button
+			elif label == "Decline draw":
+				self.decline_draw_button = button
+			elif label == "Resign…":
+				self.resign_online_button = button
 		games_section.Add(action_row, 0, wx.ALL, 5)
 		layout.Add(games_section, 0, wx.ALL | wx.EXPAND, 8)
 
@@ -2904,6 +2918,7 @@ class ChessDialog(wx.Dialog):
 		challenges_section.Add(wx.StaticText(challenges_box, label="Pending challenges"), 0, wx.LEFT | wx.RIGHT | wx.TOP, 5)
 		self.challenge_list = wx.ListBox(challenges_box, name="Pending Lichess challenges", size=(-1, 80))
 		self.challenge_list.SetName("Pending Lichess challenges")
+		self.challenge_list.Bind(wx.EVT_LISTBOX, self._on_challenge_selected)
 		challenges_section.Add(self.challenge_list, 0, wx.ALL | wx.EXPAND, 5)
 		challenge_actions = wx.BoxSizer(wx.HORIZONTAL)
 		for label, name, handler in (
@@ -2915,6 +2930,12 @@ class ChessDialog(wx.Dialog):
 			button.SetName(name)
 			button.Bind(wx.EVT_BUTTON, lambda _event, action=handler: action())
 			challenge_actions.Add(button, 0, wx.RIGHT, 5)
+			if label == "Accept":
+				self.accept_challenge_button = button
+			elif label == "Decline":
+				self.decline_challenge_button = button
+			else:
+				self.cancel_challenge_button = button
 		challenges_section.Add(challenge_actions, 0, wx.ALL, 5)
 		layout.Add(challenges_section, 0, wx.ALL | wx.EXPAND, 8)
 
@@ -3172,11 +3193,13 @@ class ChessDialog(wx.Dialog):
 		)
 		self.challenge_list.Clear()
 		self._challenge_ids = []
+		self._incoming_challenge_ids = {challenge.id for challenge in challenge_lists.incoming}
 		self._outgoing_challenge_ids = {challenge.id for challenge in challenge_lists.outgoing}
 		for label, items in (("Incoming", challenge_lists.incoming), ("Outgoing", challenge_lists.outgoing)):
 			for challenge in items:
 				self.challenge_list.Append(f"{label}: {challenge.opponent}, {challenge.status}, {'rated' if challenge.rated else 'casual'}")
 				self._challenge_ids.append(challenge.id)
+		self._update_challenge_controls()
 		self.ongoing_games.Clear()
 		self.resume_game_button.Disable()
 		self._ongoing_games = list(games)
@@ -3414,6 +3437,51 @@ class ChessDialog(wx.Dialog):
 			on_finish=self._refresh_challenges_after_action,
 		)
 
+	def _on_challenge_selected(self, _event: wx.CommandEvent) -> None:
+		self._update_challenge_controls()
+
+	def _selected_challenge_id_quiet(self) -> str | None:
+		selection = self.challenge_list.GetSelection()
+		if selection == wx.NOT_FOUND or not 0 <= selection < len(self._challenge_ids):
+			return None
+		return self._challenge_ids[selection]
+
+	def _update_challenge_controls(self) -> None:
+		controls = project_challenge_controls(
+			selected_challenge_id=self._selected_challenge_id_quiet(),
+			incoming_challenge_ids=frozenset(self._incoming_challenge_ids),
+			outgoing_challenge_ids=frozenset(self._outgoing_challenge_ids),
+			busy=self._online_action_lock.locked(),
+		)
+		self.accept_challenge_button.Enable(controls.accept_enabled)
+		self.decline_challenge_button.Enable(controls.decline_enabled)
+		self.cancel_challenge_button.Enable(controls.cancel_enabled)
+
+	def _update_online_game_controls(self) -> None:
+		snapshot = self._game_session.snapshot if self._game_session is not None else None
+		controls = project_online_game_controls(
+			snapshot,
+			connected=self._online_account is not None,
+			busy=self._online_action_lock.locked(),
+		)
+		changed = False
+		for button, visible, enabled in (
+			(self.offer_draw_button, controls.offer_draw_visible, controls.offer_draw_enabled),
+			(self.accept_draw_button, controls.accept_draw_visible, controls.accept_draw_enabled),
+			(self.decline_draw_button, controls.decline_draw_visible, controls.decline_draw_enabled),
+			(self.resign_online_button, controls.resign_visible, controls.resign_enabled),
+		):
+			changed = self._set_control_visibility(button, visible, self.ongoing_games) or changed
+			button.Enable(enabled)
+		if changed:
+			self.offer_draw_button.GetParent().Layout()
+
+	def _update_online_action_controls(self) -> None:
+		if self._online_closed:
+			return
+		self._update_online_game_controls()
+		self._update_challenge_controls()
+
 	def _refresh_challenges_after_action(self) -> None:
 		if self._online_closed or self._online_account is None:
 			return
@@ -3551,6 +3619,7 @@ class ChessDialog(wx.Dialog):
 		self._game_stream = OnlineGameStreamService(self._online_api, self._game_session, game_id)
 		self._game_stream.start()
 		self.online_game_status.SetLabel(f"Connected to Lichess game {game_id}.")
+		self._update_online_game_controls()
 		if announce:
 			self._announce(announce)
 
@@ -3646,6 +3715,7 @@ class ChessDialog(wx.Dialog):
 			previous = self._last_online_snapshot
 			self._last_online_snapshot = snapshot
 			self._render_all()
+			self._update_online_game_controls()
 			self.online_clock.SetLabel(self._format_online_clock())
 			if previous is not None and snapshot.moves != previous.moves:
 				self._announce_online_moves(previous, snapshot)
@@ -3676,6 +3746,7 @@ class ChessDialog(wx.Dialog):
 				service, self._game_stream = self._game_stream, None
 				threading.Thread(target=service.close, name="ChessBeaconGameClose", daemon=True).start()
 				self._current_game_id = None
+				self._update_online_game_controls()
 				break
 
 	def _handle_account_event(self, event: AccountEvent) -> None:
@@ -3805,6 +3876,10 @@ class ChessDialog(wx.Dialog):
 					log.warning("Could not schedule an online action completion callback after UI shutdown")
 				finally:
 					self._online_action_lock.release()
+					try:
+						wx.CallAfter(self._update_online_action_controls)
+					except RuntimeError:
+						log.warning("Could not refresh online controls after UI shutdown")
 
 		started = self._start_online_worker(run, "ChessBeaconOnlineAction")
 		if not started:
@@ -3983,7 +4058,10 @@ class ChessDialog(wx.Dialog):
 		self.challenge_list.Clear()
 		self.ongoing_games.Clear()
 		self._challenge_ids.clear()
+		self._incoming_challenge_ids.clear()
+		self._outgoing_challenge_ids.clear()
 		self._ongoing_games.clear()
+		self._update_challenge_controls()
 		self._announce("Disconnected from Lichess and revoked the access token.")
 
 	def _online_logout_failed(self, message: str) -> None:
@@ -3995,7 +4073,10 @@ class ChessDialog(wx.Dialog):
 		self.challenge_list.Clear()
 		self.ongoing_games.Clear()
 		self._challenge_ids.clear()
+		self._incoming_challenge_ids.clear()
+		self._outgoing_challenge_ids.clear()
 		self._ongoing_games.clear()
+		self._update_challenge_controls()
 		self.online_lists_status.SetLabel("Not connected. Lichess did not confirm token revocation.")
 		self._announce(f"Signed out on this device, but Lichess could not confirm token revocation. {message}")
 
@@ -4008,7 +4089,10 @@ class ChessDialog(wx.Dialog):
 		self.challenge_list.Clear()
 		self.ongoing_games.Clear()
 		self._challenge_ids.clear()
+		self._incoming_challenge_ids.clear()
+		self._outgoing_challenge_ids.clear()
 		self._ongoing_games.clear()
+		self._update_challenge_controls()
 		self.online_lists_status.SetLabel("Sign-out did not run. Connect again and retry.")
 		self._announce(f"Lichess sign-out could not start. Connect again and retry. {message}")
 
@@ -4020,6 +4104,7 @@ class ChessDialog(wx.Dialog):
 			and not self._logout_pending
 			and self.ongoing_games.GetSelection() != wx.NOT_FOUND
 		)
+		self._update_online_action_controls()
 
 	@staticmethod
 	def _add_spin(parent: wx.Window, name: str, value: int, minimum: int, maximum: int) -> wx.SpinCtrl:
