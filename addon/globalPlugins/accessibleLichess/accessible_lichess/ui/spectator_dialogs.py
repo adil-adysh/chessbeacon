@@ -1370,6 +1370,7 @@ class WatchGameDialog(wx.Dialog):
 		save_button = wx.Button(controls, label="Save available PGN…")
 		save_button.SetName("Save the observed Lichess game as PGN when export is available")
 		save_button.Bind(wx.EVT_BUTTON, self._save_pgn)
+		self.save_pgn_button = save_button
 		control_layout.Add(save_button, 0, wx.ALL, 5)
 		close_button = wx.Button(controls, label="Close viewer")
 		close_button.SetName("Close spectator workspace without affecting the Lichess game")
@@ -1815,6 +1816,7 @@ class WatchGameDialog(wx.Dialog):
 		self._board_view().update_summary(view_text)
 		self._update_workspace_availability_controls()
 		self._update_engine_line_controls()
+		self.save_pgn_button.Enable(self._spectator_history is not None)
 
 	def _update_engine_line_controls(self) -> None:
 		if not hasattr(self, "previous_engine_move_button"):
