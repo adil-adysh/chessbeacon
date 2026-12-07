@@ -1203,14 +1203,12 @@ class ChessDialog(wx.Dialog):
 	def _render_all(self, *, focus_board: bool = False) -> None:
 		self._update_workspace_availability_controls()
 		if self._variation_navigator is not None:
-			try:
-				position_id = (
-					self._analysis_branch.position_id
-					if self.controller.interaction_mode is InteractionMode.ANALYZE and self._analysis_branch is not None
-					else self.controller.position_id
-				)
-				self._variation_navigator.assert_current(position_id)
-			except StaleVariationError:
+			expected_root = (
+				self._analysis_branch.current_fen
+				if self.controller.interaction_mode is InteractionMode.ANALYZE and self._analysis_branch is not None
+				else self.controller.board.board.fen()
+			)
+			if self._variation_navigator.root_fen != expected_root:
 				self._variation_navigator = None
 		display = self._derive_display_position()
 		board = self._display_board
