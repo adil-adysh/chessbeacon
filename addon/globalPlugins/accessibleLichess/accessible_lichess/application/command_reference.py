@@ -8,7 +8,15 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-__all__ = ["COMMAND_HELP", "CommandHelpEntry", "help_entry", "help_topics"]
+from .commands import CommandKind
+
+__all__ = [
+	"COMMAND_HELP",
+	"CommandHelpEntry",
+	"command_help_topic",
+	"help_entry",
+	"help_topics",
+]
 
 
 @dataclass(frozen=True)
@@ -110,3 +118,56 @@ def help_entry(topic: str | None) -> CommandHelpEntry | None:
 
 def help_topics() -> tuple[CommandHelpEntry, ...]:
 	return COMMAND_HELP
+
+
+COMMAND_HELP_TOPIC: dict[CommandKind, str] = {
+	CommandKind.MOVE: "moves",
+	CommandKind.ANALYSIS_ENGINE_MOVE: "moves",
+	CommandKind.BOARD: "board",
+	CommandKind.PREVIOUS_BOARD_MOVE: "board",
+	CommandKind.NEXT_BOARD_MOVE: "board",
+	CommandKind.PREVIOUS_MOVE: "navigation",
+	CommandKind.NEXT_MOVE: "navigation",
+	CommandKind.FIRST_POSITION: "navigation",
+	CommandKind.LATEST_POSITION: "navigation",
+	CommandKind.RETURN_LIVE: "navigation",
+	CommandKind.ANALYSIS_STOP: "navigation",
+	CommandKind.MODE_VIEW: "modes",
+	CommandKind.MODE_ANALYZE: "modes",
+	CommandKind.MODE_PLAY: "modes",
+	CommandKind.ANALYSIS_EVAL: "analysis",
+	CommandKind.ANALYSIS_BEST: "analysis",
+	CommandKind.ANALYSIS_PLAY_BEST: "analysis",
+	CommandKind.ANALYSIS_PREV_LINE: "analysis",
+	CommandKind.ANALYSIS_NEXT_LINE: "analysis",
+	CommandKind.TOGGLE_ENGINE_ANALYSIS: "analysis",
+	CommandKind.ANALYSIS_LINE: "exploration",
+	CommandKind.ANALYSIS_LINES: "exploration",
+	CommandKind.ANALYSIS_NEXTLINE: "exploration",
+	CommandKind.ANALYSIS_READ_LINE: "results",
+	CommandKind.ANALYSIS_SELECT_LINE: "results",
+	CommandKind.ANALYSIS_RETURN_LINE: "results",
+	CommandKind.ANALYSIS_INSERT_LINE: "results",
+	CommandKind.ANALYSIS_BRANCH: "branches",
+	CommandKind.ANALYSIS_PARENT: "branches",
+	CommandKind.ANALYSIS_ROOT: "branches",
+	CommandKind.ANALYSIS_BACK: "branches",
+	CommandKind.ANALYSIS_UNDO: "branches",
+	CommandKind.ANALYSIS_REDO: "branches",
+	CommandKind.PIECES: "board",
+	CommandKind.SCAN: "board",
+	CommandKind.INSPECT_VALUE: "inspection",
+	CommandKind.INSPECT_THREATS: "inspection",
+	CommandKind.INSPECT_MOBILITY: "inspection",
+	CommandKind.INSPECT_COMPARE: "inspection",
+	CommandKind.INSPECT_PIECES: "inspection",
+	CommandKind.INSPECT_WEAKPIECES: "inspection",
+	CommandKind.ANNOUNCE_CLOCK: "game",
+	CommandKind.ANNOUNCE_LAST_MOVE: "game",
+	CommandKind.ANNOUNCE_OPPONENT: "game",
+	CommandKind.HELP: "help",
+}
+
+
+def command_help_topic(kind: CommandKind) -> str | None:
+	return COMMAND_HELP_TOPIC.get(kind)

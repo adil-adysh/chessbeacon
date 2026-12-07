@@ -1,9 +1,13 @@
 import pytest
 from globalPlugins.accessibleLichess.accessible_lichess.application.command_reference import (
 	COMMAND_HELP,
+	command_help_topic,
 	help_entry,
 )
-from globalPlugins.accessibleLichess.accessible_lichess.application.commands import parse_board_command
+from globalPlugins.accessibleLichess.accessible_lichess.application.commands import (
+	CommandKind,
+	parse_board_command,
+)
 from globalPlugins.accessibleLichess.accessible_lichess.presentation.command_help import format_command_help
 
 
@@ -18,6 +22,13 @@ def test_every_topic_and_alias_resolves(entry) -> None:
 	assert help_entry(entry.topic) is entry
 	for alias in entry.aliases:
 		assert help_entry(alias) is entry
+
+
+def test_every_command_kind_maps_to_a_published_help_topic() -> None:
+	for kind in CommandKind:
+		topic = command_help_topic(kind)
+		assert topic is not None, kind
+		assert help_entry(topic) is not None, (kind, topic)
 
 
 def test_help_without_a_topic_lists_topics() -> None:

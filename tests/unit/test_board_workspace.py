@@ -36,6 +36,7 @@ from globalPlugins.accessibleLichess.accessible_lichess.application.workspace im
 	PositionRef,
 	SourceIdentity,
 	WorkspaceEventKind,
+	WorkspaceOperation,
 	WorkspaceSnapshot,
 	WorkspaceSourceBinding,
 )
@@ -443,6 +444,40 @@ def test_branch_choice_beyond_the_available_children_is_rejected_with_a_count() 
 
 	assert not result.accepted
 	assert result.message == "Branch choice 5 is unavailable. 1 branch choice available."
+
+
+def test_state_sequence_keeps_mode_branch_and_availability_consistent() -> None:
+	workspace, _source, mode, _views, _shown, _updates, _stops, _explore, _analyze = _workspace()
+
+	assert workspace.dispatch(BoardCommand("mode_analyze")).accepted
+	assert mode.mode is InteractionMode.ANALYZE
+	branch = workspace.analysis_modes.active_branch
+	assert branch is not None
+
+	assert workspace.dispatch(BoardCommand("move", "e4")).accepted
+	assert branch.current_node.san == "e4"
+	assert workspace.dispatch(BoardCommand("move", "e5")).accepted
+	assert branch.current_node.san == "e5"
+
+	assert workspace.dispatch(BoardCommand("analysis_undo")).accepted
+	assert branch.current_node.san == "e4"
+	assert workspace.dispatch(BoardCommand("analysis_redo")).accepted
+	assert branch.current_node.san == "e5"
+
+	assert workspace.dispatch(BoardCommand("analysis_parent")).accepted
+	assert branch.current_node.san == "e4"
+	assert workspace.dispatch(BoardCommand("analysis_parent")).accepted
+	assert branch.current_node.san is None
+	assert workspace.availability().is_enabled(WorkspaceOperation.HYPOTHETICAL_EDITING)
+
+	assert workspace.dispatch(BoardCommand("analysis_branch", "1")).accepted
+	assert branch.current_node.san == "e4"
+
+	assert workspace.dispatch(BoardCommand("mode_view")).accepted
+	assert mode.mode is InteractionMode.VIEW
+	assert workspace.dispatch(BoardCommand("mode_analyze")).accepted
+	assert mode.mode is InteractionMode.ANALYZE
+	assert workspace.analysis_modes.active_branch is branch
 
 
 def test_line_preview_runs_in_view_and_requires_explicit_analyze_insertion() -> None:
