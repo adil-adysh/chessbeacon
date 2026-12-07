@@ -34,6 +34,7 @@ __all__ = [
 	"describe_exploration_request",
 	"describe_exploration_summary",
 	"describe_feedback_error",
+	"describe_line_boundary",
 	"describe_line_details",
 	"format_evaluation",
 	"format_variation",
@@ -41,6 +42,18 @@ __all__ = [
 ]
 
 _CHOICE_NAMES = {1: "First choice", 2: "Second choice", 3: "Third choice"}
+
+
+def describe_line_boundary(edge: str, side_to_move: str) -> str:
+	"""Name the boundary position and whose turn it is, not the move just crossed."""
+	if edge not in {"start", "end"}:
+		raise ValueError("edge must be 'start' or 'end'")
+	if side_to_move not in {"white", "black"}:
+		raise ValueError("side_to_move must be 'white' or 'black'")
+	side = side_to_move.capitalize()
+	if edge == "start":
+		return f"Starting position of the suggested line. {side} to move."
+	return f"End of the suggested line. {side} to move."
 
 
 def _choice(rank: int) -> str:

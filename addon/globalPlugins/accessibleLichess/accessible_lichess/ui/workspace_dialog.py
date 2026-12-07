@@ -134,6 +134,7 @@ from ..presentation.engine_feedback import (
 	EngineFeedbackPresenter,
 	describe_engine_error,
 	describe_feedback_error,
+	describe_line_boundary,
 	format_variation,
 	variation_by_rank,
 )
@@ -4494,7 +4495,7 @@ class ChessDialog(wx.Dialog):
 			)
 			move = self._variation_navigator.move_forward()
 			if move is None:
-				self._announce("End of the suggested line.")
+				self._announce(describe_line_boundary("end", self._display_board.side_to_move))
 				return
 			self._render_all()
 			color = "black" if self._display_board.side_to_move == "white" else "white"
@@ -4518,7 +4519,7 @@ class ChessDialog(wx.Dialog):
 			)
 			move = self._variation_navigator.move_backward()
 			if move is None:
-				self._announce("At the start of the suggested line.")
+				self._announce(describe_line_boundary("start", self._display_board.side_to_move))
 				return
 			self._render_all()
 			color = self._display_board.side_to_move

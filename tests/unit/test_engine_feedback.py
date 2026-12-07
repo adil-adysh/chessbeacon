@@ -1,3 +1,4 @@
+import pytest
 from globalPlugins.accessibleLichess.accessible_lichess.engine.models import (
 	EngineCapabilities,
 	EngineOptions,
@@ -16,6 +17,7 @@ from globalPlugins.accessibleLichess.accessible_lichess.presentation.engine_feed
 	describe_exploration_request,
 	describe_exploration_summary,
 	describe_feedback_error,
+	describe_line_boundary,
 	describe_line_details,
 	format_evaluation,
 	format_variation,
@@ -243,3 +245,17 @@ def test_settings_summary_explains_unavailable_capabilities() -> None:
 	assert "2 threads" in text
 	assert "capability checks are unavailable until the engine starts" in text
 	assert "Prefetch is disabled" in text
+
+
+def test_line_boundary_names_the_resulting_position_and_side_to_move() -> None:
+	assert describe_line_boundary("start", "white") == (
+		"Starting position of the suggested line. White to move."
+	)
+	assert describe_line_boundary("end", "black") == "End of the suggested line. Black to move."
+
+
+def test_line_boundary_rejects_unknown_edges_and_colors() -> None:
+	with pytest.raises(ValueError):
+		describe_line_boundary("middle", "white")
+	with pytest.raises(ValueError):
+		describe_line_boundary("start", "green")
