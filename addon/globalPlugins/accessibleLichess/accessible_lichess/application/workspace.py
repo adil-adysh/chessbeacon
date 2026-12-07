@@ -124,6 +124,15 @@ class DisplayKind(str, Enum):
 	ENGINE_PREVIEW = "engine_preview"
 
 
+def display_kind_for(*, engine_preview: bool, analysis_branch: bool) -> DisplayKind:
+	"""Resolve displayed-position precedence: temporary preview, branch, then source."""
+	if engine_preview:
+		return DisplayKind.ENGINE_PREVIEW
+	if analysis_branch:
+		return DisplayKind.ANALYSIS_BRANCH
+	return DisplayKind.SOURCE
+
+
 @dataclass(frozen=True)
 class DisplayPosition:
 	"""One immutable position currently rendered by a board workspace."""

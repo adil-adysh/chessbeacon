@@ -36,13 +36,13 @@ from ..application.position_sources import (
 	PGNReviewPositionSource,
 )
 from ..application.workspace import (
-	DisplayKind,
 	DisplayPosition,
 	PositionRef,
 	SourceIdentity,
 	WorkspaceOperation,
 	WorkspaceSnapshot,
 	WorkspaceSourceBinding,
+	display_kind_for,
 )
 from ..chess_core.board import BoardState, resolve_move_notation
 from ..chess_core.move_line import describe_uci_line
@@ -549,16 +549,16 @@ class ChessDialog(wx.Dialog):
 
 	def _derive_display_position(self) -> DisplayPosition:
 		source_id = SourceIdentity(self._mode_source_session_id())
-		if self._variation_navigator is not None:
+		engine_preview = self._variation_navigator is not None
+		analysis_branch = self._analysis_branch is not None and self.controller.interaction_mode is InteractionMode.ANALYZE
+		display_kind = display_kind_for(engine_preview=engine_preview, analysis_branch=analysis_branch)
+		if engine_preview:
 			variation = self._variation_navigator.selected_variation
 			display_cursor = f"{self._variation_root_position_id}:pv:{variation.rank}:{self._variation_navigator.current_ply}"
-			display_kind = DisplayKind.ENGINE_PREVIEW
-		elif self._analysis_branch is not None and self.controller.interaction_mode is InteractionMode.ANALYZE:
+		elif analysis_branch:
 			display_cursor = self._analysis_branch.current_node.position_id
-			display_kind = DisplayKind.ANALYSIS_BRANCH
 		else:
 			display_cursor = self.controller.position_id
-			display_kind = DisplayKind.SOURCE
 		display = PositionRef(source_id, display_cursor, self._display_board.fen)
 		return DisplayPosition(display, self._display_square, self.controller.white_at_bottom, display_kind)
 

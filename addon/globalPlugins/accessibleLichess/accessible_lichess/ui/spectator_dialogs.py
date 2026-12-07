@@ -30,13 +30,13 @@ from ..application.position_sources import (
 	SpectatorPositionSource,
 )
 from ..application.workspace import (
-	DisplayKind,
 	DisplayPosition,
 	PositionRef,
 	SourceIdentity,
 	WorkspaceOperation,
 	WorkspaceSnapshot,
 	WorkspaceSourceBinding,
+	display_kind_for,
 )
 from ..chess_core.board import BoardState
 from ..controller.controller import ChessController
@@ -1720,27 +1720,28 @@ class WatchGameDialog(wx.Dialog):
 			if self.position_source is not None
 			else self._speech_session_id
 		)
-		if self._variation_navigator is not None:
+		engine_preview = self._variation_navigator is not None
+		analysis_branch = (
+			self._analysis_branch is not None
+			and self._analysis_mode_state.mode is InteractionMode.ANALYZE
+		)
+		display_kind = display_kind_for(engine_preview=engine_preview, analysis_branch=analysis_branch)
+		if engine_preview:
 			variation = self._variation_navigator.selected_variation
 			display_cursor = f"{self._variation_root_position_id}:pv:{variation.rank}:{self._variation_navigator.current_ply}"
-			display_kind = DisplayKind.ENGINE_PREVIEW
 			fen = BoardState(self._variation_navigator.board).fen
-		elif self._analysis_branch is not None and self._analysis_mode_state.mode is InteractionMode.ANALYZE:
+		elif analysis_branch:
 			display_cursor = self._analysis_branch.current_node.position_id
-			display_kind = DisplayKind.ANALYSIS_BRANCH
 			fen = BoardState(self._analysis_branch.board).fen
 		elif self._view_snapshot_override is not None:
 			display_cursor = self._view_snapshot_override.position_id
-			display_kind = DisplayKind.SOURCE
 			fen = self._view_snapshot_override.fen
 		elif self.analysis_source.position_id != self.cursor.position_id:
 			display_cursor = self.analysis_source.position_id
-			display_kind = DisplayKind.SOURCE
 			fen = self.analysis_source.fen
 		else:
 			view = self.cursor.view
 			display_cursor = view.position_id
-			display_kind = DisplayKind.SOURCE
 			fen = view.fen
 		return DisplayPosition(
 			PositionRef(source_id, display_cursor, fen),
