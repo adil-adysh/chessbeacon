@@ -1,5 +1,6 @@
 from io import StringIO
 
+import chess.pgn
 import pytest
 from globalPlugins.accessibleLichess.accessible_lichess.chess_core.board import (
 	BoardState,
@@ -173,3 +174,20 @@ def test_claimable_draws_are_not_reported_as_automatic_game_over() -> None:
 	assert fifty_move_claim.board.can_claim_fifty_moves()
 	assert fifty_move_claim.is_game_over is False
 	assert fifty_move_claim.game_over_reason is None
+
+
+def test_single_game_parser_rejects_additional_games() -> None:
+	with pytest.raises(InvalidPGNError, match="more than one game"):
+		PGNReview.from_text('[Event "First"]\n\n1. e4 *\n\n[Event "Second"]\n\n1. d4 *\n')
+
+
+def test_review_built_from_a_parsed_game_matches_the_text_entry_point() -> None:
+	text = '[Event "Study"]\n\n1. e4 e5 2. Nf3 *'
+	from_text = PGNReview.from_text(text)
+	from_game = PGNReview.from_game(chess.pgn.read_game(StringIO(text)))
+
+	assert from_game.initial_fen == from_text.initial_fen
+	assert from_game.headers == from_text.headers
+	assert [record.san for record in from_game.move_history] == [
+		record.san for record in from_text.move_history
+	]

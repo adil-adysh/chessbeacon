@@ -132,6 +132,8 @@ class PolicyService:
 		self._account_relevant = False
 		self._account_authoritative = True
 		self._revision = 0
+		self._publish_lock = threading.RLock()
+		self._last_published_revision = 0
 		self._listeners: list[Callable[[int], None]] = []
 
 	@property
@@ -223,8 +225,8 @@ class PolicyService:
 			changed = not self._account_relevant or self._account_authoritative
 			self._account_relevant = True
 			self._account_authoritative = False
-			listeners = self._bump_revision_locked() if changed else ()
-		self._notify(listeners)
+			change = self._bump_revision_locked() if changed else None
+		self._notify(change)
 
 	def restore_active_games(self, game_ids) -> None:
 		"""Restore the protected marker as active but unconfirmed account state."""
@@ -238,8 +240,8 @@ class PolicyService:
 			self._active_game_ids = current
 			self._account_relevant = True
 			self._account_authoritative = False
-			listeners = self._bump_revision_locked() if changed else ()
-		self._notify(listeners)
+			change = self._bump_revision_locked() if changed else None
+		self._notify(change)
 
 	def register_active_competitive_game(self, game_id: str) -> None:
 		current = self._validated_ids((game_id,))
@@ -247,8 +249,8 @@ class PolicyService:
 			changed = bool(current - self._active_game_ids) or not self._account_relevant
 			self._active_game_ids.update(current)
 			self._account_relevant = True
-			listeners = self._bump_revision_locked() if changed else ()
-		self._notify(listeners)
+			change = self._bump_revision_locked() if changed else None
+		self._notify(change)
 
 	def remove_active_competitive_game(self, game_id: str) -> bool:
 		current = self._validated_ids((game_id,))
@@ -256,8 +258,8 @@ class PolicyService:
 			if not current.issubset(self._active_game_ids):
 				return False
 			self._active_game_ids.difference_update(current)
-			listeners = self._bump_revision_locked()
-		self._notify(listeners)
+			change = self._bump_revision_locked()
+		self._notify(change)
 		return True
 
 	def reconcile_active_competitive_games(self, game_ids) -> tuple[str, ...]:
@@ -273,20 +275,34 @@ class PolicyService:
 			self._active_game_ids = current
 			self._account_relevant = True
 			self._account_authoritative = True
-			listeners = self._bump_revision_locked() if changed else ()
-		self._notify(listeners)
+			change = self._bump_revision_locked() if changed else None
+		self._notify(change)
 		return removed
 
-	def _bump_revision_locked(self) -> tuple[Callable[[int], None], ...]:
+	def _bump_revision_locked(self) -> tuple[int, tuple[Callable[[int], None], ...]]:
+		"""Commit one revision and capture the listeners current at that transition."""
 		self._revision += 1
-		return tuple(self._listeners)
+		return self._revision, tuple(self._listeners)
 
-	def _notify(self, listeners: tuple[Callable[[int], None], ...]) -> None:
-		for listener in listeners:
-			try:
-				listener(self._revision)
-			except Exception:
-				log.exception("Policy revision listener failed")
+	def _notify(self, change: tuple[int, tuple[Callable[[int], None], ...]] | None) -> None:
+		"""Publish a committed revision outside the state lock, once and in order.
+
+		The revision belongs to the transition that produced it, and a revision no newer
+		than one already published is dropped, so listeners never observe a stale number
+		even if two threads commit concurrently.
+		"""
+		if change is None:
+			return
+		revision, listeners = change
+		with self._publish_lock:
+			if revision <= self._last_published_revision:
+				return
+			self._last_published_revision = revision
+			for listener in listeners:
+				try:
+					listener(revision)
+				except Exception:
+					log.exception("Policy revision listener failed")
 
 	def _evaluate_locked(self, request: PolicyRequest) -> PolicyDecision:
 		action = request.action

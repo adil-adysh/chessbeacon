@@ -16,10 +16,23 @@ class InvalidPGNError(ValueError):
 
 _SAN_TOKEN = re.compile(r"(?:[KQRBN]?[a-h]?[1-8]?x?[a-h][1-8](?:=?[QRBN])?|O-O(?:-O)?|0-0(?:-0)?)(?:[+#])?(?:[!?]{1,2})?\Z")
 _MOVE_NUMBER = re.compile(r"\d+\.(?:\.\.)?\Z")
+_DEFAULT_HEADERS = {
+	"Event": "?",
+	"Site": "?",
+	"Date": "????.??.??",
+	"Round": "?",
+	"White": "?",
+	"Black": "?",
+	"Result": "*",
+}
 
 
-def _validate_movetext(text: str) -> None:
-	"""Reject non-PGN garbage that python-chess's intentionally forgiving lexer skips."""
+def validate_movetext(text: str) -> None:
+	"""Reject non-PGN garbage that python-chess's intentionally forgiving lexer skips.
+
+	This is the single strict check for both single-game and collection ingestion; the
+	vendored parser drops tokens that match no move pattern without recording an error.
+	"""
 	lines = [line for line in text.splitlines() if not line.lstrip().startswith("[")]
 	body = "\n".join(lines)
 	clean: list[str] = []
@@ -58,6 +71,17 @@ def _validate_movetext(text: str) -> None:
 
 
 
+def _parse_single_game(text: str) -> chess.pgn.Game:
+	"""Parse exactly one game and reject a trailing second game."""
+	stream = StringIO(text)
+	game = chess.pgn.read_game(stream)
+	if game is None:
+		raise InvalidPGNError("PGN does not contain a game")
+	if chess.pgn.read_game(stream) is not None:
+		raise InvalidPGNError("PGN contains more than one game")
+	return game
+
+
 class PGNReview:
 	def __init__(self, initial_board: chess.Board, moves: list[chess.Move], headers: dict[str, str]):
 		self._initial_board = initial_board.copy(stack=False)
@@ -73,15 +97,16 @@ class PGNReview:
 	@classmethod
 	def from_stream(cls, stream: TextIO) -> PGNReview:
 		text = stream.read()
-		_validate_movetext(text)
-		game = chess.pgn.read_game(StringIO(text))
-		if game is None:
-			raise InvalidPGNError("PGN does not contain a game")
+		validate_movetext(text)
+		return cls.from_game(_parse_single_game(text))
+
+	@classmethod
+	def from_game(cls, game: chess.pgn.Game) -> PGNReview:
+		"""Build a review from an already-parsed game without serialising it again."""
 		if game.errors:
 			raise InvalidPGNError("PGN contains errors: " + "; ".join(str(error) for error in game.errors))
 		moves = list(game.mainline_moves())
-		default_headers = {"Event": "?", "Site": "?", "Date": "????.??.??", "Round": "?", "White": "?", "Black": "?", "Result": "*"}
-		if not moves and dict(game.headers) == default_headers:
+		if not moves and dict(game.headers) == _DEFAULT_HEADERS:
 			raise InvalidPGNError("PGN does not contain a game")
 		initial_board = game.board()
 		if not initial_board.is_valid():

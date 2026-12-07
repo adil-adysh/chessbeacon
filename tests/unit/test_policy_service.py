@@ -311,3 +311,52 @@ def test_branch_and_preview_engine_actions_share_engine_analysis_rule() -> None:
 		decision = service.evaluate(request(action, context=GameContext.ACTIVE_COMPETITIVE_GAME))
 		assert not decision.allowed
 		assert decision.reason_code is PolicyReasonCode.ACCOUNT_ACTIVE_COMPETITIVE_GAME
+
+
+def test_revision_listener_receives_the_revision_of_its_own_transition() -> None:
+	service = PolicyService()
+	observed: list[int] = []
+
+	def listener(revision: int) -> None:
+		observed.append(revision)
+		if revision == 1:
+			# A newer transition while the first notification is still being delivered.
+			service.mark_account_activity_unknown()
+
+	service.subscribe_revision_changes(listener)
+	service.register_active_competitive_game("game-1")
+
+	assert observed == [1, 2]
+	assert service.revision == 2
+
+
+def test_superseded_revision_notifications_are_never_replayed() -> None:
+	service = PolicyService()
+	received: list[int] = []
+	service.subscribe_revision_changes(received.append)
+
+	service.register_active_competitive_game("game-1")
+	service.register_active_competitive_game("game-2")
+	service.remove_active_competitive_game("game-2")
+
+	assert received == [1, 2, 3]
+	assert received == sorted(set(received))
+
+
+def test_capability_matrix_covers_every_capability_and_keeps_competitive_denials() -> None:
+	from globalPlugins.accessibleLichess.accessible_lichess.policies import capabilities
+
+	assert set(capabilities._ALLOWED_CONTEXTS) == set(Capability)
+	for context in GameContext:
+		for capability in Capability:
+			expected = capabilities._ALLOWED_CONTEXTS[capability]
+			assert capabilities.capability_allowed(context, capability) is (context in expected)
+	for context in (GameContext.ACTIVE_COMPETITIVE_GAME, GameContext.CORRESPONDENCE_GAME):
+		for capability in (
+			Capability.ENGINE_RECOMMENDATIONS,
+			Capability.AI_MOVE_SUGGESTIONS,
+			Capability.EXTERNAL_EVALUATIONS,
+			Capability.HYPOTHETICAL_BRANCH_EDITING,
+		):
+			assert not capabilities.capability_allowed(context, capability)
+			assert capabilities.capability_allowed(context, Capability.BOARD_INSPECTION)

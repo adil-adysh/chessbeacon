@@ -4,6 +4,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable
+from dataclasses import dataclass, replace
 
 import chess
 
@@ -32,6 +33,30 @@ from .models import (
 )
 
 
+@dataclass(frozen=True)
+class RestoredSessionState:
+	"""Validated historical state used to rebuild a saved game without replaying it as play."""
+
+	initial_fen: str
+	moves: tuple[str, ...]
+	clock_history: tuple[ClockSnapshot | None, ...]
+	clock: ClockSnapshot | None
+
+	def __post_init__(self) -> None:
+		object.__setattr__(self, "moves", tuple(self.moves))
+		object.__setattr__(self, "clock_history", tuple(self.clock_history))
+		if not isinstance(self.initial_fen, str) or not self.initial_fen.strip():
+			raise ValueError("Restored session state requires an initial FEN")
+		if any(not isinstance(move, str) or not move.strip() for move in self.moves):
+			raise ValueError("Restored move history must contain UCI move text")
+		if len(self.clock_history) != len(self.moves):
+			raise ValueError("Clock history length must match the restored move history")
+		if self.clock is not None and not isinstance(self.clock, ClockSnapshot):
+			raise TypeError("Restored clock must be a ClockSnapshot")
+		if any(entry is not None and not isinstance(entry, ClockSnapshot) for entry in self.clock_history):
+			raise TypeError("Restored clock history must contain ClockSnapshot values")
+
+
 class OfflineGameSession:
 	"""Owns authoritative state and lifecycle for one local offline chess game."""
 
@@ -44,12 +69,15 @@ class OfflineGameSession:
 		monotonic: Callable[[], float] = time.monotonic,
 		initial_fen: str | None = None,
 		policy_service: PolicyService | None = None,
+		restore: RestoredSessionState | None = None,
 	):
+		if restore is not None and initial_fen is not None:
+			raise ValueError("A restored session cannot also take an initial FEN")
 		self._settings = settings
 		self._policy_service = policy_service or PolicyService()
 		self._session_id = session_id or uuid.uuid4().hex
 		self._monotonic = monotonic
-		self._initial_board = BoardState(initial_fen)
+		self._initial_board = BoardState(restore.initial_fen if restore is not None else initial_fen)
 		self._board = BoardState(self._initial_board.board)
 		self._human_color = settings.resolve_human_color(random_color)
 		self._white = self._player_role("white")
@@ -66,12 +94,38 @@ class OfflineGameSession:
 			if settings.initial_seconds is not None
 			else None
 		)
-		if self._clock is not None:
-			self._clock.start(self._side(self._board.board.turn))
+		if restore is None:
+			if self._clock is not None:
+				self._clock.start(self._side(self._board.board.turn))
+		else:
+			self._apply_restored_state(restore)
 		with self._lock:
 			events: list = []
 			self._finish_on_board_outcome(events)
 			self._publish(events)
+
+	@classmethod
+	def restore(
+		cls,
+		settings: GameSettings,
+		*,
+		state: RestoredSessionState,
+		session_id: str | None = None,
+		random_color: Callable[[], bool] | None = None,
+		monotonic: Callable[[], float] = time.monotonic,
+		policy_service: PolicyService | None = None,
+	) -> OfflineGameSession:
+		"""Rebuild a saved game without replaying it as live play or starting a clock."""
+		if not isinstance(state, RestoredSessionState):
+			raise TypeError("state must be a RestoredSessionState")
+		return cls(
+			settings,
+			session_id=session_id,
+			random_color=random_color,
+			monotonic=monotonic,
+			policy_service=policy_service,
+			restore=state,
+		)
 
 	@property
 	def snapshot(self) -> SessionSnapshot:
@@ -261,6 +315,51 @@ class OfflineGameSession:
 					before_move = initial if index == 0 else self._clock_history[index - 1] or last_known
 					self._undo_stack[index] = (board, before_move)
 					last_known = self._clock_history[index] or last_known
+
+	def _apply_restored_state(self, state: RestoredSessionState) -> None:
+		"""Rebuild board, move history, undo stack and clock without generating gameplay."""
+		has_clock_data = state.clock is not None or any(entry is not None for entry in state.clock_history)
+		if has_clock_data and self._clock is None:
+			raise ValueError("Saved clock data requires clock settings")
+
+		# Everything is rebuilt into locals first: a rejection leaves no half-restored state.
+		board = BoardState(state.initial_fen)
+		undo_stack: list[tuple[chess.Board, ClockSnapshot | None]] = []
+		last_known = self._initial_clock_snapshot()
+		for index, uci in enumerate(state.moves):
+			before_clock = last_known if index == 0 else (state.clock_history[index - 1] or last_known)
+			undo_stack.append((board.board.copy(stack=True), before_clock))
+			board.push_uci(uci)
+			entry = state.clock_history[index]
+			if entry is not None and entry.active_side not in (None, board.side_to_move):
+				raise ValueError("Saved clock history does not match the restored position")
+			last_known = entry or last_known
+
+		side_to_move = board.side_to_move
+		if self._clock is not None:
+			clock = state.clock or self._initial_clock_snapshot()
+			assert clock is not None  # a session clock always has time control settings
+			if clock.active_side is None:
+				clock = replace(clock, active_side=side_to_move)
+			elif clock.active_side != side_to_move:
+				raise ValueError("Saved clock active side does not match the restored position")
+			self._clock.restore(clock)
+
+		self._board = board
+		self._undo_stack = undo_stack
+		self._clock_history = list(state.clock_history)
+		self._status = SessionStatus.PAUSED
+
+	def _initial_clock_snapshot(self) -> ClockSnapshot | None:
+		if self._clock is None or self._settings.initial_seconds is None:
+			return None
+		return ClockSnapshot(
+			self._settings.initial_seconds,
+			self._settings.initial_seconds,
+			self._side(self._initial_board.board.turn),
+			True,
+			self._settings.increment_seconds,
+		)
 
 	def close(self) -> None:
 		with self._lock:

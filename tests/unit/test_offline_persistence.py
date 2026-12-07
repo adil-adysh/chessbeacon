@@ -2,6 +2,7 @@ import os
 
 import globalPlugins.accessibleLichess  # noqa: F401 - adds the bundled chess package to sys.path
 import pytest
+from globalPlugins.accessibleLichess.accessible_lichess.chess_core.pgn import InvalidPGNError, PGNReview
 from globalPlugins.accessibleLichess.accessible_lichess.engine.models import EngineOptions
 from globalPlugins.accessibleLichess.accessible_lichess.offline.game_settings import (
 	GameSettings,
@@ -83,6 +84,29 @@ def test_load_collection_keeps_games_independent_and_reports_malformed_entries()
 	assert games[2].review is not None and games[2].review.move_count == 1
 	assert games[0].review.move_history[0].san == "e4"
 	assert games[2].review.move_history[0].san == "d4"
+
+
+def test_collection_and_single_game_entry_points_agree_on_dropped_tokens():
+	pgn = '[Event "Garbage"]\n[Result "*"]\n\n1. e4 e5 XyZ *'
+
+	with pytest.raises(InvalidPGNError):
+		PGNReview.from_text(pgn)
+
+	games = parse_pgn_collection(pgn)
+
+	assert len(games) == 1
+	assert games[0].review is None
+	assert games[0].error is not None
+
+
+def test_collection_stops_after_untokenisable_movetext():
+	collection = '[Event "First"]\n[Result "*"]\n\n1. e4 *\n\n[Event "Bad"]\n[Result "*"]\n\n1. d4 ZzZ **\n'
+
+	games = parse_pgn_collection(collection)
+
+	assert len(games) == 2
+	assert games[0].review is not None and games[0].review.move_count == 1
+	assert games[1].error is not None
 
 
 def test_resume_unfinished_local_game_restores_paused_clock_and_full_move_stack():
@@ -202,6 +226,66 @@ def test_engine_game_can_resume_only_with_an_engine_configuration():
 	assert resume_game(loaded, settings).snapshot.move_uci == ("e2e4", "e7e5")
 	with pytest.raises(ValueError):
 		resume_game(loaded, GameSettings(OpponentKind.HUMAN, PlayerColor.WHITE))
+
+
+def test_resumed_game_is_not_charged_time_for_restoring_a_long_short_clock_game():
+	"""A save with one second on the clock and many moves must resume at the saved values."""
+	settings = GameSettings(
+		OpponentKind.HUMAN,
+		PlayerColor.WHITE,
+		initial_seconds=1,
+		increment_seconds=0,
+	)
+	source_moves = ["e2e4", "e7e5", "g1f3", "b8c6", "f1c4", "g8f6", "d2d3", "f8c5"]
+	session = OfflineGameSession(settings)
+	for move in source_moves:
+		session.request_move(move, session.snapshot.position_revision)
+	session.perform_action("pause")
+	saved_clock = session.snapshot.clock
+
+	loaded = parse_pgn_collection(serialize_session(session))[0]
+
+	assert loaded.clock_snapshot is not None
+	assert loaded.clock_snapshot.white_seconds <= 1.0
+	resumed = resume_game(loaded, settings)
+
+	assert resumed.snapshot.status is SessionStatus.PAUSED
+	assert resumed.snapshot.move_uci == tuple(source_moves)
+	assert resumed.snapshot.clock is not None
+	assert resumed.snapshot.clock.white_seconds == pytest.approx(saved_clock.white_seconds)
+	assert resumed.snapshot.clock.black_seconds == pytest.approx(saved_clock.black_seconds)
+	assert resumed.snapshot.result is None
+
+
+def test_resume_rejects_a_saved_clock_active_on_the_other_side():
+	settings = GameSettings(OpponentKind.HUMAN, PlayerColor.WHITE, initial_seconds=60, increment_seconds=1)
+	session = OfflineGameSession(settings)
+	session.request_move("e2e4", session.snapshot.position_revision)
+	session.perform_action("pause")
+	pgn = serialize_session(session).replace(
+		'[ChessBeaconClockActiveSide "black"]',
+		'[ChessBeaconClockActiveSide "white"]',
+	)
+
+	loaded = parse_pgn_collection(pgn)[0]
+
+	assert loaded.clock_snapshot is not None and loaded.clock_snapshot.active_side == "white"
+	with pytest.raises(UnsupportedResumeError, match="active side"):
+		resume_game(loaded, settings)
+
+
+def test_resume_normalizes_a_missing_active_side_header():
+	settings = GameSettings(OpponentKind.HUMAN, PlayerColor.WHITE, initial_seconds=60, increment_seconds=1)
+	session = OfflineGameSession(settings)
+	session.request_move("e2e4", session.snapshot.position_revision)
+	session.perform_action("pause")
+	pgn = serialize_session(session).replace('[ChessBeaconClockActiveSide "black"]', '[ChessBeaconClockActiveSide ""]')
+
+	resumed = resume_game(parse_pgn_collection(pgn)[0], settings)
+
+	assert resumed.snapshot.clock is not None
+	assert resumed.snapshot.clock.active_side == "black"
+	assert resumed.snapshot.clock.paused
 
 
 def test_failed_parse_leaves_active_session_unchanged():

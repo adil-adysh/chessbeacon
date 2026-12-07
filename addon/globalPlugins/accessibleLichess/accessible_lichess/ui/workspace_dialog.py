@@ -28,6 +28,7 @@ from ..application.interaction_mode import (
 	InteractionMode,
 	historical_position_blocks_real_move,
 )
+from ..application.line_document import LineHistory, branch_line_history
 from ..application.operations import OperationCoordinator, OperationKind
 from ..application.position_sources import (
 	MoveSubmitter,
@@ -155,6 +156,7 @@ from ..ui.navigation import (
 from .accessibility import NamedAccessible as _NamedAccessible
 from .command_field import CommandField
 from .keyboard_adapter import key_gesture_from_event, wx_special_key_map
+from .line_document_view import present_move_document
 from .nvda_speech import deliver_speech_message as _deliver_speech_message
 from .settings_adapter import (
 	ENGINE_CONFIG_SECTION as _ENGINE_CONFIG_SECTION,
@@ -344,7 +346,7 @@ class ChessDialog(wx.Dialog):
 		board_layout.Add(wx.StaticText(board_container, label="Command input"), 0, wx.LEFT | wx.RIGHT | wx.TOP, 8)
 		self.command_input = wx.TextCtrl(board_container, style=wx.TE_PROCESS_ENTER)
 		self._command_field = CommandField(
-			self.command_input, self._execute_command, self.focus_selected_square, self._announce,
+			self.command_input, self._execute_command, self.focus_selected_square, self._present_command_result,
 		)
 		board_layout.Add(self.command_input, 0, wx.ALL | wx.EXPAND, 8)
 		board_container.SetSizer(board_layout)
@@ -431,6 +433,7 @@ class ChessDialog(wx.Dialog):
 			move_submitter=self._position_source,
 			policy_revision=lambda: self.controller.policy_service.revision,
 			diagnostic_sink=self._diagnostic_sink,
+			line_history=self._line_history,
 		)
 		if self.controller.interaction_mode is InteractionMode.ANALYZE:
 			self.workspace_session.dispatch(BoardCommand("mode_analyze"))
@@ -1419,9 +1422,24 @@ class ChessDialog(wx.Dialog):
 
 	def _run_workspace_command(self, command: BoardCommand) -> bool:
 		result = self.workspace_session.dispatch(command)
+		self._present_command_result(result)
+		return result.accepted
+
+	def _present_command_result(self, result: CommandResult) -> None:
+		"""Open a move list when the command produced one, otherwise speak its message."""
+		if result.document is not None:
+			present_move_document(result.document, self._announce)
+			return
 		if result.message:
 			self._announce(result.message)
-		return result.accepted
+
+	def _line_history(self) -> LineHistory:
+		"""Moves already played before the selected engine line, in source or branch order."""
+		if self.controller.interaction_mode is InteractionMode.ANALYZE:
+			branch = self.analysis_modes.active_branch
+			if branch is not None:
+				return branch_line_history(branch)
+		return LineHistory.from_board(self.controller.board.board)
 
 	def _execute_source_semantic_action(self, command: BoardCommand) -> bool | CommandResult:
 		name, argument = command.name, command.argument
@@ -2504,7 +2522,10 @@ class ChessDialog(wx.Dialog):
 				white_name=game.headers.get("White", "White"),
 				black_name=game.headers.get("Black", "Black"),
 			)
-			self._confirm_replace(lambda: self._install_session(resume_game(game, settings)))
+			# Build the restored session before any save prompt so a failure is reported here
+			# and no partially reconstructed session is ever installed.
+			resumed = resume_game(game, settings)
+			self._confirm_replace(lambda: self._install_session(resumed))
 		except (ValueError, PolicyError) as error:
 			self._announce(str(error))
 
@@ -2886,7 +2907,7 @@ class ChessDialog(wx.Dialog):
 		self._online_api = api
 		self._challenges = LichessChallenges(api)
 		self._games = LichessGames(api)
-		self._history = LichessGameHistory(api, self.controller)
+		self._history = LichessGameHistory(api)
 		self._account_events = AccountEventService(
 			api,
 			on_publish=self._note_account_activity,

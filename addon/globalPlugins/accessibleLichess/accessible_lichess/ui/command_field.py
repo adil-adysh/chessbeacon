@@ -14,12 +14,12 @@ class CommandField:
 		control: wx.TextCtrl,
 		dispatch: Callable[[BoardCommand], bool | CommandResult],
 		focus_board: Callable[[], None],
-		announce: Callable[[str], None],
+		present: Callable[[CommandResult], None],
 	):
 		self.control = control
 		self._dispatch = dispatch
 		self._focus_board = focus_board
-		self._announce = announce
+		self._present = present
 		self._history = CommandHistory()
 		control.SetName("Command input")
 		control.SetHint("Enter a board command. Type help for commands.")
@@ -56,5 +56,5 @@ class CommandField:
 				self._focus_board()
 			else:
 				self.control.SetFocus()
-		if result.message:
-			self._announce(result.message)
+		if result.message or result.document is not None:
+			self._present(result)

@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import socket
 import threading
+from time import monotonic
+from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlencode, urlsplit
 from urllib.request import urlopen
 
@@ -176,3 +179,109 @@ def test_authorize_honors_cancellation_while_waiting_for_browser_callback() -> N
 	cancel.set()
 	with pytest.raises(OAuthError, match="canceled"):
 		oauth.authorize(browser_open=lambda _url: True, cancel_event=cancel)
+
+
+def _redirect_and_state(authorization_url: str) -> tuple[str, str]:
+	query = parse_qs(urlsplit(authorization_url).query)
+	return query["redirect_uri"][0], query["state"][0]
+
+
+def test_authorize_times_out_when_a_client_never_completes_its_request() -> None:
+	"""A local connection that stalls mid-request must not outlive the deadline."""
+	oauth = LichessOAuth("chessbeacon-nvda", MemoryCredentials(), transport=lambda *args: HTTPResponse(200))
+	held: list[socket.socket] = []
+
+	def browser_open(authorization_url: str) -> bool:
+		redirect, _state = _redirect_and_state(authorization_url)
+		port = urlsplit(redirect).port
+		assert port is not None
+		held.append(socket.create_connection(("127.0.0.1", port), timeout=2))
+		return True
+
+	started = monotonic()
+	with pytest.raises(OAuthError, match="Timed out"):
+		oauth.authorize(browser_open=browser_open, callback_timeout=1.0)
+	elapsed = monotonic() - started
+	for connection in held:
+		connection.close()
+
+	assert elapsed < 4
+
+
+def test_authorize_ignores_a_callback_with_the_wrong_state_and_still_completes() -> None:
+	credentials = MemoryCredentials()
+
+	def transport(url, timeout, headers, method, body):
+		if url.endswith("/api/token"):
+			return HTTPResponse(200, {}, b'{"access_token":"secret-token","token_type":"bearer","expires_in":3600}')
+		if url.endswith("/api/token/test"):
+			return HTTPResponse(200, {}, b'{"secret-token":{"userId":"chessuser","scopes":"board:play,challenge:read,challenge:write,study:read"}}')
+		return HTTPResponse(200, {}, b'{"id":"chessuser","username":"ChessUser"}')
+
+	oauth = LichessOAuth("chessbeacon-nvda", credentials, transport=transport)
+	rejected: list[int] = []
+	threads: list[threading.Thread] = []
+
+	def browser_open(authorization_url: str) -> bool:
+		redirect, state = _redirect_and_state(authorization_url)
+
+		def deliver() -> None:
+			with pytest.raises(HTTPError) as error:
+				urlopen(f"{redirect}?code=evil&state=wrong", timeout=2)
+			rejected.append(error.value.code)
+			urlopen(f"{redirect}?code=local-code&state={state}", timeout=2).close()
+
+		thread = threading.Thread(target=deliver)
+		thread.start()
+		threads.append(thread)
+		return True
+
+	account = oauth.authorize(browser_open=browser_open, callback_timeout=5)
+	for thread in threads:
+		thread.join(5)
+
+	assert rejected == [403]
+	assert account.username == "ChessUser"
+	assert credentials.load() == "secret-token"
+
+
+def test_cancelled_sign_in_stores_no_credential() -> None:
+	credentials = MemoryCredentials()
+	calls: list[str] = []
+
+	def transport(url, timeout, headers, method, body):
+		calls.append(url)
+		return HTTPResponse(200, {}, b"{}")
+
+	oauth = LichessOAuth("chessbeacon-nvda", credentials, transport=transport)
+	request = oauth.begin("http://127.0.0.1:43121/callback")
+	cancel = threading.Event()
+	cancel.set()
+
+	with pytest.raises(OAuthError, match="canceled"):
+		oauth.complete(request, f"http://127.0.0.1:43121/callback?code=auth-code&state={request.state}", cancel_event=cancel)
+
+	assert credentials.load() is None
+	assert calls == []
+
+
+def test_cancelled_during_token_exchange_still_commits_nothing() -> None:
+	credentials = MemoryCredentials()
+	calls: list[str] = []
+	cancel = threading.Event()
+
+	def transport(url, timeout, headers, method, body):
+		calls.append(url)
+		if url.endswith("/api/token"):
+			cancel.set()
+			return HTTPResponse(200, {}, b'{"access_token":"secret-token","token_type":"bearer"}')
+		return HTTPResponse(200, {}, b'{"secret-token":{"userId":"chessuser","scopes":"board:play"}}')
+
+	oauth = LichessOAuth("chessbeacon-nvda", credentials, transport=transport)
+	request = oauth.begin("http://127.0.0.1:43121/callback")
+
+	with pytest.raises(OAuthError, match="canceled"):
+		oauth.complete(request, f"http://127.0.0.1:43121/callback?code=auth-code&state={request.state}", cancel_event=cancel)
+
+	assert credentials.load() is None
+	assert not any(call.endswith("/api/token/test") for call in calls)

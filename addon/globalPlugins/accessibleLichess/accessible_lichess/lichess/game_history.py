@@ -5,28 +5,19 @@ from pathlib import Path
 from urllib.parse import quote
 
 from ..chess_core.pgn import PGNReview
-from ..controller.controller import ChessController
 from ..offline.persistence import write_pgn_atomically
 
 PGN_ACCEPT = "application/x-chess-pgn"
 
 
 class LichessGameHistory:
-	"""Import completed Lichess games into offline review and PGN files."""
+	"""Fetch and validate completed Lichess games for review and PGN files."""
 
-	def __init__(self, api, controller: ChessController):
+	def __init__(self, api):
 		self._api = api
-		self._controller = controller
-
-	def import_game(self, game_id: str) -> PGNReview:
-		pgn = self._fetch_game(game_id)
-		review = PGNReview.from_text(pgn)
-		self._controller.load_pgn(pgn)
-		return review
 
 	def save_game(self, game_id: str, path: str | Path) -> Path:
-		pgn = self._fetch_game(game_id)
-		PGNReview.from_text(pgn)
+		pgn = self.fetch_game(game_id)
 		return write_pgn_atomically(path, pgn)
 
 	def open_user_games(self, username: str, *, limit: int = 50):

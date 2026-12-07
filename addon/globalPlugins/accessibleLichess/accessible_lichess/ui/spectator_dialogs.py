@@ -23,6 +23,7 @@ from ..application.engine_line_viewer import EngineLineViewer, PreviewCursor
 from ..application.exploration_dsl import ExplorationRequest
 from ..application.exploration_origin import resolve_exploration_origin
 from ..application.interaction_mode import InteractionMode, InteractionModeState
+from ..application.line_document import LineHistory, branch_line_history
 from ..application.position_sources import (
 	OfficialBroadcastPositionSource,
 	SpectatorPositionSource,
@@ -113,6 +114,7 @@ from ..ui.spectator_view_state import SpectatorBoardViewState, TournamentGameLis
 from .accessibility import NamedAccessible as _NamedAccessible
 from .command_field import CommandField
 from .keyboard_adapter import key_gesture_from_event, wx_special_key_map
+from .line_document_view import present_move_document
 from .nvda_speech import deliver_speech_message as _deliver_speech_message
 
 log = logHandler.log
@@ -1294,7 +1296,8 @@ class WatchGameDialog(wx.Dialog):
 		board_layout.Add(self.board_panel, 1, wx.ALL | wx.EXPAND, 5)
 		self.command_input = wx.TextCtrl(board_panel, style=wx.TE_PROCESS_ENTER)
 		self._command_field = CommandField(
-			self.command_input, self._execute_command, lambda: self._focus_square(self._focused_square), self._announce,
+			self.command_input, self._execute_command, lambda: self._focus_square(self._focused_square),
+			self._present_command_result,
 		)
 		board_layout.Add(self.command_input, 0, wx.ALL | wx.EXPAND, 5)
 		board_panel.SetSizer(board_layout)
@@ -1426,6 +1429,7 @@ class WatchGameDialog(wx.Dialog):
 			fallback=self._execute_source_semantic_action,
 			policy_revision=lambda: self.analysis_source.policy_service.revision,
 			diagnostic_sink=self.analysis_job_manager.diagnostic_sink,
+			line_history=self._line_history,
 		)
 		self._timer.Start(100)
 		self._update_workspace_availability_controls()
@@ -2113,9 +2117,28 @@ class WatchGameDialog(wx.Dialog):
 
 	def _run_workspace_command(self, command: BoardCommand) -> bool:
 		result = self.workspace_session.dispatch(command)
+		self._present_command_result(result)
+		return result.accepted
+
+	def _present_command_result(self, result: CommandResult) -> None:
+		"""Open a move list when the command produced one, otherwise speak its message."""
+		if result.document is not None:
+			present_move_document(result.document, self._announce)
+			return
 		if result.message:
 			self._announce(result.message)
-		return result.accepted
+
+	def _line_history(self) -> LineHistory:
+		"""Moves already played before the selected line, from the exported spectator history."""
+		if self._analysis_mode_state.mode is InteractionMode.ANALYZE:
+			branch = self.analysis_modes.active_branch
+			if branch is not None:
+				return branch_line_history(branch)
+		history = self._spectator_history
+		if history is None or not history.fens:
+			return LineHistory()
+		ply = min(self.cursor.view.ply, len(history.moves))
+		return LineHistory.from_uci(history.fens[0], history.moves[:ply])
 
 	def _execute_source_semantic_action(self, command: BoardCommand) -> bool | CommandResult:
 		name, argument = command.name, command.argument

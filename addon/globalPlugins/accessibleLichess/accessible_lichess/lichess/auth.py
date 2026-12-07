@@ -47,6 +47,57 @@ class LichessAccount:
 	username: str
 
 
+class _CallbackServer(http.server.HTTPServer):
+	"""Loopback server that bounds every accepted connection by the authorization deadline."""
+
+	def __init__(self) -> None:
+		self.expected_state = ""
+		self.deadline = 0.0
+		self.callback_url: str | None = None
+		self.callback_received = threading.Event()
+		super().__init__(("127.0.0.1", 0), _CallbackHandler)
+
+	def get_request(self):
+		# An accepted socket is blocking by default, so a client that never finishes its
+		# request line would otherwise hold the sign-in worker past the deadline.
+		request, address = super().get_request()
+		request.settimeout(max(0.2, min(1.0, self.deadline - monotonic())))
+		return request, address
+
+	def handle_error(self, request, client_address) -> None:
+		"""A stalled or hostile local connection must not print into NVDA's stderr."""
+		return
+
+
+class _CallbackHandler(http.server.BaseHTTPRequestHandler):
+	server: _CallbackServer
+
+	def do_GET(self) -> None:
+		parts = urlsplit(self.path)
+		if parts.path != "/callback":
+			self._respond(404, "Not found.")
+			return
+		query = parse_qs(parts.query, keep_blank_values=True)
+		if query.get("state", [None]) != [self.server.expected_state]:
+			# Not our authorization response: keep waiting for the real one.
+			self._respond(403, "This sign-in response was not for ChessBeacon.")
+			return
+		self.server.callback_url = f"http://127.0.0.1:{self.server.server_port}{self.path}"
+		self.server.callback_received.set()
+		self._respond(200, "ChessBeacon received the Lichess sign-in response. You can return to NVDA.")
+
+	def _respond(self, status: int, message: str) -> None:
+		body = message.encode("utf-8")
+		self.send_response(status)
+		self.send_header("Content-Type", "text/plain; charset=utf-8")
+		self.send_header("Content-Length", str(len(body)))
+		self.end_headers()
+		self.wfile.write(body)
+
+	def log_message(self, format: str, *args: object) -> None:
+		return
+
+
 class LichessOAuth:
 	"""OAuth Authorization Code with PKCE for an unregistered public desktop client."""
 
@@ -101,48 +152,36 @@ class LichessOAuth:
 		"""Open the system browser and receive the redirect on an ephemeral loopback port."""
 		if callback_timeout <= 0:
 			raise ValueError("callback_timeout must be greater than zero")
-		callback: dict[str, str] = {}
-		callback_received = threading.Event()
-		server_ref: list[http.server.HTTPServer] = []
-
-		class CallbackHandler(http.server.BaseHTTPRequestHandler):
-			def do_GET(self) -> None:
-				if urlsplit(self.path).path != "/callback":
-					self.send_error(404)
-					return
-				callback["url"] = f"http://127.0.0.1:{server_ref[0].server_port}{self.path}"
-				callback_received.set()
-				body = b"ChessBeacon received the Lichess sign-in response. You can return to NVDA."
-				self.send_response(200)
-				self.send_header("Content-Type", "text/plain; charset=utf-8")
-				self.send_header("Content-Length", str(len(body)))
-				self.end_headers()
-				self.wfile.write(body)
-
-			def log_message(self, format: str, *args: object) -> None:
-				return
-
-		server = http.server.HTTPServer(("127.0.0.1", 0), CallbackHandler)
-		server_ref.append(server)
-		redirect_uri = f"http://127.0.0.1:{server.server_port}/callback"
-		request = self.begin(redirect_uri)
-		deadline = monotonic() + callback_timeout
+		server = _CallbackServer()
 		try:
+			redirect_uri = f"http://127.0.0.1:{server.server_port}/callback"
+			request = self.begin(redirect_uri)
+			server.expected_state = request.state
+			server.deadline = monotonic() + callback_timeout
 			if not browser_open(request.authorization_url):
 				raise OAuthError("Could not open the system browser for Lichess sign-in")
-			while not callback_received.is_set():
+			while not server.callback_received.is_set():
 				if cancel_event is not None and cancel_event.is_set():
 					raise OAuthError("Lichess sign-in was canceled")
-				remaining = deadline - monotonic()
+				remaining = server.deadline - monotonic()
 				if remaining <= 0:
 					raise OAuthError("Timed out waiting for Lichess sign-in")
 				server.timeout = min(1.0, remaining)
 				server.handle_request()
-			return self.complete(request, callback["url"])
+			callback_url = server.callback_url
+			if callback_url is None:
+				raise OAuthError("Lichess sign-in did not deliver a callback")
+			return self.complete(request, callback_url, cancel_event=cancel_event)
 		finally:
 			server.server_close()
 
-	def complete(self, request: AuthorizationRequest, callback_url: str) -> LichessAccount:
+	def complete(
+		self,
+		request: AuthorizationRequest,
+		callback_url: str,
+		*,
+		cancel_event: threading.Event | None = None,
+	) -> LichessAccount:
 		callback = urlsplit(callback_url)
 		redirect = urlsplit(request.redirect_uri)
 		if urlunsplit((callback.scheme, callback.netloc, callback.path, "", "")) != urlunsplit(
@@ -157,10 +196,19 @@ class LichessOAuth:
 		code = query.get("code", [None])
 		if len(code) != 1 or not code[0]:
 			raise OAuthError("OAuth callback did not include an authorization code")
+		self._raise_if_canceled(cancel_event)
 		token = self._exchange_code(request, code[0])
+		self._raise_if_canceled(cancel_event)
 		account = self._validate_token(token)
+		# The credential commit boundary: a cancelled sign-in stores nothing.
+		self._raise_if_canceled(cancel_event)
 		self._credentials.save(token)
 		return account
+
+	@staticmethod
+	def _raise_if_canceled(cancel_event: threading.Event | None) -> None:
+		if cancel_event is not None and cancel_event.is_set():
+			raise OAuthError("Lichess sign-in was canceled")
 
 	def current_account(self) -> LichessAccount:
 		token = self._credentials.load()

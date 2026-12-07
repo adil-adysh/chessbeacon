@@ -5,6 +5,7 @@ from enum import StrEnum
 
 from ..chess_core.board import parse_square
 from .exploration_dsl import EXPLORATION_ACTIONS, ExplorationRequest, parse_exploration
+from .line_document import MoveDocument
 
 _UCI_MOVE = re.compile(r"^[a-h][1-8][a-h][1-8][qrbn]?$", re.IGNORECASE)
 _SAN_MOVE = re.compile(
@@ -114,6 +115,7 @@ class CommandResult:
 	message: str | None = None
 	focus_target: str | None = None
 	navigation_effect: NavigationEffect | None = None
+	document: MoveDocument | None = None
 
 	@property
 	def succeeded(self) -> bool:

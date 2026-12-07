@@ -11,10 +11,10 @@ from pathlib import Path
 import chess
 import chess.pgn
 
-from ..chess_core.pgn import InvalidPGNError, PGNReview
+from ..chess_core.pgn import InvalidPGNError, PGNReview, validate_movetext
 from ..engine.models import EngineDifficulty
-from ..sessions.models import ClockSnapshot, PlayerKind, SessionStatus
-from ..sessions.offline import OfflineGameSession
+from ..sessions.models import ClockSnapshot, PlayerKind
+from ..sessions.offline import OfflineGameSession, RestoredSessionState
 from .game_settings import GameSettings, OpponentKind, PlayerColor
 
 
@@ -89,6 +89,7 @@ def parse_pgn_collection(text: str) -> tuple[LoadedGame, ...]:
 	stream = StringIO(text)
 	loaded: list[LoadedGame] = []
 	while True:
+		start = stream.tell()
 		try:
 			game = chess.pgn.read_game(stream)
 		except (ValueError, UnicodeError) as error:
@@ -98,6 +99,20 @@ def parse_pgn_collection(text: str) -> tuple[LoadedGame, ...]:
 			break
 		headers = dict(game.headers)
 		result = headers.get("Result", "*")
+		# Validate the original game text: the permissive parser drops tokens that match
+		# no move pattern, so a re-serialised game would hide them from the strict check.
+		try:
+			validate_movetext(text[start:stream.tell()])
+		except InvalidPGNError as error:
+			loaded.append(LoadedGame(
+				None,
+				headers,
+				result,
+				False,
+				resume_error="PGN contains invalid notation",
+				error=str(error),
+			))
+			break
 		if game.errors:
 			loaded.append(LoadedGame(
 				None,
@@ -109,8 +124,7 @@ def parse_pgn_collection(text: str) -> tuple[LoadedGame, ...]:
 			))
 			continue
 		try:
-			game_text = game.accept(chess.pgn.StringExporter(headers=True, variations=False, comments=True))
-			review = PGNReview.from_text(game_text)
+			review = PGNReview.from_game(game)
 			clock_snapshot = _clock_snapshot(headers)
 			clock_history = _pgn_clock_history(game, headers, review)
 			resume_error = _resume_error(game, headers, review)
@@ -183,34 +197,18 @@ def resume_game(loaded_game: LoadedGame, settings: GameSettings) -> OfflineGameS
 	if loaded_game.headers.get("ChessBeaconAnalysisOnly", "false").lower() == "true":
 		settings = replace(settings, analysis_only=True)
 
-	session = OfflineGameSession(settings, initial_fen=loaded_game.review.initial_fen)
-	for uci in loaded_game.review.move_history:
-		snapshot = session.snapshot
-		role = snapshot.white if snapshot.turn == "white" else snapshot.black
-		request_id = session.request_move(uci.uci, snapshot.position_revision, actor=role.kind)
-		if session.snapshot.status is SessionStatus.COMPLETED:
-			raise UnsupportedResumeError("Saved game reached a terminal position")
-		if request_id is None:
-			raise UnsupportedResumeError("Saved move history could not be restored")
-	if loaded_game.clock_history and session.snapshot.clock is not None:
-		session.restore_clock_history(loaded_game.clock_history)
-
-	if loaded_game.clock_snapshot is not None:
-		if session.snapshot.clock is None:
-			raise ValueError("Saved clock metadata requires clock settings")
-		session.restore_clock_snapshot(loaded_game.clock_snapshot)
-	elif session.snapshot.clock is not None:
-		clock = session.snapshot.clock
-		session.restore_clock_snapshot(ClockSnapshot(
-			clock.white_seconds,
-			clock.black_seconds,
-			session.snapshot.turn,
-			True,
-			clock.increment_seconds,
-		))
-	else:
-		session.perform_action("pause")
-	return session
+	try:
+		return OfflineGameSession.restore(
+			settings,
+			state=RestoredSessionState(
+				initial_fen=loaded_game.review.initial_fen,
+				moves=tuple(record.uci for record in loaded_game.review.move_history),
+				clock_history=loaded_game.clock_history,
+				clock=loaded_game.clock_snapshot,
+			),
+		)
+	except ValueError as error:
+		raise UnsupportedResumeError(f"Saved game could not be restored: {error}") from error
 
 
 def _clock_snapshot(headers: dict[str, str]) -> ClockSnapshot | None:

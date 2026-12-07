@@ -1,3 +1,4 @@
+import chess
 import pytest
 from globalPlugins.accessibleLichess.accessible_lichess.chess_core.board import resolve_move_notation
 from globalPlugins.accessibleLichess.accessible_lichess.engine.models import EngineOptions
@@ -8,6 +9,7 @@ from globalPlugins.accessibleLichess.accessible_lichess.offline.game_settings im
 )
 from globalPlugins.accessibleLichess.accessible_lichess.sessions.models import (
 	ClockExpired,
+	ClockSnapshot,
 	GameEnded,
 	MoveAccepted,
 	MoveRejected,
@@ -16,7 +18,10 @@ from globalPlugins.accessibleLichess.accessible_lichess.sessions.models import (
 	SessionClosed,
 	SessionStatus,
 )
-from globalPlugins.accessibleLichess.accessible_lichess.sessions.offline import OfflineGameSession
+from globalPlugins.accessibleLichess.accessible_lichess.sessions.offline import (
+	OfflineGameSession,
+	RestoredSessionState,
+)
 
 
 def _settings(opponent: OpponentKind = OpponentKind.HUMAN, color: PlayerColor = PlayerColor.WHITE, **kwargs):
@@ -206,3 +211,104 @@ def test_session_close_is_idempotent_and_rejects_later_moves() -> None:
 	assert len([event for event in events if isinstance(event, SessionClosed)]) == 1
 	session.request_move("e2e4", session.snapshot.position_revision)
 	assert isinstance(events[-1], MoveRejected)
+
+
+def _clock(white: float, black: float, active_side: str | None, increment: float = 0.0) -> ClockSnapshot:
+	return ClockSnapshot(white, black, active_side, True, increment)
+
+
+def _no_clock_reads() -> float:
+	raise AssertionError("Restoring a session must not read the clock")
+
+
+def test_restore_rebuilds_history_paused_without_reading_the_clock() -> None:
+	state = RestoredSessionState(
+		initial_fen=chess.STARTING_FEN,
+		moves=("e2e4", "e7e5", "g1f3"),
+		clock_history=(
+			_clock(40.0, 60.0, "black", 2),
+			_clock(40.0, 55.0, "white", 2),
+			_clock(38.0, 55.0, "black", 2),
+		),
+		clock=_clock(38.0, 55.0, "black", 2),
+	)
+
+	session = OfflineGameSession.restore(_settings(initial_seconds=60, increment_seconds=2), state=state, monotonic=_no_clock_reads)
+
+	assert session.snapshot.status is SessionStatus.PAUSED
+	assert session.snapshot.move_uci == ("e2e4", "e7e5", "g1f3")
+	assert session.snapshot.position_revision == 0
+	assert session.snapshot.clock == _clock(38.0, 55.0, "black", 2)
+	assert session.clock_history[1] == _clock(40.0, 55.0, "white", 2)
+	session.perform_action(SessionAction.UNDO)
+	assert session.snapshot.move_uci == ("e2e4", "e7e5")
+	assert session.snapshot.clock is not None
+	assert session.snapshot.clock.white_seconds == 40.0
+
+
+def test_restore_normalizes_an_absent_active_side_so_the_clock_runs_after_resume() -> None:
+	now = [0.0]
+	state = RestoredSessionState(
+		initial_fen=chess.STARTING_FEN,
+		moves=("e2e4",),
+		clock_history=(_clock(30.0, 30.0, None),),
+		clock=_clock(30.0, 30.0, None),
+	)
+	session = OfflineGameSession.restore(_settings(initial_seconds=30), state=state, monotonic=lambda: now[0])
+
+	assert session.snapshot.clock is not None and session.snapshot.clock.active_side == "black"
+	session.perform_action(SessionAction.RESUME)
+	now[0] = 3.0
+	assert session.snapshot.clock is not None
+	assert session.snapshot.clock.black_seconds == pytest.approx(27.0)
+
+
+def test_restore_rejects_a_clock_active_on_the_wrong_side() -> None:
+	state = RestoredSessionState(
+		initial_fen=chess.STARTING_FEN,
+		moves=("e2e4",),
+		clock_history=(None,),
+		clock=_clock(30.0, 30.0, "white"),
+	)
+	with pytest.raises(ValueError, match="active side"):
+		OfflineGameSession.restore(_settings(initial_seconds=30), state=state)
+
+
+def test_restore_rejects_a_clock_history_that_contradicts_the_board() -> None:
+	state = RestoredSessionState(
+		initial_fen=chess.STARTING_FEN,
+		moves=("e2e4",),
+		clock_history=(_clock(30.0, 30.0, "white"),),
+		clock=_clock(30.0, 30.0, "white"),
+	)
+	with pytest.raises(ValueError, match="clock history"):
+		OfflineGameSession.restore(_settings(initial_seconds=30), state=state)
+
+
+def test_restore_rejects_illegal_or_partial_history() -> None:
+	with pytest.raises(ValueError):
+		RestoredSessionState(
+			initial_fen=chess.STARTING_FEN,
+			moves=("e2e4",),
+			clock_history=(),
+			clock=None,
+		)
+	state = RestoredSessionState(
+		initial_fen=chess.STARTING_FEN,
+		moves=("e2e4", "e2e4"),
+		clock_history=(_clock(30.0, 30.0, "black"), _clock(30.0, 30.0, "white")),
+		clock=_clock(30.0, 30.0, "white"),
+	)
+	with pytest.raises(ValueError, match="illegal"):
+		OfflineGameSession.restore(_settings(initial_seconds=30), state=state)
+
+
+def test_restore_rejects_clock_data_without_clock_settings() -> None:
+	state = RestoredSessionState(
+		initial_fen=chess.STARTING_FEN,
+		moves=("e2e4",),
+		clock_history=(_clock(30.0, 30.0, "black"),),
+		clock=_clock(30.0, 30.0, "black"),
+	)
+	with pytest.raises(ValueError, match="clock settings"):
+		OfflineGameSession.restore(_settings(), state=state)

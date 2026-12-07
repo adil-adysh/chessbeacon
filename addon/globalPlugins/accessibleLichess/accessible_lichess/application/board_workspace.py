@@ -11,6 +11,7 @@ from .commands import INSPECTION_ARITY, BoardCommand, CommandKind, CommandResult
 from .diagnostics import DiagnosticEvent, DiagnosticKind, DiagnosticSink, record_diagnostic
 from .exploration_dsl import ExplorationRequest
 from .interaction_mode import InteractionMode
+from .line_document import LineHistory
 from .position_sources import HistoryNavigator, MoveSubmitter, PositionReader
 from .workspace import (
 	DisplayKind,
@@ -54,6 +55,7 @@ class BoardWorkspaceSession:
 		policy_revision: Callable[[], int] | None = None,
 		diagnostic_sink: DiagnosticSink | None = None,
 		leave_line_preview: Callable[[], bool] | None = None,
+		line_history: Callable[[], LineHistory] | None = None,
 	):
 		if not workspace_id.strip():
 			raise ValueError("Workspace identity must not be empty")
@@ -80,6 +82,7 @@ class BoardWorkspaceSession:
 			raise ValueError("Source operations require a position reader")
 		self._diagnostic_sink = diagnostic_sink
 		self._leave_line_preview = leave_line_preview
+		self._line_history = line_history
 		self._revision = 0
 		self._listeners: list[_WorkspaceListener] = []
 		self._closed = False
@@ -515,7 +518,14 @@ class BoardWorkspaceSession:
 			self._require_valid_engine_line_context()
 			if command.argument == "details":
 				return CommandResult(True, True, self._format_line_details(line))
-			return CommandResult(True, True, " ".join(viewer.selected_san_moves))
+			line_moves = tuple(viewer.selected_san_moves)
+			history = self._line_history() if self._line_history is not None else LineHistory()
+			return CommandResult(
+				True,
+				True,
+				" ".join(line_moves),
+				document=history.followed_by(line_moves),
+			)
 		if name == "analysis_insert_line":
 			if self.analysis_modes.mode_state.mode is not InteractionMode.ANALYZE:
 				return CommandResult(False, False, "Enter Analyze mode before inserting an engine line.")

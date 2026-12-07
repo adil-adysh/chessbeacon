@@ -31,7 +31,7 @@ From **Play Offline**, the existing New Game dialog opens directly. Choose a hum
 
 ## Accessibility behavior
 
-The dialog announces one mode change, keeps keyboard focus on the board square, and refreshes square names from the displayed source, temporary line or branch. SAN/UCI commands remain editable on parse or policy errors. Analyze moves from a historical source change only its copied branch; historical Play moves remain blocked. `readline` explicitly reads the selected engine line; line completion does not speak every move automatically. `selectline N` gives a concise rank, first move, final-position evaluation and depth, and says when the PV is partial. `next line` and `prev line` step through the temporary line without moving the persistent branch cursor. `insertline` is the only command that copies it into the branch.
+The dialog announces one mode change, keeps keyboard focus on the board square, and refreshes square names from the displayed source, temporary line or branch. SAN/UCI commands remain editable on parse or policy errors. Analyze moves from a historical source change only its copied branch; historical Play moves remain blocked. `readline` opens the selected engine line in NVDA's browseable move list, with the moves already played as one heading and the line as another; line completion does not speak every move automatically. `readline details` still speaks the per-decision report. `selectline N` gives a concise rank, first move, final-position evaluation and depth, and says when the PV is partial. `next line` and `prev line` step through the temporary line without moving the persistent branch cursor. `insertline` is the only command that copies it into the branch.
 
 ## Verification status
 

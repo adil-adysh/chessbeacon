@@ -22,6 +22,7 @@ from globalPlugins.accessibleLichess.accessible_lichess.application.interaction_
 	InteractionMode,
 	InteractionModeState,
 )
+from globalPlugins.accessibleLichess.accessible_lichess.application.line_document import LineHistory
 from globalPlugins.accessibleLichess.accessible_lichess.application.position_sources import (
 	HistoryState,
 	OfficialBroadcastPositionSource,
@@ -85,6 +86,7 @@ def _workspace(
 	source_fen: str = _START_FEN, diagnostic_sink=None, position_reader=None, history_navigator=None,
 	on_source_position_changed=None, move_submitter=None, can_use_engine=None,
 	engine_denial=None, analyze_denial=None, policy_revision=None, leave_line_preview=None,
+	line_history=None,
 ):
 	source = FakeSource(fen=source_fen)
 	mode = InteractionModeState()
@@ -172,6 +174,7 @@ def _workspace(
 		policy_revision=policy_revision,
 		diagnostic_sink=diagnostic_sink,
 		leave_line_preview=leave_line_preview,
+		line_history=line_history,
 	)
 	workspace_holder.append(workspace)
 	return workspace, source, mode, views, shown, branch_updates, stop_calls, exploration_calls, analysis_calls
@@ -411,6 +414,74 @@ def test_line_preview_runs_in_view_and_requires_explicit_analyze_insertion() -> 
 	assert workspace.dispatch(BoardCommand("analysis_insert_line")).accepted
 	branch = workspace.analysis_modes.active_branch
 	assert branch.current_node.san == "e4"
+
+
+def _line(rank: int = 1, san=("e4",), uci=("e2e4",)):
+	return type(
+		"Line",
+		(),
+		{
+			"rank_path": (rank,),
+			"san_moves": san,
+			"uci_moves": uci,
+			"decisions": (),
+			"complete": True,
+			"explanation": None,
+			"final_fen": "",
+			"score_cp": None,
+			"mate": None,
+			"depth": None,
+			"stage_depths": (),
+			"elapsed_ms": 0,
+			"settings": None,
+			"terminal_result": None,
+			"rank": rank,
+		},
+	)()
+
+
+def test_read_line_returns_a_move_document_with_previous_moves_and_the_line() -> None:
+	workspace, source, *_ = _workspace(line_history=lambda: LineHistory(("e4", "e5"), 1, "white"))
+	workspace.analysis_modes.set_exploration_lines(
+		(_line(san=("Nf3", "Nc6"), uci=("g1f3", "b8c6")),),
+		root_fen=source.fen,
+		position_id=source.cursor_id,
+	)
+	assert workspace.dispatch(BoardCommand("analysis_select_line", "1")).accepted
+
+	result = workspace.dispatch(BoardCommand("analysis_read_line"))
+
+	assert result.message == "Nf3 Nc6"
+	assert result.document is not None
+	assert [heading for heading, _moves in result.document.sections] == ["Previous moves", "Current line"]
+	assert result.document.sections[0][1] == ("1. e4", "1... e5")
+	assert result.document.sections[1][1] == ("2. Nf3", "2... Nc6")
+
+
+def test_read_line_without_known_history_is_one_heading() -> None:
+	workspace, source, *_ = _workspace()
+	workspace.analysis_modes.set_exploration_lines(
+		(_line(),), root_fen=source.fen, position_id=source.cursor_id
+	)
+	assert workspace.dispatch(BoardCommand("analysis_select_line", "1")).accepted
+
+	result = workspace.dispatch(BoardCommand("analysis_read_line"))
+
+	assert result.document is not None
+	assert result.document.sections == (("Current line", ("1. e4",)),)
+
+
+def test_read_line_details_keeps_its_spoken_report() -> None:
+	workspace, source, *_ = _workspace()
+	workspace.analysis_modes.set_exploration_lines(
+		(_line(),), root_fen=source.fen, position_id=source.cursor_id
+	)
+	assert workspace.dispatch(BoardCommand("analysis_select_line", "1")).accepted
+
+	result = workspace.dispatch(BoardCommand("analysis_read_line", "details"))
+
+	assert result.document is None
+	assert result.message
 
 
 def test_analysis_eval_in_view_uses_source_fallback_instead_of_stale_branch() -> None:

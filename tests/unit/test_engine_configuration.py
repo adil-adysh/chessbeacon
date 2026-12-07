@@ -23,6 +23,23 @@ def test_time_limit_preferences_match_the_integer_nvda_config_spec() -> None:
 	assert isinstance(preferences["timeLimit"], int)
 
 
+@pytest.mark.parametrize(
+	("configured", "stored"),
+	[(1.0, 1), (1.4, 1), (1.5, 2), (1.9, 2), (2.5, 3), (600.0, 600)],
+)
+def test_configured_analysis_time_is_whole_seconds_after_validation(configured: float, stored: int) -> None:
+	options = validate_engine_options(EngineOptions(time_limit=configured))
+
+	assert options.time_limit == stored
+	assert serialize_engine_options(options)["timeLimit"] == stored
+
+
+@pytest.mark.parametrize("time_limit", [0.4, 0, 601, 1000])
+def test_analysis_time_outside_the_whole_second_range_is_rejected(time_limit: float) -> None:
+	with pytest.raises(EngineConfigurationError, match="Analysis time"):
+		validate_engine_options(EngineOptions(time_limit=time_limit))
+
+
 def test_saving_options_uses_only_nvda_config_item_assignment() -> None:
 	class ItemAssignmentSection:
 		def __init__(self):

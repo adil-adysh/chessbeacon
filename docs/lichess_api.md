@@ -6,6 +6,8 @@ The client also includes a cancellable NDJSON iterator with bounded reconnect at
 
 Remote broadcast search and the round stream use the existing OAuth Authorization Code with PKCE flow. The requested scopes include `study:read`; the existing scope validation detects old tokens and reopens authorization when needed. Tokens remain in Windows Credential Manager. Network operations and PGN parsing belong on worker threads, not NVDA's main thread. Official broadcasts are a separate Lichess feature from Arena tournaments, which continue to use Watch Live's public spectator endpoints.
 
+The loopback callback accepts only a request whose `state` matches the pending authorization, answering 403 for anything else, and every accepted connection is bounded by the authorization deadline. RFC 6749 requires the `state` value in error responses, so a denied authorization still ends the attempt with its message instead of waiting for the deadline. Cancellation is checked after the callback, after the token exchange and immediately before the token is stored, so a cancelled sign-in never commits a credential.
+
 ## Stream failure and rate-limit policy
 
 All four Lichess streams share the policy in `accessible_lichess.lichess.streaming`:

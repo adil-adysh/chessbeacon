@@ -50,22 +50,32 @@ class PolicyError(PermissionError):
 		self.reason_code = PolicyReasonCode(reason_code) if reason_code is not None else None
 
 
+_ALL_CONTEXTS = frozenset(GameContext)
+_COMPETITIVE_CONTEXTS = frozenset({GameContext.ACTIVE_COMPETITIVE_GAME, GameContext.CORRESPONDENCE_GAME})
+_ANALYSIS_CONTEXTS = frozenset(
+	{
+		GameContext.OFFLINE_ANALYSIS,
+		GameContext.ENGINE_ANALYSIS,
+		GameContext.LOCAL_ENGINE_GAME,
+		GameContext.COMPLETED_GAME_REVIEW,
+		GameContext.TRAINING,
+		GameContext.LIVE_SPECTATOR,
+	}
+)
+
+# One row per capability; a context missing from the row is denied. Listing a capability
+# here is mandatory, so a new capability fails closed until its row is written.
+_ALLOWED_CONTEXTS: dict[Capability, frozenset[GameContext]] = {
+	Capability.BOARD_INSPECTION: _ALL_CONTEXTS,
+	Capability.SOURCE_HISTORY_NAVIGATION: _ALL_CONTEXTS,
+	Capability.MOVE_SUBMISSION: _ALL_CONTEXTS,
+	Capability.HYPOTHETICAL_BRANCH_EDITING: _ALL_CONTEXTS - _COMPETITIVE_CONTEXTS,
+	Capability.ENGINE_RECOMMENDATIONS: _ANALYSIS_CONTEXTS,
+	Capability.AI_MOVE_SUGGESTIONS: _ALL_CONTEXTS - _COMPETITIVE_CONTEXTS,
+	Capability.EXTERNAL_EVALUATIONS: _ALL_CONTEXTS - _COMPETITIVE_CONTEXTS,
+}
+
+
 def capability_allowed(context: GameContext, capability: Capability) -> bool:
-	if capability is Capability.HYPOTHETICAL_BRANCH_EDITING:
-		return context not in {GameContext.ACTIVE_COMPETITIVE_GAME, GameContext.CORRESPONDENCE_GAME}
-	if context in {GameContext.ACTIVE_COMPETITIVE_GAME, GameContext.CORRESPONDENCE_GAME}:
-		return capability not in {
-			Capability.ENGINE_RECOMMENDATIONS,
-			Capability.AI_MOVE_SUGGESTIONS,
-			Capability.EXTERNAL_EVALUATIONS,
-		}
-	if capability is Capability.ENGINE_RECOMMENDATIONS:
-		return context in {
-			GameContext.OFFLINE_ANALYSIS,
-			GameContext.ENGINE_ANALYSIS,
-			GameContext.LOCAL_ENGINE_GAME,
-			GameContext.COMPLETED_GAME_REVIEW,
-			GameContext.TRAINING,
-			GameContext.LIVE_SPECTATOR,
-		}
-	return True
+	"""Return whether one source context permits a capability, per the explicit matrix."""
+	return GameContext(context) in _ALLOWED_CONTEXTS[Capability(capability)]

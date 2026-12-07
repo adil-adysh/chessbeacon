@@ -271,3 +271,30 @@ Known limits: account, game and spectator NDJSON streams still have no read time
 - `OperationCoordinator.advance_generation()` retires its live tickets immediately instead of leaving them `RUNNING`.
 - `application/exploration_origin.py` is the single rule for where an exploration starts: `line`, `lines` and `nextline` continue from the displayed preview ply and keep the result rooted at the original position. The duplicated condition in both board dialogs was removed.
 - Tests added: `test_move_resolver_contract.py`, `test_exploration_origin.py`, castling-suffix and null-move cases, superseded-engine-request liveness, value-object validation, generation retirement, and `tests/conftest.py` so one test file can run in isolation.
+
+## Fourth audit — 2026-12-07
+
+### Verified findings and outcome
+
+| Finding | Severity | Evidence | Outcome |
+| --- | --- | --- | --- |
+| Engine configuration truncated fractional analysis time | P2 | `engine/configuration.py` accepted `0 < t <= 600` but saved `int(t)` into an integer NVDA spec; 0.5 s became 0 and 1.9 s became 1 | **Fixed.** `TIME_LIMIT_MIN_SECONDS`/`TIME_LIMIT_MAX_SECONDS` and `_whole_seconds()` are the one definition; validation normalises to whole seconds and serialisation is then lossless. Values below 1 s are rejected instead of silently stored as 0. |
+| `LichessGameHistory.import_game` parsed the same PGN twice and required a controller | P2 | `import_game` parsed, then called `controller.load_pgn`, which parsed again; the dialog had already moved to `fetch_game` + `load_review` | **Fixed.** `import_game` deleted and the controller dependency removed; `save_game` reuses the validating `fetch_game`. |
+| OAuth callback timeout did not bound an accepted connection | P1 | `server.timeout` only bounds `accept()`; CPython sets the accepted socket blocking, so the handler blocked in `readline()` | **Fixed.** `_CallbackServer.get_request()` applies a bounded socket timeout, `handle_error` is silenced, and the deadline/cancel loop resumes after a stalled request. |
+| Any `/callback` request ended the sign-in attempt | P2 | The handler set the completion event before `complete()` validated state | **Fixed.** The handler answers 403 and keeps waiting unless the query state matches the pending request. |
+| Cancellation did not cover token exchange, validation or credential commit | P2 | `complete()` never consulted the cancel event; the token was stored and then revoked by the dialog | **Fixed.** `complete(..., cancel_event=...)` checks after callback validation, after the exchange and immediately before `credentials.save`, so a cancelled sign-in commits nothing. |
+| Resume replayed history against a running clock | P1 | `OfflineGameSession.__init__` started the clock; `resume_game` replayed every move through `request_move`, applying real elapsed time and the increment before overwriting them | **Fixed.** `RestoredSessionState` + `OfflineGameSession.restore()` rebuild board, undo stack, clock history and clock without starting it or generating gameplay. `resume_game` calls only that, and the dialog builds the session before any save prompt so a failure never installs a partial session. |
+| `request_id is None` could not detect a rejected restore | P1 | `request_move` returns a fresh UUID before validating, and the clock-history length check was skipped when a session had no clock | **Fixed** by removing replay: an illegal or inconsistent history raises before the session exists. |
+| Clock restoration accepted an active side that contradicted the board | P2 | `_clock_snapshot` only checked membership in `{white, black, None}`; an absent side left `GameClock` permanently paused, so RESUME never restarted the clock | **Fixed.** Restore validates each history entry against the position after its move, rejects a contradictory saved side, and normalises an absent side to the side to move. |
+| Collection loading validated re-serialised PGN | P2 | Vendored `MOVETEXT_REGEX` drops unmatched tokens without a `game.errors` entry, so the regenerated game hid them from `validate_movetext` | **Fixed.** `parse_pgn_collection` validates each game's original text slice (via `StringIO.tell()`) and builds the review with `PGNReview.from_game`, removing the re-serialisation. |
+| Single-game parsing ignored trailing games | P2 | `PGNReview.from_stream` called `read_game` once and never checked for a second game | **Fixed.** `_parse_single_game` rejects a second game; `validate_movetext` is public and shared. |
+| Policy revision notifications could carry a newer revision | P2 | `_bump_revision_locked` captured listeners, but `_notify` re-read `self._revision` outside the lock | **Fixed.** The committed revision is captured with the transition and published once, in order, outside the state lock. |
+| Permissive capability fallback | P2 | `capability_allowed` ended with `return True` | **Fixed.** An explicit `_ALLOWED_CONTEXTS` matrix fails closed for any unlisted capability; the existing permissions are preserved and covered by an exhaustive test. |
+
+### `readline` move list window
+
+`readline` now opens NVDA's browseable message instead of speaking the SAN line. `application/line_document.py` owns `LineHistory`, `MoveDocument` and `numbered_moves`; `BoardWorkspaceSession` receives one injected `line_history` provider and returns the document in `CommandResult.document`; `presentation/line_document.py` renders headings and list items; `ui/line_document_view.py` presents it and falls back to plain speech when the window cannot be shown; `ui/nvda_speech.deliver_browseable_document` feature-detects the `copyButton`/`closeButton` parameters so NVDA 2024.1 (which has neither) still works. Both dialogs share one `_present_command_result` path, and `CommandField` now takes that presenter instead of an announcer.
+
+### Deferred from this audit
+
+Capability-based OAuth scopes (3.2), a shared `GameRecord` (4.1), auth component decomposition (4.2), broader validated domain types (4.3) and a shared notification bus (4.4) remain recommendations; each needs a product decision or a larger blast radius than this pass.

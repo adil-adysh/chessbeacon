@@ -4,6 +4,9 @@ from typing import Protocol
 
 from .models import EngineOptions
 
+TIME_LIMIT_MIN_SECONDS = 1
+TIME_LIMIT_MAX_SECONDS = 600
+
 
 class EngineConfigurationError(ValueError):
 	"""Raised when an engine executable or preference is invalid."""
@@ -32,8 +35,17 @@ def validate_engine_options(options: EngineOptions) -> EngineOptions:
 		raise EngineConfigurationError("Hash memory must be an integer from 1 to 65536 MB")
 	if not _is_int_in_range(options.multipv, 1, 128):
 		raise EngineConfigurationError("MultiPV must be an integer from 1 to 128")
-	if isinstance(options.time_limit, bool) or not isinstance(options.time_limit, (int, float)) or not 0 < options.time_limit <= 600:
-		raise EngineConfigurationError("Analysis time must be greater than 0 and no more than 600 seconds")
+	if isinstance(options.time_limit, bool) or not isinstance(options.time_limit, (int, float)):
+		raise EngineConfigurationError("Analysis time must be a number of seconds")
+	time_limit = _whole_seconds(options.time_limit)
+	if time_limit < TIME_LIMIT_MIN_SECONDS:
+		raise EngineConfigurationError(
+			f"Analysis time must be at least {TIME_LIMIT_MIN_SECONDS} second"
+		)
+	if time_limit > TIME_LIMIT_MAX_SECONDS:
+		raise EngineConfigurationError(
+			f"Analysis time must be no more than {TIME_LIMIT_MAX_SECONDS} seconds"
+		)
 	if options.depth_limit is not None and not _is_int_in_range(options.depth_limit, 1, 256):
 		raise EngineConfigurationError("Analysis depth must be an integer from 1 to 256")
 	if options.node_limit is not None and not _is_int_in_range(options.node_limit, 1, 100_000_000):
@@ -42,17 +54,21 @@ def validate_engine_options(options: EngineOptions) -> EngineOptions:
 		raise EngineConfigurationError("Principal variation length must be an integer from 1 to 256")
 	if options.verbosity not in {"minimal", "standard", "detailed"}:
 		raise EngineConfigurationError("Speech verbosity must be minimal, standard, or detailed")
-	return replace(options, path=path_value)
+	return replace(options, path=path_value, time_limit=float(time_limit))
 
 
 def serialize_engine_options(options: EngineOptions) -> dict[str, int | str | bool]:
-	"""Convert engine preferences to values accepted by NVDA's config spec."""
+	"""Convert engine preferences to values accepted by NVDA's config spec.
+
+	The configuration model stores analysis time as whole seconds, matching the integer
+	NVDA specification and the settings dialog, so a saved value always reloads unchanged.
+	"""
 	return {
 		"path": options.path or "",
 		"threads": options.threads,
 		"hashMb": options.hash_mb,
 		"multipv": options.multipv,
-		"timeLimit": int(options.time_limit),
+		"timeLimit": _whole_seconds(options.time_limit),
 		"depthLimit": options.depth_limit or 0,
 		"nodeLimit": options.node_limit or 0,
 		"pvLength": options.pv_length,
@@ -65,6 +81,11 @@ def save_engine_options(settings: ConfigSection, options: EngineOptions) -> None
 	"""Assign serialized preferences through NVDA's item-assignment config API."""
 	for key, value in serialize_engine_options(options).items():
 		settings[key] = value
+
+
+def _whole_seconds(value: float) -> int:
+	"""Round a duration to the whole seconds the configuration model stores."""
+	return int(value + 0.5)
 
 
 def _is_int_in_range(value: object, minimum: int, maximum: int) -> bool:
