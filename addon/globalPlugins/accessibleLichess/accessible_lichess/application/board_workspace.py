@@ -1,3 +1,4 @@
+import logging
 from collections.abc import Callable
 from dataclasses import replace
 from uuid import uuid4
@@ -13,6 +14,8 @@ from .exploration_dsl import ExplorationRequest
 from .interaction_mode import InteractionMode
 from .line_document import LineHistory
 from .position_sources import HistoryNavigator, HistoryState, MoveSubmitter, PositionReader
+
+log = logging.getLogger(__name__)
 from .workspace import (
 	DisplayKind,
 	PositionRef,
@@ -513,7 +516,15 @@ class BoardWorkspaceSession:
 			viewer = self.analysis_modes.engine_line_viewer
 			if viewer is None:
 				return CommandResult(False, False, "Explore a line first, for example line 1(4).")
-			rank = int(command.argument) if command.argument is not None else viewer.selected_rank
+			rank_text = (command.argument or "").strip()
+			try:
+				rank = int(rank_text) if rank_text else viewer.selected_rank
+			except ValueError:
+				return CommandResult(
+					False,
+					False,
+					"Choose a returned line by number, for example selectline 1.",
+				)
 			line = self.analysis_modes.select_line(rank)
 			return CommandResult(True, True, self._format_line_summary(line))
 		if name == "analysis_read_line":
@@ -665,13 +676,34 @@ class BoardWorkspaceSession:
 		if self.analysis_modes.mode_state.mode is InteractionMode.ANALYZE:
 			if origin_branch is not None:
 				if origin_branch is not branch or not self.analysis_modes.owns_branch(origin_branch):
+					log.debug(
+						"Engine line origin mismatch: viewer=%r/%r origin=%r/%r/%r branch=%r/%r/%r/%r",
+						viewer.source_position_id,
+						viewer.root_fen,
+						origin_branch.source_position_id,
+						origin_branch.position_id,
+						origin_branch.root_fen,
+						None if branch is None else branch.source_position_id,
+						None if branch is None else branch.position_id,
+						None if branch is None else branch.root_fen,
+						None if branch is None else branch.current_fen,
+					)
 					raise ValueError("The engine line no longer matches this analysis branch")
 				base_node_id = self.analysis_modes.engine_line_base_node_id
 				if base_node_id is None or branch is None:
 					raise ValueError("The engine line has no valid analysis origin")
 				if branch.node(base_node_id).fen != viewer.root_fen:
 					raise ValueError("The engine line no longer matches its analysis origin")
-			elif branch is None or viewer.source_position_id != branch.source_position_id or viewer.root_fen != branch.root_fen:
+			elif branch is None or viewer.root_fen != branch.root_fen:
+				log.debug(
+					"Engine line source mismatch: viewer=%r/%r branch=%r/%r/%r/%r origin=None",
+					viewer.source_position_id,
+					viewer.root_fen,
+					None if branch is None else branch.source_position_id,
+					None if branch is None else branch.position_id,
+					None if branch is None else branch.root_fen,
+					None if branch is None else branch.current_fen,
+				)
 				raise ValueError("The engine line no longer matches this analysis branch")
 		else:
 			source = self.snapshot().source_position

@@ -492,6 +492,7 @@ def test_line_preview_runs_in_view_and_requires_explicit_analyze_insertion() -> 
 		(line,), root_fen=source.fen, position_id=source.cursor_id
 	)
 	assert workspace.dispatch(BoardCommand("analysis_select_line", "1")).accepted
+	assert workspace.dispatch(BoardCommand("analysis_select_line", "")).accepted
 	assert workspace.dispatch(BoardCommand("analysis_next_line")).message == "Position 1 of 1 in this engine line."
 	assert workspace.dispatch(BoardCommand("analysis_read_line")).message == "e4"
 	assert workspace.dispatch(BoardCommand("analysis_insert_line")).accepted is False

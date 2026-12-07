@@ -280,7 +280,6 @@ class AnalysisModeCoordinator:
 			and self._engine_line_origin_branch is not branch
 			and not (
 				self._engine_line_origin_branch is None
-				and self._engine_line_viewer.source_position_id == branch.source_position_id
 				and self._engine_line_viewer.root_fen == branch.root_fen
 			)
 		):
