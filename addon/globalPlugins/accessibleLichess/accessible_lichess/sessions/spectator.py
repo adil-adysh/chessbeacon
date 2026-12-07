@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 import chess
 
-from ..chess_core.board import BoardState
+from ..chess_core.board import BoardState, MoveRecord
 from ..chess_core.pgn import PGNReview
 from ..lichess.spectator_stream import SpectatorSnapshot
 from ..policies.capabilities import Capability, GameContext, PolicyAction, PolicyError
@@ -96,6 +96,20 @@ class SpectatorCursor:
 	@property
 	def position_id(self) -> str:
 		return self.view.position_id
+
+	@property
+	def last_move_record(self) -> MoveRecord | None:
+		"""The move that produced the displayed position, from the export history."""
+		with self._lock:
+			if self._snapshot is None or not self._history_available:
+				return None
+			ply = self._snapshot.turns if self._viewed_ply is None else self._viewed_ply
+			if ply <= 0 or ply > len(self._moves) or ply >= len(self._fens):
+				return None
+			try:
+				return BoardState(self._fens[ply - 1]).push_uci(self._moves[ply - 1])
+			except (ValueError, chess.IllegalMoveError):
+				return None
 
 	def subscribe_position_changes(self, listener: Callable[[], None]) -> Callable[[], None]:
 		with self._lock:

@@ -32,6 +32,22 @@ def test_historical_cursor_stays_put_while_live_position_advances() -> None:
 	assert cursor.view.plies_behind_live == 1
 
 
+def test_cursor_last_move_record_tracks_the_displayed_ply() -> None:
+	cursor = SpectatorCursor("abcd1234")
+	cursor.load_pgn(PGN, expected_fen=AFTER_E5)
+	cursor.update_live(_snapshot(AFTER_E5, 2))
+
+	assert cursor.last_move_record is not None
+	assert cursor.last_move_record.san == "e5"
+
+	cursor.previous_move()
+	assert cursor.last_move_record is not None
+	assert cursor.last_move_record.san == "e4"
+
+	cursor.first_position()
+	assert cursor.last_move_record is None
+
+
 def test_return_to_live_selects_newest_position_and_full_move_number() -> None:
 	cursor = SpectatorCursor("abcd1234")
 	cursor.load_pgn(PGN, expected_fen=AFTER_E5)

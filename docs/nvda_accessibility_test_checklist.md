@@ -107,6 +107,7 @@ Installed-package run: 2026-11-29, NVDA 2026.3.1, ChessBeacon 0.1.0 from `access
 | Nested modal close | Escape from game viewer | Viewer closed; browser focus returned to Watch selected game. | Pass |
 | Browser close paths | Activate Main menu, reopen, then Alt+F4 the browser | Main menu returned each time; modal loops ended without a stuck dialog. | Pass |
 | Diagnostics | Query recent add-on errors after final package install | NVDA 2026.3.1 health check was clear; recent ChessBeacon error query returned zero records. | Pass |
+| Broadcast game render regression — 2026-12-07 | Open Official broadcasts, select a live round, then Watch selected game | Initial attempt raised `AttributeError: 'SpectatorCursor' object has no attribute 'last_move_record'` four times between 19:49:18 and 19:49:37, leaving the viewer unrendered. `SpectatorCursor.last_move_record` now returns the move record for the displayed ply from PGN history, including the first ply returning `None`; covered by `test_spectator_session.py`. Rebuilt package installed; live viewer retest pending reconnection. | Partial |
 
 The browser reports only positions Lichess has published in received PGNs. It does not submit moves to broadcast games.
 
