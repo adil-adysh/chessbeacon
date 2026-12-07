@@ -123,7 +123,7 @@ from ..presentation.announcements import (
 	summary_announcement,
 )
 from ..presentation.board_view import BoardViewDriver, apply_display_projection
-from ..presentation.command_feedback import describe_branch_choices, format_command_result
+from ..presentation.command_feedback import describe_branch_choices
 from ..presentation.command_help import format_command_help
 from ..presentation.connection_status import (
 	plan_account_connection_announcement,
@@ -138,7 +138,6 @@ from ..presentation.engine_feedback import (
 	format_variation,
 	variation_by_rank,
 )
-from ..presentation.engine_line_controls import project_engine_line_controls
 from ..presentation.game_controls import project_offline_game_controls
 from ..presentation.history_controls import project_history_controls
 from ..presentation.inspection import describe_inspection
@@ -173,6 +172,9 @@ from ..ui.navigation import (
 )
 from .accessibility import NamedAccessible as _NamedAccessible
 from .command_field import CommandField
+from .command_result_presenter import present_command_result
+from .control_visibility import set_control_visibility
+from .engine_line_control_view import EngineLineControlView
 from .keyboard_adapter import key_gesture_from_event, wx_special_key_map
 from .line_document_view import present_move_document
 from .nvda_speech import deliver_speech_message as _deliver_speech_message
@@ -1232,19 +1234,9 @@ class ChessDialog(wx.Dialog):
 		self.next_game_move_button.Enable(controls.next_enabled)
 
 	def _update_engine_line_controls(self) -> None:
-		if not hasattr(self, "previous_engine_move_button"):
+		if not hasattr(self, "_engine_line_control_view"):
 			return
-		controls = project_engine_line_controls(self._variation_navigator)
-		changed = False
-		for button, visible, enabled in (
-			(self.previous_engine_move_button, controls.visible, controls.previous_enabled),
-			(self.next_engine_move_button, controls.visible, controls.next_enabled),
-			(self.return_engine_line_button, controls.visible, controls.return_enabled),
-		):
-			changed = self._set_control_visibility(button, visible, self.engine_results) or changed
-			button.Enable(enabled)
-		if changed:
-			self.previous_engine_move_button.GetParent().Layout()
+		self._engine_line_control_view.update(self._variation_navigator)
 
 	def _update_workspace_availability_controls(self) -> None:
 		if not hasattr(self, "workspace_session"):
@@ -1489,12 +1481,11 @@ class ChessDialog(wx.Dialog):
 
 	def _present_command_result(self, result: CommandResult) -> None:
 		"""Open a move list when the command produced one, otherwise speak its message."""
-		if result.document is not None:
-			present_move_document(result.document, self._announce)
-			return
-		message = format_command_result(result)
-		if message:
-			self._announce(message)
+		present_command_result(
+			result,
+			self._announce,
+			lambda document: present_move_document(document, self._announce),
+		)
 
 	def _line_history(self) -> LineHistory:
 		"""Moves already played before the selected engine line, in source or branch order."""
@@ -2149,12 +2140,7 @@ class ChessDialog(wx.Dialog):
 			control.GetParent().Layout()
 
 	def _set_control_visibility(self, control: wx.Window, visible: bool, fallback: wx.Window) -> bool:
-		if control.IsShown() == visible:
-			return False
-		if not visible and control.HasFocus():
-			fallback.SetFocus()
-		control.Show(visible)
-		return True
+		return set_control_visibility(control, visible, fallback)
 
 	def _on_game_position_change(self) -> None:
 		if self._engine_shutdown:
@@ -2764,6 +2750,13 @@ class ChessDialog(wx.Dialog):
 				self.next_engine_move_button = button
 			else:
 				self.return_engine_line_button = button
+		self._engine_line_control_view = EngineLineControlView(
+			self.previous_engine_move_button,
+			self.next_engine_move_button,
+			self.return_engine_line_button,
+			self.engine_results,
+			lambda: self.previous_engine_move_button.GetParent().Layout(),
+		)
 		section.Add(variation_row, 0, wx.ALL, 5)
 		layout.Add(section, 0, wx.ALL | wx.EXPAND, 8)
 
