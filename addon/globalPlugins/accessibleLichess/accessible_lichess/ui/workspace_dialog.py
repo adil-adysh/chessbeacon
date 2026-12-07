@@ -135,7 +135,6 @@ from ..presentation.engine_feedback import (
 	EngineFeedbackPresenter,
 	describe_engine_error,
 	describe_feedback_error,
-	describe_line_boundary,
 	format_variation,
 	variation_by_rank,
 )
@@ -144,7 +143,7 @@ from ..presentation.game_controls import project_offline_game_controls
 from ..presentation.history_controls import project_history_controls
 from ..presentation.inspection import describe_inspection
 from ..presentation.move_confirmation import confirmed_move_record, describe_confirmation
-from ..presentation.move_speech import Verbosity, describe_move, describe_san, format_history_move
+from ..presentation.move_speech import Verbosity, describe_move, format_history_move
 from ..presentation.online_controls import project_challenge_controls, project_online_game_controls
 from ..presentation.position_subject import last_move_of_display
 from ..presentation.speech import (
@@ -718,30 +717,6 @@ class ChessDialog(wx.Dialog):
 		self._variation_root_position_id = viewer.source_position_id
 		self._variation_from_branch = self.analysis_modes.engine_line_origin_branch is not None
 		self._render_all()
-		wx.CallAfter(self._reveal_engine_line_controls)
-
-	def _reveal_engine_line_controls(self) -> None:
-		"""Scroll the review page just enough to expose the line-navigation buttons."""
-		if not hasattr(self, "review_panel") or not hasattr(self, "engine_results"):
-			return
-		if self.activity_notebook.GetCurrentPage() is not self.review_panel:
-			return
-		panel = self.review_panel
-		panel.FitInside()
-		panel.Layout()
-		client_height = panel.GetClientSize().height
-		if client_height <= 0:
-			return
-		target_bottom = self.engine_results.GetScreenPosition().y + self.engine_results.GetSize().height + 160
-		panel_bottom = panel.GetScreenPosition().y + client_height
-		overflow = target_bottom - panel_bottom
-		if overflow <= 0:
-			return
-		_, units = panel.GetScrollPixelsPerUnit()
-		if units <= 0:
-			return
-		_, view_y = panel.GetViewStart()
-		panel.Scroll(0, view_y + max(1, overflow // units + 1))
 
 	def _can_analyze_mode(self) -> bool:
 		try:
@@ -2788,14 +2763,6 @@ class ChessDialog(wx.Dialog):
 				self.stop_analysis_button = button
 			buttons.Add(button, 0, wx.RIGHT, 6)
 		section.Add(buttons, 0, wx.ALL, 5)
-		self.engine_status = wx.StaticText(box, label="Engine not configured")
-		self.engine_status.SetName("Engine analysis status")
-		section.Add(self.engine_status, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 5)
-		candidates_label = "Engine candidate lines"
-		section.Add(wx.StaticText(box, label=candidates_label), 0, wx.LEFT | wx.RIGHT, 5)
-		self.engine_results = wx.ListBox(box, name=candidates_label)
-		self.engine_results.Bind(wx.EVT_LISTBOX, self._select_engine_variation)
-		section.Add(self.engine_results, 0, wx.ALL | wx.EXPAND, 5)
 		variation_row = wx.BoxSizer(wx.HORIZONTAL)
 		for label, name, handler in (
 			("Previous engine move", "Previous engine move", self._step_variation_backward),
@@ -2812,6 +2779,15 @@ class ChessDialog(wx.Dialog):
 				self.next_engine_move_button = button
 			else:
 				self.return_engine_line_button = button
+		section.Add(variation_row, 0, wx.LEFT | wx.RIGHT, 5)
+		self.engine_status = wx.StaticText(box, label="Engine not configured")
+		self.engine_status.SetName("Engine analysis status")
+		section.Add(self.engine_status, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 5)
+		candidates_label = "Engine candidate lines"
+		section.Add(wx.StaticText(box, label=candidates_label), 0, wx.LEFT | wx.RIGHT, 5)
+		self.engine_results = wx.ListBox(box, name=candidates_label)
+		self.engine_results.Bind(wx.EVT_LISTBOX, self._select_engine_variation)
+		section.Add(self.engine_results, 0, wx.ALL | wx.EXPAND, 5)
 		self._engine_line_control_view = EngineLineControlView(
 			self.previous_engine_move_button,
 			self.next_engine_move_button,
@@ -2819,7 +2795,6 @@ class ChessDialog(wx.Dialog):
 			self.engine_results,
 			lambda: self.previous_engine_move_button.GetParent().Layout(),
 		)
-		section.Add(variation_row, 0, wx.ALL, 5)
 		layout.Add(section, 0, wx.ALL | wx.EXPAND, 8)
 
 	def _build_review_controls(self, parent: wx.Window, layout: wx.BoxSizer) -> None:
@@ -4515,60 +4490,11 @@ class ChessDialog(wx.Dialog):
 			log.exception("Could not select the engine variation")
 			self._announce("Unable to open this engine variation.")
 
-	def _describe_variation_step(self, san: str, *, color: str) -> str:
-		"""Name the inspected line move from its own record when the viewer has one."""
-		record = getattr(self._variation_navigator, "current_move", None)
-		if record is not None and record.san == san:
-			return describe_move(record)
-		return describe_san(san, color=color)
-
 	def _step_variation_forward(self) -> None:
-		if self._variation_navigator is None:
-			self._announce("Select an engine candidate first.")
-			return
-		if not self._guard_analysis_mode():
-			return
-		try:
-			self._variation_navigator.assert_current(
-				self._analysis_branch.position_id
-				if self.controller.interaction_mode is InteractionMode.ANALYZE and self._analysis_branch is not None
-				else self.controller.position_id
-			)
-			move = self._variation_navigator.move_forward()
-			if move is None:
-				self._announce(describe_line_boundary("end", self._display_board.side_to_move))
-				return
-			self._render_all()
-			color = "black" if self._display_board.side_to_move == "white" else "white"
-			self._announce(f"{self._describe_variation_step(move, color=color)}.")
-		except StaleVariationError:
-			self._variation_navigator = None
-			self._render_all()
-			self._announce("The board changed. This line is no longer available.")
+		self._run_workspace_command(BoardCommand("analysis_next_line"))
 
 	def _step_variation_backward(self) -> None:
-		if self._variation_navigator is None:
-			self._announce("Select an engine candidate first.")
-			return
-		if not self._guard_analysis_mode():
-			return
-		try:
-			self._variation_navigator.assert_current(
-				self._analysis_branch.position_id
-				if self.controller.interaction_mode is InteractionMode.ANALYZE and self._analysis_branch is not None
-				else self.controller.position_id
-			)
-			move = self._variation_navigator.move_backward()
-			if move is None:
-				self._announce(describe_line_boundary("start", self._display_board.side_to_move))
-				return
-			self._render_all()
-			color = self._display_board.side_to_move
-			self._announce(f"{self._describe_variation_step(move, color=color)}.")
-		except StaleVariationError:
-			self._variation_navigator = None
-			self._render_all()
-			self._announce("The board changed. This line is no longer available.")
+		self._run_workspace_command(BoardCommand("analysis_prev_line"))
 
 	def _return_from_line_preview(self) -> bool:
 		viewer = self._variation_navigator
