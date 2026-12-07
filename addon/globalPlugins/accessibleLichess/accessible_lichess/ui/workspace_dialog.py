@@ -4,7 +4,6 @@ import threading
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import datetime
-from itertools import pairwise
 from typing import Literal
 from uuid import uuid4
 
@@ -170,6 +169,7 @@ from ..ui.navigation import (
 )
 from .accessibility import NamedAccessible as _NamedAccessible
 from .activity_state import resolve_activity_page, shows_board, workspace_pages
+from .board_grid import BoardGrid
 from .command_field import CommandField
 from .command_result_presenter import present_command_result
 from .control_visibility import set_control_visibility
@@ -349,25 +349,17 @@ class ChessDialog(wx.Dialog):
 		self.position.SetName("Chessboard position and selected square")
 		board_layout.Add(self.position, 0, wx.ALL | wx.EXPAND, 8)
 		board_layout.Add(wx.StaticText(board_container, label="Board squares"), 0, wx.LEFT | wx.RIGHT | wx.TOP, 8)
-		self.board_panel = wx.Panel(board_container)
-		self.board_panel.SetName("Chessboard squares")
-		self.board_grid = wx.GridSizer(rows=8, cols=8, vgap=1, hgap=1)
-		self.square_buttons: dict[str, wx.Button] = {}
-		self._square_accessibility: dict[str, _NamedAccessible] = {}
-		for coordinate in self.controller.ordered_squares():
-			button = wx.Button(self.board_panel, label=coordinate.upper(), style=wx.BU_EXACTFIT)
-			accessible_name = self._square_accessible_name(coordinate)
-			if hasattr(button, "SetAccessibleName"):
-				button.SetAccessibleName(accessible_name)
-			else:
-				accessible = _NamedAccessible(button, accessible_name)
-				button.SetAccessible(accessible)
-				self._square_accessibility[coordinate] = accessible
-			button.SetMinSize((64, 38))
-			button.Bind(wx.EVT_BUTTON, lambda _event, square=coordinate: self._on_square_button(square))
-			self.square_buttons[coordinate] = button
-			self.board_grid.Add(button, 1, wx.EXPAND)
-		self.board_panel.SetSizer(self.board_grid)
+		board_grid = BoardGrid(
+			board_container,
+			self.controller.ordered_squares(),
+			name_for_square=self._square_accessible_name,
+			on_square=self._on_square_button,
+		)
+		self.board_panel = board_grid.panel
+		self.board_grid = board_grid.grid
+		self.square_buttons = board_grid.buttons
+		self._square_accessibility = board_grid.accessibility
+		self._board_grid_view = board_grid
 		board_layout.Add(self.board_panel, 1, wx.ALL | wx.EXPAND, 8)
 		board_layout.Add(wx.StaticText(board_container, label="Command input"), 0, wx.LEFT | wx.RIGHT | wx.TOP, 8)
 		self.command_input = wx.TextCtrl(board_container, style=wx.TE_PROCESS_ENTER)
@@ -801,12 +793,7 @@ class ChessDialog(wx.Dialog):
 			self._square_accessibility[coordinate].name = name
 
 	def _reorder_square_buttons(self, coordinates) -> None:
-		self.board_grid.Clear(False)
-		for coordinate in coordinates:
-			self.board_grid.Add(self.square_buttons[coordinate], 1, wx.EXPAND)
-		for previous, current in pairwise(coordinates):
-			self.square_buttons[current].MoveAfterInTabOrder(self.square_buttons[previous])
-		self.board_grid.Layout()
+		self._board_grid_view.reorder(coordinates)
 
 	def focus_selected_square(self) -> None:
 		self.view.focus_square(self._display_square)

@@ -116,6 +116,7 @@ from ..ui.account_controls import LichessAccountControls
 from ..ui.dialog_lifecycle import dismiss_dialog
 from ..ui.spectator_view_state import SpectatorBoardViewState, TournamentGameListState
 from .accessibility import NamedAccessible as _NamedAccessible
+from .board_grid import BoardGrid
 from .command_field import CommandField
 from .command_result_presenter import present_command_result
 from .control_visibility import set_control_visibility
@@ -1281,26 +1282,19 @@ class WatchGameDialog(wx.Dialog):
 		)
 		board_instructions.Wrap(650)
 		board_layout.Add(board_instructions, 0, wx.ALL | wx.EXPAND, 5)
-		self.board_panel = wx.Panel(board_panel)
-		self.board_grid = wx.GridSizer(rows=8, cols=8, vgap=1, hgap=1)
-		self.square_buttons: dict[str, wx.Button] = {}
-		self._square_accessibility: dict[str, _NamedAccessible] = {}
 		self._display_board = BoardState()
-		for coordinate in self._display_board.ordered_squares():
-			button = wx.Button(self.board_panel, label=coordinate.upper(), style=wx.BU_EXACTFIT)
-			name = square_accessible_name(self._display_board, coordinate)
-			button.SetName(name)
-			if hasattr(button, "SetAccessibleName"):
-				button.SetAccessibleName(name)
-			else:
-				accessible = _NamedAccessible(button, name)
-				button.SetAccessible(accessible)
-				self._square_accessibility[coordinate] = accessible
-			button.SetMinSize((60, 36))
-			button.Bind(wx.EVT_BUTTON, lambda _event, square=coordinate: self._focus_square(square))
-			self.square_buttons[coordinate] = button
-			self.board_grid.Add(button, 1, wx.EXPAND)
-		self.board_panel.SetSizer(self.board_grid)
+		board_grid = BoardGrid(
+			board_panel,
+			self._display_board.ordered_squares(),
+			name_for_square=lambda coordinate: square_accessible_name(self._display_board, coordinate),
+			on_square=self._focus_square,
+			min_size=(60, 36),
+		)
+		self.board_panel = board_grid.panel
+		self.board_grid = board_grid.grid
+		self.square_buttons = board_grid.buttons
+		self._square_accessibility = board_grid.accessibility
+		self._board_grid_view = board_grid
 		board_layout.Add(self.board_panel, 1, wx.ALL | wx.EXPAND, 5)
 		self.command_input = wx.TextCtrl(board_panel, style=wx.TE_PROCESS_ENTER)
 		self._command_field = CommandField(
@@ -2827,10 +2821,7 @@ class WatchGameDialog(wx.Dialog):
 
 	def _flip_board(self) -> None:
 		self._white_at_bottom = not self._white_at_bottom
-		self.board_grid.Clear(False)
-		for square in self._display_board.ordered_squares(self._white_at_bottom):
-			self.board_grid.Add(self.square_buttons[square], 1, wx.EXPAND)
-		self.board_grid.Layout()
+		self._board_grid_view.reorder(self._display_board.ordered_squares(self._white_at_bottom))
 		self._focus_square(self._focused_square)
 		self._announce("Board flipped. White at bottom." if self._white_at_bottom else "Board flipped. Black at bottom.")
 
