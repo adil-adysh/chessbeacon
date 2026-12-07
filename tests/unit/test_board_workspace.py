@@ -300,9 +300,15 @@ def test_branch_navigation_and_staged_line_steps_use_the_shared_coordinator() ->
 	assert workspace.dispatch(BoardCommand("analysis_root")).accepted
 	assert branch.current_node.san is None
 	assert workspace.dispatch(BoardCommand("analysis_branch")).message == "Branch choices: e4"
-	assert workspace.dispatch(BoardCommand("analysis_branch", "1")).accepted
+	selected = workspace.dispatch(BoardCommand("analysis_branch", "1"))
+	assert selected.accepted
+	assert selected.move is not None
+	assert (selected.move.color, selected.move.san) == ("white", "e4")
 	assert branch.current_node.san == "e4"
-	assert workspace.dispatch(BoardCommand("analysis_parent")).accepted
+	stepped_up = workspace.dispatch(BoardCommand("analysis_parent"))
+	assert stepped_up.accepted
+	assert stepped_up.move is not None
+	assert (stepped_up.move.color, stepped_up.move.san) == ("white", "e4")
 	assert branch.current_node.san is None
 	assert len(updates) == 3
 	assert stops.count("before") == 3
@@ -315,7 +321,8 @@ def test_branch_navigation_and_staged_line_steps_use_the_shared_coordinator() ->
 	assert stepped.move is not None and stepped.move.san == "d4"
 	assert branch.current_node.san is None
 	undone = workspace.dispatch(BoardCommand("analysis_prev_line"))
-	assert undone.message == "Move 0 of 1 of this engine line. Undid:"
+	assert undone.message == "Move 1 of 1 of this engine line."
+	assert "Undid" not in (undone.message or "")
 	assert undone.move is not None and undone.move.san == "d4"
 	assert branch.current_node.san is None
 	assert workspace.dispatch(BoardCommand("analysis_insert_line")).accepted
@@ -335,7 +342,9 @@ def test_analysis_move_is_created_by_the_workspace_and_invalid_move_is_atomic() 
 	accepted = workspace.dispatch(BoardCommand("move", "e2e4"))
 	assert accepted.accepted is True
 	assert accepted.clear_input is True
-	assert accepted.message == "e4"
+	assert accepted.message is None
+	assert accepted.move is not None
+	assert (accepted.move.color, accepted.move.san) == ("white", "e4")
 	assert branch.current_node.san == "e4"
 	assert updates[-1] is branch.current_node
 
@@ -354,7 +363,8 @@ def test_engine_applied_branch_move_uses_shared_dispatch_and_keeps_its_origin() 
 	branch = workspace.analysis_modes.active_branch
 
 	assert result.accepted is True
-	assert result.message == "e4"
+	assert result.message is None
+	assert result.move is not None and result.move.san == "e4"
 	assert branch.current_node.source == "engine"
 	assert updates[-1] is branch.current_node
 

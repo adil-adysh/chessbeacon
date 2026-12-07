@@ -56,5 +56,5 @@ class CommandField:
 				self._focus_board()
 			else:
 				self.control.SetFocus()
-		if result.message or result.document is not None:
-			self._present(result)
+		# The presenter owns the decision: it speaks a message, a move description or a document.
+		self._present(result)

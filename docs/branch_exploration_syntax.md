@@ -38,10 +38,10 @@ At ply zero, or with no preview open, the same commands start from the branch or
 
 1. Enter a command such as `lines 4(8)` and wait for the completion announcement.
 2. On the board, press **Alt+1** through **Alt+4** to choose a returned rank, or **Alt+Shift+D** to advance into the selected line.
-3. Press **Alt+Shift+D** for the next move or **Alt+Shift+A** for the previous move. ChessBeacon announces the move, its color and your place in the line. Arrow keys still browse squares.
+3. Press **Alt+Shift+D** for the next move or **Alt+Shift+A** for the previous move. ChessBeacon announces the move and its color, for example "White knight from c3 to b1, check", plus your place in the line. It does not narrate the action itself: no "undo", "applied" or "back one move" wording. Arrow keys still browse squares.
 4. Press **Escape** with a square focused to return to the position and square where you opened the preview. **Return to starting position** and `returnline` do the same. Reopen a rank to compare it from the beginning.
 
-In Analyze mode, use `insertline` when you want to add a selected continuation to your hypothetical branch.
+In Analyze mode, use `insertline` when you want to add a selected continuation to your hypothetical branch. Its confirmation names the inserted move with its color ("Inserted the line: White knight to f3"); the branch commands `parent`, `root`, `undo` and `redo` likewise announce the move they move over rather than raw SAN.
 
 Spaces around selectors and parentheses are accepted. Ranks are integers 1–4 separated by `>`.
 

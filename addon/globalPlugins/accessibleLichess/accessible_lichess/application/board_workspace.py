@@ -2,8 +2,9 @@ from collections.abc import Callable
 from dataclasses import replace
 from uuid import uuid4
 
-from ..chess_core.board import BoardState, resolve_move_notation
-from ..engine.branch import AnalysisNode
+from ..chess_core.board import BoardState, MoveRecord, resolve_move_notation
+from ..chess_core.move_line import describe_uci_line
+from ..engine.branch import AnalysisBranch, AnalysisNode
 from ..policies.capabilities import Capability, GameContext, PolicyError
 from .analysis_modes import AnalysisModeCoordinator
 from .commands import INSPECTION_ARITY, BoardCommand, CommandKind, CommandResult, NavigationEffect
@@ -469,7 +470,7 @@ class BoardWorkspaceSession:
 			self._before_branch_change()
 			self.analysis_modes.clear_exploration_lines()
 			self._on_branch_position_changed(node)
-			return CommandResult(True, True, node.san)
+			return CommandResult(True, True, move=self._node_move(branch, node))
 		if name in {"mode_view", "mode_analyze", "mode_play"}:
 			mode = {
 				"mode_view": InteractionMode.VIEW,
@@ -552,7 +553,10 @@ class BoardWorkspaceSession:
 				branch, viewer, base_node_id=base_node_id, root_fen=viewer.root_fen
 			)
 			self._on_branch_position_changed(node)
-			return CommandResult(True, True, f"Inserted engine line through {node.san or 'the analysis root'}.")
+			record = self._node_move(branch, node)
+			if record is None:
+				return CommandResult(True, True, "Inserted the engine line.")
+			return CommandResult(True, True, "Inserted the line:", move=record)
 		if name == "analysis_branch":
 			self._require_valid_branch_context()
 			branch = self.analysis_modes.active_branch
@@ -611,9 +615,11 @@ class BoardWorkspaceSession:
 				if record is None:
 					message = "End of this engine line." if name == "analysis_next_line" else "At the start of this engine line."
 					return CommandResult(False, False, message)
-				progress = f"Move {viewer.current_ply} of {len(viewer.selected_line.uci_moves)} of this engine line."
+				total = len(viewer.selected_line.uci_moves)
 				if name == "analysis_prev_line":
-					return CommandResult(True, True, f"{progress} Undid:", move=record)
+					progress = f"Move {viewer.current_ply + 1} of {total} of this engine line."
+				else:
+					progress = f"Move {viewer.current_ply} of {total} of this engine line."
 				return CommandResult(True, True, progress, move=record)
 			if self.analysis_modes.mode_state.mode is InteractionMode.ANALYZE:
 				self._require_valid_branch_context()
@@ -684,21 +690,44 @@ class BoardWorkspaceSession:
 		if node is None:
 			return self._navigation_outcome(False, False, "No branch move is available in that direction.")
 		if node.node_id == previous_node.node_id:
-			return self._navigation_outcome(True, False, node.san or "Analysis branch root.")
+			return self._navigation_outcome(
+				True,
+				False,
+				"Analysis branch root." if node.parent_node_id is None else None,
+				move=self._node_move(branch, node),
+			)
 		self._before_branch_change()
 		self.analysis_modes.clear_exploration_lines()
 		self._on_branch_position_changed(node)
-		return self._navigation_outcome(True, True, node.san or "Analysis branch root.")
+		stepped_back = action in {"analysis_parent", "analysis_undo"}
+		record = None if action == "analysis_root" else self._node_move(branch, previous_node if stepped_back else node)
+		message = "Analysis branch root." if record is None and node.parent_node_id is None else None
+		return self._navigation_outcome(True, True, message, move=record)
+
+	def _node_move(self, branch: AnalysisBranch, node: AnalysisNode) -> MoveRecord | None:
+		"""Describe the move that led to a branch node, from its parent position."""
+		if node.parent_node_id is None or node.uci is None:
+			return None
+		try:
+			return describe_uci_line(branch.node(node.parent_node_id).fen, (node.uci,))[0]
+		except (ValueError, IndexError):
+			return None
 
 	@staticmethod
-	def _navigation_outcome(accepted: bool, changed: bool, message: str | None = None) -> CommandResult:
+	def _navigation_outcome(
+		accepted: bool,
+		changed: bool,
+		message: str | None = None,
+		*,
+		move: MoveRecord | None = None,
+	) -> CommandResult:
 		if not accepted:
 			effect = NavigationEffect.REJECTED
 		elif changed:
 			effect = NavigationEffect.CHANGED
 		else:
 			effect = NavigationEffect.UNCHANGED
-		return CommandResult(accepted, accepted, message, navigation_effect=effect)
+		return CommandResult(accepted, accepted, message, navigation_effect=effect, move=move)
 
 	@staticmethod
 	def _as_result(result: _CommandOutcome) -> CommandResult:

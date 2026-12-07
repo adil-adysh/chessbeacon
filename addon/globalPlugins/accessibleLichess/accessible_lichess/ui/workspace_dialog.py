@@ -1828,7 +1828,7 @@ class ChessDialog(wx.Dialog):
 			if not move_result.accepted:
 				self._announce(move_result.message or "Could not apply the engine move to the analysis branch.")
 				return
-			self._announce(f"Applied {move_result.message} to the analysis branch.")
+			self._announce(f"{describe_move(move_result.move)}." if move_result.move is not None else "The engine move was added to the analysis branch.")
 			return
 		if action == "evaluation":
 			self._announce(
@@ -4288,7 +4288,7 @@ class ChessDialog(wx.Dialog):
 				return
 			self._render_all()
 			color = self._display_board.side_to_move
-			self._announce(f"Back one move: {self._describe_variation_step(move, color=color)}.")
+			self._announce(f"{self._describe_variation_step(move, color=color)}.")
 		except StaleVariationError:
 			self._variation_navigator = None
 			self._render_all()

@@ -2471,7 +2471,7 @@ class WatchGameDialog(wx.Dialog):
 			if not move_result.accepted:
 				self._announce(move_result.message or "Could not apply the engine move to the analysis branch.")
 				return
-			self._announce(f"Applied {move_result.message} to the analysis branch.")
+			self._announce(f"{describe_move(move_result.move)}." if move_result.move is not None else "The engine move was added to the analysis branch.")
 			return
 		if action == "evaluation":
 			self._announce(
