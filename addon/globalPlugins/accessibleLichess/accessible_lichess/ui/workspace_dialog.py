@@ -2136,6 +2136,7 @@ class ChessDialog(wx.Dialog):
 			actions=snapshot.actions,
 			analysis_only=analysis_only,
 			has_moves=bool(snapshot.move_uci),
+			save_pending=self._operations.is_active(OperationKind.PGN_SAVE),
 		)
 		self.pause_button.SetLabel(controls.pause_label)
 		self.pause_button.Enable(controls.pause_enabled)
@@ -2520,6 +2521,7 @@ class ChessDialog(wx.Dialog):
 		revision = session.snapshot.position_revision
 		ticket = self._operations.begin(OperationKind.PGN_SAVE, identity=str(path))
 		self._operations.start(ticket)
+		self._update_game_controls()
 		persistence_state = session.persistence_state()
 
 		def finish(success: bool, error_message: str | None = None) -> None:
@@ -2540,6 +2542,7 @@ class ChessDialog(wx.Dialog):
 				self._announce(error_message)
 			elif success and not still_current:
 				self._announce(plan_pgn_export_message(saved=False, superseded=True))
+			self._update_game_controls()
 			on_complete(success and still_current)
 
 		def worker() -> None:

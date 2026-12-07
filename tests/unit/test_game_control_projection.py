@@ -88,7 +88,15 @@ def test_save_requires_a_played_game() -> None:
 		analysis_only=False,
 		has_moves=True,
 	)
+	saving = project_offline_game_controls(
+		actions=frozenset({SessionAction.PAUSE, SessionAction.RESTART}),
+		analysis_only=False,
+		has_moves=True,
+		save_pending=True,
+	)
 
 	assert empty.save_enabled is False
 	assert played.save_enabled is True
+	assert saving.save_enabled is False
+
 

@@ -145,6 +145,11 @@ class OperationCoordinator:
 			self._set_state_locked(ticket, OperationState.CANCELLED)
 			self._active.pop(ticket.operation, None)
 
+	def is_active(self, operation: OperationKind) -> bool:
+		"""Whether an operation of this kind is currently pending or running."""
+		with self._lock:
+			return OperationKind(operation) in self._active
+
 	def cancel_all(self) -> None:
 		with self._lock:
 			for ticket in tuple(self._active.values()):
