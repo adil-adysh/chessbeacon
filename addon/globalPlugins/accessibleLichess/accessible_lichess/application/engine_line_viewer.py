@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 
@@ -7,6 +8,8 @@ import chess
 
 from ..chess_core.board import BoardState, MoveRecord, record_move, resolve_uci_move
 from ..engine.models import ExplorationLineResult, ExplorationResult, Variation
+
+log = logging.getLogger(__name__)
 
 EngineLine = Variation | ExplorationLineResult
 
@@ -136,6 +139,14 @@ class EngineLineViewer:
 				self._selected_index = index
 				self._current_ply = 0
 				self._revision += 1
+				log.debug(
+					"engine-line select: rank=%r lines=%d selected=%r moves=%d type=%s",
+					rank,
+					len(self._lines),
+					self._line_rank(line),
+					len(line.uci_moves),
+					type(line).__name__,
+				)
 				return line
 		raise ValueError(f"No engine line with rank {rank}")
 

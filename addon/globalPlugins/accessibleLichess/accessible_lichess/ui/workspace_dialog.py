@@ -450,7 +450,9 @@ class ChessDialog(wx.Dialog):
 			cycle_engine_variation=self._cycle_engine_variation,
 			stop_analysis=self._stop_workspace_analysis,
 			leave_line_preview=self._return_from_line_preview,
-			format_line_summary=format_exploration_line,
+			format_line_summary=lambda line: format_exploration_line(
+				line, self._variation_root_fen, "standard"
+			),
 			format_inspection=describe_inspection,
 			format_line_details=format_line_details,
 			format_branch_choices=describe_branch_choices,

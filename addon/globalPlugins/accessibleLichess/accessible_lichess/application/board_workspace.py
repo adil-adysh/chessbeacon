@@ -526,6 +526,14 @@ class BoardWorkspaceSession:
 					"Choose a returned line by number, for example selectline 1.",
 				)
 			line = self.analysis_modes.select_line(rank)
+			log.debug(
+				"selectline dispatch: rank=%r lines=%d selected=%r moves=%d type=%s",
+				rank,
+				len(viewer.lines),
+				getattr(viewer, "selected_rank", None),
+				len(line.uci_moves),
+				type(line).__name__,
+			)
 			return CommandResult(True, True, self._format_line_summary(line))
 		if name == "analysis_read_line":
 			if self.analysis_modes.mode_state.mode not in {InteractionMode.VIEW, InteractionMode.ANALYZE}:
