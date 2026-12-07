@@ -49,3 +49,18 @@ def test_unknown_help_topic_names_available_topics() -> None:
 
 	assert "No help topic named teleport." in text
 	assert "Available topics:" in text
+
+
+def test_context_filter_removes_topics_that_do_not_apply() -> None:
+	available = frozenset({"board", "analysis", "help"})
+
+	topics = format_command_help(None, available_topics=available)
+	moves = format_command_help("moves", available_topics=available)
+	everything = format_command_help("all", available_topics=available)
+
+	assert "moves" not in topics
+	assert "board" in topics
+	assert moves == "No help topic named moves. Available topics: board, analysis, help."
+	assert "Moves:" not in everything
+	assert "Board inspection:" in everything
+

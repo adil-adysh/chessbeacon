@@ -2203,7 +2203,10 @@ class WatchGameDialog(wx.Dialog):
 					self._analysis_square = command.argument
 			return CommandResult(True, True, focus_target="board")
 		if command.kind is CommandKind.HELP:
-			self._announce(format_command_help(command.argument))
+			self._announce(format_command_help(command.argument, available_topics=frozenset({
+				"board", "navigation", "modes", "analysis", "exploration",
+				"results", "branches", "inspection", "game", "help",
+			})))
 			return True
 		if (
 			command.category is not None
