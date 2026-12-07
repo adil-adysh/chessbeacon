@@ -122,6 +122,7 @@ from .command_field import CommandField
 from .command_result_presenter import present_command_result
 from .control_visibility import set_control_visibility
 from .engine_line_control_view import EngineLineControlView
+from .focus import focus_if_available, focus_is_within
 from .keyboard_adapter import key_gesture_from_event, wx_special_key_map
 from .line_document_view import present_move_document
 from .nvda_speech import deliver_speech_message as _deliver_speech_message
@@ -143,19 +144,10 @@ def _announce_browser_status(speech: SpeechCoordinator, text: str, *, source: st
 
 
 def _restore_modal_focus(owner: wx.Window, initiating: wx.Window | None, fallback: wx.Window) -> None:
-	window = initiating
-	while window is not None and window is not owner:
-		window = window.GetParent()
-	if (
-		window is owner
-		and initiating is not None
-		and not initiating.IsBeingDeleted()
-		and initiating.IsEnabled()
-		and initiating.IsShown()
-	):
-		initiating.SetFocus()
-	elif not fallback.IsBeingDeleted() and fallback.IsEnabled() and fallback.IsShown():
-		fallback.SetFocus()
+	if initiating is not None and focus_is_within(initiating, owner):
+		focus_if_available(initiating)
+	else:
+		focus_if_available(fallback)
 
 
 class OfficialBroadcastWorkspace(Protocol):

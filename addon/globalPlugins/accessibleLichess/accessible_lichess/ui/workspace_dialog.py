@@ -175,6 +175,7 @@ from .command_field import CommandField
 from .command_result_presenter import present_command_result
 from .control_visibility import set_control_visibility
 from .engine_line_control_view import EngineLineControlView
+from .focus import focus_if_available, focus_is_within
 from .keyboard_adapter import key_gesture_from_event, wx_special_key_map
 from .line_document_view import present_move_document
 from .nvda_speech import deliver_speech_message as _deliver_speech_message
@@ -896,30 +897,16 @@ class ChessDialog(wx.Dialog):
 			self._board_container.Show()
 			focus = self._board_focus_window
 			self._board_focus_window = None
-			if (
-				focus is not None
-				and not focus.IsBeingDeleted()
-				and focus.IsShown()
-				and focus.IsEnabled()
-			):
-				focus.SetFocus()
+			focus_if_available(focus)
 		else:
 			focus = self.FindFocus()
 			self._board_focus_window = (
-				focus if focus is not None and self._focus_is_within(focus, self._board_container) else None
+				focus if focus_is_within(focus, self._board_container) else None
 			)
 			self._board_container.Hide()
 			if self._board_focus_window is not None:
 				self.activity_notebook.SetFocus()
 		self._root_panel.Layout()
-
-	def _focus_is_within(self, window: wx.Window, container: wx.Window) -> bool:
-		current: wx.Window | None = window
-		while current is not None:
-			if current is container:
-				return True
-			current = current.GetParent()
-		return False
 
 	@property
 	def account_username(self) -> str | None:
