@@ -23,12 +23,14 @@ class OfflineGameControls:
 	claim_draw_enabled: bool
 	restart_enabled: bool
 	retry_visible: bool
+	save_enabled: bool
 
 
 def project_offline_game_controls(
 	*,
 	actions: frozenset[SessionAction],
 	analysis_only: bool,
+	has_moves: bool = True,
 ) -> OfflineGameControls:
 	"""Derive control labels and availability from one session action snapshot."""
 	return OfflineGameControls(
@@ -39,4 +41,5 @@ def project_offline_game_controls(
 		claim_draw_enabled=SessionAction.CLAIM_DRAW in actions and not analysis_only,
 		restart_enabled=SessionAction.RESTART in actions,
 		retry_visible=SessionAction.RETRY_ENGINE in actions,
+		save_enabled=not analysis_only and has_moves,
 	)

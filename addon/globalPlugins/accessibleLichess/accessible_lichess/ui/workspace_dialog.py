@@ -964,9 +964,10 @@ class ChessDialog(wx.Dialog):
 		gesture = self._gesture_from_event(event)
 		board_focused = self.FindFocus() in self.square_buttons.values()
 		engine_controls_focused = self.FindFocus() in {
-			getattr(self, "engine_toggle_button", None),
-			getattr(self, "engine_results", None),
-			getattr(self, "engine_status", None),
+			*self._engine_analysis_controls,
+			self.stop_analysis_button,
+			self.engine_results,
+			self.engine_status,
 		}
 		action = map_board_gesture(
 			gesture,
@@ -2097,6 +2098,8 @@ class ChessDialog(wx.Dialog):
 				self.restart_button = button
 			elif label == "Claim draw":
 				self.claim_button = button
+			elif label == "Save PGN…":
+				self.save_game_button = button
 		section.Add(buttons, 0, wx.ALL | wx.EXPAND, 5)
 		self.game_status = wx.StaticText(box, label="White to move. Game active.")
 		self.game_status.SetName("Offline game status")
@@ -2115,6 +2118,7 @@ class ChessDialog(wx.Dialog):
 		controls = project_offline_game_controls(
 			actions=snapshot.actions,
 			analysis_only=analysis_only,
+			has_moves=bool(snapshot.move_uci),
 		)
 		self.pause_button.SetLabel(controls.pause_label)
 		self.pause_button.Enable(controls.pause_enabled)
@@ -2125,6 +2129,7 @@ class ChessDialog(wx.Dialog):
 		self.undo_button.Enable(controls.undo_enabled)
 		self.restart_button.Enable(controls.restart_enabled)
 		self.claim_button.Enable(controls.claim_draw_enabled)
+		self.save_game_button.Enable(controls.save_enabled)
 		result = snapshot.result.result if snapshot.result is not None else None
 		self.game_status.SetLabel(format_game_status(
 			side_to_move=snapshot.turn,
@@ -2734,12 +2739,6 @@ class ChessDialog(wx.Dialog):
 			elif label == "Stop analysis":
 				self.stop_analysis_button = button
 			buttons.Add(button, 0, wx.RIGHT, 6)
-		self.engine_toggle_button = wx.Button(box, label="Toggle local engine (Z)")
-		self.engine_toggle_button.SetName("Toggle automatic local engine analysis")
-		self.engine_toggle_button.Bind(wx.EVT_BUTTON, lambda _event: self._toggle_engine_analysis())
-		self._engine_analysis_controls.append(self.engine_toggle_button)
-		self._engine_analysis_control_names[self.engine_toggle_button] = "Toggle automatic local engine analysis"
-		buttons.Add(self.engine_toggle_button, 0, wx.RIGHT, 6)
 		section.Add(buttons, 0, wx.ALL, 5)
 		self.engine_status = wx.StaticText(box, label="Engine not configured")
 		self.engine_status.SetName("Engine analysis status")

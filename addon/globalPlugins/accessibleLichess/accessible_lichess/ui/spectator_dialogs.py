@@ -2129,9 +2129,10 @@ class WatchGameDialog(wx.Dialog):
 			return
 		board_focused = self.FindFocus() in self.square_buttons.values()
 		engine_controls_focused = self.FindFocus() in {
-			getattr(self, "engine_toggle_button", None),
-			getattr(self, "engine_results", None),
-			getattr(self, "analysis_status", None),
+			*self._engine_analysis_controls,
+			self.stop_analysis_button,
+			self.engine_results,
+			self.analysis_status,
 		}
 		action = map_board_gesture(
 			key_gesture_from_event(event, wx_special_key_map(wx)),

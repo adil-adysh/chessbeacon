@@ -75,3 +75,20 @@ def test_analysis_board_never_offers_resign_or_draw_claims() -> None:
 	assert controls.resign_enabled is False
 	assert controls.claim_draw_enabled is False
 	assert controls.pause_enabled is True
+
+
+def test_save_requires_a_played_game() -> None:
+	empty = project_offline_game_controls(
+		actions=frozenset({SessionAction.PAUSE, SessionAction.RESTART}),
+		analysis_only=False,
+		has_moves=False,
+	)
+	played = project_offline_game_controls(
+		actions=frozenset({SessionAction.PAUSE, SessionAction.RESTART}),
+		analysis_only=False,
+		has_moves=True,
+	)
+
+	assert empty.save_enabled is False
+	assert played.save_enabled is True
+
