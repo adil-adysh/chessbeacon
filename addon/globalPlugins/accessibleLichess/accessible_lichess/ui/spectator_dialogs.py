@@ -129,6 +129,11 @@ from .nvda_speech import deliver_speech_message as _deliver_speech_message
 
 log = logHandler.log
 
+_SPECTATOR_HELP_TOPICS = frozenset({
+	"board", "navigation", "modes", "analysis", "exploration",
+	"results", "branches", "inspection", "game", "help",
+})
+
 
 def _announce_browser_status(speech: SpeechCoordinator, text: str, *, source: str) -> None:
 	speech.announce(
@@ -1295,6 +1300,10 @@ class WatchGameDialog(wx.Dialog):
 			self._present_command_result,
 		)
 		board_layout.Add(self.command_input, 0, wx.ALL | wx.EXPAND, 5)
+		command_help_button = wx.Button(board_panel, label="Command help")
+		command_help_button.SetName("Read command help topics available in Watch Game")
+		command_help_button.Bind(wx.EVT_BUTTON, lambda _event: self._read_command_help())
+		board_layout.Add(command_help_button, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 5)
 		board_panel.SetSizer(board_layout)
 		columns.Add(board_panel, 3, wx.ALL | wx.EXPAND, 8)
 		controls = wx.ScrolledWindow(self, style=wx.VSCROLL)
@@ -2179,10 +2188,7 @@ class WatchGameDialog(wx.Dialog):
 					self._analysis_square = command.argument
 			return CommandResult(True, True, focus_target="board")
 		if command.kind is CommandKind.HELP:
-			self._announce(format_command_help(command.argument, available_topics=frozenset({
-				"board", "navigation", "modes", "analysis", "exploration",
-				"results", "branches", "inspection", "game", "help",
-			})))
+			self._announce(format_command_help(command.argument, available_topics=_SPECTATOR_HELP_TOPICS))
 			return True
 		if (
 			command.category is not None
@@ -2219,6 +2225,12 @@ class WatchGameDialog(wx.Dialog):
 			return LineHistory()
 		ply = min(self.cursor.view.ply, len(history.moves))
 		return LineHistory.from_uci(history.fens[0], history.moves[:ply])
+
+	def _read_command_help(self) -> None:
+		self._announce(
+			format_command_help(None, available_topics=_SPECTATOR_HELP_TOPICS),
+			kind=FeedbackKind.USER_QUERY,
+		)
 
 	def _execute_source_semantic_action(self, command: BoardCommand) -> bool | CommandResult:
 		name, argument = command.name, command.argument

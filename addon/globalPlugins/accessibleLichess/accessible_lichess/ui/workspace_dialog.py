@@ -369,6 +369,10 @@ class ChessDialog(wx.Dialog):
 			self.command_input, self._execute_command, self.focus_selected_square, self._present_command_result,
 		)
 		board_layout.Add(self.command_input, 0, wx.ALL | wx.EXPAND, 8)
+		command_help_button = wx.Button(board_container, label="Command help")
+		command_help_button.SetName("Read available command help topics")
+		command_help_button.Bind(wx.EVT_BUTTON, lambda _event: self._read_command_help())
+		board_layout.Add(command_help_button, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
 		board_container.SetSizer(board_layout)
 		self.activity_notebook = wx.Notebook(panel)
 		self.activity_notebook.SetName("ChessBeacon activity workspace")
@@ -4283,6 +4287,9 @@ class ChessDialog(wx.Dialog):
 	def _read_engine_status(self, _event: wx.CommandEvent) -> None:
 		status = self.engine_service.get_analysis_status().value.replace("_", " ")
 		self._announce(f"Engine analysis status: {status}.")
+
+	def _read_command_help(self) -> None:
+		self._announce(format_command_help(None), kind=FeedbackKind.USER_QUERY)
 
 	def _current_engine_result(
 		self,
