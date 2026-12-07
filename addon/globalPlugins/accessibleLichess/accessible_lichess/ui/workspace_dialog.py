@@ -138,6 +138,7 @@ from ..presentation.engine_feedback import (
 )
 from ..presentation.engine_line_controls import project_engine_line_controls
 from ..presentation.game_controls import project_offline_game_controls
+from ..presentation.history_controls import project_history_controls
 from ..presentation.inspection import describe_inspection
 from ..presentation.move_confirmation import confirmed_move_record, describe_confirmation
 from ..presentation.move_speech import Verbosity, describe_move, describe_san, format_history_move
@@ -1205,6 +1206,14 @@ class ChessDialog(wx.Dialog):
 		)
 		self.view.update_summary(summary_announcement(board))
 		self._update_engine_line_controls()
+		self._update_history_controls()
+
+	def _update_history_controls(self) -> None:
+		if not hasattr(self, "previous_game_move_button") or not hasattr(self, "workspace_session"):
+			return
+		controls = project_history_controls(self.workspace_session.history_state)
+		self.previous_game_move_button.Enable(controls.previous_enabled)
+		self.next_game_move_button.Enable(controls.next_enabled)
 
 	def _update_engine_line_controls(self) -> None:
 		if not hasattr(self, "previous_engine_move_button"):
@@ -2770,6 +2779,10 @@ class ChessDialog(wx.Dialog):
 			button.SetName(label)
 			button.Bind(wx.EVT_BUTTON, lambda _event, action=action: self._execute_semantic_action(action))
 			buttons.Add(button, 0, wx.EXPAND)
+			if action == "previous_move":
+				self.previous_game_move_button = button
+			else:
+				self.next_game_move_button = button
 		section.Add(buttons, 0, wx.ALL | wx.EXPAND, 5)
 		layout.Add(section, 0, wx.ALL | wx.EXPAND, 8)
 

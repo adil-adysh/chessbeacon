@@ -12,7 +12,7 @@ from .diagnostics import DiagnosticEvent, DiagnosticKind, DiagnosticSink, record
 from .exploration_dsl import ExplorationRequest
 from .interaction_mode import InteractionMode
 from .line_document import LineHistory
-from .position_sources import HistoryNavigator, MoveSubmitter, PositionReader
+from .position_sources import HistoryNavigator, HistoryState, MoveSubmitter, PositionReader
 from .workspace import (
 	DisplayKind,
 	PositionRef,
@@ -160,6 +160,12 @@ class BoardWorkspaceSession:
 				display = replace(display, position=position)
 			snapshot = replace(snapshot, source_position=position, display_position=display)
 		return snapshot
+
+	def history_state(self) -> HistoryState | None:
+		"""Return the active source navigator's validated bounds, if it has any."""
+		if self._history_navigator is None:
+			return None
+		return self._history_navigator.history_state
 
 	def availability(self) -> WorkspaceAvailability:
 		"""Project current affordances for UI rendering; this snapshot does not authorize actions."""

@@ -25,6 +25,7 @@ from ..application.exploration_origin import resolve_exploration_origin
 from ..application.interaction_mode import InteractionMode, InteractionModeState
 from ..application.line_document import LineHistory, branch_line_history
 from ..application.position_sources import (
+	HistoryState,
 	OfficialBroadcastPositionSource,
 	SpectatorPositionSource,
 )
@@ -89,6 +90,7 @@ from ..presentation.engine_feedback import (
 	variation_by_rank,
 )
 from ..presentation.engine_line_controls import project_engine_line_controls
+from ..presentation.history_controls import project_history_controls
 from ..presentation.inspection import describe_inspection
 from ..presentation.move_speech import Verbosity, describe_move, format_history_move
 from ..presentation.position_subject import last_move_of_display
@@ -1320,6 +1322,16 @@ class WatchGameDialog(wx.Dialog):
 			button.SetName(name)
 			button.Bind(wx.EVT_BUTTON, lambda _event, action=callback: self._execute_semantic_action(action))
 			navigation_row.Add(button, 0, wx.RIGHT | wx.BOTTOM, 4)
+			if callback == "first_position":
+				self.first_position_button = button
+			elif callback == "previous_move":
+				self.previous_move_button = button
+			elif callback == "next_move":
+				self.next_move_button = button
+			elif callback == "latest_position":
+				self.latest_position_button = button
+			else:
+				self.return_live_button = button
 		navigation.Add(navigation_row, 0, wx.ALL | wx.EXPAND, 5)
 		control_layout.Add(navigation, 0, wx.ALL | wx.EXPAND, 5)
 		self.status_info = wx.StaticText(controls, label="History export is loading")
@@ -1816,6 +1828,7 @@ class WatchGameDialog(wx.Dialog):
 		self._board_view().update_summary(view_text)
 		self._update_workspace_availability_controls()
 		self._update_engine_line_controls()
+		self._update_history_controls()
 		self.save_pgn_button.Enable(self._spectator_history is not None)
 
 	def _update_engine_line_controls(self) -> None:
@@ -1840,6 +1853,27 @@ class WatchGameDialog(wx.Dialog):
 			fallback.SetFocus()
 		control.Show(visible)
 		return True
+
+	def _update_history_controls(self) -> None:
+		if not hasattr(self, "first_position_button"):
+			return
+		try:
+			view = self.cursor.view
+		except RuntimeError:
+			return
+		state = HistoryState(
+			current_index=view.ply,
+			last_index=view.ply + view.plies_behind_live,
+			following_live=view.following_live,
+			available=view.history_available,
+			live_available=True,
+		)
+		controls = project_history_controls(state)
+		self.first_position_button.Enable(controls.first_enabled)
+		self.previous_move_button.Enable(controls.previous_enabled)
+		self.next_move_button.Enable(controls.next_enabled)
+		self.latest_position_button.Enable(controls.latest_enabled)
+		self.return_live_button.Enable(controls.live_enabled)
 
 	def _update_workspace_availability_controls(self) -> None:
 		if not hasattr(self, "workspace_session"):

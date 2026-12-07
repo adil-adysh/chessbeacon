@@ -1,0 +1,31 @@
+"""Project validated history cursors into native navigation control state."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from ..application.position_sources import HistoryState
+
+__all__ = ["HistoryControls", "project_history_controls"]
+
+
+@dataclass(frozen=True)
+class HistoryControls:
+	first_enabled: bool
+	previous_enabled: bool
+	next_enabled: bool
+	latest_enabled: bool
+	live_enabled: bool
+
+
+def project_history_controls(state: HistoryState | None) -> HistoryControls:
+	"""Derive history button availability; ``None`` leaves the caller's defaults."""
+	if state is None:
+		return HistoryControls(True, True, True, True, False)
+	return HistoryControls(
+		first_enabled=state.can_previous,
+		previous_enabled=state.can_previous,
+		next_enabled=state.can_next,
+		latest_enabled=state.can_next,
+		live_enabled=state.can_return_to_live,
+	)
