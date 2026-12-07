@@ -37,7 +37,7 @@ At ply zero, or with no preview open, the same commands start from the branch or
 ## Explore from the board
 
 1. Enter a command such as `lines 4(8)` and wait for the completion announcement.
-2. On the board, press **Alt+1** through **Alt+4** to choose a returned rank, or **Alt+Shift+D** to advance into the selected line.
+2. On the board, press **Alt+1** through **Alt+8** to choose a returned rank, use `selectline N` for higher ranks, or press **Alt+Shift+D** to advance into the selected line.
 3. Press **Alt+Shift+D** for the next move or **Alt+Shift+A** for the previous move. ChessBeacon announces the move and its color, for example "White knight from c3 to b1, check", plus your place in the line. It does not narrate the action itself: no "undo", "applied" or "back one move" wording. Arrow keys still browse squares.
 4. Press **Escape** with a square focused to return to the position and square where you opened the preview. **Return to starting position** and `returnline` do the same. Reopen a rank to compare it from the beginning.
 

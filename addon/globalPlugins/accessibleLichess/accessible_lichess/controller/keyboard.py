@@ -77,7 +77,7 @@ def map_board_gesture(
 			return None
 		return {"O": BoardKeyAction("open_pgn"), "F": BoardKeyAction("announce_fen")}.get(key)
 	if gesture.alt:
-		if not gesture.shift and key in ("1", "2", "3", "4"):
+		if not gesture.shift and key in "12345678":
 			return BoardKeyAction("analysis_select_line", key)
 		if gesture.shift and key in ("A", "D"):
 			return BoardKeyAction("analysis_prev_line" if key == "A" else "analysis_next_line")
