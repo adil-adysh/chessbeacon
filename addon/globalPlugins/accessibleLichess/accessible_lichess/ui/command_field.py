@@ -44,7 +44,6 @@ class CommandField:
 	def _on_enter(self, event: wx.CommandEvent) -> None:
 		event.StopPropagation()
 		text = self.control.GetValue()
-		self.control.ChangeValue("")
 		self._history.reset_navigation()
 		result = CommandResult(False, False)
 		try:
@@ -52,6 +51,11 @@ class CommandField:
 			if result.accepted:
 				self._history.remember(text)
 		finally:
+			if result.accepted and result.clear_input:
+				self.control.ChangeValue("")
+			elif not result.accepted:
+				self.control.ChangeValue(text)
+				self.control.SetInsertionPointEnd()
 			if result.accepted and result.focus_target == "board":
 				self._focus_board()
 			else:

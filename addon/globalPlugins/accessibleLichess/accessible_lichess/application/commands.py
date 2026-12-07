@@ -181,18 +181,18 @@ def parse_board_command(text: str) -> BoardCommand:
 	if name in ("branch", "redo"):
 		if len(parts) == 1:
 			return BoardCommand(CommandKind.ANALYSIS_BRANCH if name == "branch" else "analysis_redo")
-		if len(parts) == 2 and parts[1].isdigit() and 1 <= int(parts[1]) <= 4:
+		if len(parts) == 2 and re.fullmatch(r"\d+", parts[1]) and int(parts[1]) >= 1:
 			return BoardCommand(CommandKind.ANALYSIS_BRANCH if name == "branch" else "analysis_redo", parts[1])
 		if len(parts) == 2:
-			raise ValueError(f"{name.capitalize()} branch choice must be between 1 and 4")
+			raise ValueError(f"{name.capitalize()} branch choice must be a positive number")
 	if name in EXPLORATION_ACTIONS:
 		request = parse_exploration(text.strip(), multiple=name == "lines")
 		return BoardCommand(EXPLORATION_ACTIONS[name], exploration=request)
-	if name == "selectline" and len(parts) == 2 and parts[1].isdigit():
+	if name == "selectline" and len(parts) == 2 and re.fullmatch(r"\d+", parts[1]):
 		rank = int(parts[1])
-		if 1 <= rank <= 4:
+		if rank >= 1:
 			return BoardCommand(CommandKind.ANALYSIS_SELECT_LINE, str(rank))
-		raise ValueError("Line rank must be between 1 and 4")
+		raise ValueError("Line rank must be a positive number")
 	if name in ("b", "board"):
 		if len(parts) == 1:
 			return BoardCommand(CommandKind.BOARD)

@@ -62,6 +62,9 @@ from globalPlugins.accessibleLichess.accessible_lichess.policies.capabilities im
 	PolicyError,
 	PolicyReasonCode,
 )
+from globalPlugins.accessibleLichess.accessible_lichess.presentation.command_feedback import (
+	describe_branch_choices,
+)
 from globalPlugins.accessibleLichess.accessible_lichess.presentation.inspection import describe_inspection
 from globalPlugins.accessibleLichess.accessible_lichess.presentation.speech import format_line_details
 from globalPlugins.accessibleLichess.accessible_lichess.sessions.offline import OfflineGameSession
@@ -166,6 +169,7 @@ def _workspace(
 		format_line_summary=lambda line: f"line {line.rank_path[0]}: {line.san_moves[0]}",
 		format_inspection=describe_inspection,
 		format_line_details=format_line_details,
+		format_branch_choices=describe_branch_choices,
 		fallback=fallback or (lambda _command: CommandResult(True, False)),
 		position_reader=position_reader,
 		history_navigator=history_navigator,
@@ -299,7 +303,9 @@ def test_branch_navigation_and_staged_line_steps_use_the_shared_coordinator() ->
 
 	assert workspace.dispatch(BoardCommand("analysis_root")).accepted
 	assert branch.current_node.san is None
-	assert workspace.dispatch(BoardCommand("analysis_branch")).message == "Branch choices: e4"
+	assert workspace.dispatch(BoardCommand("analysis_branch")).message == (
+		"One alternative. Choice 1: White pawn from e2 to e4."
+	)
 	selected = workspace.dispatch(BoardCommand("analysis_branch", "1"))
 	assert selected.accepted
 	assert selected.move is not None
@@ -317,11 +323,11 @@ def test_branch_navigation_and_staged_line_steps_use_the_shared_coordinator() ->
 	workspace.analysis_modes.set_exploration_lines((line,))
 	assert workspace.dispatch(BoardCommand("analysis_select_line", "2")).message == "line 2: d4"
 	stepped = workspace.dispatch(BoardCommand("analysis_next_line"))
-	assert stepped.message == "Move 1 of 1 of this engine line."
+	assert stepped.message == "Position 1 of 1 in this engine line."
 	assert stepped.move is not None and stepped.move.san == "d4"
 	assert branch.current_node.san is None
 	undone = workspace.dispatch(BoardCommand("analysis_prev_line"))
-	assert undone.message == "Move 1 of 1 of this engine line."
+	assert undone.message == "Starting position of this engine line."
 	assert "Undid" not in (undone.message or "")
 	assert undone.move is not None and undone.move.san == "d4"
 	assert branch.current_node.san is None
@@ -407,6 +413,38 @@ def test_stale_coordinator_branch_is_unavailable_outside_analyze_mode(command: s
 	assert analysis == []
 
 
+def test_every_hypothetical_branch_is_numbered_and_selectable_beyond_four() -> None:
+	workspace, _source, _mode, _views, _shown, _updates, _stops, _explore, _analyze = _workspace()
+	workspace.dispatch(BoardCommand("mode_analyze"))
+	branch = workspace.analysis_modes.active_branch
+	for san in ("e4", "d4", "Nf3", "c4", "g3"):
+		branch.push_notation(san)
+		branch.parent()
+
+	choices = workspace.dispatch(BoardCommand("analysis_branch"))
+	assert choices.accepted
+	assert choices.message.startswith("Five alternatives.")
+	assert choices.message.count("Choice ") == 5
+	assert "Choice 5:" in choices.message
+
+	selected = workspace.dispatch(BoardCommand("analysis_branch", "5"))
+	assert selected.accepted
+	assert branch.current_node.san == "g3"
+
+
+def test_branch_choice_beyond_the_available_children_is_rejected_with_a_count() -> None:
+	workspace, _source, _mode, _views, _shown, _updates, _stops, _explore, _analyze = _workspace()
+	workspace.dispatch(BoardCommand("mode_analyze"))
+	branch = workspace.analysis_modes.active_branch
+	branch.push_notation("e4")
+	branch.parent()
+
+	result = workspace.dispatch(BoardCommand("analysis_branch", "5"))
+
+	assert not result.accepted
+	assert result.message == "Branch choice 5 is unavailable. 1 branch choice available."
+
+
 def test_line_preview_runs_in_view_and_requires_explicit_analyze_insertion() -> None:
 	workspace, source, mode, _views, _shown, _updates, _stops, exploration, _analysis = _workspace()
 	line = type("Line", (), {"rank_path": (1,), "san_moves": ("e4",), "uci_moves": ("e2e4",)})()
@@ -419,7 +457,7 @@ def test_line_preview_runs_in_view_and_requires_explicit_analyze_insertion() -> 
 		(line,), root_fen=source.fen, position_id=source.cursor_id
 	)
 	assert workspace.dispatch(BoardCommand("analysis_select_line", "1")).accepted
-	assert workspace.dispatch(BoardCommand("analysis_next_line")).message == "Move 1 of 1 of this engine line."
+	assert workspace.dispatch(BoardCommand("analysis_next_line")).message == "Position 1 of 1 in this engine line."
 	assert workspace.dispatch(BoardCommand("analysis_read_line")).message == "e4"
 	assert workspace.dispatch(BoardCommand("analysis_insert_line")).accepted is False
 	assert workspace.analysis_modes.active_branch is None

@@ -47,6 +47,7 @@ class BoardWorkspaceSession:
 		format_line_summary: Callable[[object], str],
 		format_inspection: Callable[[str, str, tuple[str, ...]], str],
 		format_line_details: Callable[[object], str],
+		format_branch_choices: Callable[[tuple[MoveRecord, ...]], str],
 		fallback: Callable[[BoardCommand], _CommandOutcome],
 		position_reader: PositionReader | None = None,
 		history_navigator: HistoryNavigator | None = None,
@@ -72,6 +73,7 @@ class BoardWorkspaceSession:
 		self._format_line_summary = format_line_summary
 		self._format_inspection = format_inspection
 		self._format_line_details = format_line_details
+		self._format_branch_choices = format_branch_choices
 		self._fallback = fallback
 		self._position_reader = position_reader
 		self._history_navigator = history_navigator
@@ -566,11 +568,12 @@ class BoardWorkspaceSession:
 			if not children:
 				return CommandResult(False, False, "No saved branches at this position.")
 			if command.argument is None:
-				return CommandResult(
-					True,
-				True,
-				"Branch choices: " + ", ".join(node.san for node in children if node.san is not None),
-				)
+				records: list[MoveRecord] = []
+				for node in children:
+					record = self._node_move(branch, node)
+					if record is not None:
+						records.append(record)
+				return CommandResult(True, True, self._format_branch_choices(tuple(records)))
 			return self._navigate_branch("analysis_branch", command.argument)
 		if name in ("analysis_parent", "analysis_root", "analysis_undo", "analysis_redo"):
 			self._require_valid_branch_context()
@@ -616,10 +619,10 @@ class BoardWorkspaceSession:
 					message = "End of this engine line." if name == "analysis_next_line" else "At the start of this engine line."
 					return CommandResult(False, False, message)
 				total = len(viewer.selected_line.uci_moves)
-				if name == "analysis_prev_line":
-					progress = f"Move {viewer.current_ply + 1} of {total} of this engine line."
+				if viewer.current_ply == 0:
+					progress = "Starting position of this engine line."
 				else:
-					progress = f"Move {viewer.current_ply} of {total} of this engine line."
+					progress = f"Position {viewer.current_ply} of {total} in this engine line."
 				return CommandResult(True, True, progress, move=record)
 			if self.analysis_modes.mode_state.mode is InteractionMode.ANALYZE:
 				self._require_valid_branch_context()
@@ -678,7 +681,10 @@ class BoardWorkspaceSession:
 			children = branch.current_children
 			index = int(argument or "1") - 1
 			if not 0 <= index < len(children):
-				raise ValueError("That branch choice is unavailable")
+				raise ValueError(
+					f"Branch choice {index + 1} is unavailable. "
+					f"{len(children)} branch choice{'s' if len(children) != 1 else ''} available."
+				)
 			node = self.analysis_modes.analysis_workspace.select_node(branch, children[index].node_id)
 		else:
 			node = {

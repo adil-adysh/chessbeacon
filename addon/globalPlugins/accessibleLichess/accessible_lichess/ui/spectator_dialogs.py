@@ -77,6 +77,7 @@ from ..presentation.announcements import (
 	square_accessible_name,
 )
 from ..presentation.board_view import BoardViewDriver, apply_display_projection
+from ..presentation.command_feedback import describe_branch_choices, format_command_result
 from ..presentation.connection_status import (
 	plan_pgn_export_message,
 	plan_spectator_connection_announcement,
@@ -1328,24 +1329,16 @@ class WatchGameDialog(wx.Dialog):
 		self._engine_analysis_controls = []
 		self._engine_analysis_control_names = {}
 		for label, name, callback in (
-			("Analyze current position", "Enable automatic analysis of the viewed position", "toggle_engine_analysis"),
+			("Analyze current position", "Enable automatic analysis of the viewed position", "analysis_start"),
 			("Stop analysis", "Disable automatic analysis of the viewed position", "analysis_stop"),
 		):
 			button = wx.Button(analysis.GetStaticBox(), label=label)
 			button.SetName(name)
 			button.Bind(wx.EVT_BUTTON, lambda _event, action=callback: self._execute_semantic_action(action))
-			if callback == "toggle_engine_analysis":
+			if callback == "analysis_start":
 				self._engine_analysis_controls.append(button)
 				self._engine_analysis_control_names[button] = name
 			analysis_buttons.Add(button, 0, wx.RIGHT | wx.BOTTOM, 4)
-		self.engine_toggle_button = wx.Button(analysis.GetStaticBox(), label="Toggle local engine (Z)")
-		self.engine_toggle_button.SetName("Toggle automatic local engine analysis")
-		self.engine_toggle_button.Bind(
-			wx.EVT_BUTTON, lambda _event: self._execute_semantic_action("toggle_engine_analysis")
-		)
-		self._engine_analysis_controls.append(self.engine_toggle_button)
-		self._engine_analysis_control_names[self.engine_toggle_button] = "Toggle automatic local engine analysis"
-		analysis_buttons.Add(self.engine_toggle_button, 0, wx.RIGHT | wx.BOTTOM, 4)
 		analysis.Add(analysis_buttons, 0, wx.ALL, 5)
 		self.analysis_status = wx.StaticText(analysis.GetStaticBox(), label="Engine analysis is not running")
 		self.analysis_status.SetName("Spectator engine analysis status")
@@ -1426,6 +1419,7 @@ class WatchGameDialog(wx.Dialog):
 			format_line_summary=self._describe_line_summary,
 			format_inspection=describe_inspection,
 			format_line_details=self._describe_line_details,
+			format_branch_choices=describe_branch_choices,
 			fallback=self._execute_source_semantic_action,
 			policy_revision=lambda: self.analysis_source.policy_service.revision,
 			diagnostic_sink=self.analysis_job_manager.diagnostic_sink,
@@ -2148,10 +2142,7 @@ class WatchGameDialog(wx.Dialog):
 		if result.document is not None:
 			present_move_document(result.document, self._announce)
 			return
-		message = result.message
-		if result.move is not None:
-			description = describe_move(result.move)
-			message = f"{message} {description}." if message else f"{description}."
+		message = format_command_result(result)
 		if message:
 			self._announce(message)
 
@@ -2188,6 +2179,12 @@ class WatchGameDialog(wx.Dialog):
 		if name == "analysis_play_best":
 			self._announce("Watched game positions are read only. Switch to Analyze to apply a hypothetical engine move.")
 			return False
+		if name == "analysis_start":
+			if self.engine_controller.auto_analysis_enabled or self._branch_analysis_auto:
+				self._announce("Automatic analysis is already enabled.")
+			else:
+				self._start_analysis()
+			return True
 		if name == "toggle_engine_analysis":
 			self._toggle_analysis()
 			return True

@@ -123,6 +123,7 @@ from ..presentation.announcements import (
 	summary_announcement,
 )
 from ..presentation.board_view import BoardViewDriver, apply_display_projection
+from ..presentation.command_feedback import describe_branch_choices, format_command_result
 from ..presentation.connection_status import (
 	plan_account_connection_announcement,
 	plan_game_connection_announcement,
@@ -135,6 +136,7 @@ from ..presentation.engine_feedback import (
 	format_variation,
 	variation_by_rank,
 )
+from ..presentation.game_controls import project_offline_game_controls
 from ..presentation.inspection import describe_inspection
 from ..presentation.move_confirmation import confirmed_move_record, describe_confirmation
 from ..presentation.move_speech import Verbosity, describe_move, describe_san, format_history_move
@@ -442,6 +444,7 @@ class ChessDialog(wx.Dialog):
 			format_line_summary=format_exploration_line,
 			format_inspection=describe_inspection,
 			format_line_details=format_line_details,
+			format_branch_choices=describe_branch_choices,
 			fallback=self._execute_source_semantic_action,
 			position_reader=self._position_source,
 			move_submitter=self._position_source,
@@ -1450,10 +1453,7 @@ class ChessDialog(wx.Dialog):
 		if result.document is not None:
 			present_move_document(result.document, self._announce)
 			return
-		message = result.message
-		if result.move is not None:
-			description = describe_move(result.move)
-			message = f"{message} {description}." if message else f"{description}."
+		message = format_command_result(result)
 		if message:
 			self._announce(message)
 
@@ -2045,7 +2045,9 @@ class ChessDialog(wx.Dialog):
 			button.SetName(name)
 			button.Bind(wx.EVT_BUTTON, lambda _event, callback=handler: callback())
 			buttons.Add(button, 0, wx.EXPAND)
-			if label == "Pause / resume":
+			if label == "New game…":
+				self.new_game_button = button
+			elif label == "Pause / resume":
 				self.pause_button = button
 			elif label == "Retry engine":
 				self.retry_engine_button = button
@@ -2053,6 +2055,8 @@ class ChessDialog(wx.Dialog):
 				self.resign_button = button
 			elif label == "Undo turn":
 				self.undo_button = button
+			elif label == "Restart":
+				self.restart_button = button
 			elif label == "Claim draw":
 				self.claim_button = button
 		section.Add(buttons, 0, wx.ALL | wx.EXPAND, 5)
@@ -2070,12 +2074,19 @@ class ChessDialog(wx.Dialog):
 			return
 		snapshot = self.session.snapshot
 		analysis_only = self.session.settings.analysis_only
-		self.pause_button.SetLabel("Resume" if snapshot.status.value == "paused" else "Pause")
-		self.pause_button.Enable(snapshot.status.value in ("active", "paused"))
-		self.retry_engine_button.Enable(snapshot.status.value == "engineError")
-		self.resign_button.Enable(not analysis_only)
-		self.undo_button.Enable("undo" in {action.value for action in snapshot.actions})
-		self.claim_button.Enable(not analysis_only and "claimDraw" in {action.value for action in snapshot.actions})
+		controls = project_offline_game_controls(
+			actions=snapshot.actions,
+			analysis_only=analysis_only,
+		)
+		self.pause_button.SetLabel(controls.pause_label)
+		self.pause_button.Enable(controls.pause_enabled)
+		self._set_optional_game_control(
+			self.retry_engine_button, controls.retry_visible, self.new_game_button,
+		)
+		self.resign_button.Enable(controls.resign_enabled)
+		self.undo_button.Enable(controls.undo_enabled)
+		self.restart_button.Enable(controls.restart_enabled)
+		self.claim_button.Enable(controls.claim_draw_enabled)
 		result = snapshot.result.result if snapshot.result is not None else None
 		self.game_status.SetLabel(format_game_status(
 			side_to_move=snapshot.turn,
@@ -2088,6 +2099,15 @@ class ChessDialog(wx.Dialog):
 			side = snapshot.clock.active_side or snapshot.turn
 			remaining = snapshot.clock.white_seconds if side == "white" else snapshot.clock.black_seconds
 			self.clock_status.SetLabel(format_clock_announcement(side, remaining))
+
+	def _set_optional_game_control(self, control: wx.Window, visible: bool, fallback: wx.Window) -> None:
+		"""Hide irrelevant actions without stranding focus on a hidden control."""
+		if control.IsShown() == visible:
+			return
+		if not visible and control.HasFocus():
+			fallback.SetFocus()
+		control.Show(visible)
+		control.GetParent().Layout()
 
 	def _on_game_position_change(self) -> None:
 		if self._engine_shutdown:
