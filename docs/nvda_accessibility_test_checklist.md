@@ -231,10 +231,13 @@ Unit tests pin every wording and numbering rule. Live checks below must be recor
 
 Automated projection and contract tests cover the state rules below. Record installed-package NVDA results here when the next manual run is available.
 
-Status 2026-12-07: NVDA 2026.3.1 is running `accessibleLichess` from the normal per-user add-on directory, which is separate from the workspace build. The current branch is therefore not loaded in that running NVDA session; installing and restarting was deferred, so none of the rows below have been exercised against this branch yet.
+Status 2026-12-07: NVDA 2026.3.1 is running `accessibleLichess` from the normal per-user add-on directory. The fixed build was copied into that directory and NVDA was restarted before the live regression check below.
+
+Live regression check 2026-12-07 after installing the fixed build and restarting NVDA: Review & Analyze, New offline game, Settings, Watch Live and Official broadcasts all opened. The earlier activity-launch failure (`AttributeError: 'function' object has no attribute 'can_previous'`) came from reading `BoardWorkspaceSession.history_state` as data while it was a method; the installed fixed build exposes it as a property. No `accessibleLichess` ERROR records appeared in the NVDA log after the restart.
 
 | Scenario | Action | Expected focus/speech | Automated coverage | Pass |
 | --- | --- | --- | --- | --- |
+| Activity launch regression | Open Review & Analyze, New offline game, Settings, Watch Live and Official broadcasts | Each activity opens without a traceback; focus lands on a meaningful control | `test_board_workspace.py::test_history_state_is_a_property_projection_of_the_navigator` | Pass (live 2026-12-07) |
 | Finished offline game | Finish or resign an offline game | Resign and undo are disabled; Save stays available for a played game | `test_game_control_projection.py`, `test_interaction_projection_contracts.py` | Not run |
 | Engine opponent failure | Make the engine-opponent search fail | Retry appears; focus is not stranded if it was on Retry when it hid | `test_game_control_projection.py` | Not run |
 | Save in progress | Save a PGN and immediately Tab back to Save | Save is disabled until the worker finishes | `test_operation_coordinator.py`, `test_game_control_projection.py` | Not run |

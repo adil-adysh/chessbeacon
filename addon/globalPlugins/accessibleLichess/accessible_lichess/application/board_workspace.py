@@ -161,6 +161,7 @@ class BoardWorkspaceSession:
 			snapshot = replace(snapshot, source_position=position, display_position=display)
 		return snapshot
 
+	@property
 	def history_state(self) -> HistoryState | None:
 		"""Return the active source navigator's validated bounds, if it has any."""
 		if self._history_navigator is None:

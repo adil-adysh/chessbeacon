@@ -1120,6 +1120,20 @@ def test_availability_keeps_navigation_and_history_separate_from_engine_and_bran
 	assert availability.denial_reason(WorkspaceOperation.ENGINE_ANALYSIS)
 
 
+def test_history_state_is_a_property_projection_of_the_navigator() -> None:
+	state = HistoryState(0, 1)
+
+	class History:
+		history_state = state
+
+	the_workspace, _source, _mode, *_ = _workspace(
+		position_reader=FakeSource(fen=_START_FEN), history_navigator=History(),
+	)
+
+	assert the_workspace.history_state is state
+	assert the_workspace.history_state.can_next is True
+
+
 def test_availability_requires_history_owner_and_analyze_mode_for_branch_edits() -> None:
 	from globalPlugins.accessibleLichess.accessible_lichess.application.workspace import WorkspaceOperation
 
