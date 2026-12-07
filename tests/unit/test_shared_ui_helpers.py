@@ -75,6 +75,11 @@ def test_engine_line_view_applies_projection_to_shared_buttons() -> None:
 	view.update(SimpleNamespace(current_ply=2, selected_line=SimpleNamespace(uci_moves=("e2e4", "e7e5"))))
 	assert next_button.enabled is False
 
+	view.update(SimpleNamespace(current_ply=0, selected_line=SimpleNamespace(uci_moves=("e2e4", "e7e5"))))
+	assert previous.enabled is False
+	assert next_button.enabled is True
+	assert return_button.enabled is False
+
 
 def test_presenter_speaks_formatted_move_and_opens_documents() -> None:
 	record = BoardState().push_uci("e2e4")
