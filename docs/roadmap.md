@@ -20,6 +20,10 @@ Official broadcasts now have a separate browser with public index/local filterin
 
 Implemented: optional external UCI engine configuration, asynchronous local analysis, three-line MultiPV by default, search controls, cancellation, PV navigation on a temporary board, and controller-level fair-play checks. Analysis is available for offline positions, completed-game review, and read-only public spectator positions. The account-wide competitive-game guard applies in every context. See [engine integration](engine_integration.md).
 
+## M4 — interaction and presentation consolidation
+
+Implemented on the interaction audit branch: pure presentation projections for offline, online, challenge, history, engine-line, engine-analysis and game-clock controls; shared board-grid, clock, focus, engine-line and command-help components; activity-specific settings isolation; command input retention, arbitrary branch/line selection, contextual help and friendly errors; operation-coordinator save state; and one displayed-position precedence rule for both board workspaces. The manual checklist records the remaining installed-build NVDA acceptance scenarios; those checks have not been claimed from automated tests alone.
+
 ## Later
 
 Puzzle/training mode, opening explorer, cloud evaluations, and an optional MCP adapter may follow. Active competitive play must continue to deny engine/AI/external evaluations at the controller/service boundary. Engine analysis is not exposed to an online game context.
