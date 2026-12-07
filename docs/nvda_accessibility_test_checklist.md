@@ -238,6 +238,8 @@ Live regression check 2026-12-07 after installing the fixed build and restarting
 | Scenario | Action | Expected focus/speech | Automated coverage | Pass |
 | --- | --- | --- | --- | --- |
 | Activity launch regression | Open Review & Analyze, New offline game, Settings, Watch Live and Official broadcasts | Each activity opens without a traceback; focus lands on a meaningful control | `test_board_workspace.py::test_history_state_is_a_property_projection_of_the_navigator` | Pass (live 2026-12-07) |
+| Engine opponent | Start a New offline game against the engine as Black | Engine makes a legal first move and speaks a natural move description | `test_engine_opponent.py` | Pass (live 2026-12-07): Stockfish played Nf3; after Black played e5 it replied Nxe5 with capture wording |
+| History without a navigator | Open a source with no review history and use Page Up / Shift+A | History controls are disabled and the navigation attempt explains that Undo is the available action | `test_history_controls.py` | Automated only; live button-state confirmation pending |
 | Finished offline game | Finish or resign an offline game | Resign and undo are disabled; Save stays available for a played game | `test_game_control_projection.py`, `test_interaction_projection_contracts.py` | Not run |
 | Engine opponent failure | Make the engine-opponent search fail | Retry appears; focus is not stranded if it was on Retry when it hid | `test_game_control_projection.py` | Not run |
 | Save in progress | Save a PGN and immediately Tab back to Save | Save is disabled until the worker finishes | `test_operation_coordinator.py`, `test_game_control_projection.py` | Not run |
