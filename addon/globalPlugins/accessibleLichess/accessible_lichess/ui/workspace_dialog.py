@@ -4,6 +4,7 @@ import threading
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import datetime
+from time import monotonic
 from typing import Literal
 from uuid import uuid4
 
@@ -1494,6 +1495,12 @@ class ChessDialog(wx.Dialog):
 
 	def _run_workspace_command(self, command: BoardCommand) -> bool:
 		result = self.workspace_session.dispatch(command)
+		message = result.message or ""
+		now = monotonic()
+		last = getattr(self, "_last_command_presentation", None)
+		if message and last is not None and last[0] == message and now - last[1] < 0.2:
+			return result.accepted
+		self._last_command_presentation = (message, now)
 		self._present_command_result(result)
 		return result.accepted
 
