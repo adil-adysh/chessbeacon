@@ -29,4 +29,7 @@ def format_command_help(
 	if entry is None or entry not in entries:
 		names = ", ".join(item.topic for item in entries)
 		return f"No help topic named {topic}. Available topics: {names}."
-	return f"{entry.label}. {entry.summary} Examples: {', '.join(entry.examples)}."
+	text = f"{entry.label}. {entry.summary} Examples: {', '.join(entry.examples)}."
+	if entry.shortcuts:
+		text += f" Shortcuts: {', '.join(entry.shortcuts)}."
+	return text

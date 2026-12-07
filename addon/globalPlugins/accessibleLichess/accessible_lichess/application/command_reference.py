@@ -26,6 +26,7 @@ class CommandHelpEntry:
 	summary: str
 	examples: tuple[str, ...]
 	aliases: tuple[str, ...] = ()
+	shortcuts: tuple[str, ...] = ()
 
 
 COMMAND_HELP: tuple[CommandHelpEntry, ...] = (
@@ -47,6 +48,7 @@ COMMAND_HELP: tuple[CommandHelpEntry, ...] = (
 		label="Game navigation",
 		summary="Move through source history, return to live, or stop engine work.",
 		examples=("prev", "next", "live", "stop"),
+		shortcuts=("Shift+A / Shift+D", "Page Up / Page Down"),
 	),
 	CommandHelpEntry(
 		topic="modes",
@@ -59,6 +61,7 @@ COMMAND_HELP: tuple[CommandHelpEntry, ...] = (
 		label="Engine analysis",
 		summary="Read the current evaluation or candidate moves, or step engine lines.",
 		examples=("eval", "best", "best 2", "prev line", "next line"),
+		shortcuts=("V", "G", "Shift+G"),
 	),
 	CommandHelpEntry(
 		topic="exploration",
@@ -73,6 +76,7 @@ COMMAND_HELP: tuple[CommandHelpEntry, ...] = (
 		summary="Select, read, return from, or insert an engine line. Selection uses the ranks actually returned.",
 		examples=("selectline", "selectline 2", "readline", "readline details", "returnline", "insertline"),
 		aliases=("selectline", "readline", "returnline", "insertline"),
+		shortcuts=("Alt+1 through Alt+8", "Alt+Shift+A / Alt+Shift+D"),
 	),
 	CommandHelpEntry(
 		topic="branches",

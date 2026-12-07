@@ -46,6 +46,14 @@ def test_help_for_a_topic_includes_summary_and_examples() -> None:
 	assert "line 2>1(4)" in text
 
 
+def test_help_for_a_topic_includes_its_board_shortcuts() -> None:
+	analysis = format_command_help("analysis")
+	results = format_command_help("results")
+
+	assert "Shortcuts: V, G, Shift+G." in analysis
+	assert "Alt+1 through Alt+8" in results
+
+
 def test_help_all_lists_examples_without_repeating_full_summaries() -> None:
 	text = format_command_help("all")
 
