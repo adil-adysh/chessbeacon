@@ -1,5 +1,6 @@
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 
 import pytest
 from globalPlugins.accessibleLichess.accessible_lichess.application.analysis_jobs import AnalysisJobManager
@@ -157,6 +158,44 @@ def test_auto_analysis_disables_itself_when_position_enters_competitive_context(
 
 	assert not engine_controller.auto_analysis_enabled
 	assert service.stop_calls == 1
+	assert len(service.starts) == 1
+
+
+def test_auto_analysis_resolves_provider_options_for_each_new_position() -> None:
+	service = FakeService()
+	controller = ChessController()
+	engine_controller = EngineAnalysisController(controller, service)
+	options = [EngineOptions(path="unused", threads=1)]
+	engine_controller.enable_auto_analysis(lambda: options[0], callback=lambda _result: None)
+
+	controller.play_move("e2", "e4")
+	controller.play_move("e7", "e5")
+	assert [start[1].threads for start in service.starts] == [1, 1, 1]
+
+	options[0] = replace(options[0], threads=8)
+	controller.play_move("g1", "f3")
+	assert service.starts[-1][1].threads == 8
+	assert engine_controller.auto_analysis_enabled
+
+
+def test_provider_failure_disables_auto_analysis_without_starting_a_search() -> None:
+	service = FakeService()
+	controller = ChessController()
+	engine_controller = EngineAnalysisController(controller, service)
+	fail = [False]
+
+	def provider() -> EngineOptions:
+		if fail[0]:
+			raise ValueError("settings became invalid")
+		return EngineOptions(path="unused")
+
+	engine_controller.enable_auto_analysis(provider, callback=lambda _result: None)
+	assert len(service.starts) == 1
+
+	fail[0] = True
+	controller.play_move("e2", "e4")
+
+	assert not engine_controller.auto_analysis_enabled
 	assert len(service.starts) == 1
 
 

@@ -52,12 +52,18 @@ from ..controller.controller import AppMode, ChessController
 from ..controller.game_controller import OfflineGameController
 from ..controller.keyboard import BoardKeyAction, KeyGesture, map_board_gesture
 from ..engine.branch import AnalysisBranch, AnalysisNode
-from ..engine.configuration import save_engine_options
 from ..engine.controller import EngineAnalysisController
 from ..engine.exploration import EngineExplorationService
-from ..engine.models import AnalysisResult, AnalysisStatus, EngineOptions, ExplorationResult
+from ..engine.models import (
+	AnalysisResult,
+	AnalysisStatus,
+	EngineOptions,
+	ExplorationBudgets,
+	ExplorationResult,
+)
 from ..engine.opponent import EngineOpponentController
 from ..engine.service import EngineService
+from ..engine.settings import EngineSettingsSnapshot, prefetch_block_reason
 from ..engine.variation import (
 	StaleVariationError,
 	VariationNavigator,
@@ -123,16 +129,15 @@ from ..presentation.connection_status import (
 	plan_pgn_export_message,
 )
 from ..presentation.engine_feedback import (
-	describe_best_move,
+	EngineFeedbackPresenter,
 	describe_engine_error,
 	describe_feedback_error,
-	format_evaluation,
 	format_variation,
 	variation_by_rank,
 )
 from ..presentation.inspection import describe_inspection
 from ..presentation.move_confirmation import confirmed_move_record, describe_confirmation
-from ..presentation.move_speech import describe_move, describe_san, format_history_move
+from ..presentation.move_speech import Verbosity, describe_move, describe_san, format_history_move
 from ..presentation.position_subject import last_move_of_display
 from ..presentation.speech import (
 	AnnouncementCategory,
@@ -170,6 +175,7 @@ from .settings_adapter import (
 from .settings_adapter import (
 	GAME_CONFIG_SECTION as _GAME_CONFIG_SECTION,
 )
+from .settings_adapter import create_engine_settings_store
 
 log = logHandler.log
 class ChessDialog(wx.Dialog):
@@ -215,6 +221,8 @@ class ChessDialog(wx.Dialog):
 			authorize=lambda: self._require_source_capability(Capability.ENGINE_RECOMMENDATIONS),
 			authorize_opponent=self._authorize_engine_opponent,
 		)
+		self.engine_settings = create_engine_settings_store()
+		self._engine_presenter = EngineFeedbackPresenter(self._current_engine_verbosity)
 		self.engine_controller = EngineAnalysisController(
 			self.controller,
 			self.engine_service,
@@ -902,7 +910,7 @@ class ChessDialog(wx.Dialog):
 
 	@property
 	def engine_options(self) -> EngineOptions:
-		return self._engine_options()
+		return self.engine_settings.current().options
 
 	def authenticated_client(self) -> AuthenticatedLichessClient | None:
 		return self._online_api if self._online_account is not None else None
@@ -1633,17 +1641,19 @@ class ChessDialog(wx.Dialog):
 			)
 			if request.line_count is not None:
 				count = request.line_count
+				snapshot = self._engine_settings_from_controls()
 				request_speech = format_exploration_request(
 					(), plies, line_count=count, continued_from_ply=origin.continued_from_ply
 				)
 				self.analysis_orchestrator.start_exploration(
 					root_board,
 					position_id,
-					self._engine_options(),
+					snapshot.options,
 					source_identity=source_identity,
 					authorization_context=authorization_context,
 					policy_revision=policy_revision,
 					requested_plies=plies,
+					budgets=snapshot.exploration_budgets,
 					line_count=count,
 					authorize=self._can_analyze_mode,
 					is_current=is_current,
@@ -1651,17 +1661,19 @@ class ChessDialog(wx.Dialog):
 				)
 			else:
 				rank_path = request.rank_path
+				snapshot = self._engine_settings_from_controls()
 				request_speech = format_exploration_request(
 					rank_path, plies, continued_from_ply=origin.continued_from_ply
 				)
 				self.analysis_orchestrator.start_exploration(
 					root_board,
 					position_id,
-					self._engine_options(),
+					snapshot.options,
 					source_identity=source_identity,
 					authorization_context=authorization_context,
 					policy_revision=policy_revision,
 					requested_plies=plies,
+					budgets=snapshot.exploration_budgets,
 					rank_path=rank_path,
 					authorize=self._can_analyze_mode,
 					is_current=is_current,
@@ -1697,7 +1709,7 @@ class ChessDialog(wx.Dialog):
 			self.analysis_orchestrator.start_branch_analysis(
 				root_fen,
 				position_id,
-				self._engine_options(),
+				self._engine_options_from_controls(),
 				source_identity=source_identity,
 				authorization_context=authorization_context,
 				policy_revision=policy_revision,
@@ -1815,7 +1827,7 @@ class ChessDialog(wx.Dialog):
 			return
 		self.analysis_modes.analysis_workspace.attach_evaluation(branch, result)
 		self._analysis_result = result
-		self.engine_results.Set([format_variation(variation, result.fen) for variation in result.variations])
+		self.engine_results.Set([self._engine_presenter.variation(variation, result.fen) for variation in result.variations])
 		if result.variations:
 			self.engine_results.SetSelection(0)
 		if action == "play_best":
@@ -1832,7 +1844,7 @@ class ChessDialog(wx.Dialog):
 			return
 		if action == "evaluation":
 			self._announce(
-				format_evaluation(result.variations[0], explicit=True)
+				self._engine_presenter.evaluation(result.variations[0], explicit=True)
 				if result.variations
 				else "Evaluation unavailable."
 			)
@@ -1841,7 +1853,7 @@ class ChessDialog(wx.Dialog):
 			if variation is None:
 				self._announce(f"Choice {rank} is unavailable for this position.")
 			else:
-				self._announce(format_variation(variation, result.fen))
+				self._announce(self._engine_presenter.variation(variation, result.fen))
 
 	def _apply_exploration_result(
 		self,
@@ -1957,7 +1969,7 @@ class ChessDialog(wx.Dialog):
 		if result is None:
 			self.engine_results.Clear()
 		else:
-			self.engine_results.Set([format_variation(variation, result.fen) for variation in result.variations])
+			self.engine_results.Set([self._engine_presenter.variation(variation, result.fen) for variation in result.variations])
 			if result.variations:
 				self.engine_results.SetSelection(0)
 		if (
@@ -2312,10 +2324,13 @@ class ChessDialog(wx.Dialog):
 				self._announce("Choose an installed UCI engine executable first.")
 				return None
 			self.engine_path.SetValue(path)
-			engine_options = self._engine_options() if is_engine else None
+			engine_options = self._engine_options_from_controls() if is_engine else None
 			if engine_options is not None:
 				engine_options = replace(engine_options, path=path)
-				self._save_engine_options(engine_options)
+				self._publish_engine_settings(EngineSettingsSnapshot(
+					options=engine_options,
+					exploration_budgets=self._exploration_budgets_from_controls(),
+				))
 			color_value = (PlayerColor.WHITE, PlayerColor.BLACK, PlayerColor.RANDOM)[color.GetSelection()]
 			difficulty_value = ("beginner", "easy", "medium", "hard", "maximum")[difficulty.GetSelection()]
 			clock_preference = clock_minutes.GetValue()
@@ -2537,7 +2552,7 @@ class ChessDialog(wx.Dialog):
 			settings = GameSettings(
 				opponent,
 				color,
-				engine_options=self._engine_options() if opponent is OpponentKind.ENGINE else None,
+				engine_options=self.engine_settings.current().options if opponent is OpponentKind.ENGINE else None,
 				engine_difficulty=game.headers.get("ChessBeaconEngineDifficulty", "medium"),
 				white_name=game.headers.get("White", "White"),
 				black_name=game.headers.get("Black", "Black"),
@@ -2623,6 +2638,8 @@ class ChessDialog(wx.Dialog):
 			("engine_depth", "Analysis depth, zero disables it", "depthLimit", 0, 256),
 			("engine_nodes", "Analysis node limit, zero disables it", "nodeLimit", 0, 100000000),
 			("engine_pv_length", "Principal variation length in plies", "pvLength", 1, 256),
+			("engine_exploration_stage", "Exploration seconds per calculation", "explorationStageSeconds", 1, 600),
+			("engine_exploration_overall", "Exploration total seconds", "explorationOverallSeconds", 1, 3600),
 		):
 			settings_row.Add(wx.StaticText(box, label=label), 0, wx.ALIGN_CENTER_VERTICAL)
 			control = self._add_spin(box, label, int(settings[setting]), minimum, maximum)
@@ -2644,6 +2661,7 @@ class ChessDialog(wx.Dialog):
 			("Analyze current position", "Enable automatic engine analysis", self._start_engine_analysis),
 			("Stop analysis", "Disable automatic engine analysis", self._stop_engine_analysis),
 			("Read status", "Read engine analysis status", self._read_engine_status),
+			("Read settings", "Read effective engine settings", self._read_engine_settings),
 		):
 			button = wx.Button(box, label=label)
 			button.SetName(name)
@@ -2746,11 +2764,36 @@ class ChessDialog(wx.Dialog):
 
 	def _save_engine_preferences(self) -> None:
 		try:
-			self._save_engine_options(self._engine_options())
+			snapshot = self._engine_settings_from_controls()
+			self._publish_engine_settings(snapshot)
 		except ValueError:
 			self._announce("Engine settings could not be saved. Check the option values.")
 		else:
-			self._announce("Engine settings saved.")
+			note = ""
+			if snapshot.options.prefetch:
+				reason = prefetch_block_reason(snapshot.options)
+				if reason == "depth_limit":
+					note = " Prefetch is enabled but inactive while a depth limit is set."
+				elif reason == "node_limit":
+					note = " Prefetch is enabled but inactive while a node limit is set."
+				elif reason == "time_limit":
+					note = " Prefetch is enabled but inactive while analysis time is longer than 2 seconds."
+			self._announce(f"Engine settings saved.{note}")
+
+	def _read_engine_settings(self, _event: wx.CommandEvent | None = None) -> None:
+		try:
+			snapshot = self._engine_settings_from_controls()
+		except ValueError:
+			self._announce("Engine settings could not be read. Check the option values.")
+			return
+		self._announce(
+			self._engine_presenter.settings_summary(
+				snapshot.options,
+				self.engine_service.capabilities(),
+				snapshot.exploration_budgets,
+			),
+			kind=FeedbackKind.USER_QUERY,
+		)
 
 	def _open_engine_settings(self) -> None:
 		self.activity_notebook.SetSelection(self._review_page_index)
@@ -3977,9 +4020,9 @@ class ChessDialog(wx.Dialog):
 		finally:
 			dialog.Destroy()
 
-	def _engine_options(self) -> EngineOptions:
+	def _engine_options_from_controls(self) -> EngineOptions:
 		depth_limit = self.engine_depth.GetValue() or None
-		verbosity = ("minimal", "standard", "detailed")[self.engine_verbosity.GetSelection()]
+		verbosity = self._current_engine_verbosity().value
 		return EngineOptions(
 			path=self.engine_path.GetValue().strip() or None,
 			threads=self.engine_threads.GetValue(),
@@ -3993,20 +4036,43 @@ class ChessDialog(wx.Dialog):
 			prefetch=self.engine_prefetch.GetValue(),
 		)
 
+	def _exploration_budgets_from_controls(self) -> ExplorationBudgets:
+		return ExplorationBudgets(
+			per_stage_seconds=self.engine_exploration_stage.GetValue(),
+			overall_seconds=self.engine_exploration_overall.GetValue(),
+		)
+
+	def _engine_settings_from_controls(self) -> EngineSettingsSnapshot:
+		return EngineSettingsSnapshot(
+			options=self._engine_options_from_controls(),
+			exploration_budgets=self._exploration_budgets_from_controls(),
+		)
+
+	def _current_engine_verbosity(self) -> Verbosity:
+		try:
+			selection = self.engine_verbosity.GetSelection()
+			if 0 <= selection <= 2:
+				return Verbosity(("minimal", "standard", "detailed")[selection])
+		except (RuntimeError, AttributeError):
+			pass
+		return Verbosity.STANDARD
+
 	def _analysis_job_source_identity(self) -> str:
 		return self.workspace_session.snapshot().source_position.source_id.source_id
 
-	@staticmethod
-	def _save_engine_options(options: EngineOptions) -> None:
-		save_engine_options(config.conf[_ENGINE_CONFIG_SECTION], options)
+	def _publish_engine_settings(self, snapshot: EngineSettingsSnapshot) -> None:
+		self.engine_settings.save(snapshot)
+		if not snapshot.options.prefetch:
+			self.engine_exploration.cancel_prefetch()
 
 	def _start_engine_analysis(self, _event: wx.CommandEvent | None = None) -> None:
 		try:
-			options = self._engine_options()
+			snapshot = self._engine_settings_from_controls()
+			options = snapshot.options
 			if options.path is None:
 				self._announce("Choose an installed UCI engine executable first.")
 				return
-			self._save_engine_options(options)
+			self._publish_engine_settings(snapshot)
 			self.engine_results.Clear()
 			self._analysis_result = None
 			if self._variation_navigator is not None:
@@ -4014,9 +4080,9 @@ class ChessDialog(wx.Dialog):
 			self.engine_status.SetLabel("Starting engine analysis")
 			self._pending_engine_action = None
 			self.engine_controller.enable_auto_analysis(
-				options,
+				self._engine_options_from_controls,
 				progressive=True,
-				callback=lambda result: wx.CallAfter(self._on_engine_result, result, options.verbosity),
+				callback=lambda result: wx.CallAfter(self._on_engine_result, result),
 			)
 			self.engine_status.SetLabel("Automatic analysis enabled")
 		except PolicyError as error:
@@ -4102,7 +4168,7 @@ class ChessDialog(wx.Dialog):
 			self._announce("Evaluation unavailable.")
 			return False
 		self._announce(
-			format_evaluation(result.variations[0], explicit=True),
+			self._engine_presenter.evaluation(result.variations[0], explicit=True),
 			kind=FeedbackKind.USER_QUERY,
 		)
 		return True
@@ -4122,7 +4188,7 @@ class ChessDialog(wx.Dialog):
 			self._announce(f"Choice {rank} is unavailable.")
 			return False
 		self._announce(
-			describe_best_move(variation, result.fen),
+			self._engine_presenter.best_move(variation, result.fen),
 			kind=FeedbackKind.USER_QUERY,
 		)
 		return True
@@ -4170,7 +4236,7 @@ class ChessDialog(wx.Dialog):
 		except (PolicyError, ValueError):
 			self._announce("Playing the best move is unavailable in this position.")
 
-	def _on_engine_result(self, result: AnalysisResult, verbosity: str) -> None:
+	def _on_engine_result(self, result: AnalysisResult) -> None:
 		if self._engine_shutdown or not self.engine_controller.is_result_current(result):
 			return
 		if result.status is AnalysisStatus.PROVISIONAL:
@@ -4187,7 +4253,7 @@ class ChessDialog(wx.Dialog):
 			self._announce("Analysis stopped.")
 			return
 		self._analysis_result = result
-		self.engine_results.Set([format_variation(variation, result.fen) for variation in result.variations])
+		self.engine_results.Set([self._engine_presenter.variation(variation, result.fen) for variation in result.variations])
 		if not result.variations:
 			self._announce("Analysis complete, but the engine returned no candidate line.")
 			return
@@ -4204,7 +4270,7 @@ class ChessDialog(wx.Dialog):
 			return
 		self._announce(
 			f"Analysis complete. {len(result.variations)} candidate moves available. "
-			f"{format_variation(result.variations[0], result.fen, verbosity=verbosity)}",
+			f"{self._engine_presenter.variation(result.variations[0], result.fen)}",
 		)
 
 	def _select_engine_variation(self, _event: wx.CommandEvent) -> None:

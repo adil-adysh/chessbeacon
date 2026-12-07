@@ -203,6 +203,25 @@ def test_engine_difficulty_uses_advertised_strength_and_bounded_fallback(tmp_pat
 	fallback_service.shutdown()
 
 
+def test_opponent_time_is_owned_by_difficulty_not_analysis_preferences(tmp_path):
+	engine = FakeUciEngine(strengths=False)
+	service = _opponent_service(engine_factory=lambda *_args, **_kwargs: engine)
+	completed = threading.Event()
+	try:
+		service.start_opponent_move(
+			chess.STARTING_FEN,
+			_options(tmp_path, time_limit=30, depth_limit=25, node_limit=10_000_000),
+			EngineDifficulty.MAXIMUM,
+			session_id="game-1",
+			position_revision=0,
+			callback=lambda _result: completed.set(),
+		)
+		assert completed.wait(2)
+		assert engine.play_limit.time == EngineDifficulty.MAXIMUM.fallback_seconds
+	finally:
+		service.shutdown()
+
+
 def test_illegal_or_missing_engine_move_returns_typed_error(tmp_path):
 	engine = FakeUciEngine(illegal=True)
 	service = _opponent_service(engine_factory=lambda *_args, **_kwargs: engine)

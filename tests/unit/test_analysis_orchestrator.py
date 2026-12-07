@@ -8,7 +8,11 @@ from globalPlugins.accessibleLichess.accessible_lichess.application.analysis_orc
 	AnalysisOrchestrator,
 	AnalysisResultDisposition,
 )
-from globalPlugins.accessibleLichess.accessible_lichess.engine.models import AnalysisResult, AnalysisStatus
+from globalPlugins.accessibleLichess.accessible_lichess.engine.models import (
+	AnalysisResult,
+	AnalysisStatus,
+	ExplorationBudgets,
+)
 from globalPlugins.accessibleLichess.accessible_lichess.policies.capabilities import GameContext
 
 FEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
@@ -155,6 +159,7 @@ def test_exploration_routes_to_existing_service_and_checks_job_identity() -> Non
 	exploration = _Exploration()
 	orchestrator = AnalysisOrchestrator(manager, "workspace-1", _Engine(), exploration)
 	callback = lambda _result: None
+	budgets = ExplorationBudgets(per_stage_seconds=4, overall_seconds=30)
 	kwargs = {
 		"source_identity": "source-1",
 		"authorization_context": GameContext.OFFLINE_ANALYSIS,
@@ -163,14 +168,17 @@ def test_exploration_routes_to_existing_service_and_checks_job_identity() -> Non
 		"authorize": lambda: True,
 		"is_current": lambda _position: True,
 		"callback": callback,
+		"budgets": budgets,
 	}
 
 	assert orchestrator.start_exploration(FEN, "position-1", None, line_count=3, **kwargs) == "job-lines"
 	assert orchestrator.start_exploration(FEN, "position-1", None, rank_path=(1, 2), **kwargs) == "job-line"
 	assert exploration.calls[0][0] == "lines"
 	assert exploration.calls[0][1][2:4] == (3, 4)
+	assert exploration.calls[0][2]["budgets"] == budgets
 	assert exploration.calls[1][0] == "line"
 	assert exploration.calls[1][1][2:4] == ((1, 2), 4)
+	assert exploration.calls[1][2]["budgets"] == budgets
 	assert orchestrator.exploration_job_is_current(
 		"missing",
 		source_identity="source-1",

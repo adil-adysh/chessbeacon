@@ -111,8 +111,8 @@ def test_line_rank_path_searches_each_position_and_scores_final_fen() -> None:
 		"pgn:game:position-0",
 		(2, 1),
 		4,
-		EngineOptions(multipv=12, pv_length=12),
-		budgets=ExplorationBudgets(),
+		EngineOptions(multipv=12, pv_length=12, time_limit=30),
+		budgets=ExplorationBudgets(per_stage_seconds=4, overall_seconds=30),
 		authorize=lambda: True,
 		is_current=lambda _position_id: True,
 		callback=results.append,
@@ -120,6 +120,7 @@ def test_line_rank_path_searches_each_position_and_scores_final_fen() -> None:
 
 	assert [call[1].multipv for call in engine.calls] == [2, 1, 1, 1]
 	assert [call[1].pv_length for call in engine.calls] == [12, 12, 2, 1]
+	assert all(call[1].time_limit == 4 for call in engine.calls)
 	assert engine.calls[0][0] == BoardState().fen
 	assert engine.calls[1][0] == "rnbqkbnr/pppppppp/8/8/3P4/8/PPP1PPPP/RNBQKBNR b KQkq - 0 1"
 	assert engine.calls[2][0] == "rnbqkbnr/ppp1pppp/8/3p4/3P4/8/PPP1PPPP/RNBQKBNR w KQkq - 0 2"

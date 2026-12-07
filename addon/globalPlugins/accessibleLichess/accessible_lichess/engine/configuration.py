@@ -13,7 +13,24 @@ class EngineConfigurationError(ValueError):
 
 
 class ConfigSection(Protocol):
+	def __getitem__(self, key: str) -> object: ...
 	def __setitem__(self, key: str, value: object) -> None: ...
+
+
+def load_engine_options(settings: ConfigSection) -> EngineOptions:
+	"""Build an immutable preference snapshot from NVDA's configuration map."""
+	return EngineOptions(
+		path=(settings["path"] or None),
+		threads=int(settings["threads"]),
+		hash_mb=int(settings["hashMb"]),
+		multipv=int(settings["multipv"]),
+		time_limit=float(settings["timeLimit"]),
+		depth_limit=int(settings["depthLimit"]) or None,
+		node_limit=int(settings["nodeLimit"]) or None,
+		pv_length=int(settings["pvLength"]),
+		verbosity=str(settings["verbosity"]),
+		prefetch=bool(settings["prefetch"]),
+	)
 
 
 def validate_engine_options(options: EngineOptions) -> EngineOptions:

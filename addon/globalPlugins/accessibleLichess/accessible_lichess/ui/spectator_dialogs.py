@@ -43,8 +43,9 @@ from ..controller.keyboard import map_board_gesture
 from ..engine.branch import AnalysisBranch, AnalysisNode
 from ..engine.controller import EngineAnalysisController
 from ..engine.exploration import EngineExplorationService
-from ..engine.models import AnalysisResult, AnalysisStatus, EngineOptions, ExplorationResult
+from ..engine.models import AnalysisResult, AnalysisStatus, ExplorationResult
 from ..engine.service import EngineService
+from ..engine.settings import EngineSettingsStore
 from ..engine.variation import VariationNavigator, legal_variation_moves
 from ..lichess.broadcast_stream import BroadcastRoundStreamService
 from ..lichess.broadcasts import (
@@ -81,19 +82,13 @@ from ..presentation.connection_status import (
 	plan_spectator_connection_announcement,
 )
 from ..presentation.engine_feedback import (
-	describe_best_move,
+	EngineFeedbackPresenter,
 	describe_engine_error,
-	describe_exploration_line,
-	describe_exploration_request,
-	describe_exploration_summary,
 	describe_feedback_error,
-	describe_line_details,
-	format_evaluation,
-	format_variation,
 	variation_by_rank,
 )
 from ..presentation.inspection import describe_inspection
-from ..presentation.move_speech import describe_move, format_history_move
+from ..presentation.move_speech import Verbosity, describe_move, format_history_move
 from ..presentation.position_subject import last_move_of_display
 from ..presentation.spectator_live import plan_spectator_live_announcement
 from ..presentation.speech import (
@@ -159,9 +154,7 @@ class OfficialBroadcastWorkspace(Protocol):
 	account_control_state: AccountControlState
 	account_id: str | None
 	lichess_data_cache: LichessDataCache
-
-	@property
-	def engine_options(self) -> EngineOptions: ...
+	engine_settings: EngineSettingsStore
 
 	def authenticated_client(self) -> AuthenticatedLichessClient | None: ...
 
@@ -177,14 +170,14 @@ class WatchLiveDialog(wx.Dialog):
 		self,
 		parent: wx.Window,
 		account_guard: ChessController,
-		engine_options: EngineOptions,
+		engine_settings: EngineSettingsStore,
 		speech: SpeechCoordinator | None = None,
 		analysis_job_manager: AnalysisJobManager | None = None,
 		cache: LichessDataCache | None = None,
 	):
 		super().__init__(parent, title="ChessBeacon — Watch Live", size=(760, 640))
 		self._account_guard = account_guard
-		self._engine_options = engine_options
+		self._engine_settings = engine_settings
 		self._speech = speech or SpeechCoordinator()
 		self._analysis_job_manager = analysis_job_manager or AnalysisJobManager()
 		self._service = TournamentDiscoveryService(LichessTournamentClient(cache=cache))
@@ -409,7 +402,7 @@ class WatchLiveDialog(wx.Dialog):
 			self,
 			game_id,
 			self._account_guard,
-			self._engine_options,
+			self._engine_settings,
 			self._speech,
 			analysis_job_manager=self._analysis_job_manager,
 		)
@@ -1099,7 +1092,7 @@ class OfficialBroadcastsDialog(wx.Dialog):
 			self,
 			game.game_id,
 			self._workspace.controller,
-			self._workspace.engine_options,
+			self._workspace.engine_settings,
 			self._speech,
 			broadcast_game=game,
 			analysis_job_manager=self._workspace.analysis_job_manager,
@@ -1161,7 +1154,7 @@ class WatchGameDialog(wx.Dialog):
 		parent,
 		game_id: str,
 		account_guard: ChessController,
-		engine_options: EngineOptions,
+		engine_settings: EngineSettingsStore,
 		speech: SpeechCoordinator | None = None,
 		broadcast_game: BroadcastGame | None = None,
 		analysis_job_manager: AnalysisJobManager | None = None,
@@ -1170,7 +1163,10 @@ class WatchGameDialog(wx.Dialog):
 		title = "Watch Official Broadcast Game" if broadcast_game is not None else "Watch Lichess Game"
 		super().__init__(parent, title=title, size=(1120, 760), style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER)
 		self._account_guard = account_guard
-		self._engine_options = engine_options
+		self._engine_settings = engine_settings
+		self._engine_presenter = EngineFeedbackPresenter(
+			lambda: Verbosity(self._engine_settings.current().options.verbosity),
+		)
 		self._speech = speech or SpeechCoordinator()
 		self._broadcast_mode = broadcast_game is not None
 		self._on_retry_broadcast = on_retry_broadcast
@@ -1752,10 +1748,10 @@ class WatchGameDialog(wx.Dialog):
 		return result.fen if result is not None else None
 
 	def _describe_line_summary(self, line) -> str:
-		return describe_exploration_line(line, self._analysis_root_fen())
+		return self._engine_presenter.exploration_line(line, self._analysis_root_fen())
 
 	def _describe_line_details(self, line) -> str:
-		return describe_line_details(line, self._analysis_root_fen())
+		return self._engine_presenter.line_details(line, self._analysis_root_fen())
 
 	def _is_displaying_live_source(self) -> bool:
 		if not self.cursor.position_available:
@@ -2281,17 +2277,19 @@ class WatchGameDialog(wx.Dialog):
 			)
 			if request.line_count is not None:
 				count = request.line_count
-				request_speech = describe_exploration_request(
+				snapshot = self._engine_settings.current()
+				request_speech = self._engine_presenter.exploration_request(
 					(), plies, line_count=count, continued_from_ply=origin.continued_from_ply
 				)
 				self.analysis_orchestrator.start_exploration(
 					root_board,
 					position_id,
-					self._engine_options,
+					snapshot.options,
 					source_identity=source_identity,
 					authorization_context=authorization_context,
 					policy_revision=policy_revision,
 					requested_plies=plies,
+					budgets=snapshot.exploration_budgets,
 					line_count=count,
 					authorize=self._can_analyze_mode,
 					is_current=is_current,
@@ -2299,17 +2297,19 @@ class WatchGameDialog(wx.Dialog):
 				)
 			else:
 				rank_path = request.rank_path
-				request_speech = describe_exploration_request(
+				snapshot = self._engine_settings.current()
+				request_speech = self._engine_presenter.exploration_request(
 					rank_path, plies, continued_from_ply=origin.continued_from_ply
 				)
 				self.analysis_orchestrator.start_exploration(
 					root_board,
 					position_id,
-					self._engine_options,
+					snapshot.options,
 					source_identity=source_identity,
 					authorization_context=authorization_context,
 					policy_revision=policy_revision,
 					requested_plies=plies,
+					budgets=snapshot.exploration_budgets,
 					rank_path=rank_path,
 					authorize=self._can_analyze_mode,
 					is_current=is_current,
@@ -2345,7 +2345,7 @@ class WatchGameDialog(wx.Dialog):
 			self.analysis_orchestrator.start_branch_analysis(
 				root_fen,
 				position_id,
-				self._engine_options,
+				self._engine_settings.current().options,
 				source_identity=source_identity,
 				authorization_context=authorization_context,
 				policy_revision=policy_revision,
@@ -2458,7 +2458,7 @@ class WatchGameDialog(wx.Dialog):
 			return
 		self.analysis_modes.analysis_workspace.attach_evaluation(branch, result)
 		self._analysis_result = result
-		self.engine_results.Set([format_variation(variation, result.fen) for variation in result.variations])
+		self.engine_results.Set([self._engine_presenter.variation(variation, result.fen) for variation in result.variations])
 		if result.variations:
 			self.engine_results.SetSelection(0)
 		if action == "play_best":
@@ -2475,14 +2475,14 @@ class WatchGameDialog(wx.Dialog):
 			return
 		if action == "evaluation":
 			self._announce(
-				format_evaluation(result.variations[0], explicit=True)
+				self._engine_presenter.evaluation(result.variations[0], explicit=True)
 				if result.variations
 				else "Evaluation unavailable."
 			)
 		else:
 			variation = variation_by_rank(result.variations, rank)
 			self._announce(
-				format_variation(variation, result.fen)
+				self._engine_presenter.variation(variation, result.fen)
 				if variation
 				else f"Choice {rank} is unavailable for this position."
 			)
@@ -2525,7 +2525,7 @@ class WatchGameDialog(wx.Dialog):
 		):
 			return
 		if result.error:
-			self._announce(describe_exploration_summary(result))
+			self._announce(self._engine_presenter.exploration_summary(result))
 			return
 		if preview is not None:
 			result = preview.attach_continuation(result)
@@ -2538,7 +2538,7 @@ class WatchGameDialog(wx.Dialog):
 			origin_branch=branch,
 			base_node_id=base_node_id,
 		)
-		self._announce(describe_exploration_summary(result))
+		self._announce(self._engine_presenter.exploration_summary(result))
 
 	def _exploration_origin_is_current(
 		self,
@@ -2604,7 +2604,7 @@ class WatchGameDialog(wx.Dialog):
 		if result is None:
 			self.engine_results.Clear()
 		else:
-			self.engine_results.Set([format_variation(variation, result.fen) for variation in result.variations])
+			self.engine_results.Set([self._engine_presenter.variation(variation, result.fen) for variation in result.variations])
 			if result.variations:
 				self.engine_results.SetSelection(0)
 		if (
@@ -2795,7 +2795,7 @@ class WatchGameDialog(wx.Dialog):
 			self.analysis_status.SetLabel("Automatic analysis enabled")
 			position_board = chess.Board(self.analysis_source.fen)
 			self.engine_controller.enable_auto_analysis(
-				self._engine_options,
+				lambda: self._engine_settings.current().options,
 				callback=lambda result: wx.CallAfter(self._on_engine_result, result),
 			)
 			self._announce(
@@ -2878,7 +2878,7 @@ class WatchGameDialog(wx.Dialog):
 		result = self._current_result(pending_action="evaluation")
 		if result and result.variations:
 			self._announce(
-				format_evaluation(result.variations[0], explicit=True),
+				self._engine_presenter.evaluation(result.variations[0], explicit=True),
 				kind=FeedbackKind.USER_QUERY,
 			)
 			return True
@@ -2901,7 +2901,7 @@ class WatchGameDialog(wx.Dialog):
 			self._announce(f"Choice {rank} is unavailable.")
 			return False
 		self._announce(
-			describe_best_move(variation, result.fen),
+			self._engine_presenter.best_move(variation, result.fen),
 			kind=FeedbackKind.USER_QUERY,
 		)
 		return True
@@ -2918,7 +2918,7 @@ class WatchGameDialog(wx.Dialog):
 			self._announce("Analysis stopped.")
 		elif result.variations:
 			self._analysis_result = result
-			self.engine_results.Set([format_variation(line, result.fen) for line in result.variations])
+			self.engine_results.Set([self._engine_presenter.variation(line, result.fen) for line in result.variations])
 			pending_action = self._pending_engine_action
 			self._pending_engine_action = None
 			if pending_action == "evaluation":
@@ -2927,7 +2927,7 @@ class WatchGameDialog(wx.Dialog):
 			if pending_action and pending_action.startswith("best_move:"):
 				self._announce_best_move(int(pending_action.split(":", 1)[1]))
 				return
-			self._announce(f"Analysis complete. {format_variation(result.variations[0], result.fen)}")
+			self._announce(f"Analysis complete. {self._engine_presenter.variation(result.variations[0], result.fen)}")
 		else:
 			self._announce("Engine analysis returned no candidate lines.")
 
@@ -2952,7 +2952,7 @@ class WatchGameDialog(wx.Dialog):
 				base_node_id=self._analysis_branch.current_node_id if branch_result else None,
 			)
 			self._show_engine_line(viewer)
-			self._announce(format_variation(variation, result.fen, verbosity="detailed"))
+			self._announce(self._engine_presenter.variation(variation, result.fen))
 		except ValueError:
 			log.exception("Could not select the engine variation")
 			self._announce("Unable to open this engine variation.")

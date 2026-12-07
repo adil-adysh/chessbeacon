@@ -20,17 +20,24 @@ from .configuration import EngineConfigurationError, validate_engine_options
 from .models import (
 	AnalysisResult,
 	AnalysisStatus,
+	EngineCapabilities,
 	EngineDifficulty,
 	EngineErrorInfo,
 	EngineOptions,
 	OpponentMoveResult,
 	Variation,
 )
+from .settings import (
+	prefetch_block_reason,
+	resolve_analysis_search,
+	resolve_opponent_search,
+)
 
 log = logging.getLogger(__name__)
 _CACHE_CAPACITY = 128
 _MAX_SUBSCRIBERS = 32
 _ENGINE_OPTIONS = {"Threads": "threads", "Hash": "hash_mb"}
+_STRENGTH_OPTIONS = ("UCI_LimitStrength", "UCI_Elo", "Skill Level")
 
 
 def _default_engine_factory(command: str, *, timeout: float) -> Any:
@@ -86,6 +93,9 @@ class EngineService:
 		self._cache: OrderedDict[tuple, AnalysisResult] = OrderedDict()
 		self._cache_hits = 0
 		self._cache_misses = 0
+		self._strength_active = False
+		self._strength_defaults: dict[str, object] = {}
+		self._unsupported_requested: set[str] = set()
 
 	def configure_engine(self, options: EngineOptions) -> Future[None]:
 		self._require_authorized()
@@ -195,10 +205,7 @@ class EngineService:
 		position_id: str, request_current: Callable[[], bool],
 	) -> str | None:
 		"""Warm one eligible cache entry only when the existing engine is idle."""
-		if (
-			not request_current() or options.depth_limit is not None
-			or options.node_limit is not None or options.time_limit > 2
-		):
+		if not request_current() or prefetch_block_reason(options) is not None:
 			return None
 		options = validate_engine_options(options)
 		if self._cache_key(board, options) is None:
@@ -384,13 +391,20 @@ class EngineService:
 				engine = None
 		if engine is not None:
 			self._configure_options(engine, options)
+			if not opponent:
+				self._reset_analysis_strength(engine)
 			return
 		self._close_engine()
 		assert options.path is not None
 		engine = self._engine_factory(options.path, timeout=self._startup_timeout)
 		try:
 			engine.ping()
+			with self._lock:
+				self._unsupported_requested.clear()
+			self._record_strength_defaults(engine)
 			self._configure_options(engine, options)
+			if not opponent:
+				self._reset_analysis_strength(engine)
 			authorize()
 		except Exception:
 			try:
@@ -414,11 +428,13 @@ class EngineService:
 				engine.close()
 				self._wait_for_engine_exit(engine, self._shutdown_timeout)
 
-	@staticmethod
-	def _configure_options(engine: Any, options: EngineOptions) -> None:
+	def _configure_options(self, engine: Any, options: EngineOptions) -> None:
 		configured = {}
 		for name, field in _ENGINE_OPTIONS.items():
 			if name not in engine.options:
+				with self._lock:
+					self._unsupported_requested.add(name)
+				log.info("UCI engine does not advertise %s; the preference is not applied", name)
 				continue
 			value = getattr(options, field)
 			advertised = engine.options[name]
@@ -433,13 +449,56 @@ class EngineService:
 		if configured:
 			engine.configure(configured)
 
+	def _record_strength_defaults(self, engine: Any) -> None:
+		defaults = {}
+		for name in _STRENGTH_OPTIONS:
+			option = engine.options.get(name)
+			if option is not None and hasattr(option, "default"):
+				defaults[name] = option.default
+		self._strength_defaults = defaults
+
+	def _reset_analysis_strength(self, engine: Any) -> None:
+		"""Restore unrestricted strength before ordinary analysis on a reused process."""
+		if not self._strength_active:
+			return
+		values = {}
+		limit_option = engine.options.get("UCI_LimitStrength")
+		if limit_option is not None:
+			default = self._strength_defaults.get("UCI_LimitStrength", False)
+			values["UCI_LimitStrength"] = default if isinstance(default, bool) else False
+		skill_option = engine.options.get("Skill Level")
+		if skill_option is not None:
+			default = self._strength_defaults.get("Skill Level")
+			if default is None:
+				default = getattr(skill_option, "max", 20)
+			values["Skill Level"] = default
+		elo_option = engine.options.get("UCI_Elo")
+		if elo_option is not None and "UCI_Elo" in self._strength_defaults:
+			values["UCI_Elo"] = self._strength_defaults["UCI_Elo"]
+		if values:
+			engine.configure(values)
+		self._strength_active = False
+		log.info("Restored unrestricted UCI engine strength before analysis")
+
+	def capabilities(self) -> EngineCapabilities | None:
+		"""Return the live engine's advertised options, or ``None`` before startup."""
+		with self._lock:
+			engine = self._engine
+			if engine is None:
+				return None
+			return EngineCapabilities(
+				advertised_options=frozenset(engine.options),
+				unsupported_requested=frozenset(self._unsupported_requested),
+				multipv_supported="MultiPV" in engine.options,
+			)
+
 	def cache_counts(self) -> tuple[int, int, int]:
 		"""Return cumulative hits, misses and current entry count."""
 		with self._lock:
 			return self._cache_hits, self._cache_misses, len(self._cache)
 
 	@staticmethod
-	def _cache_key(board: chess.Board, options: EngineOptions) -> tuple | None:
+	def _cache_key(board: chess.Board, options: EngineOptions, *, strength_profile: str = "analysis") -> tuple | None:
 		# Keep history in the key and bound its size independently of entry count.
 		if len(board.move_stack) > 512:
 			return None
@@ -447,6 +506,7 @@ class EngineService:
 			type(board), board.chess960, board.fen(en_passant="fen"),
 			board.root().fen(en_passant="fen"), tuple(move.uci() for move in board.move_stack),
 			replace(options, prefetch=False, verbosity="standard"),
+			strength_profile,
 		)
 
 	def _run_analysis(
@@ -516,6 +576,7 @@ class EngineService:
 					return
 			self._ensure_engine(options)
 			self._require_authorized()
+			limits = resolve_analysis_search(options, max_seconds=self._max_search_seconds)
 			with self._lock:
 				engine = self._engine
 				if search_id != self._active_search_id:
@@ -527,7 +588,7 @@ class EngineService:
 				if engine is None:
 					raise RuntimeError("UCI engine failed to start")
 				if not cancelled_during_startup:
-					multipv = self._supported_multipv(engine, options.multipv)
+					multipv = self._supported_multipv(engine, limits.multipv)
 					self._status = AnalysisStatus.ANALYZING
 			if cancelled_during_startup:
 				self._finish_cancelled(fen, search_id, position_id, callback, started)
@@ -535,10 +596,7 @@ class EngineService:
 			if request_current is not None and not request_current():
 				self._finish_cancelled(fen, search_id, position_id, callback, started)
 				return
-			limit = chess.engine.Limit(
-				time=None if options.depth_limit is not None or options.node_limit is not None else options.time_limit,
-				depth=options.depth_limit, nodes=options.node_limit,
-			)
+			limit = chess.engine.Limit(time=limits.time, depth=limits.depth, nodes=limits.nodes)
 			analysis = engine.analysis(board, limit, multipv=multipv)
 			with self._lock:
 				self._analysis = analysis
@@ -569,7 +627,7 @@ class EngineService:
 							continue
 						if info["depth"] < 4 or "score" not in info or not info.get("pv"):
 							continue
-						variation = self._make_variation(board, info, 1, options.pv_length)
+						variation = self._make_variation(board, info, 1, limits.pv_length)
 						if variation is None or not variation.uci_moves:
 							continue
 						if request_current is not None and not request_current():
@@ -602,8 +660,8 @@ class EngineService:
 			infos = analysis.multipv
 			variations = tuple(
 				variation
-				for rank, info in enumerate(infos[:options.multipv], start=1)
-				if (variation := self._make_variation(board, info, rank, options.pv_length)) is not None
+				for rank, info in enumerate(infos[: limits.multipv], start=1)
+				if (variation := self._make_variation(board, info, rank, limits.pv_length)) is not None
 			)
 			try:
 				self._require_authorized()
@@ -637,7 +695,7 @@ class EngineService:
 				status=AnalysisStatus.COMPLETE,
 			)
 			cache_current = request_current is None or request_current()
-			if cache_current and cache_key is not None and len(variations) == options.multipv:
+			if cache_current and cache_key is not None and len(variations) == limits.multipv:
 				with self._lock:
 					if not self._shutdown and self._engine is engine:
 						self._cache[cache_key] = result
@@ -711,8 +769,11 @@ class EngineService:
 				engine = self._engine
 				if engine is None:
 					raise RuntimeError("UCI engine failed to start")
-			_configured_strength, strength_label = self._configure_difficulty(engine, difficulty)
-			limit_seconds = min(difficulty.fallback_seconds, options.time_limit, self._max_search_seconds)
+			configured_strength, strength_label = self._configure_difficulty(engine, difficulty)
+			self._strength_active = bool(configured_strength)
+			limit_seconds = resolve_opponent_search(
+				options, difficulty, max_seconds=self._max_search_seconds,
+			)
 			limit = chess.engine.Limit(time=limit_seconds)
 			with self._lock:
 				cancelled_before_play = request_id in self._cancelled_searches
@@ -895,6 +956,9 @@ class EngineService:
 			self._engine = None
 			self._engine_path = None
 			self._cache.clear()
+			self._strength_active = False
+			self._strength_defaults = {}
+			self._unsupported_requested.clear()
 			self._closing_engine = engine
 		if engine is None:
 			return
