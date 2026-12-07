@@ -2990,6 +2990,7 @@ class ChessDialog(wx.Dialog):
 		create_challenge = wx.Button(challenges_box, label="Send challenge")
 		create_challenge.SetName("Send Lichess challenge")
 		create_challenge.Bind(wx.EVT_BUTTON, lambda _event: self._create_challenge())
+		self.send_challenge_button = create_challenge
 		challenges_section.Add(create_challenge, 0, wx.ALL, 5)
 
 		challenges_section.Add(wx.StaticText(challenges_box, label="Pending challenges"), 0, wx.LEFT | wx.RIGHT | wx.TOP, 5)
@@ -3529,7 +3530,16 @@ class ChessDialog(wx.Dialog):
 			incoming_challenge_ids=frozenset(self._incoming_challenge_ids),
 			outgoing_challenge_ids=frozenset(self._outgoing_challenge_ids),
 			busy=self._online_action_lock.locked(),
+			connected=self._online_account is not None,
 		)
+		changed = self._set_control_visibility(
+			self.send_challenge_button,
+			controls.create_visible,
+			self.connect_account_button,
+		)
+		self.send_challenge_button.Enable(controls.create_enabled)
+		if changed:
+			self.send_challenge_button.GetParent().Layout()
 		self.accept_challenge_button.Enable(controls.accept_enabled)
 		self.decline_challenge_button.Enable(controls.decline_enabled)
 		self.cancel_challenge_button.Enable(controls.cancel_enabled)

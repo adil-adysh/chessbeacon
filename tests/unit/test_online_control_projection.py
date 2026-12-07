@@ -92,6 +92,8 @@ def test_challenge_actions_depend_on_selection_direction() -> None:
 		True,
 		False,
 	)
+	assert incoming.create_visible is True
+	assert incoming.create_enabled is True
 
 	outgoing = project_challenge_controls(
 		selected_challenge_id="outgoing-1",
@@ -122,3 +124,16 @@ def test_challenge_actions_require_selection_and_an_idle_account() -> None:
 		busy=True,
 	)
 	assert not any((busy.accept_enabled, busy.decline_enabled, busy.cancel_enabled))
+	assert busy.create_enabled is False
+
+
+def test_challenge_creation_requires_a_connected_account() -> None:
+	disconnected = project_challenge_controls(
+		selected_challenge_id=None,
+		incoming_challenge_ids=frozenset(),
+		outgoing_challenge_ids=frozenset(),
+		busy=False,
+		connected=False,
+	)
+	assert disconnected.create_visible is False
+	assert disconnected.create_enabled is False

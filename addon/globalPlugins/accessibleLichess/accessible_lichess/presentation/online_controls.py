@@ -75,6 +75,8 @@ def project_online_game_controls(
 
 @dataclass(frozen=True)
 class ChallengeControls:
+	create_visible: bool
+	create_enabled: bool
 	accept_enabled: bool
 	decline_enabled: bool
 	cancel_enabled: bool
@@ -86,10 +88,13 @@ def project_challenge_controls(
 	incoming_challenge_ids: frozenset[str],
 	outgoing_challenge_ids: frozenset[str],
 	busy: bool,
+	connected: bool = True,
 ) -> ChallengeControls:
 	"""Bind challenge actions to a selection that belongs to the right direction."""
 	selected = selected_challenge_id
 	return ChallengeControls(
+		create_visible=connected,
+		create_enabled=connected and not busy,
 		accept_enabled=not busy and selected is not None and selected in incoming_challenge_ids,
 		decline_enabled=not busy and selected is not None and selected in incoming_challenge_ids,
 		cancel_enabled=not busy and selected is not None and selected in outgoing_challenge_ids,
