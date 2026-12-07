@@ -166,11 +166,10 @@ from ..ui.navigation import (
 	Activity,
 	FocusPolicy,
 	OngoingGameSummary,
-	WorkspacePage,
 	format_ongoing_game_label,
-	workspace_page_for,
 )
 from .accessibility import NamedAccessible as _NamedAccessible
+from .activity_state import resolve_activity_page, workspace_pages
 from .command_field import CommandField
 from .command_result_presenter import present_command_result
 from .control_visibility import set_control_visibility
@@ -887,14 +886,14 @@ class ChessDialog(wx.Dialog):
 		return True
 
 	def show_activity(self, activity: Activity) -> None:
+		page = resolve_activity_page(
+			activity,
+			review_only=self._review_only,
+			offline_only=self._offline_only,
+		)
 		if self._review_only:
-			if activity is not Activity.REVIEW_ANALYZE:
-				raise ValueError("The review workspace only supports Review & Analyze")
 			return
-		page = workspace_page_for(activity)
-		pages = [WorkspacePage.OFFLINE, WorkspacePage.REVIEW_ANALYZE, WorkspacePage.SETTINGS]
-		if not self._offline_only:
-			pages.insert(1, WorkspacePage.ONLINE)
+		pages = workspace_pages(offline_only=self._offline_only)
 		self.activity_notebook.SetSelection(pages.index(page))
 		self._activity = activity
 
