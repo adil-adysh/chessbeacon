@@ -2,6 +2,7 @@ import pytest
 from globalPlugins.accessibleLichess.accessible_lichess.ui.activity_state import (
 	ActivityTransitionError,
 	resolve_activity_page,
+	shows_board,
 	workspace_pages,
 )
 from globalPlugins.accessibleLichess.accessible_lichess.ui.navigation import Activity, WorkspacePage
@@ -50,3 +51,11 @@ def test_offline_workspace_rejects_online_activity() -> None:
 def test_activity_without_a_page_is_rejected() -> None:
 	with pytest.raises(ActivityTransitionError, match="has no workspace page"):
 		resolve_activity_page(Activity.HELP, review_only=False, offline_only=False)
+
+
+def test_settings_activity_hides_the_chessboard() -> None:
+	assert shows_board(Activity.SETTINGS) is False
+	assert shows_board(Activity.OFFLINE) is True
+	assert shows_board(Activity.ONLINE) is True
+	assert shows_board(Activity.REVIEW_ANALYZE) is True
+

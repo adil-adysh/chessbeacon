@@ -12,6 +12,7 @@ from .navigation import Activity, WorkspacePage, workspace_page_for
 __all__ = [
 	"ActivityTransitionError",
 	"resolve_activity_page",
+	"shows_board",
 	"workspace_pages",
 ]
 
@@ -50,3 +51,8 @@ def resolve_activity_page(
 			raise ActivityTransitionError("Online activity is unavailable in the offline workspace")
 		raise ActivityTransitionError(f"{activity.value} has no workspace page")
 	return page
+
+
+def shows_board(activity: Activity) -> bool:
+	"""The settings activity is a preference surface, not a board workspace."""
+	return activity is not Activity.SETTINGS

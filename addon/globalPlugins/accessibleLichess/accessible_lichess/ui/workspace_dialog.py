@@ -169,7 +169,7 @@ from ..ui.navigation import (
 	format_ongoing_game_label,
 )
 from .accessibility import NamedAccessible as _NamedAccessible
-from .activity_state import resolve_activity_page, workspace_pages
+from .activity_state import resolve_activity_page, shows_board, workspace_pages
 from .command_field import CommandField
 from .command_result_presenter import present_command_result
 from .control_visibility import set_control_visibility
@@ -323,6 +323,9 @@ class ChessDialog(wx.Dialog):
 		panel = wx.Panel(self)
 		layout = wx.BoxSizer(wx.HORIZONTAL)
 		board_container = wx.Panel(panel)
+		self._board_container = board_container
+		self._root_panel = panel
+		self._board_focus_window: wx.Window | None = None
 		board_layout = wx.BoxSizer(wx.VERTICAL)
 		instructions = wx.StaticText(
 			board_container,
@@ -896,6 +899,39 @@ class ChessDialog(wx.Dialog):
 		pages = workspace_pages(offline_only=self._offline_only)
 		self.activity_notebook.SetSelection(pages.index(page))
 		self._activity = activity
+		self._apply_board_visibility(shows_board(activity))
+
+	def _apply_board_visibility(self, visible: bool) -> None:
+		if self._board_container.IsShown() == visible:
+			return
+		if visible:
+			self._board_container.Show()
+			focus = self._board_focus_window
+			self._board_focus_window = None
+			if (
+				focus is not None
+				and not focus.IsBeingDeleted()
+				and focus.IsShown()
+				and focus.IsEnabled()
+			):
+				focus.SetFocus()
+		else:
+			focus = self.FindFocus()
+			self._board_focus_window = (
+				focus if focus is not None and self._focus_is_within(focus, self._board_container) else None
+			)
+			self._board_container.Hide()
+			if self._board_focus_window is not None:
+				self.activity_notebook.SetFocus()
+		self._root_panel.Layout()
+
+	def _focus_is_within(self, window: wx.Window, container: wx.Window) -> bool:
+		current: wx.Window | None = window
+		while current is not None:
+			if current is container:
+				return True
+			current = current.GetParent()
+		return False
 
 	@property
 	def account_username(self) -> str | None:
