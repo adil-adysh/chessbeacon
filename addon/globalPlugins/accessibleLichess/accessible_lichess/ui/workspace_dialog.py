@@ -2672,6 +2672,9 @@ class ChessDialog(wx.Dialog):
 
 				)
 				return False
+			if self.controller.mode in (AppMode.OFFLINE_BOARD, AppMode.ANALYSIS):
+				self._announce("This game has no review history. Use Undo to take back a move.")
+				return False
 			self._announce(format_pgn_boundary(forward=forward, has_pgn=self.controller.mode is AppMode.PGN_REVIEW))
 			return False
 		self._reset_ray_cycle()

@@ -19,9 +19,9 @@ class HistoryControls:
 
 
 def project_history_controls(state: HistoryState | None) -> HistoryControls:
-	"""Derive history button availability; ``None`` leaves the caller's defaults."""
+	"""Derive history button availability; ``None`` disables controls without a navigator."""
 	if state is None:
-		return HistoryControls(True, True, True, True, False)
+		return HistoryControls(False, False, False, False, False)
 	return HistoryControls(
 		first_enabled=state.can_previous,
 		previous_enabled=state.can_previous,

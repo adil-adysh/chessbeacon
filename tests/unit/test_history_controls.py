@@ -4,14 +4,16 @@ from globalPlugins.accessibleLichess.accessible_lichess.presentation.history_con
 )
 
 
-def test_no_history_navigator_keeps_default_navigation_available() -> None:
+def test_no_history_navigator_disables_navigation() -> None:
 	controls = project_history_controls(None)
 
-	assert controls.previous_enabled is True
-	assert controls.next_enabled is True
-	assert controls.first_enabled is True
-	assert controls.latest_enabled is True
-	assert controls.live_enabled is False
+	assert not any((
+		controls.first_enabled,
+		controls.previous_enabled,
+		controls.next_enabled,
+		controls.latest_enabled,
+		controls.live_enabled,
+	))
 
 
 def test_unavailable_history_disables_navigation() -> None:
