@@ -137,6 +137,7 @@ from ..presentation.engine_feedback import (
 	format_variation,
 	variation_by_rank,
 )
+from ..presentation.game_clock import format_clock_seconds
 from ..presentation.game_controls import project_offline_game_controls
 from ..presentation.history_controls import project_history_controls
 from ..presentation.inspection import describe_inspection
@@ -3858,14 +3859,11 @@ class ChessDialog(wx.Dialog):
 		if self._game_session is None:
 			return "Clock: unavailable"
 		white, black = self._game_session.clock.remaining_white, self._game_session.clock.remaining_black
-		if white is None or black is None:
+		white_text = format_clock_seconds(white)
+		black_text = format_clock_seconds(black)
+		if white_text is None or black_text is None:
 			return "Clock: waiting for server"
-		return f"White {self._format_seconds(white)}, Black {self._format_seconds(black)}"
-
-	@staticmethod
-	def _format_seconds(seconds: float) -> str:
-		whole_seconds = max(0, int(seconds))
-		return f"{whole_seconds // 60}:{whole_seconds % 60:02d}"
+		return f"White {white_text}, Black {black_text}"
 
 	def _read_online_clock(self) -> None:
 		self._announce(

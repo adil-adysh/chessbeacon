@@ -91,6 +91,7 @@ from ..presentation.engine_feedback import (
 	describe_feedback_error,
 	variation_by_rank,
 )
+from ..presentation.game_clock import format_clock_centiseconds
 from ..presentation.history_controls import project_history_controls
 from ..presentation.inspection import describe_inspection
 from ..presentation.move_speech import Verbosity, describe_move, format_history_move
@@ -2003,18 +2004,11 @@ class WatchGameDialog(wx.Dialog):
 
 	@staticmethod
 	def _clock_text(snapshot: SpectatorSnapshot) -> str:
-		if snapshot.white_centiseconds is None or snapshot.black_centiseconds is None:
+		white = format_clock_centiseconds(snapshot.white_centiseconds)
+		black = format_clock_centiseconds(snapshot.black_centiseconds)
+		if white is None or black is None:
 			return ""
-		return (
-			f" | White {WatchGameDialog._format_clock(snapshot.white_centiseconds)}"
-			f" | Black {WatchGameDialog._format_clock(snapshot.black_centiseconds)}"
-		)
-
-	@staticmethod
-	def _format_clock(centiseconds: int) -> str:
-		seconds = centiseconds // 100
-		minutes, seconds = divmod(seconds, 60)
-		return f"{minutes}:{seconds:02d}"
+		return f" | White {white} | Black {black}"
 
 	@property
 	def _branch_analysis_search_id(self) -> str | None:
@@ -2827,12 +2821,16 @@ class WatchGameDialog(wx.Dialog):
 
 	def _announce_clock(self) -> None:
 		snapshot = self._last_snapshot
-		if snapshot is None or snapshot.white_centiseconds is None or snapshot.black_centiseconds is None:
+		if snapshot is None:
+			self._announce("Clock information is unavailable for this position.", kind=FeedbackKind.USER_QUERY)
+			return
+		white = format_clock_centiseconds(snapshot.white_centiseconds)
+		black = format_clock_centiseconds(snapshot.black_centiseconds)
+		if white is None or black is None:
 			self._announce("Clock information is unavailable for this position.", kind=FeedbackKind.USER_QUERY)
 			return
 		self._announce(
-			f"White {self._format_clock(snapshot.white_centiseconds)}. "
-			f"Black {self._format_clock(snapshot.black_centiseconds)}.",
+			f"White {white}. Black {black}.",
 			kind=FeedbackKind.USER_QUERY,
 		)
 
