@@ -80,11 +80,12 @@ def describe_move_facts(
 		subject = f"{side} {piece}"
 		if capture:
 			target = f"the {captured_piece}" if captured_piece else "a piece"
+			origin = f"from {from_square} " if from_square else ""
 			if verbosity is Verbosity.MINIMAL:
-				text = f"{subject} takes {to_square}"
+				text = f"{subject} {origin}takes {to_square}"
 			else:
 				rule = "en passant " if en_passant else ""
-				text = f"{subject} captures {target} {rule}on {to_square}"
+				text = f"{subject} {origin}captures {target} {rule}on {to_square}"
 		elif verbosity is Verbosity.MINIMAL or from_square is None:
 			text = f"{subject} to {to_square}"
 		else:

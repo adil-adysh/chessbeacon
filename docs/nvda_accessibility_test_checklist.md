@@ -218,6 +218,7 @@ Unit tests pin every wording and numbering rule. Live checks below must be recor
 | Castling and promotion in a line | Analyze a position where the engine suggests castling, then one with promotion | "White castles kingside" and "White pawn ... becomes a queen" are spoken | | Not run |
 | En passant | Play an en passant capture and type `l` | "captures the black pawn en passant on d6" is spoken once | | Not run |
 | Ambiguous knight move | In a position with two knights able to reach one square, make the move and type `l` | The description includes the originating square and matches `readline` history | | Not run |
+| Ambiguous pawn capture | In a position where two pawns can capture the same square, capture with each and type `l` | Each says "Black pawn from c5 captures ..." versus "from e5", so the capturing pawn is unambiguous | | Not run |
 | Check is said once | Deliver a check, then a checkmate | "check" or "Checkmate. ... End of game." is spoken once, not twice | | Not run |
 | Same move different features | Compare the board summary, `l`, `prev`/`next` history and `readline` for one game | All name the same color, piece and move number | | Not run |
 | Spectator variation last move | Watch a game, open an engine line, step into it, then type `l` and `c` | Last move and capture describe the displayed variation position, not the live game | | Not run |

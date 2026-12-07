@@ -24,11 +24,20 @@ def test_every_verbosity_names_the_moving_color() -> None:
 	assert describe_move(record, Verbosity.DETAILED) == "Move 1, White knight from g1 to f3"
 
 
-def test_capture_names_the_moving_piece_and_the_captured_piece() -> None:
+def test_capture_names_the_capturing_square_the_moving_piece_and_the_captured_piece() -> None:
 	board = _board(("e2e4", "d7d5"))
 	record = board.push_uci("e4d5")
-	assert describe_move(record) == "White pawn captures the black pawn on d5"
-	assert describe_move(record, Verbosity.MINIMAL) == "White pawn takes d5"
+	assert describe_move(record) == "White pawn from e4 captures the black pawn on d5"
+	assert describe_move(record, Verbosity.MINIMAL) == "White pawn from e4 takes d5"
+
+
+def test_two_pawns_that_can_capture_the_same_square_are_distinguished_by_origin() -> None:
+	position = "4k3/8/8/2p1p3/3P4/8/8/4K3 b - - 0 1"
+	left = BoardState(position).push_uci("c5d4")
+	right = BoardState(position).push_uci("e5d4")
+	assert left.san == "cxd4" and right.san == "exd4"
+	assert describe_move(left) == "Black pawn from c5 captures the white pawn on d4"
+	assert describe_move(right) == "Black pawn from e5 captures the white pawn on d4"
 
 
 def test_castling_is_named_as_castling_not_a_king_walk() -> None:
@@ -43,7 +52,7 @@ def test_en_passant_says_so_and_names_the_captured_pawn() -> None:
 	board = _board(("e2e4", "a7a6", "e4e5", "d7d5"))
 	record = board.push_uci("e5d6")
 	assert record.en_passant is True
-	assert describe_move(record) == "White pawn captures the black pawn en passant on d6"
+	assert describe_move(record) == "White pawn from e5 captures the black pawn en passant on d6"
 
 
 def test_promotion_and_check_are_described_once() -> None:

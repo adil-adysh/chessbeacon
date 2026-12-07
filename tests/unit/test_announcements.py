@@ -53,9 +53,9 @@ def test_move_announcement_names_the_moving_piece_for_played_and_undone_capture(
 	for uci in ("e2e4", "d7d5"):
 		board.push_uci(uci)
 	move = board.push_uci("e4d5")
-	assert "White pawn captures the black pawn on d5" in format_move_announcement(move, board)
+	assert "White pawn from e4 captures the black pawn on d5" in format_move_announcement(move, board)
 	assert format_move_announcement(move, board, action="undone") == (
-		"Undid: White pawn captures the black pawn on d5."
+		"Undid: White pawn from e4 captures the black pawn on d5."
 	)
 
 
@@ -97,7 +97,7 @@ def test_game_announcement_reports_side_move_capture_check_and_terminal_result()
 	for uci in ("e2e4", "d7d5"):
 		board.push_uci(uci)
 	move = board.push_uci("e4d5")
-	assert "White pawn captures the black pawn on d5" in format_move_announcement(move, board)
+	assert "White pawn from e4 captures the black pawn on d5" in format_move_announcement(move, board)
 	assert "Black to move. Game status: active." == format_game_status(side_to_move="black", status="active")
 	assert "White to move. Analysis board." == format_game_status(side_to_move="white", status="analysis board")
 	assert "Game status: engine error." in format_game_status(side_to_move="white", status="engineError")
