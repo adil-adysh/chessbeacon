@@ -136,6 +136,7 @@ from ..presentation.engine_feedback import (
 	format_variation,
 	variation_by_rank,
 )
+from ..presentation.engine_line_controls import project_engine_line_controls
 from ..presentation.game_controls import project_offline_game_controls
 from ..presentation.inspection import describe_inspection
 from ..presentation.move_confirmation import confirmed_move_record, describe_confirmation
@@ -1203,6 +1204,22 @@ class ChessDialog(wx.Dialog):
 			focus_board=focus_board,
 		)
 		self.view.update_summary(summary_announcement(board))
+		self._update_engine_line_controls()
+
+	def _update_engine_line_controls(self) -> None:
+		if not hasattr(self, "previous_engine_move_button"):
+			return
+		controls = project_engine_line_controls(self._variation_navigator)
+		changed = False
+		for button, visible, enabled in (
+			(self.previous_engine_move_button, controls.visible, controls.previous_enabled),
+			(self.next_engine_move_button, controls.visible, controls.next_enabled),
+			(self.return_engine_line_button, controls.visible, controls.return_enabled),
+		):
+			changed = self._set_control_visibility(button, visible, self.engine_results) or changed
+			button.Enable(enabled)
+		if changed:
+			self.previous_engine_move_button.GetParent().Layout()
 
 	def _update_workspace_availability_controls(self) -> None:
 		if not hasattr(self, "workspace_session"):
@@ -2721,6 +2738,12 @@ class ChessDialog(wx.Dialog):
 			button.SetName(name)
 			button.Bind(wx.EVT_BUTTON, lambda _event, action=handler: action())
 			variation_row.Add(button, 0, wx.RIGHT, 6)
+			if label == "Previous engine move":
+				self.previous_engine_move_button = button
+			elif label == "Next engine move":
+				self.next_engine_move_button = button
+			else:
+				self.return_engine_line_button = button
 		section.Add(variation_row, 0, wx.ALL, 5)
 		layout.Add(section, 0, wx.ALL | wx.EXPAND, 8)
 

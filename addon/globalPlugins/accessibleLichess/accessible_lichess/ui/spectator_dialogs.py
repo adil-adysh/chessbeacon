@@ -88,6 +88,7 @@ from ..presentation.engine_feedback import (
 	describe_feedback_error,
 	variation_by_rank,
 )
+from ..presentation.engine_line_controls import project_engine_line_controls
 from ..presentation.inspection import describe_inspection
 from ..presentation.move_speech import Verbosity, describe_move, format_history_move
 from ..presentation.position_subject import last_move_of_display
@@ -1358,6 +1359,12 @@ class WatchGameDialog(wx.Dialog):
 			button.SetName(name)
 			button.Bind(wx.EVT_BUTTON, lambda _event, action=callback: self._execute_semantic_action(action))
 			pv_row.Add(button, 0, wx.RIGHT | wx.BOTTOM, 4)
+			if label == "Previous engine move":
+				self.previous_engine_move_button = button
+			elif label == "Next engine move":
+				self.next_engine_move_button = button
+			else:
+				self.return_engine_line_button = button
 		analysis.Add(pv_row, 0, wx.ALL | wx.EXPAND, 5)
 		control_layout.Add(analysis, 0, wx.ALL | wx.EXPAND, 5)
 		save_button = wx.Button(controls, label="Save available PGN…")
@@ -1807,6 +1814,30 @@ class WatchGameDialog(wx.Dialog):
 		)
 		self._board_view().update_summary(view_text)
 		self._update_workspace_availability_controls()
+		self._update_engine_line_controls()
+
+	def _update_engine_line_controls(self) -> None:
+		if not hasattr(self, "previous_engine_move_button"):
+			return
+		controls = project_engine_line_controls(self._variation_navigator)
+		changed = False
+		for button, visible, enabled in (
+			(self.previous_engine_move_button, controls.visible, controls.previous_enabled),
+			(self.next_engine_move_button, controls.visible, controls.next_enabled),
+			(self.return_engine_line_button, controls.visible, controls.return_enabled),
+		):
+			changed = self._set_control_visibility(button, visible, self.engine_results) or changed
+			button.Enable(enabled)
+		if changed:
+			self.previous_engine_move_button.GetParent().Layout()
+
+	def _set_control_visibility(self, control: wx.Window, visible: bool, fallback: wx.Window) -> bool:
+		if control.IsShown() == visible:
+			return False
+		if not visible and control.HasFocus():
+			fallback.SetFocus()
+		control.Show(visible)
+		return True
 
 	def _update_workspace_availability_controls(self) -> None:
 		if not hasattr(self, "workspace_session"):
