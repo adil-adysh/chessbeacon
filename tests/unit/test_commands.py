@@ -137,6 +137,15 @@ def test_parse_analysis_mode_commands_rejects_invalid_bounds(text):
 		parse_board_command(text)
 
 
+def test_exploration_errors_name_the_requested_value_and_a_recovery_example() -> None:
+	with pytest.raises(ValueError, match=r"Requested 40 plies.*Try line 2>1\(4\)"):
+		parse_board_command("line 2>1(40)")
+	with pytest.raises(ValueError, match=r"Requested 5 candidates.*Try lines 4\(8\)"):
+		parse_board_command("lines 5(8)")
+	with pytest.raises(ValueError, match=r"each from 1 to 4.*line 2>1\(4\)"):
+		parse_board_command("line 5(4)")
+
+
 def test_command_execution_calls_executor_once_and_allows_successful_input_to_clear() -> None:
 	calls = []
 
