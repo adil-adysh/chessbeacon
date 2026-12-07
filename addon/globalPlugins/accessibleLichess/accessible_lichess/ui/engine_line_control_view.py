@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 
 from ..presentation.engine_line_controls import EngineLineState, project_engine_line_controls
 from .control_visibility import ControlLike, set_control_visibility
+
+log = logging.getLogger(__name__)
 
 __all__ = ["EngineLineControlView"]
 
@@ -27,6 +30,14 @@ class EngineLineControlView:
 
 	def update(self, viewer: EngineLineState | None) -> None:
 		controls = project_engine_line_controls(viewer)
+		log.debug(
+			"engine-line controls: ply=%r visible=%r previous=%r next=%r return=%r",
+			getattr(viewer, "current_ply", None),
+			controls.visible,
+			controls.previous_enabled,
+			controls.next_enabled,
+			controls.return_enabled,
+		)
 		changed = False
 		for button, visible, enabled in (
 			(self._previous, controls.visible, controls.previous_enabled),
