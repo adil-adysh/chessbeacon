@@ -1,7 +1,7 @@
 import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import chess
 import chess.engine
@@ -9,7 +9,11 @@ import pytest
 from globalPlugins.accessibleLichess.accessible_lichess.controller.controller import ChessController
 from globalPlugins.accessibleLichess.accessible_lichess.engine import service as engine_service
 from globalPlugins.accessibleLichess.accessible_lichess.engine.exploration import EngineExplorationService
-from globalPlugins.accessibleLichess.accessible_lichess.engine.models import AnalysisStatus, EngineOptions
+from globalPlugins.accessibleLichess.accessible_lichess.engine.models import (
+	AnalysisStatus,
+	EngineDifficulty,
+	EngineOptions,
+)
 from globalPlugins.accessibleLichess.accessible_lichess.engine.service import EngineService
 from globalPlugins.accessibleLichess.accessible_lichess.policies.capabilities import (
 	Capability,
@@ -907,4 +911,144 @@ def test_active_exploration_stops_if_preview_cursor_changes(tmp_path):
 		assert not results
 	finally:
 		exploration.close()
+
+
+@dataclass
+class StrengthOption:
+	minimum: int | None = None
+	maximum: int | None = None
+	default: object = None
+
+
+class StrengthEngine(FakeEngine):
+	"""Fake engine that advertises the strength options ChessBeacon configures."""
+
+	def __init__(self) -> None:
+		super().__init__()
+		self.options.update({
+			"UCI_LimitStrength": StrengthOption(default=False),
+			"UCI_Elo": StrengthOption(1200, 2400, 2400),
+			"Skill Level": StrengthOption(0, 20, 20),
+		})
+		self.play_limit = None
+
+	def play(self, board, limit):
+		self.play_limit = limit
+		move = chess.Move.from_uci("e2e4" if board.turn else "e7e5")
+		return type("PlayResult", (), {"move": move})()
+
+
+def test_analysis_restores_unrestricted_strength_after_engine_opponent_move(tmp_path):
+	engine = StrengthEngine()
+	service = _service(
+		engine_factory=lambda *_args, **_kwargs: engine,
+		authorize_opponent=lambda: None,
+	)
+	opponent_done = threading.Event()
+	analysis_done = threading.Event()
+	analysis_results = []
+	try:
+		service.start_opponent_move(
+			chess.STARTING_FEN,
+			_options(tmp_path),
+			EngineDifficulty.BEGINNER,
+			session_id="game-1",
+			position_revision=0,
+			callback=lambda _result: opponent_done.set(),
+		)
+		assert opponent_done.wait(2)
+		assert engine.configured["UCI_LimitStrength"] is True
+
+		service.start_analysis(
+			chess.STARTING_FEN,
+			_options(tmp_path),
+			position_id="analysis-1",
+			callback=lambda result: (analysis_results.append(result), analysis_done.set()),
+		)
+		assert analysis_done.wait(2)
+		assert analysis_results[0].status is AnalysisStatus.COMPLETE
+		assert engine.configured["UCI_LimitStrength"] is False
+		assert engine.configured["Skill Level"] == 20
+		assert engine.configured["UCI_Elo"] == 2400
+	finally:
+		service.shutdown()
+
+
+def test_capabilities_report_requested_options_the_engine_does_not_advertise(tmp_path):
+	class MinimalEngine(FakeEngine):
+		def __init__(self) -> None:
+			super().__init__()
+			self.options = {}
+
+	engine = MinimalEngine()
+	service = _service(engine_factory=lambda *_args, **_kwargs: engine)
+	completed = threading.Event()
+	try:
+		service.start_analysis(
+			chess.STARTING_FEN,
+			_options(tmp_path, threads=4, hash_mb=128),
+			position_id="analysis-1",
+			callback=lambda _result: completed.set(),
+		)
+		assert completed.wait(2)
+		capabilities = service.capabilities()
+		assert capabilities is not None
+		assert capabilities.unsupported_requested == frozenset({"Threads", "Hash"})
+		assert capabilities.multipv_supported is False
+	finally:
+		service.shutdown()
+
+
+def test_analysis_cache_key_distinguishes_strength_profiles():
+	options = EngineOptions(time_limit=2)
+
+	analysis_key = EngineService._cache_key(chess.Board(), options, strength_profile="analysis")
+	restricted_key = EngineService._cache_key(chess.Board(), options, strength_profile="restricted")
+
+	assert analysis_key is not None and restricted_key is not None
+	assert analysis_key != restricted_key
+
+
+def test_analysis_cache_key_ignores_presentation_but_not_engine_resources():
+	board = chess.Board()
+	base = EngineOptions(time_limit=2, threads=1, verbosity="standard", prefetch=False)
+
+	assert EngineService._cache_key(board, base) == EngineService._cache_key(
+		board, replace(base, verbosity="detailed", prefetch=True),
+	)
+	assert EngineService._cache_key(board, base) != EngineService._cache_key(
+		board, replace(base, threads=2),
+	)
+
+
+def test_changed_engine_executable_replaces_the_process_and_clears_the_cache(tmp_path):
+	engines = []
+
+	def factory(*_args, **_kwargs):
+		engine = FakeEngine()
+		engines.append(engine)
+		return engine
+
+	service = _service(engine_factory=factory)
+	first = _options(tmp_path, time_limit=2)
+	other_path = tmp_path / "stockfish-2.exe"
+	other_path.write_text("mock executable")
+	second = replace(first, path=str(other_path))
+	try:
+		for options in (first, second):
+			completed = threading.Event()
+			service.start_analysis(
+				chess.STARTING_FEN,
+				options,
+				position_id="analysis-1",
+				callback=lambda _result, done=completed: done.set(),
+				use_cache=True,
+			)
+			assert completed.wait(2)
+
+		assert len(engines) == 2
+		assert engines[0].closed
+		hits, misses, entries = service.cache_counts()
+		assert (hits, misses, entries) == (0, 2, 1)
+	finally:
 		service.shutdown()

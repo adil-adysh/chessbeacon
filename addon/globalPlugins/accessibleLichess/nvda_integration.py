@@ -147,7 +147,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			browser = WatchLiveDialog(
 				gui.mainFrame,
 				self._dialog.controller,
-				self._dialog.engine_options,
+				self._dialog.engine_settings,
 				self._speech,
 				analysis_job_manager=self._dialog.analysis_job_manager,
 				cache=self._dialog.lichess_data_cache,

@@ -5,7 +5,6 @@ import threading
 import time
 import uuid
 from collections.abc import Callable
-from dataclasses import replace
 
 import chess
 
@@ -22,6 +21,7 @@ from .models import (
 	ExplorationResult,
 	Variation,
 )
+from .settings import resolve_exploration_stage_options
 
 log = logging.getLogger(__name__)
 _DEFAULT_BUDGETS = ExplorationBudgets()
@@ -235,9 +235,8 @@ class EngineExplorationService:
 		generation = job["generation"]
 		job["stage"] = stage
 		job["pending"] = None
-		stage_options = replace(
-			job["options"], multipv=multipv, pv_length=pv_length,
-			time_limit=min(job["options"].time_limit, job["budgets"].per_stage_seconds),
+		stage_options = resolve_exploration_stage_options(
+			job["options"], job["budgets"], multipv=multipv, pv_length=pv_length,
 		)
 		remaining = max(0.001, job["budgets"].overall_seconds - (time.monotonic() - job["started"]))
 		deadline = min(job["budgets"].per_stage_seconds, remaining)
@@ -498,6 +497,10 @@ class EngineExplorationService:
 			timer.cancel()
 		return search_id is not None and self._engine.stop_analysis(search_id)
 
+	def cancel_prefetch(self) -> bool:
+		"""Cancel pending speculative work without cancelling an active exploration."""
+		return self._cancel_prefetch()
+
 	def cancel(self, job_id: str | None = None) -> bool:
 		prefetch_cancelled = self._cancel_prefetch() if job_id is None else False
 		with self._lock:
@@ -593,9 +596,8 @@ class EngineExplorationService:
 		board.push_uci(moves[0])
 		if board.is_game_over():
 			return
-		options = replace(
-			job["options"], multipv=1, pv_length=min(job["options"].pv_length, MAX_PLIES),
-			time_limit=min(job["options"].time_limit, job["budgets"].per_stage_seconds),
+		options = resolve_exploration_stage_options(
+			job["options"], job["budgets"], multipv=1, pv_length=min(job["options"].pv_length, MAX_PLIES),
 		)
 		def prefetch_current() -> bool:
 			with self._lock:

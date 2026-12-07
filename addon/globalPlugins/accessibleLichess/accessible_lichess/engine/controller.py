@@ -62,6 +62,7 @@ class EngineAnalysisController:
 		self._active_policy_revision: int | None = None
 		self._policy_service = getattr(position_source, "policy_service", None)
 		self._auto_options: EngineOptions | None = None
+		self._auto_options_provider: Callable[[], EngineOptions] | None = None
 		self._auto_callback: Callable[[AnalysisResult], None] | None = None
 		self._auto_generation = 0
 		self._unsubscribe_job = self._job_manager.subscribe_invalidations(self._on_job_invalidated)
@@ -81,22 +82,28 @@ class EngineAnalysisController:
 
 	def enable_auto_analysis(
 		self,
-		options: EngineOptions,
+		options: EngineOptions | Callable[[], EngineOptions],
 		*,
 		callback: Callable[[AnalysisResult], None] | None = None,
 		progressive: bool = False,
 	) -> str:
+		provider = options if callable(options) else None
+		resolved_options = provider() if provider is not None else options
+		if not isinstance(resolved_options, EngineOptions):
+			raise TypeError("Automatic analysis settings must be an EngineOptions snapshot")
 		with self._lock:
 			self._auto_generation += 1
-			self._auto_options = options
+			self._auto_options = resolved_options
+			self._auto_options_provider = provider
 			self._auto_callback = callback
 			auto_generation = self._auto_generation
 		try:
-			search_id = self.start_analysis(options, callback=callback, progressive=progressive)
+			search_id = self.start_analysis(resolved_options, callback=callback, progressive=progressive)
 		except Exception:
 			with self._lock:
 				if self._auto_generation == auto_generation:
 					self._auto_options = None
+					self._auto_options_provider = None
 					self._auto_callback = None
 					self._auto_generation += 1
 			raise
@@ -231,6 +238,7 @@ class EngineAnalysisController:
 			self._active_policy_revision = None
 			self._generation += 1
 			self._auto_options = None
+			self._auto_options_provider = None
 			self._auto_callback = None
 			self._auto_generation += 1
 		if ticket is not None:
@@ -276,6 +284,7 @@ class EngineAnalysisController:
 			self._active_job_ticket = None
 			self._active_policy_revision = None
 			self._auto_options = None
+			self._auto_options_provider = None
 			self._auto_callback = None
 			self._auto_generation += 1
 		if ticket is not None:
@@ -304,6 +313,7 @@ class EngineAnalysisController:
 			self._active_policy_revision = None
 			self._generation += 1
 			self._auto_options = None
+			self._auto_options_provider = None
 			self._auto_callback = None
 			self._auto_generation += 1
 			self._active_search_id = None
@@ -319,6 +329,7 @@ class EngineAnalysisController:
 			self._active_job_ticket = None
 			self._active_policy_revision = None
 			auto_options = self._auto_options
+			auto_provider = self._auto_options_provider
 			auto_callback = self._auto_callback
 			auto_generation = self._auto_generation
 		if ticket is not None:
@@ -328,28 +339,43 @@ class EngineAnalysisController:
 		if auto_options is None:
 			return
 		if not self._capability_allowed():
-			with self._lock:
-				if self._auto_generation == auto_generation:
-					self._auto_options = None
-					self._auto_callback = None
-					self._auto_generation += 1
+			self._disable_auto_analysis(auto_generation)
 			return
+		if auto_provider is not None:
+			try:
+				refreshed = auto_provider()
+			except (OSError, RuntimeError, ValueError):
+				self._disable_auto_analysis(auto_generation)
+				return
+			if not isinstance(refreshed, EngineOptions):
+				self._disable_auto_analysis(auto_generation)
+				return
+			auto_options = refreshed
+			with self._lock:
+				if self._auto_generation != auto_generation or self._auto_options is None:
+					return
+				self._auto_options = auto_options
 		with self._lock:
 			if self._auto_generation != auto_generation or self._auto_options is None:
 				return
 		try:
 			new_search_id = self.start_analysis(auto_options, callback=auto_callback)
 		except (OSError, RuntimeError, ValueError, PolicyError):
-			with self._lock:
-				if self._auto_generation == auto_generation:
-					self._auto_options = None
-					self._auto_callback = None
-					self._auto_generation += 1
+			self._disable_auto_analysis(auto_generation)
 			return
 		with self._lock:
 			auto_is_current = self._auto_generation == auto_generation and self._auto_options is not None
 		if not auto_is_current:
 			self._service.stop_analysis(new_search_id)
+
+	def _disable_auto_analysis(self, generation: int) -> None:
+		with self._lock:
+			if self._auto_generation != generation:
+				return
+			self._auto_options = None
+			self._auto_options_provider = None
+			self._auto_callback = None
+			self._auto_generation += 1
 
 	def _on_policy_change(self, _revision: int) -> None:
 		"""Cancel work only when its engine authorization scope changed."""
@@ -368,6 +394,7 @@ class EngineAnalysisController:
 			self._active_job_ticket = None
 			self._active_policy_revision = None
 			self._auto_options = None
+			self._auto_options_provider = None
 			self._auto_callback = None
 			self._auto_generation += 1
 		if ticket is not None:

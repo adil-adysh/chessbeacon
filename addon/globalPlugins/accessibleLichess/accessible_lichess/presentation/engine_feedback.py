@@ -8,17 +8,28 @@ color and move number are always correct.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from pathlib import Path
 
 from ..chess_core.board import BoardState
 from ..chess_core.move_line import describe_uci_line
-from ..engine.models import ExplorationLineResult, ExplorationResult, Variation
+from ..engine.models import (
+	EngineCapabilities,
+	EngineOptions,
+	ExplorationBudgets,
+	ExplorationLineResult,
+	ExplorationResult,
+	Variation,
+)
+from ..engine.settings import prefetch_block_reason
 from ..policies.capabilities import PolicyError
 from .move_speech import Verbosity, describe_move, describe_san
 
 __all__ = [
+	"EngineFeedbackPresenter",
 	"describe_best_move",
 	"describe_engine_error",
+	"describe_engine_settings",
 	"describe_exploration_line",
 	"describe_exploration_request",
 	"describe_exploration_summary",
@@ -259,6 +270,122 @@ def describe_line_details(
 def variation_by_rank(variations: Sequence[Variation], rank: int) -> Variation | None:
 	"""Find the candidate with its engine-reported rank without inventing missing lines."""
 	return next((variation for variation in variations if variation.rank == rank), None)
+
+
+def describe_engine_settings(
+	options: EngineOptions,
+	capabilities: EngineCapabilities | None = None,
+	budgets: ExplorationBudgets | None = None,
+) -> str:
+	"""Read back the effective settings and explain operation-specific limits."""
+	parts = []
+	if options.path:
+		parts.append(f"Engine: {Path(options.path).name}.")
+	else:
+		parts.append("No engine executable is configured.")
+	unsupported = capabilities.unsupported_requested if capabilities is not None else frozenset()
+	if "Threads" in unsupported:
+		parts.append("This engine does not support changing the number of threads.")
+	else:
+		parts.append(f"{options.threads} threads.")
+	if "Hash" in unsupported:
+		parts.append("This engine does not support changing the hash memory.")
+	else:
+		parts.append(f"Hash memory: {options.hash_mb} megabytes.")
+	if options.depth_limit is not None and options.node_limit is not None:
+		parts.append(
+			f"Depth {options.depth_limit} and {options.node_limit:,} nodes; "
+			"the time limit is not sent."
+		)
+	elif options.depth_limit is not None:
+		parts.append(f"Depth {options.depth_limit}; the time limit is not sent.")
+	elif options.node_limit is not None:
+		parts.append(f"Node limit {options.node_limit:,}; the time limit is not sent.")
+	else:
+		parts.append(f"Analysis time: {options.time_limit:g} seconds.")
+	if options.multipv > 1:
+		if capabilities is not None and not capabilities.multipv_supported:
+			parts.append("This engine does not support multiple candidate lines.")
+		else:
+			parts.append(f"Up to {options.multipv} candidate lines.")
+	parts.append(f"Suggested lines are shown to {options.pv_length} plies.")
+	if budgets is not None:
+		parts.append(
+			f"Line exploration: {budgets.per_stage_seconds:g} seconds per calculation "
+			f"and {budgets.overall_seconds:g} seconds in total."
+		)
+	parts.append(f"Speech verbosity: {options.verbosity}.")
+	if not options.prefetch:
+		parts.append("Prefetch is disabled.")
+	else:
+		reason = prefetch_block_reason(options)
+		if reason == "depth_limit":
+			parts.append("Prefetch is enabled but inactive because a depth limit is configured.")
+		elif reason == "node_limit":
+			parts.append("Prefetch is enabled but inactive because a node limit is configured.")
+		elif reason == "time_limit":
+			parts.append("Prefetch is enabled but inactive because the analysis time is longer than 2 seconds.")
+		else:
+			parts.append("Prefetch is enabled.")
+	if capabilities is None:
+		parts.append("Engine capability checks are unavailable until the engine starts.")
+	return " ".join(parts)
+
+
+class EngineFeedbackPresenter:
+	"""Format every engine announcement with the current presentation preference.
+
+	Callers cannot forget to pass verbosity: one presenter is created per workspace and
+	the preference is resolved at announcement time, so a changed setting applies to
+	subsequent speech without reopening the workspace.
+	"""
+
+	def __init__(self, verbosity: Callable[[], Verbosity] | None = None):
+		self._verbosity = verbosity or (lambda: Verbosity.STANDARD)
+
+	def _current(self) -> Verbosity:
+		return Verbosity(self._verbosity())
+
+	def evaluation(self, variation: Variation, *, explicit: bool = False) -> str:
+		return format_evaluation(variation, explicit=explicit, verbosity=self._current())
+
+	def variation(self, variation: Variation, root_fen: str | None = None) -> str:
+		return format_variation(variation, root_fen, self._current())
+
+	def best_move(self, variation: Variation, root_fen: str | None = None) -> str:
+		return describe_best_move(variation, root_fen, self._current())
+
+	def exploration_line(self, line: ExplorationLineResult | Variation, root_fen: str | None = None) -> str:
+		return describe_exploration_line(line, root_fen, self._current())
+
+	def exploration_request(
+		self,
+		rank_path: tuple[int, ...],
+		requested_plies: int,
+		*,
+		line_count: int | None = None,
+		continued_from_ply: int | None = None,
+	) -> str:
+		return describe_exploration_request(
+			rank_path,
+			requested_plies,
+			line_count=line_count,
+			continued_from_ply=continued_from_ply,
+		)
+
+	def exploration_summary(self, result: ExplorationResult) -> str:
+		return describe_exploration_summary(result)
+
+	def line_details(self, line: ExplorationLineResult | Variation, root_fen: str | None = None) -> str:
+		return describe_line_details(line, root_fen)
+
+	def settings_summary(
+		self,
+		options: EngineOptions,
+		capabilities: EngineCapabilities | None = None,
+		budgets: ExplorationBudgets | None = None,
+	) -> str:
+		return describe_engine_settings(options, capabilities, budgets)
 
 
 def describe_engine_error(code: str) -> str:

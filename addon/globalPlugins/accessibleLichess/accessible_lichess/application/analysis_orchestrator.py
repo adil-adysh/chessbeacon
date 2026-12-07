@@ -7,7 +7,7 @@ from enum import Enum
 import chess
 
 from ..engine.exploration import EngineExplorationService
-from ..engine.models import AnalysisResult, EngineOptions, ExplorationResult
+from ..engine.models import AnalysisResult, EngineOptions, ExplorationBudgets, ExplorationResult
 from ..engine.service import EngineService
 from ..policies.capabilities import GameContext, PolicyError
 from .analysis_jobs import AnalysisJobManager, AnalysisJobTicket, analysis_result_matches_ticket
@@ -133,6 +133,7 @@ class AnalysisOrchestrator:
 		callback: Callable[[ExplorationResult], None],
 		rank_path: tuple[int, ...] | None = None,
 		line_count: int | None = None,
+		budgets: ExplorationBudgets | None = None,
 	) -> str:
 		if rank_path is not None and line_count is None:
 			return self._exploration.explore_line(
@@ -141,6 +142,7 @@ class AnalysisOrchestrator:
 				rank_path,
 				requested_plies,
 				options,
+				budgets=budgets,
 				authorize=authorize,
 				is_current=is_current,
 				callback=callback,
@@ -155,6 +157,7 @@ class AnalysisOrchestrator:
 				line_count,
 				requested_plies,
 				options,
+				budgets=budgets,
 				authorize=authorize,
 				is_current=is_current,
 				callback=callback,

@@ -1,12 +1,17 @@
 from globalPlugins.accessibleLichess.accessible_lichess.engine.models import (
+	EngineCapabilities,
+	EngineOptions,
+	ExplorationBudgets,
 	ExplorationDecision,
 	ExplorationLineResult,
 	ExplorationResult,
 	Variation,
 )
 from globalPlugins.accessibleLichess.accessible_lichess.presentation.engine_feedback import (
+	EngineFeedbackPresenter,
 	describe_best_move,
 	describe_engine_error,
+	describe_engine_settings,
 	describe_exploration_line,
 	describe_exploration_request,
 	describe_exploration_summary,
@@ -16,6 +21,7 @@ from globalPlugins.accessibleLichess.accessible_lichess.presentation.engine_feed
 	format_variation,
 	variation_by_rank,
 )
+from globalPlugins.accessibleLichess.accessible_lichess.presentation.move_speech import Verbosity
 
 START = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
 BLACK_ROOT = "r1bqkbnr/pppp1ppp/2n5/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R b KQkq - 3 3"
@@ -181,3 +187,59 @@ def _exploration_line(*, complete: bool = True) -> ExplorationLineResult:
 		complete=complete,
 		decisions=(ExplorationDecision(1, START, variation, cache_hit=True),),
 	)
+
+def test_presenter_reads_verbosity_at_announcement_time() -> None:
+	current = [Verbosity.MINIMAL]
+	presenter = EngineFeedbackPresenter(lambda: current[0])
+	variation = _variation(1, ("g1f3",), ("Nf3",))
+
+	minimal = presenter.variation(variation, START)
+	current[0] = Verbosity.DETAILED
+	detailed = presenter.variation(variation, START)
+
+	assert minimal != detailed
+	assert "Suggested line" in detailed
+	assert "Depth" in detailed
+
+
+def test_settings_summary_states_limits_unsupported_options_and_prefetch_state() -> None:
+	options = EngineOptions(
+		path="C:\\engines\\stockfish.exe",
+		threads=8,
+		hash_mb=512,
+		multipv=3,
+		time_limit=5,
+		depth_limit=25,
+		node_limit=1_000_000,
+		pv_length=12,
+		verbosity="detailed",
+		prefetch=True,
+	)
+	capabilities = EngineCapabilities(
+		advertised_options=frozenset({"Hash", "MultiPV"}),
+		unsupported_requested=frozenset({"Threads"}),
+		multipv_supported=True,
+	)
+
+	text = describe_engine_settings(
+		options,
+		capabilities,
+		ExplorationBudgets(per_stage_seconds=5, overall_seconds=60),
+	)
+
+	assert "stockfish.exe" in text
+	assert "C:\\engines" not in text
+	assert "does not support changing the number of threads" in text
+	assert "Depth 25 and 1,000,000 nodes" in text
+	assert "time limit is not sent" in text
+	assert "Line exploration: 5 seconds per calculation and 60 seconds in total" in text
+	assert "Prefetch is enabled but inactive because a depth limit" in text
+	assert "Speech verbosity: detailed" in text
+
+
+def test_settings_summary_explains_unavailable_capabilities() -> None:
+	text = describe_engine_settings(EngineOptions(threads=2))
+
+	assert "2 threads" in text
+	assert "capability checks are unavailable until the engine starts" in text
+	assert "Prefetch is disabled" in text

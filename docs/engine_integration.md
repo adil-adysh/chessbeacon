@@ -22,13 +22,24 @@ Engine-opponent strength uses advertised `UCI_LimitStrength` with `UCI_Elo`, or 
 ## Analysis controls and scores
 
 - Candidate lines defaults to 3 and can be set from 1 to 128; the engine's advertised maximum still applies.
-- Set a time in seconds, or set Depth above zero to use a depth limit. Searches also have a hard ten-minute safety bound.
+- Set a time in seconds, or set Depth and/or Nodes above zero to use those limits. Depth and node limits replace the time limit for that search: the time value is not sent to the engine, and the readback says so. The ten-minute service safety bound still applies. When both depth and nodes are set, the engine may stop at either.
+- Exploration has separate per-calculation and total time budgets; defaults are 10 seconds and 60 seconds. They are configured in the same Engine analysis section and do not change ordinary analysis time.
 - Threads, Hash MB, PV display length and speech verbosity are configurable.
 - Preferences are saved in NVDA's user configuration, outside the add-on installation directory.
 - MultiPV ranks alternative first moves from one search. The list contains only engine-provided principal variations; it does not generate substitute moves.
 - Centipawn scores are stored from White's perspective and spoken as a White or Black advantage. Mate scores are kept as mate values and are never converted to pawns.
+- **Read settings** announces the effective configuration, including which limit applies, the exploration budgets, the prefetch state, and any requested option the current engine does not advertise.
 
 Minimal speech gives the move and score. Standard speech identifies the candidate rank and side advantage. Detailed speech adds depth and the full displayed PV. Live UCI updates are not announced.
+
+## Settings scope and propagation
+
+Engine preferences have one resolution point per operation. Ordinary analysis and automatic analysis use the visible Engine analysis controls; enabling automatic analysis keeps reading those controls, so a changed thread count, hash, time, depth, node limit, MultiPV or verbosity applies to the next search without stopping and restarting analysis. Exploration captures one options snapshot plus its budgets when the job starts and keeps them for every stage. An in-flight search is never reconfigured mid-calculation.
+
+Saved settings are the authority for consumers that have no editor: a newly opened spectator or broadcast workspace resolves the saved snapshot for each analysis request instead of retaining a copy from construction, and a resumed or newly created engine game uses the saved executable and resources. Changing the executable retires the old process on the next search. Changing analysis settings can never change an engine-opponent game's strength or thinking time: opponent play is governed only by the selected difficulty (Beginner to Maximum) and its difficulty-specific search time.
+
+When an engine is reused after an engine-opponent move, ChessBeacon restores unrestricted strength (`UCI_LimitStrength` off and the advertised Skill Level/Elo defaults) before ordinary analysis. This prevents a reduced-strength game setting from affecting later analysis or its cached results.
+
 
 ## Browse a principal variation
 
@@ -36,7 +47,7 @@ Select a candidate in the result list to put the board display into temporary va
 
 ## Branch exploration
 
-The command input supports bounded ChessBeacon-specific staged MultiPV searches. `line` re-searches each selected rank at the resulting position; `lines` explores up to four engine-returned candidates. Both use a separate final-position evaluation, report partial PVs and retain only returned legal moves. See [branch exploration syntax](branch_exploration_syntax.md) for grammar, bounds and score semantics. One shared engine service runs one exploration job at a time; stage and overall deadlines also apply to depth-limited searches.
+The command input supports bounded ChessBeacon-specific staged MultiPV searches. `line` re-searches each selected rank at the resulting position; `lines` explores up to four engine-returned candidates. Both use a separate final-position evaluation, report partial PVs and retain only returned legal moves. See [branch exploration syntax](branch_exploration_syntax.md) for grammar, bounds and score semantics. One shared engine service runs one exploration job at a time; the configurable stage and overall deadlines also apply to depth-limited searches. Existing jobs finish with the budgets captured when they started.
 
 ## Analysis job ownership
 
@@ -72,8 +83,11 @@ Automated tests use mocked UCI engines. NVDA/wx focus and speech behavior, a rea
 10. Play a move against the engine. Check the selected difficulty's advertised UCI option or bounded fallback message, legal move application, single announcement and unchanged focus. Restart or undo during a search and confirm stale moves are discarded.
 11. Exercise an active-competitive `GameContext` through the controller and verify no engine process starts.
 12. Close the dialog and disable/reload the add-on during a search. Confirm the engine process exits and no orphan remains.
+13. Activate **Read settings** before and after the engine starts. Confirm it names the effective limit, exploration budgets and prefetch state, and that an engine without Threads/Hash support is described accurately after its first search.
+14. Play several moves against a Beginner engine, then start automatic analysis on the same process. Confirm the analysis is no longer strength-limited.
+15. With automatic analysis enabled, change threads, analysis time and speech verbosity in the controls, then make a move. Confirm the next search uses the new values and subsequent announcements use the new verbosity without restarting analysis.
 
-The optional **Nodes** setting limits each UCI search by evaluated nodes. Set it to zero to disable it. Time is used when both depth and node limits are disabled. When both depth and nodes are set, the engine can stop at either limit. Exploration stage deadlines still apply.
+The optional **Nodes** setting limits each UCI search by evaluated nodes. Set it to zero to disable it. Depth and node limits replace the analysis time for that search; when both are set, the engine can stop at either limit. Exploration stage deadlines still apply. **Read settings** reports the resolved limit and any inactive prefetch reason; prefetch is only attempted when no depth or node limit is set and the effective search time is at most two seconds.
 
 When you explicitly start automatic analysis, the status field can show one provisional candidate while the same UCI search continues. Only the final ranking populates the candidate list or answers move commands. Automatic searches triggered by later position changes continue to report only their final results.
 

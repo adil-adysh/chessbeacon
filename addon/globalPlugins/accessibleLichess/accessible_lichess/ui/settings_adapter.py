@@ -2,8 +2,15 @@ from __future__ import annotations
 
 import config
 
+from ..engine.settings import EngineSettingsStore
+
 ENGINE_CONFIG_SECTION = "chessbeaconEngine"
 GAME_CONFIG_SECTION = "chessbeaconOfflineGame"
+
+
+def create_engine_settings_store() -> EngineSettingsStore:
+	"""Build the one saved-settings authority shared by workspace and spectators."""
+	return EngineSettingsStore(config.conf[ENGINE_CONFIG_SECTION])
 
 
 def register_engine_config() -> None:
@@ -18,6 +25,8 @@ def register_engine_config() -> None:
 		"prefetch": "boolean(default=False)",
 		"pvLength": "integer(default=12, min=1, max=256)",
 		"verbosity": 'option("minimal", "standard", "detailed", default="standard")',
+		"explorationStageSeconds": "integer(default=10, min=1, max=600)",
+		"explorationOverallSeconds": "integer(default=60, min=1, max=3600)",
 	}
 	config.conf.spec[GAME_CONFIG_SECTION] = {
 		"opponent": 'option("analysis", "human", "engine", default="analysis")',

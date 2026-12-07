@@ -79,6 +79,19 @@ class EngineOptions:
 
 
 @dataclass(frozen=True)
+class EngineCapabilities:
+	"""Advertised UCI options and requested preferences the engine skipped."""
+
+	advertised_options: frozenset[str]
+	unsupported_requested: frozenset[str]
+	multipv_supported: bool
+
+	def __post_init__(self) -> None:
+		object.__setattr__(self, "advertised_options", frozenset(self.advertised_options))
+		object.__setattr__(self, "unsupported_requested", frozenset(self.unsupported_requested))
+
+
+@dataclass(frozen=True)
 class EngineErrorInfo:
 	code: str
 	message: str
