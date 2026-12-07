@@ -226,3 +226,22 @@ Unit tests pin every wording and numbering rule. Live checks below must be recor
 | Clock under several thresholds | Let the clock jump from 70 seconds to 8 seconds | "White has 8 seconds remaining." is spoken once; no earlier threshold is announced | | Not run |
 | Friendly engine error | Point the engine at a missing executable and request analysis | A short explanation is spoken; no path or exception text reaches speech | | Not run |
 | Priority and interruption | Request `l` while exploration progress is being announced | The query is spoken immediately and not suppressed as background speech | | Not run |
+
+## Interaction and presentation consolidation — pending installed-build checks
+
+Automated projection and contract tests cover the state rules below. Record installed-package NVDA results here when the next manual run is available.
+
+| Scenario | Action | Expected focus/speech | Automated coverage | Pass |
+| --- | --- | --- | --- | --- |
+| Finished offline game | Finish or resign an offline game | Resign and undo are disabled; Save stays available for a played game | `test_game_control_projection.py`, `test_interaction_projection_contracts.py` | Not run |
+| Engine opponent failure | Make the engine-opponent search fail | Retry appears; focus is not stranded if it was on Retry when it hid | `test_game_control_projection.py` | Not run |
+| Save in progress | Save a PGN and immediately Tab back to Save | Save is disabled until the worker finishes | `test_operation_coordinator.py`, `test_game_control_projection.py` | Not run |
+| Online game controls | Open an online game, then finish it | Draw/resign controls appear only while active; Accept/Decline only for an opponent offer | `test_online_control_projection.py` | Not run |
+| Challenge selection | Select incoming, then outgoing challenges | Accept/Decline enable only for incoming; Cancel only for outgoing | `test_online_control_projection.py` | Not run |
+| Engine-line boundaries | Select a line and step to its start and end | Preview controls appear only with a line; each boundary disables its direction | `test_engine_line_controls.py` | Not run |
+| Stop analysis state | Start analysis, let it complete, then stop automatic analysis | Stop is enabled only while cancellable work exists | `test_engine_analysis_controls.py` | Not run |
+| History boundaries | Navigate to first and latest positions | First/Previous and Next/Latest disable at their boundaries | `test_history_controls.py` | Not run |
+| Settings activity | Open Settings and press board shortcuts | Board is hidden; board shortcuts are inactive; F1 and Escape still work; returning restores focus | `test_activity_state.py` | Not run |
+| Rejected command | Enter `line 2>1(40)` | Error names the value and recovery example; text remains editable | `test_commands.py`, `test_ui_presentation_boundaries.py` | Not run |
+| Contextual help | Enter `help`, `help line`, `help all`, `help navigaton` | Topics, shortcuts and examples are spoken; typo suggests navigation | `test_command_reference.py` | Not run |
+| Five branch alternatives | Create five root alternatives, type `branch`, then `branch 5` | All five are numbered naturally and selectable | `test_board_workspace.py` | Not run |
