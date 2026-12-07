@@ -120,6 +120,18 @@ def test_settings_store_round_trips_options_and_exploration_budgets() -> None:
 	assert current.exploration_budgets == ExplorationBudgets(per_stage_seconds=4, overall_seconds=20)
 
 
+def test_store_current_returns_a_fresh_snapshot_after_external_change() -> None:
+	section = _section()
+	store = EngineSettingsStore(section)
+	first = store.current()
+
+	section["threads"] = 3
+	second = store.current()
+
+	assert first.options.threads != second.options.threads
+	assert second.options.threads == 3
+
+
 def test_load_settings_defaults_missing_exploration_keys_without_losing_options() -> None:
 	section = serialize_engine_options(EngineOptions(threads=4))
 
