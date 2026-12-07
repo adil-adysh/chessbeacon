@@ -34,6 +34,6 @@ This file tracks the 16 acceptance criteria from the consolidated ChessBeacon UI
 
 ## Remaining live gaps
 
-1. Online challenge accept/decline/cancel and active-game resign/draw actions need an eligible signed-in account and game.
+1. Online challenge accept/decline/cancel, active-game draw/resign and the fair-play guard during a live game need an eligible signed-in account and game. Follow [online_live_acceptance.md](online_live_acceptance.md) and record observed evidence before closing criteria 2 and 16.
 
 No criterion is claimed complete without the evidence listed above.
