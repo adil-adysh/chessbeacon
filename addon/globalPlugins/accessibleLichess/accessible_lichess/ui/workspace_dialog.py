@@ -46,6 +46,7 @@ from ..application.workspace import (
 	WorkspaceSourceBinding,
 )
 from ..chess_core.board import BoardState, resolve_move_notation
+from ..chess_core.move_line import describe_uci_line
 from ..chess_core.pgn import PGNReview
 from ..controller.controller import AppMode, ChessController
 from ..controller.game_controller import OfflineGameController
@@ -56,13 +57,6 @@ from ..engine.controller import EngineAnalysisController
 from ..engine.exploration import EngineExplorationService
 from ..engine.models import AnalysisResult, AnalysisStatus, EngineOptions, ExplorationResult
 from ..engine.opponent import EngineOpponentController
-from ..engine.presentation import (
-	format_engine_error,
-	format_evaluation,
-	format_variation,
-	speak_san_move,
-	variation_by_rank,
-)
 from ..engine.service import EngineService
 from ..engine.variation import (
 	StaleVariationError,
@@ -115,7 +109,6 @@ from ..presentation.announcements import (
 	ClockWarningTracker,
 	format_clock_announcement,
 	format_game_status,
-	format_history_move,
 	format_move_announcement,
 	format_online_result,
 	format_pgn_boundary,
@@ -129,12 +122,25 @@ from ..presentation.connection_status import (
 	plan_game_connection_announcement,
 	plan_pgn_export_message,
 )
+from ..presentation.engine_feedback import (
+	describe_best_move,
+	describe_engine_error,
+	describe_feedback_error,
+	format_evaluation,
+	format_variation,
+	variation_by_rank,
+)
 from ..presentation.inspection import describe_inspection
+from ..presentation.move_confirmation import confirmed_move_record, describe_confirmation
+from ..presentation.move_speech import describe_move, describe_san, format_history_move
+from ..presentation.position_subject import last_move_of_display
 from ..presentation.speech import (
 	AnnouncementCategory,
 	AnnouncementPriority,
+	FeedbackKind,
 	SpeechCoordinator,
 	SpeechEvent,
+	feedback_level,
 	format_exploration_line,
 	format_exploration_request,
 	format_exploration_summary,
@@ -612,12 +618,10 @@ class ChessDialog(wx.Dialog):
 			self._render_all(focus_board=True)
 			if command.name == "previous_move" and index < len(moves):
 				move = moves[index]
-				move_number = (index + 2) // 2
-				self._announce(format_history_move(move_number, move))
+				self._announce(format_history_move(move))
 			elif command.name == "next_move" and index > 0:
 				move = moves[index - 1]
-				move_number = (index + 1) // 2
-				self._announce(format_history_move(move_number, move))
+				self._announce(format_history_move(move))
 			else:
 				self._announce("Starting position." if index == 0 else "Latest position in game history.")
 		elif isinstance(self._position_source, OnlineGamePositionSource):
@@ -635,9 +639,7 @@ class ChessDialog(wx.Dialog):
 			self._reset_ray_cycle()
 			self._render_all(focus_board=True)
 			if move is not None:
-				index = self._position_source.history_state.current_index
-				move_number = (index + 1) // 2 if command.name == "next_move" else (index + 2) // 2
-				self._announce(format_history_move(move_number, move))
+				self._announce(format_history_move(move))
 			elif command.name == "return_live":
 				self._announce("Returned to the latest confirmed online position.")
 			else:
@@ -1108,7 +1110,7 @@ class ChessDialog(wx.Dialog):
 				BoardCommand("move", origin + coordinate + (promotion or ""))
 			)
 		except (PolicyError, RuntimeError, ValueError) as error:
-			self._announce(str(error))
+			self._announce(describe_feedback_error(error))
 			return
 		if result.message:
 			self._announce(result.message)
@@ -1210,11 +1212,18 @@ class ChessDialog(wx.Dialog):
 		self,
 		text: str,
 		*,
-		category: AnnouncementCategory = AnnouncementCategory.GAME_EVENT,
-		priority: AnnouncementPriority = AnnouncementPriority.NORMAL,
+		category: AnnouncementCategory | None = None,
+		priority: AnnouncementPriority | None = None,
+		kind: FeedbackKind | None = None,
 		event_id: str | None = None,
 		revision: int | str | None = None,
 	) -> None:
+		if kind is not None:
+			kind_category, kind_priority = feedback_level(kind)
+			category = kind_category if category is None else category
+			priority = kind_priority if priority is None else priority
+		category = AnnouncementCategory.GAME_EVENT if category is None else category
+		priority = AnnouncementPriority.NORMAL if priority is None else priority
 		self._speech.announce(
 			SpeechEvent(
 				text=text,
@@ -1246,31 +1255,35 @@ class ChessDialog(wx.Dialog):
 	def _announce_square(self) -> None:
 		self._announce(
 			format_square(self._display_board, self._display_square),
-			category=AnnouncementCategory.USER_REQUESTED,
-			priority=AnnouncementPriority.USER_REQUESTED,
+			kind=FeedbackKind.USER_QUERY,
 		)
 
 	def _announce_fen(self) -> None:
 		self._announce(
 			self._display_board.fen,
-			category=AnnouncementCategory.USER_REQUESTED,
-			priority=AnnouncementPriority.USER_REQUESTED,
+			kind=FeedbackKind.USER_QUERY,
+		)
+
+	def _display_last_move(self):
+		"""The move before the displayed position, from that position's own subject."""
+		return last_move_of_display(
+			self._display_board,
+			kind=self._derive_display_position().kind,
+			cursor_move=self.controller.last_move,
 		)
 
 	def _announce_capture(self) -> None:
-		move = self._display_board.last_move
+		move = self._display_last_move()
 		self._announce(
 			f"Captured {move.captured_piece}." if move and move.captured_piece else "No piece was captured on the last move.",
-			category=AnnouncementCategory.USER_REQUESTED,
-			priority=AnnouncementPriority.USER_REQUESTED,
+			kind=FeedbackKind.USER_QUERY,
 		)
 
 	def _announce_last_move(self) -> None:
-		move = self._display_board.last_move
+		move = self._display_last_move()
 		self._announce(
 			format_move_announcement(move, self._display_board) if move else "No moves have been made.",
-			category=AnnouncementCategory.USER_REQUESTED,
-			priority=AnnouncementPriority.USER_REQUESTED,
+			kind=FeedbackKind.USER_QUERY,
 		)
 
 	def _announce_move(self, move) -> None:
@@ -1303,8 +1316,7 @@ class ChessDialog(wx.Dialog):
 			message = f"{label} from {self._display_square}: " + ", ".join(move_names)
 		self._announce(
 			message,
-			category=AnnouncementCategory.USER_REQUESTED,
-			priority=AnnouncementPriority.USER_REQUESTED,
+			kind=FeedbackKind.USER_QUERY,
 		)
 
 	def _flip_board(self) -> None:
@@ -1430,8 +1442,12 @@ class ChessDialog(wx.Dialog):
 		if result.document is not None:
 			present_move_document(result.document, self._announce)
 			return
-		if result.message:
-			self._announce(result.message)
+		message = result.message
+		if result.move is not None:
+			description = describe_move(result.move)
+			message = f"{message} {description}." if message else f"{description}."
+		if message:
+			self._announce(message)
 
 	def _line_history(self) -> LineHistory:
 		"""Moves already played before the selected engine line, in source or branch order."""
@@ -1496,14 +1512,14 @@ class ChessDialog(wx.Dialog):
 			try:
 				self._submit_offline_real_move(move.uci())
 			except (PolicyError, RuntimeError, ValueError) as error:
-				self._announce(str(error))
+				self._announce(describe_feedback_error(error))
 				return False
 			self._reset_ray_cycle()
 			return True
 		try:
 			self._submit_offline_real_move(move.uci())
 		except (PolicyError, RuntimeError, ValueError) as error:
-			self._announce(str(error))
+			self._announce(describe_feedback_error(error))
 			return False
 		self._reset_ray_cycle()
 		return True
@@ -1654,7 +1670,7 @@ class ChessDialog(wx.Dialog):
 			self._announce(request_speech, category=AnnouncementCategory.APPLICATION_STATE)
 			return True
 		except (PolicyError, ValueError, RuntimeError) as error:
-			self._announce(str(error))
+			self._announce(describe_feedback_error(error))
 			return False
 
 	def _analyze_branch_position(self, action: str, rank: int = 1) -> bool:
@@ -1699,7 +1715,7 @@ class ChessDialog(wx.Dialog):
 			)
 			return True
 		except (PolicyError, ValueError, RuntimeError) as error:
-			self._announce(str(error))
+			self._announce(describe_feedback_error(error))
 			return False
 
 	def _stop_branch_analysis(self) -> None:
@@ -1795,11 +1811,11 @@ class ChessDialog(wx.Dialog):
 		if disposition is AnalysisResultDisposition.CANCELLED:
 			return
 		if result.status is not AnalysisStatus.COMPLETE:
-			self._announce(format_engine_error(result.error.code) if result.error else "Engine analysis failed.")
+			self._announce(describe_engine_error(result.error.code) if result.error else "Engine analysis failed.")
 			return
 		self.analysis_modes.analysis_workspace.attach_evaluation(branch, result)
 		self._analysis_result = result
-		self.engine_results.Set([format_variation(variation, "standard") for variation in result.variations])
+		self.engine_results.Set([format_variation(variation, result.fen) for variation in result.variations])
 		if result.variations:
 			self.engine_results.SetSelection(0)
 		if action == "play_best":
@@ -1815,13 +1831,17 @@ class ChessDialog(wx.Dialog):
 			self._announce(f"Applied {move_result.message} to the analysis branch.")
 			return
 		if action == "evaluation":
-			self._announce(format_evaluation(result.variations[0]) if result.variations else "Evaluation unavailable.")
+			self._announce(
+				format_evaluation(result.variations[0], explicit=True)
+				if result.variations
+				else "Evaluation unavailable."
+			)
 		else:
 			variation = variation_by_rank(result.variations, rank)
 			if variation is None:
-				self._announce(f"Engine candidate {rank} is unavailable.")
+				self._announce(f"Choice {rank} is unavailable for this position.")
 			else:
-				self._announce(format_variation(variation))
+				self._announce(format_variation(variation, result.fen))
 
 	def _apply_exploration_result(
 		self,
@@ -1912,7 +1932,7 @@ class ChessDialog(wx.Dialog):
 			self._variation_root_fen = None
 			self._variation_root_position_id = None
 			self._render_all()
-			self._announce(str(error))
+			self._announce(describe_feedback_error(error))
 			return False
 		return True
 
@@ -1926,7 +1946,7 @@ class ChessDialog(wx.Dialog):
 			self._stop_branch_analysis()
 			self._variation_navigator = None
 			self._render_all()
-			self._announce(str(error))
+			self._announce(describe_feedback_error(error))
 			return False
 		return True
 
@@ -1937,7 +1957,7 @@ class ChessDialog(wx.Dialog):
 		if result is None:
 			self.engine_results.Clear()
 		else:
-			self.engine_results.Set([format_variation(variation, "standard") for variation in result.variations])
+			self.engine_results.Set([format_variation(variation, result.fen) for variation in result.variations])
 			if result.variations:
 				self.engine_results.SetSelection(0)
 		if (
@@ -2323,7 +2343,7 @@ class ChessDialog(wx.Dialog):
 			)
 			return settings
 		except ValueError as error:
-			self._announce(str(error))
+			self._announce(describe_feedback_error(error))
 			return None
 		finally:
 			dialog.Destroy()
@@ -2527,14 +2547,14 @@ class ChessDialog(wx.Dialog):
 			resumed = resume_game(game, settings)
 			self._confirm_replace(lambda: self._install_session(resumed))
 		except (ValueError, PolicyError) as error:
-			self._announce(str(error))
+			self._announce(describe_feedback_error(error))
 
 	def _return_to_game(self) -> None:
 		self._variation_navigator = None
 		try:
 			self.controller.set_position_snapshot(self.session.snapshot, context=self.game_controller.context)
 		except PolicyError as error:
-			self._announce(str(error))
+			self._announce(describe_feedback_error(error))
 			return
 		self._bind_position_source(
 			OfflineGamePositionSource(
@@ -2568,8 +2588,7 @@ class ChessDialog(wx.Dialog):
 		self._reset_ray_cycle()
 		self._render_move(move)
 		self.focus_selected_square()
-		move_number = self.controller.board.board.fullmove_number - (1 if forward and move.color == "black" else 0)
-		self._announce(format_history_move(move_number, move))
+		self._announce(format_history_move(move))
 		return True
 
 	def _build_engine_controls(self, parent: wx.Window, layout: wx.BoxSizer) -> None:
@@ -3456,7 +3475,7 @@ class ChessDialog(wx.Dialog):
 		try:
 			self.controller.begin_online_game(game_id)
 		except ValueError as error:
-			self._announce(str(error))
+			self._announce(describe_feedback_error(error))
 			return
 		self._bind_position_source(None)
 		try:
@@ -3652,8 +3671,7 @@ class ChessDialog(wx.Dialog):
 	def _read_online_clock(self) -> None:
 		self._announce(
 			self._format_online_clock(),
-			category=AnnouncementCategory.USER_REQUESTED,
-			priority=AnnouncementPriority.USER_REQUESTED,
+			kind=FeedbackKind.USER_QUERY,
 		)
 
 	def _offer_draw(self) -> None:
@@ -3766,19 +3784,17 @@ class ChessDialog(wx.Dialog):
 
 	def _confirmed_move_announcement(self, pending: PendingMove) -> str:
 		snapshot = self._game_session.snapshot if self._game_session is not None else None
-		if snapshot is None or pending.uci not in snapshot.moves:
+		if snapshot is None:
 			return "Your move was confirmed by Lichess."
-		try:
-			board = chess.Board(snapshot.initial_fen or chess.STARTING_FEN)
-			for uci in snapshot.moves:
-				move = chess.Move.from_uci(uci)
-				san = board.san(move)
-				board.push(move)
-				if uci == pending.uci:
-					return f"Move confirmed: {speak_san_move(san)}."
-		except ValueError:
+		record = confirmed_move_record(
+			initial_fen=snapshot.initial_fen,
+			moves=snapshot.moves,
+			base_moves=pending.base_moves,
+			pending_uci=pending.uci,
+		)
+		if record is None:
 			return "Your move was confirmed by Lichess."
-		return "Your move was confirmed by Lichess."
+		return describe_confirmation(record)
 
 	def _start_online_worker(self, target: Callable[[], None], name: str) -> bool:
 		if self._online_closed:
@@ -4004,7 +4020,7 @@ class ChessDialog(wx.Dialog):
 			)
 			self.engine_status.SetLabel("Automatic analysis enabled")
 		except PolicyError as error:
-			self._announce(str(error))
+			self._announce(describe_feedback_error(error))
 		except (OSError, RuntimeError, ValueError):
 			log.exception("Could not start engine analysis")
 			self._announce("Unable to start engine analysis. Check the engine path and settings.")
@@ -4059,7 +4075,7 @@ class ChessDialog(wx.Dialog):
 		try:
 			self.controller.require_capability(Capability.ENGINE_RECOMMENDATIONS)
 		except PolicyError as error:
-			self._announce(str(error))
+			self._announce(describe_feedback_error(error))
 			return None
 		result = self._analysis_result
 		if (
@@ -4086,9 +4102,8 @@ class ChessDialog(wx.Dialog):
 			self._announce("Evaluation unavailable.")
 			return False
 		self._announce(
-			format_evaluation(result.variations[0]),
-			category=AnnouncementCategory.USER_REQUESTED,
-			priority=AnnouncementPriority.USER_REQUESTED,
+			format_evaluation(result.variations[0], explicit=True),
+			kind=FeedbackKind.USER_QUERY,
 		)
 		return True
 
@@ -4101,15 +4116,14 @@ class ChessDialog(wx.Dialog):
 			return False
 		variation = variation_by_rank(result.variations, rank)
 		if variation is None:
-			self._announce(f"Only {len(result.variations)} candidate moves are available for this position; best {rank} is unavailable.")
+			self._announce(f"Only {len(result.variations)} candidate moves are available for this position; choice {rank} is unavailable.")
 			return False
 		if not variation.san_moves:
-			self._announce(f"Candidate move {rank} is unavailable.")
+			self._announce(f"Choice {rank} is unavailable.")
 			return False
 		self._announce(
-			f"Best move {rank}: {speak_san_move(variation.san_moves[0])}. {format_evaluation(variation)}",
-			category=AnnouncementCategory.USER_REQUESTED,
-			priority=AnnouncementPriority.USER_REQUESTED,
+			describe_best_move(variation, result.fen),
+			kind=FeedbackKind.USER_QUERY,
 		)
 		return True
 
@@ -4152,7 +4166,7 @@ class ChessDialog(wx.Dialog):
 				self._announce("It is the engine's turn.")
 				return
 			self.workspace_session.submit_real_move(uci)
-			self._announce(f"Submitted best move {result.variations[0].san_moves[0]}.")
+			self._announce(f"Submitted {describe_move(describe_uci_line(result.fen, (uci,))[0])}.")
 		except (PolicyError, ValueError):
 			self._announce("Playing the best move is unavailable in this position.")
 
@@ -4161,23 +4175,22 @@ class ChessDialog(wx.Dialog):
 			return
 		if result.status is AnalysisStatus.PROVISIONAL:
 			if result.variations:
-				self.engine_status.SetLabel(f"Provisional. {format_variation(result.variations[0], 'minimal')}")
+				self.engine_status.SetLabel(f"Preliminary result: {format_variation(result.variations[0], result.fen, verbosity='minimal')}")
 			return
 		self.engine_status.SetLabel(result.status.value.replace("_", " ").capitalize())
 		if result.status is AnalysisStatus.ERROR:
 			self._pending_engine_action = None
-			self._announce(format_engine_error(result.error.code) if result.error else "Engine analysis failed.")
+			self._announce(describe_engine_error(result.error.code) if result.error else "Engine analysis failed.")
 			return
 		if result.status is AnalysisStatus.CANCELLED:
 			self._pending_engine_action = None
-			self._announce("Engine analysis cancelled.")
+			self._announce("Analysis stopped.")
 			return
 		self._analysis_result = result
-		self.engine_results.Set([format_variation(variation, "standard") for variation in result.variations])
+		self.engine_results.Set([format_variation(variation, result.fen) for variation in result.variations])
 		if not result.variations:
 			self._announce("Analysis complete, but the engine returned no candidate line.")
 			return
-		depth = result.depth if result.depth is not None else "unavailable"
 		pending_action = self._pending_engine_action
 		self._pending_engine_action = None
 		if pending_action == "evaluation":
@@ -4190,9 +4203,8 @@ class ChessDialog(wx.Dialog):
 			self._play_best_move()
 			return
 		self._announce(
-			f"Analysis complete. Depth {depth}. {len(result.variations)} candidate moves. "
-			f"{format_variation(result.variations[0], verbosity)}",
-
+			f"Analysis complete. {len(result.variations)} candidate moves available. "
+			f"{format_variation(result.variations[0], result.fen, verbosity=verbosity)}",
 		)
 
 	def _select_engine_variation(self, _event: wx.CommandEvent) -> None:
@@ -4220,12 +4232,19 @@ class ChessDialog(wx.Dialog):
 				base_node_id=self._analysis_branch.current_node_id if branch_result else None,
 			)
 			self._show_engine_line(viewer)
-			self._announce(format_variation(variation, "detailed"))
+			self._announce(format_variation(variation, result.fen, verbosity="detailed"))
 		except StaleVariationError:
 			self._announce("This engine variation is no longer available.")
 		except ValueError:
 			log.exception("Could not select the engine variation")
 			self._announce("Unable to open this engine variation.")
+
+	def _describe_variation_step(self, san: str, *, color: str) -> str:
+		"""Name the inspected line move from its own record when the viewer has one."""
+		record = getattr(self._variation_navigator, "current_move", None)
+		if record is not None and record.san == san:
+			return describe_move(record)
+		return describe_san(san, color=color)
 
 	def _step_variation_forward(self) -> None:
 		if self._variation_navigator is None:
@@ -4241,14 +4260,15 @@ class ChessDialog(wx.Dialog):
 			)
 			move = self._variation_navigator.move_forward()
 			if move is None:
-				self._announce("End of this principal variation.")
+				self._announce("End of the suggested line.")
 				return
 			self._render_all()
-			self._announce(f"Variation move: {move}.")
+			color = "black" if self._display_board.side_to_move == "white" else "white"
+			self._announce(f"{self._describe_variation_step(move, color=color)}.")
 		except StaleVariationError:
 			self._variation_navigator = None
 			self._render_all()
-			self._announce("The board changed. This variation is no longer available.")
+			self._announce("The board changed. This line is no longer available.")
 
 	def _step_variation_backward(self) -> None:
 		if self._variation_navigator is None:
@@ -4264,14 +4284,15 @@ class ChessDialog(wx.Dialog):
 			)
 			move = self._variation_navigator.move_backward()
 			if move is None:
-				self._announce("At the start of this principal variation.")
+				self._announce("At the start of the suggested line.")
 				return
 			self._render_all()
-			self._announce(f"Back one move: {move}.")
+			color = self._display_board.side_to_move
+			self._announce(f"Back one move: {self._describe_variation_step(move, color=color)}.")
 		except StaleVariationError:
 			self._variation_navigator = None
 			self._render_all()
-			self._announce("The board changed. This variation is no longer available.")
+			self._announce("The board changed. This line is no longer available.")
 
 	def _return_from_line_preview(self) -> bool:
 		viewer = self._variation_navigator

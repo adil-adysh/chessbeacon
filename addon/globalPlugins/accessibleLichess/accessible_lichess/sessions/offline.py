@@ -8,7 +8,7 @@ from dataclasses import dataclass, replace
 
 import chess
 
-from ..chess_core.board import BoardState, MoveRecord, _record_move
+from ..chess_core.board import BoardState, MoveRecord, record_move
 from ..offline.clock import GameClock
 from ..offline.game_settings import GameSettings, OpponentKind
 from ..policies.capabilities import Capability, GameContext, PolicyAction
@@ -416,7 +416,7 @@ class OfflineGameSession:
 		moves = tuple(move.uci() for move in self._board.board.move_stack)
 		history: list[MoveRecord] = []
 		for move in self._board.board.move_stack:
-			history.append(_record_move(board, move))
+			history.append(record_move(board, move))
 			board.push(move)
 		return moves, tuple(history)
 

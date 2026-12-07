@@ -44,13 +44,6 @@ from ..engine.branch import AnalysisBranch, AnalysisNode
 from ..engine.controller import EngineAnalysisController
 from ..engine.exploration import EngineExplorationService
 from ..engine.models import AnalysisResult, AnalysisStatus, EngineOptions, ExplorationResult
-from ..engine.presentation import (
-	format_engine_error,
-	format_evaluation,
-	format_variation,
-	speak_san_move,
-	variation_by_rank,
-)
 from ..engine.service import EngineService
 from ..engine.variation import VariationNavigator, legal_variation_moves
 from ..lichess.broadcast_stream import BroadcastRoundStreamService
@@ -78,7 +71,6 @@ from ..policies.capabilities import Capability, GameContext, PolicyAction, Polic
 from ..policies.service import PolicyRequest
 from ..presentation.announcements import (
 	format_coordinate_move,
-	format_history_move,
 	format_move_announcement,
 	format_square,
 	square_accessible_name,
@@ -88,18 +80,30 @@ from ..presentation.connection_status import (
 	plan_pgn_export_message,
 	plan_spectator_connection_announcement,
 )
+from ..presentation.engine_feedback import (
+	describe_best_move,
+	describe_engine_error,
+	describe_exploration_line,
+	describe_exploration_request,
+	describe_exploration_summary,
+	describe_feedback_error,
+	describe_line_details,
+	format_evaluation,
+	format_variation,
+	variation_by_rank,
+)
 from ..presentation.inspection import describe_inspection
+from ..presentation.move_speech import describe_move, format_history_move
+from ..presentation.position_subject import last_move_of_display
 from ..presentation.spectator_live import plan_spectator_live_announcement
 from ..presentation.speech import (
 	AnnouncementCategory,
 	AnnouncementPriority,
+	FeedbackKind,
 	SpeechCoordinator,
 	SpeechEvent,
-	format_exploration_line,
-	format_exploration_request,
-	format_exploration_summary,
+	feedback_level,
 	format_interaction_mode,
-	format_line_details,
 )
 from ..sessions.spectator import (
 	SpectatorAnalysisPositionSource,
@@ -1423,9 +1427,9 @@ class WatchGameDialog(wx.Dialog):
 			cycle_engine_variation=self._cycle_engine_variation,
 			stop_analysis=self._stop_workspace_analysis,
 			leave_line_preview=self._return_from_line_preview,
-			format_line_summary=format_exploration_line,
+			format_line_summary=self._describe_line_summary,
 			format_inspection=describe_inspection,
-			format_line_details=format_line_details,
+			format_line_details=self._describe_line_details,
 			fallback=self._execute_source_semantic_action,
 			policy_revision=lambda: self.analysis_source.policy_service.revision,
 			diagnostic_sink=self.analysis_job_manager.diagnostic_sink,
@@ -1578,8 +1582,8 @@ class WatchGameDialog(wx.Dialog):
 					revision=snapshot.revision,
 				)
 			else:
-				move = self.cursor.last_move_record
-				move_text = speak_san_move(move.san) if move is not None else (snapshot.last_move or None)
+				move = self._display_last_move()
+				move_text = describe_move(move) if move is not None else (snapshot.last_move or None)
 				announcement = plan_spectator_live_announcement(
 					game_id=snapshot.game_id,
 					revision=snapshot.revision,
@@ -1727,6 +1731,32 @@ class WatchGameDialog(wx.Dialog):
 			display_kind,
 		)
 
+	def _derive_display_board(self) -> BoardState:
+		"""Keep the move stack when the displayed subject has one, so last-move speech matches."""
+		if self._variation_navigator is not None:
+			return BoardState(self._variation_navigator.board)
+		if self._analysis_branch is not None and self._analysis_mode_state.mode is InteractionMode.ANALYZE:
+			return BoardState(self._analysis_branch.board)
+		return BoardState(self._derive_display_position().position.fen)
+
+	def _display_last_move(self):
+		"""The move before the displayed position, from that position's own subject."""
+		return last_move_of_display(
+			self._display_board,
+			kind=self._derive_display_position().kind,
+			cursor_move=self.cursor.last_move_record,
+		)
+
+	def _analysis_root_fen(self) -> str | None:
+		result = self._analysis_result
+		return result.fen if result is not None else None
+
+	def _describe_line_summary(self, line) -> str:
+		return describe_exploration_line(line, self._analysis_root_fen())
+
+	def _describe_line_details(self, line) -> str:
+		return describe_line_details(line, self._analysis_root_fen())
+
 	def _is_displaying_live_source(self) -> bool:
 		if not self.cursor.position_available:
 			return False
@@ -1746,7 +1776,7 @@ class WatchGameDialog(wx.Dialog):
 		except RuntimeError:
 			return
 		display = self._derive_display_position()
-		self._display_board = BoardState(display.position.fen)
+		self._display_board = self._derive_display_board()
 		if self._variation_navigator is not None:
 			view_text = f"Temporary engine variation, ply {self._variation_navigator.current_ply}. "
 		elif self._analysis_branch is not None and self._analysis_mode_state.mode is InteractionMode.ANALYZE:
@@ -1761,10 +1791,9 @@ class WatchGameDialog(wx.Dialog):
 			board = self._display_board.board
 			view_text = f"Engine analysis position, move {board.fullmove_number}, {'white' if board.turn else 'black'} to move."
 		else:
-			move = self.cursor.last_move_record
+			move = self._display_last_move()
 			if move is not None:
-				move_number = self._position_move_number(view.fen)
-				view_text = format_history_move(move_number, move)
+				view_text = format_history_move(move)
 			elif view.history_available:
 				view_text = "Starting position."
 			else:
@@ -1961,8 +1990,7 @@ class WatchGameDialog(wx.Dialog):
 			return
 		self._announce(
 			format_square(self._display_board, coordinate),
-			category=AnnouncementCategory.USER_REQUESTED,
-			priority=AnnouncementPriority.USER_REQUESTED,
+			kind=FeedbackKind.USER_QUERY,
 		)
 
 	def _activate_analysis_square(self) -> None:
@@ -2064,8 +2092,7 @@ class WatchGameDialog(wx.Dialog):
 		elif action.name == "announce_square":
 			self._announce(
 				format_square(self._display_board, self._focused_square),
-				category=AnnouncementCategory.USER_REQUESTED,
-				priority=AnnouncementPriority.USER_REQUESTED,
+				kind=FeedbackKind.USER_QUERY,
 			)
 		elif action.name == "announce_last_move":
 			self._announce_last_move()
@@ -2125,8 +2152,12 @@ class WatchGameDialog(wx.Dialog):
 		if result.document is not None:
 			present_move_document(result.document, self._announce)
 			return
-		if result.message:
-			self._announce(result.message)
+		message = result.message
+		if result.move is not None:
+			description = describe_move(result.move)
+			message = f"{message} {description}." if message else f"{description}."
+		if message:
+			self._announce(message)
 
 	def _line_history(self) -> LineHistory:
 		"""Moves already played before the selected line, from the exported spectator history."""
@@ -2250,7 +2281,7 @@ class WatchGameDialog(wx.Dialog):
 			)
 			if request.line_count is not None:
 				count = request.line_count
-				request_speech = format_exploration_request(
+				request_speech = describe_exploration_request(
 					(), plies, line_count=count, continued_from_ply=origin.continued_from_ply
 				)
 				self.analysis_orchestrator.start_exploration(
@@ -2268,7 +2299,7 @@ class WatchGameDialog(wx.Dialog):
 				)
 			else:
 				rank_path = request.rank_path
-				request_speech = format_exploration_request(
+				request_speech = describe_exploration_request(
 					rank_path, plies, continued_from_ply=origin.continued_from_ply
 				)
 				self.analysis_orchestrator.start_exploration(
@@ -2287,7 +2318,7 @@ class WatchGameDialog(wx.Dialog):
 			self._announce(request_speech, category=AnnouncementCategory.APPLICATION_STATE)
 			return True
 		except (PolicyError, ValueError, RuntimeError) as error:
-			self._announce(str(error))
+			self._announce(describe_feedback_error(error))
 			return False
 
 	def _analyze_branch_position(self, action: str, rank: int = 1) -> bool:
@@ -2332,7 +2363,7 @@ class WatchGameDialog(wx.Dialog):
 			)
 			return True
 		except (PolicyError, ValueError, RuntimeError) as error:
-			self._announce(str(error))
+			self._announce(describe_feedback_error(error))
 			return False
 
 	def _stop_branch_analysis(self) -> None:
@@ -2423,11 +2454,11 @@ class WatchGameDialog(wx.Dialog):
 		if disposition is AnalysisResultDisposition.CANCELLED:
 			return
 		if result.status is not AnalysisStatus.COMPLETE:
-			self._announce(format_engine_error(result.error.code) if result.error else "Engine analysis failed.")
+			self._announce(describe_engine_error(result.error.code) if result.error else "Engine analysis failed.")
 			return
 		self.analysis_modes.analysis_workspace.attach_evaluation(branch, result)
 		self._analysis_result = result
-		self.engine_results.Set([format_variation(variation, "standard") for variation in result.variations])
+		self.engine_results.Set([format_variation(variation, result.fen) for variation in result.variations])
 		if result.variations:
 			self.engine_results.SetSelection(0)
 		if action == "play_best":
@@ -2443,10 +2474,18 @@ class WatchGameDialog(wx.Dialog):
 			self._announce(f"Applied {move_result.message} to the analysis branch.")
 			return
 		if action == "evaluation":
-			self._announce(format_evaluation(result.variations[0]) if result.variations else "Evaluation unavailable.")
+			self._announce(
+				format_evaluation(result.variations[0], explicit=True)
+				if result.variations
+				else "Evaluation unavailable."
+			)
 		else:
 			variation = variation_by_rank(result.variations, rank)
-			self._announce(format_variation(variation) if variation else f"Engine candidate {rank} is unavailable.")
+			self._announce(
+				format_variation(variation, result.fen)
+				if variation
+				else f"Choice {rank} is unavailable for this position."
+			)
 
 	def _apply_exploration_result(
 		self,
@@ -2486,7 +2525,7 @@ class WatchGameDialog(wx.Dialog):
 		):
 			return
 		if result.error:
-			self._announce(format_exploration_summary(result))
+			self._announce(describe_exploration_summary(result))
 			return
 		if preview is not None:
 			result = preview.attach_continuation(result)
@@ -2499,7 +2538,7 @@ class WatchGameDialog(wx.Dialog):
 			origin_branch=branch,
 			base_node_id=base_node_id,
 		)
-		self._announce(format_exploration_summary(result))
+		self._announce(describe_exploration_summary(result))
 
 	def _exploration_origin_is_current(
 		self,
@@ -2536,7 +2575,7 @@ class WatchGameDialog(wx.Dialog):
 			self._variation_root_position_id = None
 			self.analysis_source.set_analysis_position(None, None)
 			self._render_position()
-			self._announce(str(error))
+			self._announce(describe_feedback_error(error))
 			return False
 		return True
 
@@ -2554,7 +2593,7 @@ class WatchGameDialog(wx.Dialog):
 			self._variation_root_position_id = None
 			self.analysis_source.set_analysis_position(None, None)
 			self._render_position()
-			self._announce(str(error))
+			self._announce(describe_feedback_error(error))
 			return False
 		return True
 
@@ -2565,7 +2604,7 @@ class WatchGameDialog(wx.Dialog):
 		if result is None:
 			self.engine_results.Clear()
 		else:
-			self.engine_results.Set([format_variation(variation, "standard") for variation in result.variations])
+			self.engine_results.Set([format_variation(variation, result.fen) for variation in result.variations])
 			if result.variations:
 				self.engine_results.SetSelection(0)
 		if (
@@ -2579,11 +2618,18 @@ class WatchGameDialog(wx.Dialog):
 		self,
 		message: str,
 		*,
-		category: AnnouncementCategory = AnnouncementCategory.GAME_EVENT,
-		priority: AnnouncementPriority = AnnouncementPriority.NORMAL,
+		category: AnnouncementCategory | None = None,
+		priority: AnnouncementPriority | None = None,
+		kind: FeedbackKind | None = None,
 		event_id: str | None = None,
 		revision: int | str | None = None,
 	) -> None:
+		if kind is not None:
+			kind_category, kind_priority = feedback_level(kind)
+			category = kind_category if category is None else category
+			priority = kind_priority if priority is None else priority
+		category = AnnouncementCategory.GAME_EVENT if category is None else category
+		priority = AnnouncementPriority.NORMAL if priority is None else priority
 		self._speech.announce(
 			SpeechEvent(
 				text=message,
@@ -2652,53 +2698,54 @@ class WatchGameDialog(wx.Dialog):
 
 	def _announce_view(self) -> None:
 		view = self.cursor.view
-		move = self.cursor.last_move_record
+		move = self._display_last_move()
 		if move is not None:
-			self._announce(format_history_move(self._position_move_number(view.fen), move))
+			self._announce(format_history_move(move), kind=FeedbackKind.USER_QUERY)
 		elif view.history_available:
-			self._announce("Starting position.")
+			self._announce("Starting position.", kind=FeedbackKind.USER_QUERY)
 		elif view.following_live:
-			self._announce(f"Latest available position: move {view.full_move_number}, {view.side_to_move} to move.")
+			self._announce(
+				f"Latest available position: move {view.full_move_number}, {view.side_to_move} to move.",
+				kind=FeedbackKind.USER_QUERY,
+			)
 		else:
-			self._announce("Move details are unavailable for this position.")
-
-	@staticmethod
-	def _position_move_number(fen: str) -> int:
-		board = BoardState(fen).board
-		return board.fullmove_number - (1 if board.turn == chess.WHITE else 0)
+			self._announce("Move details are unavailable for this position.", kind=FeedbackKind.USER_QUERY)
 
 	def _announce_last_move(self) -> None:
-		move = self.cursor.last_move_record
+		move = self._display_last_move()
 		if move is not None:
-			self._announce(format_move_announcement(move, self._display_board))
-		elif self.cursor.view.following_live and self._last_snapshot and self._last_snapshot.last_move:
-			self._announce(format_coordinate_move(self._last_snapshot.last_move))
+			self._announce(format_move_announcement(move, self._display_board), kind=FeedbackKind.USER_QUERY)
+		elif self._last_snapshot is not None and self._last_snapshot.fen == self._display_board.fen and self._last_snapshot.last_move:
+			self._announce(format_coordinate_move(self._last_snapshot.last_move), kind=FeedbackKind.USER_QUERY)
 		else:
-			self._announce("Last move details are unavailable for this position.")
+			self._announce("Last move details are unavailable for this position.", kind=FeedbackKind.USER_QUERY)
 
 	def _announce_capture(self) -> None:
-		move = self.cursor.last_move_record
+		move = self._display_last_move()
 		if move is not None and move.captured_piece:
-			self._announce(f"Captured {move.captured_piece}.")
+			self._announce(f"Captured {move.captured_piece}.", kind=FeedbackKind.USER_QUERY)
 		elif move is not None:
-			self._announce("No piece was captured on the last move.")
-		elif self.cursor.view.following_live and self._last_snapshot is not None:
+			self._announce("No piece was captured on the last move.", kind=FeedbackKind.USER_QUERY)
+		elif self._last_snapshot is not None and self._last_snapshot.fen == self._display_board.fen:
 			if self._last_snapshot.last_move_capture is True:
-				self._announce("A piece was captured on the last move.")
+				self._announce("A piece was captured on the last move.", kind=FeedbackKind.USER_QUERY)
 			elif self._last_snapshot.last_move_capture is False:
-				self._announce("No piece was captured on the last move.")
+				self._announce("No piece was captured on the last move.", kind=FeedbackKind.USER_QUERY)
 			else:
-				self._announce("Capture details are unavailable for the last move.")
+				self._announce("Capture details are unavailable for the last move.", kind=FeedbackKind.USER_QUERY)
 		else:
-			self._announce("Capture details are unavailable for the last move.")
+			self._announce("Capture details are unavailable for the last move.", kind=FeedbackKind.USER_QUERY)
 
 	def _announce_legal_moves(self, *, captures_only: bool) -> None:
 		moves = legal_variation_moves(self._display_board.board, self._focused_square, captures_only=captures_only)
 		if moves:
 			label = "Legal captures" if captures_only else "Legal moves"
-			self._announce(f"{label} from {self._focused_square}: " + ", ".join(moves))
+			self._announce(f"{label} from {self._focused_square}: " + ", ".join(moves), kind=FeedbackKind.USER_QUERY)
 		else:
-			self._announce("No legal captures." if captures_only else "No legal moves from this square.")
+			self._announce(
+				"No legal captures." if captures_only else "No legal moves from this square.",
+				kind=FeedbackKind.USER_QUERY,
+			)
 
 	def _flip_board(self) -> None:
 		self._white_at_bottom = not self._white_at_bottom
@@ -2712,11 +2759,12 @@ class WatchGameDialog(wx.Dialog):
 	def _announce_clock(self) -> None:
 		snapshot = self._last_snapshot
 		if snapshot is None or snapshot.white_centiseconds is None or snapshot.black_centiseconds is None:
-			self._announce("Clock information is unavailable for this position.")
+			self._announce("Clock information is unavailable for this position.", kind=FeedbackKind.USER_QUERY)
 			return
 		self._announce(
 			f"White {self._format_clock(snapshot.white_centiseconds)}. "
-			f"Black {self._format_clock(snapshot.black_centiseconds)}."
+			f"Black {self._format_clock(snapshot.black_centiseconds)}.",
+			kind=FeedbackKind.USER_QUERY,
 		)
 
 	def _cycle_piece(self, symbol: str, *, reverse: bool) -> None:
@@ -2733,8 +2781,7 @@ class WatchGameDialog(wx.Dialog):
 				self._focus_square(square)
 				self._announce(
 					square_accessible_name(self._display_board, square),
-					category=AnnouncementCategory.USER_REQUESTED,
-					priority=AnnouncementPriority.USER_REQUESTED,
+					kind=FeedbackKind.USER_QUERY,
 				)
 				return
 		self._announce(f"No {symbol} piece is on the board.")
@@ -2755,7 +2802,7 @@ class WatchGameDialog(wx.Dialog):
 				f"Analyzing viewed position, move {position_board.fullmove_number}."
 			)
 		except PolicyError as error:
-			self._announce(str(error))
+			self._announce(describe_feedback_error(error))
 		except (OSError, RuntimeError, ValueError):
 			log.exception("Could not start spectator engine analysis")
 			self._announce("Unable to start engine analysis. Check the engine path and settings.")
@@ -2818,7 +2865,10 @@ class WatchGameDialog(wx.Dialog):
 		if result is None or result.status is not AnalysisStatus.COMPLETE or not self.engine_controller.is_result_current(result):
 			if pending_action and self.engine_controller.auto_analysis_enabled:
 				self._pending_engine_action = pending_action
-				self._announce("Engine analysis is running. Your request will be announced when it finishes.")
+				self._announce(
+					"Engine analysis is running. Your request will be announced when it finishes.",
+					kind=FeedbackKind.BACKGROUND_PROGRESS,
+				)
 			else:
 				self._announce("No current engine analysis is available for this viewed position.")
 			return None
@@ -2828,9 +2878,8 @@ class WatchGameDialog(wx.Dialog):
 		result = self._current_result(pending_action="evaluation")
 		if result and result.variations:
 			self._announce(
-				f"Viewed position evaluation: {format_evaluation(result.variations[0])}",
-				category=AnnouncementCategory.USER_REQUESTED,
-				priority=AnnouncementPriority.USER_REQUESTED,
+				format_evaluation(result.variations[0], explicit=True),
+				kind=FeedbackKind.USER_QUERY,
 			)
 			return True
 		return self._pending_engine_action == "evaluation"
@@ -2845,16 +2894,15 @@ class WatchGameDialog(wx.Dialog):
 		variation = variation_by_rank(result.variations, rank)
 		if variation is None:
 			self._announce(
-				f"Only {len(result.variations)} candidate moves are available for this position; best {rank} is unavailable."
+				f"Only {len(result.variations)} candidate moves are available for this position; choice {rank} is unavailable."
 			)
 			return False
 		if not variation.san_moves:
-			self._announce(f"Candidate move {rank} is unavailable.")
+			self._announce(f"Choice {rank} is unavailable.")
 			return False
 		self._announce(
-			f"Best move {rank}: {speak_san_move(variation.san_moves[0])}. {format_evaluation(variation)}",
-			category=AnnouncementCategory.USER_REQUESTED,
-			priority=AnnouncementPriority.USER_REQUESTED,
+			describe_best_move(variation, result.fen),
+			kind=FeedbackKind.USER_QUERY,
 		)
 		return True
 
@@ -2864,13 +2912,13 @@ class WatchGameDialog(wx.Dialog):
 		self.analysis_status.SetLabel(result.status.value.replace("_", " ").capitalize())
 		if result.status is AnalysisStatus.ERROR:
 			self._pending_engine_action = None
-			self._announce(format_engine_error(result.error.code) if result.error else "Engine analysis failed.")
+			self._announce(describe_engine_error(result.error.code) if result.error else "Engine analysis failed.")
 		elif result.status is AnalysisStatus.CANCELLED:
 			self._pending_engine_action = None
-			self._announce("Engine analysis cancelled.")
+			self._announce("Analysis stopped.")
 		elif result.variations:
 			self._analysis_result = result
-			self.engine_results.Set([format_variation(line) for line in result.variations])
+			self.engine_results.Set([format_variation(line, result.fen) for line in result.variations])
 			pending_action = self._pending_engine_action
 			self._pending_engine_action = None
 			if pending_action == "evaluation":
@@ -2879,7 +2927,7 @@ class WatchGameDialog(wx.Dialog):
 			if pending_action and pending_action.startswith("best_move:"):
 				self._announce_best_move(int(pending_action.split(":", 1)[1]))
 				return
-			self._announce(f"Spectator-position analysis complete. {format_variation(result.variations[0])}")
+			self._announce(f"Analysis complete. {format_variation(result.variations[0], result.fen)}")
 		else:
 			self._announce("Engine analysis returned no candidate lines.")
 
@@ -2904,7 +2952,7 @@ class WatchGameDialog(wx.Dialog):
 				base_node_id=self._analysis_branch.current_node_id if branch_result else None,
 			)
 			self._show_engine_line(viewer)
-			self._announce(format_variation(variation, "detailed"))
+			self._announce(format_variation(variation, result.fen, verbosity="detailed"))
 		except ValueError:
 			log.exception("Could not select the engine variation")
 			self._announce("Unable to open this engine variation.")

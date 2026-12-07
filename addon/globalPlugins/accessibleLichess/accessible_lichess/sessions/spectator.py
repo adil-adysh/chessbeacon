@@ -97,20 +97,6 @@ class SpectatorCursor:
 	def position_id(self) -> str:
 		return self.view.position_id
 
-	@property
-	def last_move_record(self):
-		with self._lock:
-			if self._viewed_ply is None:
-				ply = self._snapshot.turns if self._snapshot is not None else 0
-			else:
-				ply = self._viewed_ply
-			if not self._history_available or ply <= 0 or ply > len(self._moves):
-				return None
-			board = chess.Board(self._fens[ply - 1])
-			move = chess.Move.from_uci(self._moves[ply - 1])
-			from ..chess_core.board import _record_move
-			return _record_move(board, move)
-
 	def subscribe_position_changes(self, listener: Callable[[], None]) -> Callable[[], None]:
 		with self._lock:
 			self._listeners.append(listener)

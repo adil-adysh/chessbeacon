@@ -36,20 +36,48 @@ def _sans(moves: Iterable[str]) -> tuple[str, ...]:
 	return result
 
 
-def numbered_moves(moves: Iterable[str], *, fullmove: int = 1, side: str = "white") -> tuple[str, ...]:
-	"""Format half-moves as `12. Nf3` / `12... Nc6`, continuing the numbering."""
+def number_moves(
+	moves: Iterable[str],
+	*,
+	fullmove: int = 1,
+	side: str = "white",
+) -> tuple[MoveEntry, ...]:
+	"""Assign each half-move its fullmove number and moving color."""
 	_validate(fullmove, side)
-	labels: list[str] = []
+	entries: list[MoveEntry] = []
 	white_to_move = side == "white"
 	current = fullmove
 	for move in _sans(moves):
-		labels.append(f"{current}. {move}" if white_to_move else f"{current}... {move}")
+		entries.append(MoveEntry(current, "white" if white_to_move else "black", move))
 		if white_to_move:
 			white_to_move = False
 		else:
 			white_to_move = True
 			current += 1
-	return tuple(labels)
+	return tuple(entries)
+
+
+@dataclass(frozen=True)
+class MoveEntry:
+	"""One half-move with the two facts a reader needs: its number and its color."""
+
+	fullmove: int
+	color: str
+	san: str
+
+	def __post_init__(self) -> None:
+		_validate(self.fullmove, self.color)
+
+
+@dataclass(frozen=True)
+class MoveSection:
+	heading: str
+	entries: tuple[MoveEntry, ...]
+
+	def __post_init__(self) -> None:
+		if not isinstance(self.heading, str) or not self.heading.strip():
+			raise ValueError("A move section needs a heading")
+		object.__setattr__(self, "entries", tuple(self.entries))
 
 
 @dataclass(frozen=True)
@@ -127,26 +155,20 @@ class MoveDocument:
 		_validate(self.first_fullmove, self.first_side)
 
 	@property
-	def sections(self) -> tuple[tuple[str, tuple[str, ...]], ...]:
-		"""Heading and numbered moves; a line from the first move is a single section."""
+	def sections(self) -> tuple[MoveSection, ...]:
+		"""Heading and numbered entries; a line from the first move is a single section."""
 		if not self.previous_moves:
-			line = numbered_moves(
-				self.line_moves,
-				fullmove=self.first_fullmove,
-				side=self.first_side,
+			return (
+				MoveSection(
+					"Current line",
+					number_moves(self.line_moves, fullmove=self.first_fullmove, side=self.first_side),
+				),
 			)
-			return (("Current line", line),)
 		fullmove, side = _advance(self.first_fullmove, self.first_side, len(self.previous_moves))
 		return (
-			(
+			MoveSection(
 				"Previous moves",
-				numbered_moves(self.previous_moves, fullmove=self.first_fullmove, side=self.first_side),
+				number_moves(self.previous_moves, fullmove=self.first_fullmove, side=self.first_side),
 			),
-			("Current line", numbered_moves(self.line_moves, fullmove=fullmove, side=side)),
+			MoveSection("Current line", number_moves(self.line_moves, fullmove=fullmove, side=side)),
 		)
-
-	@property
-	def plain_text(self) -> str:
-		"""Line-oriented text form, used when the browseable view is unavailable."""
-		blocks = [f"{heading}\n" + "\n".join(moves) for heading, moves in self.sections]
-		return "\n\n".join(blocks)

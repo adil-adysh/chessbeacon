@@ -310,9 +310,13 @@ def test_branch_navigation_and_staged_line_steps_use_the_shared_coordinator() ->
 	line = type("Line", (), {"rank_path": (2,), "san_moves": ("d4",), "uci_moves": ("d2d4",)})()
 	workspace.analysis_modes.set_exploration_lines((line,))
 	assert workspace.dispatch(BoardCommand("analysis_select_line", "2")).message == "line 2: d4"
-	assert workspace.dispatch(BoardCommand("analysis_next_line")).message == "Ply 1 of 1. pawn to d4."
+	stepped = workspace.dispatch(BoardCommand("analysis_next_line"))
+	assert stepped.message == "Move 1 of 1 of this engine line."
+	assert stepped.move is not None and stepped.move.san == "d4"
 	assert branch.current_node.san is None
-	assert workspace.dispatch(BoardCommand("analysis_prev_line")).message == "Ply 0 of 1. Undid pawn to d4."
+	undone = workspace.dispatch(BoardCommand("analysis_prev_line"))
+	assert undone.message == "Move 0 of 1 of this engine line. Undid:"
+	assert undone.move is not None and undone.move.san == "d4"
 	assert branch.current_node.san is None
 	assert workspace.dispatch(BoardCommand("analysis_insert_line")).accepted
 	assert branch.current_node.san == "d4"
@@ -405,7 +409,7 @@ def test_line_preview_runs_in_view_and_requires_explicit_analyze_insertion() -> 
 		(line,), root_fen=source.fen, position_id=source.cursor_id
 	)
 	assert workspace.dispatch(BoardCommand("analysis_select_line", "1")).accepted
-	assert workspace.dispatch(BoardCommand("analysis_next_line")).message == "Ply 1 of 1. pawn to e4."
+	assert workspace.dispatch(BoardCommand("analysis_next_line")).message == "Move 1 of 1 of this engine line."
 	assert workspace.dispatch(BoardCommand("analysis_read_line")).message == "e4"
 	assert workspace.dispatch(BoardCommand("analysis_insert_line")).accepted is False
 	assert workspace.analysis_modes.active_branch is None
@@ -453,9 +457,15 @@ def test_read_line_returns_a_move_document_with_previous_moves_and_the_line() ->
 
 	assert result.message == "Nf3 Nc6"
 	assert result.document is not None
-	assert [heading for heading, _moves in result.document.sections] == ["Previous moves", "Current line"]
-	assert result.document.sections[0][1] == ("1. e4", "1... e5")
-	assert result.document.sections[1][1] == ("2. Nf3", "2... Nc6")
+	assert [section.heading for section in result.document.sections] == ["Previous moves", "Current line"]
+	assert tuple((entry.fullmove, entry.color, entry.san) for entry in result.document.sections[0].entries) == (
+		(1, "white", "e4"),
+		(1, "black", "e5"),
+	)
+	assert tuple((entry.fullmove, entry.color, entry.san) for entry in result.document.sections[1].entries) == (
+		(2, "white", "Nf3"),
+		(2, "black", "Nc6"),
+	)
 
 
 def test_read_line_without_known_history_is_one_heading() -> None:
@@ -468,7 +478,11 @@ def test_read_line_without_known_history_is_one_heading() -> None:
 	result = workspace.dispatch(BoardCommand("analysis_read_line"))
 
 	assert result.document is not None
-	assert result.document.sections == (("Current line", ("1. e4",)),)
+	assert len(result.document.sections) == 1
+	assert result.document.sections[0].heading == "Current line"
+	assert tuple((entry.fullmove, entry.color, entry.san) for entry in result.document.sections[0].entries) == (
+		(1, "white", "e4"),
+	)
 
 
 def test_read_line_details_keeps_its_spoken_report() -> None:

@@ -25,9 +25,9 @@ def plan_account_connection_announcement(
 	if previous == current:
 		return None
 	if current == "reconnecting":
-		text = "Lichess account stream disconnected. Reconnecting."
+		text = "Lost connection to Lichess. Reconnecting."
 	elif current == "connected" and previous == "reconnecting":
-		text = "Lichess account stream reconnected."
+		text = "Reconnected to Lichess."
 	elif current == "failed":
 		if terminal_reason == "authentication":
 			text = "Lichess sign-in is no longer valid. Sign in again, then refresh challenges and games."

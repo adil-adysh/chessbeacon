@@ -4,7 +4,6 @@ from uuid import uuid4
 
 from ..chess_core.board import BoardState, resolve_move_notation
 from ..engine.branch import AnalysisNode
-from ..engine.presentation import speak_san_move
 from ..policies.capabilities import Capability, GameContext, PolicyError
 from .analysis_modes import AnalysisModeCoordinator
 from .commands import INSPECTION_ARITY, BoardCommand, CommandKind, CommandResult, NavigationEffect
@@ -604,19 +603,18 @@ class BoardWorkspaceSession:
 				if at_boundary:
 					message = "End of this engine line." if name == "analysis_next_line" else "At the start of this engine line."
 					return CommandResult(False, False, message)
-				move = (
+				record = (
 					self.analysis_modes.next_line_move()
 					if name == "analysis_next_line"
 					else self.analysis_modes.previous_line_move()
 				)
-				if move is None:
+				if record is None:
 					message = "End of this engine line." if name == "analysis_next_line" else "At the start of this engine line."
 					return CommandResult(False, False, message)
-				san = speak_san_move(move)
-				progress = f"Ply {viewer.current_ply} of {len(viewer.selected_line.uci_moves)}"
+				progress = f"Move {viewer.current_ply} of {len(viewer.selected_line.uci_moves)} of this engine line."
 				if name == "analysis_prev_line":
-					return CommandResult(True, True, f"{progress}. Undid {san}.")
-				return CommandResult(True, True, f"{progress}. {san}.")
+					return CommandResult(True, True, f"{progress} Undid:", move=record)
+				return CommandResult(True, True, progress, move=record)
 			if self.analysis_modes.mode_state.mode is InteractionMode.ANALYZE:
 				self._require_valid_branch_context()
 			return self._as_result(self._cycle_engine_variation(name == "analysis_next_line"))

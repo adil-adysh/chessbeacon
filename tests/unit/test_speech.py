@@ -12,8 +12,10 @@ from addon.globalPlugins.accessibleLichess.accessible_lichess.engine.models impo
 from addon.globalPlugins.accessibleLichess.accessible_lichess.presentation.speech import (
 	AnnouncementCategory,
 	AnnouncementPriority,
+	FeedbackKind,
 	SpeechCoordinator,
 	SpeechEvent,
+	feedback_level,
 	format_exploration_line,
 	format_exploration_request,
 	format_exploration_summary,
@@ -33,6 +35,28 @@ def event(
 	return SpeechEvent(text, category, priority, "test", session, revision, event_id)
 
 
+def test_interaction_kind_infers_the_same_category_and_priority_everywhere() -> None:
+	assert feedback_level(FeedbackKind.USER_QUERY) == (
+		AnnouncementCategory.USER_REQUESTED,
+		AnnouncementPriority.USER_REQUESTED,
+	)
+	assert feedback_level(FeedbackKind.MOVE_EVENT) == (
+		AnnouncementCategory.GAME_EVENT,
+		AnnouncementPriority.NORMAL,
+	)
+	assert feedback_level(FeedbackKind.BACKGROUND_PROGRESS) == (
+		AnnouncementCategory.BACKGROUND,
+		AnnouncementPriority.BACKGROUND,
+	)
+	assert feedback_level(FeedbackKind.CRITICAL_RESULT) == (
+		AnnouncementCategory.GAME_EVENT,
+		AnnouncementPriority.CRITICAL,
+	)
+
+
+START = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
+
+
 def test_mode_and_exploration_speech_is_concise_and_partial_is_explicit() -> None:
 	line = ExplorationLineResult(
 		rank_path=(2, 1), uci_moves=("d2d4",), san_moves=("d4",), final_fen="fen",
@@ -42,24 +66,25 @@ def test_mode_and_exploration_speech_is_concise_and_partial_is_explicit() -> Non
 	result = ExplorationResult("job", "branch-position", (line,), 4, False, requested_count=3, available_count=1)
 
 	assert format_interaction_mode(InteractionMode.ANALYZE) == "Analyze mode."
-	assert format_exploration_summary(result) == (
-		"Found 1 of 3 requested engine lines. Press Alt Shift D to explore. Escape returns to the starting position."
-	)
+	assert format_exploration_summary(result) == "Found 1 of the 3 requested lines."
 	assert format_exploration_line(line) == (
-		"Line 2: d4. White advantage, 0.3 pawns. Depth 18. Partial. Engine returned 1 of 4 requested plies"
+		"Second choice: no move is available. White is slightly better."
 	)
-	assert format_exploration_request((2, 1), 4) == "Exploring rank 2 then rank 1 for 4 plies."
-	assert format_exploration_request((), 8, line_count=4) == "Exploring up to 4 engine lines for 8 plies."
+	assert format_exploration_request((2, 1), 4) == (
+		"Looking 4 moves ahead for the second choice, then the first choice."
+	)
+	assert format_exploration_request((), 8, line_count=4) == "Calculating up to 4 engine lines, looking 8 moves ahead."
 
 
-def test_continued_exploration_speech_names_the_ply_it_continues_from() -> None:
+def test_continued_exploration_speech_names_the_move_it_continues_from() -> None:
 	assert format_exploration_request((1, 2), 4, continued_from_ply=6) == (
-		"Exploring rank 1 then rank 2 for 4 plies. Continuing from the current line position at ply 6."
+		"Looking 4 moves ahead for the first choice, then the second choice. "
+		"Continuing from move 6 of the current line."
 	)
 	assert format_exploration_request((), 8, line_count=2, continued_from_ply=3) == (
-		"Exploring up to 2 engine lines for 8 plies. Continuing from the current line position at ply 3."
+		"Calculating up to 2 engine lines, looking 8 moves ahead. Continuing from move 3 of the current line."
 	)
-	with pytest.raises(ValueError, match="positive ply"):
+	with pytest.raises(ValueError, match="positive move"):
 		format_exploration_request((1,), 4, continued_from_ply=0)
 
 
@@ -196,12 +221,14 @@ def test_same_text_with_distinct_semantic_events_is_announced_twice() -> None:
 
 def test_board_line_speech_accepts_an_ordinary_engine_variation():
 	line = Variation(1, 34, None, ("e2e4",), ("e4",), 18)
-	assert "e4" in format_exploration_line(line)
+	assert format_exploration_line(line, START) == "First choice: White pawn from e2 to e4. White is slightly better."
 
 
 def test_exploration_failure_speech_distinguishes_stage_and_command_deadlines():
 	stage = ExplorationResult("job", "source", (), 4, False, "stage_timeout")
 	command = ExplorationResult("job", "source", (), 4, False, "overall_timeout")
-	assert format_exploration_summary(stage) == "An engine search timed out. Try a lower depth, node limit, or search time."
-	assert format_exploration_summary(command) == "Exploration timed out. Try fewer ranks, fewer lines, or a shorter continuation."
-	assert format_exploration_request((1,), 1) == "Exploring rank 1 for 1 ply."
+	assert format_exploration_summary(stage) == "The engine could not finish calculating this line."
+	assert format_exploration_summary(command) == (
+		"The engine took too long. Try fewer lines or a shorter continuation."
+	)
+	assert format_exploration_request((1,), 1) == "Looking 1 move ahead for the first choice."

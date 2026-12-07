@@ -7,7 +7,7 @@ from typing import TextIO
 import chess
 import chess.pgn
 
-from .board import BoardState, MoveRecord, _record_move
+from .board import BoardState, MoveRecord, record_move
 
 
 class InvalidPGNError(ValueError):
@@ -140,7 +140,7 @@ class PGNReview:
 		board = self._initial_board.copy(stack=False)
 		history: list[MoveRecord] = []
 		for move in self._moves:
-			history.append(_record_move(board, move))
+			history.append(record_move(board, move))
 			board.push(move)
 		return history
 
@@ -158,7 +158,7 @@ class PGNReview:
 		if self._index >= len(self._moves):
 			return None
 		move = self._moves[self._index]
-		record = _record_move(self._board, move)
+		record = record_move(self._board, move)
 		self._board.push(move)
 		self._index += 1
 		return record
@@ -167,7 +167,7 @@ class PGNReview:
 		if self._index == 0:
 			return None
 		move = self._board.pop()
-		record = _record_move(self._board, move)
+		record = record_move(self._board, move)
 		self._index -= 1
 		return record
 

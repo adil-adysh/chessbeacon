@@ -1,15 +1,28 @@
-from dataclasses import dataclass
-from enum import Enum
+from dataclasses import dataclass, replace
 
 import chess
 
 from ..chess_core.board import BoardState, MoveRecord, SquareInfo
+from .move_speech import Verbosity, describe_move, format_history_move
 
-
-class Verbosity(str, Enum):
-	MINIMAL = "minimal"
-	STANDARD = "standard"
-	DETAILED = "detailed"
+__all__ = [
+	"ClockWarningTracker",
+	"PositionAnnouncement",
+	"Verbosity",
+	"format_clock_announcement",
+	"format_coordinate_move",
+	"format_game_status",
+	"format_history_move",
+	"format_move",
+	"format_move_announcement",
+	"format_online_result",
+	"format_pgn_boundary",
+	"format_position",
+	"format_square",
+	"position_announcement",
+	"square_accessible_name",
+	"summary_announcement",
+]
 
 
 @dataclass(frozen=True)
@@ -35,15 +48,12 @@ def position_announcement(board: BoardState, coordinate: str) -> PositionAnnounc
 
 def format_position(announcement: PositionAnnouncement, verbosity: Verbosity = Verbosity.STANDARD) -> str:
 	info = announcement.square
-	if info.piece is None:
-		text = f"No piece on {info.coordinate}."
-	else:
-		text = f"{info.coordinate}, {info.piece}."
+	text = f"{info.coordinate.upper()}, {info.piece or 'empty'}."
 	if verbosity is Verbosity.MINIMAL:
 		return text
 	text += f" {announcement.side_to_move.capitalize()} to move."
 	if announcement.last_move is not None:
-		text += f" Last move: {announcement.last_move.san}."
+		text += f" Last move: {describe_move(announcement.last_move, Verbosity.MINIMAL)}."
 	if announcement.is_checkmate:
 		text += f" {announcement.side_to_move.capitalize()} is checkmated. End of game."
 	elif announcement.is_check:
@@ -55,10 +65,11 @@ def format_position(announcement: PositionAnnouncement, verbosity: Verbosity = V
 
 def format_square(board: BoardState, coordinate: str) -> str:
 	"""Format the concise coordinate and piece announcement used during board navigation."""
-	return format_position(position_announcement(board, coordinate), Verbosity.MINIMAL)
+	return f"{square_accessible_name(board, coordinate)}."
 
 
 def square_accessible_name(board: BoardState, coordinate: str, *, is_move_origin: bool = False) -> str:
+	"""The one spoken and accessible form of a square: coordinate, then occupant."""
 	info = board.describe_square(coordinate)
 	piece = info.piece or "empty"
 	name = f"{coordinate.upper()}, {piece}"
@@ -68,7 +79,7 @@ def square_accessible_name(board: BoardState, coordinate: str, *, is_move_origin
 def summary_announcement(board: BoardState) -> str:
 	text = f"{board.side_to_move.capitalize()} to move."
 	if board.last_move is not None:
-		text += f" Last move: {board.last_move.san}."
+		text += f" Last move: {describe_move(board.last_move, Verbosity.MINIMAL)}."
 	if board.is_checkmate:
 		text += f" {board.side_to_move.capitalize()} is checkmated. End of game."
 	elif board.is_check:
@@ -87,39 +98,20 @@ def format_pgn_boundary(*, forward: bool, has_pgn: bool) -> str:
 def format_move_announcement(move: MoveRecord, board: BoardState, *, action: str = "played") -> str:
 	if action not in ("played", "undone"):
 		raise ValueError("Action must be 'played' or 'undone'")
-	if action == "undone" and move.capture:
-		move_text = f"white capture of the {move.captured_piece} on {move.to_square}" if move.color == "white" else f"black capture of the {move.captured_piece} on {move.to_square}"
-	elif action == "undone":
-		move_text = f"{move.color} {move.moving_piece.removeprefix(move.color + ' ')} move from {move.to_square} to {move.from_square}"
-	elif move.capture:
-		move_text = f"{move.color.capitalize()} captures the {move.captured_piece} on {move.to_square}"
-	else:
-		piece = move.moving_piece.removeprefix(move.color + " ")
-		move_text = f"{move.color.capitalize()} {piece} moves from {move.from_square} to {move.to_square}"
-	if len(move.uci) == 5:
-		promotion = {"q": "queen", "r": "rook", "b": "bishop", "n": "knight"}[move.uci[-1]]
-		move_text += f", promotes to {promotion}"
-	text = f"Undid {move_text}: {move.san}." if action == "undone" else f"{move_text}: {move.san}."
+	described = replace(move, check=move.check and not move.checkmate, checkmate=False) if move.checkmate else move
+	description = describe_move(described, Verbosity.STANDARD)
+	if action == "undone":
+		return f"Undid: {description}."
+	text = f"{description}: {move.san}."
 	if board.is_checkmate:
 		text += f" Checkmate. {board.side_to_move.capitalize()} loses. End of game."
-	elif board.is_check:
-		text += f" {board.side_to_move.capitalize()} king in check."
 	elif board.game_over_reason:
 		text += f" End of game: {board.game_over_reason}."
 	return text
 
 
-def format_history_move(move_number: int, move: MoveRecord) -> str:
-	"""Name a reviewed move by move number, color, and SAN."""
-	return f"{move_number}, {move.color}, {move.san}."
-
-
 def format_move(move: MoveRecord, verbosity: Verbosity = Verbosity.STANDARD) -> str:
-	if verbosity is Verbosity.MINIMAL:
-		return move.san
-	if move.capture:
-		return f"{move.color.capitalize()} captures on {move.to_square}: {move.san}."
-	return f"{move.san}, {move.color} move."
+	return describe_move(move, verbosity)
 
 
 def format_game_status(*, side_to_move: str, status: str, result: str | None = None) -> str:
@@ -174,16 +166,18 @@ def format_coordinate_move(uci: str) -> str:
 def format_clock_announcement(side: str, seconds: float) -> str:
 	if side not in ("white", "black"):
 		raise ValueError("Side must be white or black")
-	seconds = max(seconds, 0)
-	minutes = int(seconds // 60)
-	remaining_seconds = int(seconds % 60)
-	minute_word = "minute" if minutes == 1 else "minutes"
-	second_word = "second" if remaining_seconds == 1 else "seconds"
-	return f"{side.capitalize()} has {minutes} {minute_word} {remaining_seconds} {second_word} remaining."
+	total = max(int(seconds), 0)
+	minutes, remaining_seconds = divmod(total, 60)
+	parts: list[str] = []
+	if minutes:
+		parts.append(f"{minutes} minute" if minutes == 1 else f"{minutes} minutes")
+	if remaining_seconds or not minutes:
+		parts.append(f"{remaining_seconds} second" if remaining_seconds == 1 else f"{remaining_seconds} seconds")
+	return f"{side.capitalize()} has {' and '.join(parts)} remaining."
 
 
 class ClockWarningTracker:
-	"""Emit each configured low-time warning once for each side in one game."""
+	"""Emit one low-time warning for each side, reporting the real remaining time."""
 
 	def __init__(self, thresholds: tuple[int, ...] = (60, 30, 10)):
 		if any(not isinstance(value, int) or value <= 0 for value in thresholds):
@@ -194,11 +188,11 @@ class ClockWarningTracker:
 	def warning(self, side: str, seconds: float) -> str | None:
 		if side not in ("white", "black"):
 			raise ValueError("Side must be white or black")
-		for threshold in self._thresholds:
-			if seconds <= threshold and threshold not in self._warned[side]:
-				self._warned[side].add(threshold)
-				return f"{side.capitalize()} has {threshold} seconds remaining."
-		return None
+		due = [threshold for threshold in self._thresholds if seconds <= threshold and threshold not in self._warned[side]]
+		if not due:
+			return None
+		self._warned[side].update(due)
+		return format_clock_announcement(side, seconds)
 
 	def reset(self) -> None:
 		self._warned = {"white": set(), "black": set()}

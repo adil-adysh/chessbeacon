@@ -7,6 +7,7 @@ from globalPlugins.accessibleLichess.accessible_lichess.chess_core.board import 
 	InvalidSquareError,
 	parse_square,
 )
+from globalPlugins.accessibleLichess.accessible_lichess.chess_core.move_line import describe_uci_line
 from globalPlugins.accessibleLichess.accessible_lichess.chess_core.pgn import InvalidPGNError, PGNReview
 
 
@@ -191,3 +192,37 @@ def test_review_built_from_a_parsed_game_matches_the_text_entry_point() -> None:
 	assert [record.san for record in from_game.move_history] == [
 		record.san for record in from_text.move_history
 	]
+
+
+def test_move_record_carries_number_color_castling_en_passant_and_terminal_state() -> None:
+	board = BoardState("r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 12")
+	castle = board.push_uci("e1g1")
+	assert (castle.move_number, castle.color, castle.castling) == (12, "white", "kingside")
+	assert (castle.check, castle.checkmate, castle.en_passant) == (False, False, False)
+
+	capture_board = BoardState()
+	for uci in ("e2e4", "a7a6", "e4e5", "d7d5"):
+		capture_board.push_uci(uci)
+	en_passant = capture_board.push_uci("e5d6")
+	assert en_passant.en_passant is True
+	assert en_passant.captured_piece == "black pawn"
+
+	mate_board = BoardState("7k/P7/6K1/8/8/8/8/8 w - - 0 42")
+	promotion = mate_board.push_uci("a7a8q")
+	assert promotion.promotion == "queen"
+	assert promotion.checkmate is True
+	assert promotion.move_number == 42
+
+
+def test_uci_line_replay_numbers_moves_from_its_own_root() -> None:
+	records = describe_uci_line(
+		"r1bqkbnr/pppp1ppp/2n5/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R b KQkq - 3 3",
+		("a7a6", "f1b5"),
+	)
+	assert [(record.move_number, record.color) for record in records] == [(3, "black"), (4, "white")]
+
+
+def test_uci_line_replay_rejects_an_illegal_move_by_name() -> None:
+	with pytest.raises(ValueError, match="e2e5"):
+		describe_uci_line(chess.STARTING_FEN, ("e2e5",))
+

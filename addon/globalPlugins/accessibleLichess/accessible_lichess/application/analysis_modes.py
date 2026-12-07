@@ -4,6 +4,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 from ..application.interaction_mode import InteractionMode, resolve_default_mode
+from ..chess_core.board import MoveRecord
 from ..engine.branch import AnalysisBranch
 from ..engine.models import ExplorationLineResult, ExplorationResult, Variation
 from ..policies.capabilities import PolicyError
@@ -348,7 +349,7 @@ class AnalysisModeCoordinator:
 		self._show_engine_line_callback(viewer)
 		return viewer.selected_line
 
-	def next_line_move(self) -> str | None:
+	def next_line_move(self) -> MoveRecord | None:
 		self.require_engine_access()
 		viewer = self._engine_line_viewer
 		if viewer is None:
@@ -356,17 +357,18 @@ class AnalysisModeCoordinator:
 		move = viewer.move_forward()
 		if move is not None:
 			self._show_engine_line_callback(viewer)
-		return move
+		return viewer.current_move
 
-	def previous_line_move(self) -> str | None:
+	def previous_line_move(self) -> MoveRecord | None:
 		self.require_engine_access()
 		viewer = self._engine_line_viewer
-		if viewer is None:
+		if viewer is None or viewer.current_ply <= 0:
 			return None
+		undone = viewer.current_move
 		move = viewer.move_backward()
 		if move is not None:
 			self._show_engine_line_callback(viewer)
-		return move
+		return undone
 
 	def _require_engine_line_viewer(self) -> EngineLineViewer:
 		if self._engine_line_viewer is None:

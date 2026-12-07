@@ -5,7 +5,7 @@ from dataclasses import dataclass, replace
 
 import chess
 
-from ..chess_core.board import BoardState, resolve_uci_move
+from ..chess_core.board import BoardState, MoveRecord, record_move, resolve_uci_move
 from ..engine.models import ExplorationLineResult, ExplorationResult, Variation
 
 EngineLine = Variation | ExplorationLineResult
@@ -73,6 +73,19 @@ class EngineLineViewer:
 		if self._current_ply == 0:
 			return None
 		return self._san_moves()[self._current_ply - 1]
+
+	@property
+	def current_move(self) -> MoveRecord | None:
+		"""The move at the current preview ply, described from the exact root position."""
+		if self._current_ply == 0:
+			return None
+		board = self._root_board.copy(stack=True)
+		record: MoveRecord | None = None
+		for uci in self.selected_line.uci_moves[: self._current_ply]:
+			move = self._parse_legal_move(board, uci)
+			record = record_move(board, move)
+			board.push(move)
+		return record
 
 	@property
 	def board(self) -> chess.Board:

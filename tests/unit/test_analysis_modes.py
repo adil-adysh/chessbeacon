@@ -358,14 +358,14 @@ def test_engine_line_viewer_steps_without_mutating_branch_and_survives_mode_swit
 	line = type("Line", (), {"rank_path": (2,), "san_moves": ("d4", "d5"), "uci_moves": ("d2d4", "d7d5")})()
 	coordinator.set_exploration_lines((line,))
 	coordinator.select_line(2)
-	assert coordinator.next_line_move() == "d4"
+	assert coordinator.next_line_move().san == "d4"
 	assert branch.current_node.san is None
 	coordinator.set_mode(InteractionMode.VIEW)
 	coordinator.set_mode(InteractionMode.ANALYZE)
 	assert coordinator.active_branch is branch
 	assert coordinator.line_cursor == 1
-	assert coordinator.next_line_move() == "d5"
-	assert coordinator.previous_line_move() == "d5"
+	assert coordinator.next_line_move().san == "d5"
+	assert coordinator.previous_line_move().san == "d5"
 	assert branch.current_node.san is None
 
 
@@ -397,7 +397,7 @@ def test_branch_change_can_clear_selected_engine_line_without_rewinding_cursor()
 	line = type("Line", (), {"rank_path": (1,), "san_moves": ("e4",), "uci_moves": ("e2e4",)})()
 	coordinator.set_exploration_lines((line,))
 	coordinator.select_line(1)
-	assert coordinator.next_line_move() == "e4"
+	assert coordinator.next_line_move().san == "e4"
 
 	coordinator.clear_exploration_lines()
 
@@ -414,7 +414,7 @@ def test_source_navigation_to_new_position_clears_line_but_preserves_old_branch(
 	line = type("Line", (), {"rank_path": (1,), "san_moves": ("e4", "e5"), "uci_moves": ("e2e4", "e7e5")})()
 	coordinator.set_exploration_lines((line,))
 	coordinator.select_line(1)
-	assert coordinator.next_line_move() == "e4"
+	assert coordinator.next_line_move().san == "e4"
 
 	coordinator.set_mode(InteractionMode.VIEW)
 	source.fen = _AFTER_E4_FEN
@@ -436,7 +436,7 @@ def test_engine_line_preview_is_available_in_view_without_entering_analyze():
 	coordinator.set_exploration_lines((line,))
 
 	assert coordinator.select_line(1) is line
-	assert coordinator.next_line_move() == "e4"
+	assert coordinator.next_line_move().san == "e4"
 	assert coordinator.line_cursor == 1
 	assert mode.mode is InteractionMode.VIEW
 	assert coordinator.active_branch is None

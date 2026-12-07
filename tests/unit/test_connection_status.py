@@ -16,8 +16,8 @@ from globalPlugins.accessibleLichess.accessible_lichess.presentation.speech impo
 @pytest.mark.parametrize(
 	("previous", "current", "reason", "expected"),
 	[
-		("connected", "reconnecting", None, "Lichess account stream disconnected. Reconnecting."),
-		("reconnecting", "connected", None, "Lichess account stream reconnected."),
+		("connected", "reconnecting", None, "Lost connection to Lichess. Reconnecting."),
+		("reconnecting", "connected", None, "Reconnected to Lichess."),
 		("reconnecting", "failed", "authentication", "Lichess sign-in is no longer valid."),
 		("reconnecting", "failed", "permission", "Lichess refused access"),
 		("reconnecting", "failed", None, "could not reconnect"),

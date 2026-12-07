@@ -22,8 +22,14 @@ class SquareInfo:
 	piece: str | None
 
 
+_CASTLING_SIDES = frozenset({"kingside", "queenside"})
+_PROMOTION_PIECES = frozenset({"queen", "rook", "bishop", "knight"})
+
+
 @dataclass(frozen=True)
 class MoveRecord:
+	"""Every fact needed to describe one move without re-reading the position."""
+
 	uci: str
 	san: str
 	from_square: str
@@ -33,6 +39,31 @@ class MoveRecord:
 	captured_piece: str | None
 	moving_piece: str
 	changed_squares: tuple[str, ...]
+	move_number: int = 1
+	castling: str | None = None
+	promotion: str | None = None
+	en_passant: bool = False
+	check: bool = False
+	checkmate: bool = False
+
+	def __post_init__(self) -> None:
+		if self.color not in ("white", "black"):
+			raise ValueError("A move color must be white or black")
+		if not isinstance(self.move_number, int) or isinstance(self.move_number, bool) or self.move_number < 1:
+			raise ValueError("A move number must be a positive whole number")
+		if self.castling is not None and self.castling not in _CASTLING_SIDES:
+			raise ValueError("Castling must be kingside, queenside or absent")
+		if self.promotion is not None and self.promotion not in _PROMOTION_PIECES:
+			raise ValueError("A promotion must name a queen, rook, bishop or knight")
+
+	@property
+	def piece_name(self) -> str:
+		"""The bare moving piece name, without its color."""
+		return self.moving_piece.split(" ", 1)[1] if " " in self.moving_piece else self.moving_piece
+
+	@property
+	def named_side(self) -> str:
+		return self.color.capitalize()
 
 
 class BoardState:
@@ -85,7 +116,7 @@ class BoardState:
 		move = self.board.peek()
 		before = self.board.copy(stack=True)
 		before.pop()
-		return _record_move(before, move)
+		return record_move(before, move)
 
 	def describe_square(self, coordinate: str) -> SquareInfo:
 		square = parse_square(coordinate)
@@ -97,7 +128,7 @@ class BoardState:
 
 	def legal_moves(self, from_square: str | None = None) -> list[MoveRecord]:
 		square = parse_square(from_square) if from_square is not None else None
-		return [_record_move(self.board, move) for move in self.board.legal_moves if square is None or move.from_square == square]
+		return [record_move(self.board, move) for move in self.board.legal_moves if square is None or move.from_square == square]
 
 	def push_uci(self, notation: str) -> MoveRecord:
 		try:
@@ -106,7 +137,7 @@ class BoardState:
 			raise ValueError(f"Invalid or illegal UCI move: {notation}") from error
 		if move not in self.board.legal_moves:
 			raise ValueError(f"Illegal UCI move: {notation}")
-		record = _record_move(self.board, move)
+		record = record_move(self.board, move)
 		self.board.push(move)
 		return record
 
@@ -117,7 +148,7 @@ class BoardState:
 			raise ValueError(f"Invalid or illegal SAN move: {notation}") from error
 		if move not in self.board.legal_moves:
 			raise ValueError(f"Illegal SAN move: {notation}")
-		return _record_move(self.board, move)
+		return record_move(self.board, move)
 
 	def push_san(self, notation: str) -> MoveRecord:
 		try:
@@ -126,7 +157,7 @@ class BoardState:
 			raise ValueError(f"Invalid or illegal SAN move: {notation}") from error
 		if move not in self.board.legal_moves:
 			raise ValueError(f"Illegal SAN move: {notation}")
-		record = _record_move(self.board, move)
+		record = record_move(self.board, move)
 		self.board.push(move)
 		return record
 
@@ -203,19 +234,29 @@ def resolve_uci_move(board: chess.Board, notation: str) -> chess.Move:
 	return move
 
 
-def _record_move(board: chess.Board, move: chess.Move) -> MoveRecord:
+def record_move(board: chess.Board, move: chess.Move) -> MoveRecord:
+	"""Describe one legal move from the position before it; ``board`` is unchanged."""
+	en_passant = board.is_en_passant(move)
 	captured_square = move.to_square
-	if board.is_en_passant(move):
+	if en_passant:
 		captured_square = chess.square(chess.square_file(move.to_square), chess.square_rank(move.from_square))
 	captured = board.piece_at(captured_square) if board.is_capture(move) else None
 	moving = board.piece_at(move.from_square)
 	changed = {move.from_square, move.to_square}
-	if board.is_en_passant(move):
+	if en_passant:
 		changed.add(captured_square)
 	if board.is_castling(move):
 		rook_from = chess.square(7 if move.to_square > move.from_square else 0, chess.square_rank(move.from_square))
 		rook_to = chess.square(chess.square_file(move.from_square) + (1 if move.to_square > move.from_square else -1), chess.square_rank(move.from_square))
 		changed.update((rook_from, rook_to))
+	after = board.copy(stack=False)
+	after.push(move)
+	if board.is_kingside_castling(move):
+		castling = "kingside"
+	elif board.is_queenside_castling(move):
+		castling = "queenside"
+	else:
+		castling = None
 	return MoveRecord(
 		uci=move.uci(),
 		san=board.san(move),
@@ -226,4 +267,10 @@ def _record_move(board: chess.Board, move: chess.Move) -> MoveRecord:
 		captured_piece=(f"{'white' if captured.color else 'black'} {chess.piece_name(captured.piece_type)}" if captured else None),
 		moving_piece=f"{'white' if moving.color else 'black'} {chess.piece_name(moving.piece_type)}",
 		changed_squares=tuple(sorted(chess.square_name(square) for square in changed)),
+		move_number=board.fullmove_number,
+		castling=castling,
+		promotion=chess.piece_name(move.promotion) if move.promotion else None,
+		en_passant=en_passant,
+		check=after.is_check(),
+		checkmate=after.is_checkmate(),
 	)
