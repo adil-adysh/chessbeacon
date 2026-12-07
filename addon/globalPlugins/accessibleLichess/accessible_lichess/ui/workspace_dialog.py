@@ -998,6 +998,9 @@ class ChessDialog(wx.Dialog):
 			else:
 				self._on_menu()
 			return
+		if self._activity is Activity.SETTINGS:
+			event.Skip()
+			return
 		gesture = self._gesture_from_event(event)
 		board_focused = self.FindFocus() in self.square_buttons.values()
 		engine_controls_focused = self.FindFocus() in {
