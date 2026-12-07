@@ -45,6 +45,8 @@ def test_parsed_commands_have_canonical_kinds_and_categories(text, kind, categor
 		("p a", BoardCommand("pieces", "a")),
 		("s 1", BoardCommand("scan", "1")),
 		("s H", BoardCommand("scan", "h")),
+		("scan e", BoardCommand("scan", "e")),
+		("scan 4", BoardCommand("scan", "4")),
 		("help", BoardCommand("help", None)),
 		("e4", BoardCommand("move", "e4")),
 		("Nf3", BoardCommand("move", "Nf3")),

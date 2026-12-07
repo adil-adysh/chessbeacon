@@ -202,7 +202,7 @@ def parse_board_command(text: str) -> BoardCommand:
 			return BoardCommand(CommandKind.BOARD, coordinate)
 	if name == "p" and len(parts) == 2 and len(parts[1]) == 1 and parts[1].lower() in "kqrbnpa":
 		return BoardCommand(CommandKind.PIECES, parts[1])
-	if name == "s" and len(parts) == 2:
+	if name in ("s", "scan") and len(parts) == 2:
 		value = parts[1].lower()
 		if value in "12345678abcdefgh" and len(value) == 1:
 			return BoardCommand(CommandKind.SCAN, value)

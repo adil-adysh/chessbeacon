@@ -40,7 +40,7 @@ COMMAND_HELP: tuple[CommandHelpEntry, ...] = (
 		topic="board",
 		label="Board inspection",
 		summary="Focus squares, list pieces by type, or scan a rank or file.",
-		examples=("b e4", "board e4", "p k", "s e"),
+		examples=("b e4", "board e4", "p k", "s e", "scan e"),
 		aliases=("square",),
 	),
 	CommandHelpEntry(
