@@ -70,6 +70,13 @@ def test_unknown_help_topic_names_available_topics() -> None:
 	assert "Available topics:" in text
 
 
+def test_misspelled_help_topic_suggests_the_closest_topic() -> None:
+	text = format_command_help("navigaton")
+
+	assert "Did you mean navigation?" in text
+	assert "Available topics:" in text
+
+
 def test_context_filter_removes_topics_that_do_not_apply() -> None:
 	available = frozenset({"board", "analysis", "help"})
 

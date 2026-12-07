@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from difflib import get_close_matches
+
 from ..application.command_reference import help_entry, help_topics
 
 __all__ = ["format_command_help"]
@@ -28,6 +30,12 @@ def format_command_help(
 	entry = help_entry(normalized)
 	if entry is None or entry not in entries:
 		names = ", ".join(item.topic for item in entries)
+		suggestions = get_close_matches(normalized, [item.topic for item in entries], n=1)
+		if suggestions:
+			return (
+				f"No help topic named {topic}. Did you mean {suggestions[0]}? "
+				f"Available topics: {names}."
+			)
 		return f"No help topic named {topic}. Available topics: {names}."
 	text = f"{entry.label}. {entry.summary} Examples: {', '.join(entry.examples)}."
 	if entry.shortcuts:
