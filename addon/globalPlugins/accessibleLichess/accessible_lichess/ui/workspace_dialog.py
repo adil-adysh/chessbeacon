@@ -4,7 +4,6 @@ import threading
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import datetime
-from itertools import pairwise
 from typing import Literal
 from uuid import uuid4
 
@@ -37,13 +36,13 @@ from ..application.position_sources import (
 	PGNReviewPositionSource,
 )
 from ..application.workspace import (
-	DisplayKind,
 	DisplayPosition,
 	PositionRef,
 	SourceIdentity,
 	WorkspaceOperation,
 	WorkspaceSnapshot,
 	WorkspaceSourceBinding,
+	display_kind_for,
 )
 from ..chess_core.board import BoardState, resolve_move_notation
 from ..chess_core.move_line import describe_uci_line
@@ -123,21 +122,29 @@ from ..presentation.announcements import (
 	summary_announcement,
 )
 from ..presentation.board_view import BoardViewDriver, apply_display_projection
+from ..presentation.command_feedback import describe_branch_choices
+from ..presentation.command_help import format_command_help
 from ..presentation.connection_status import (
 	plan_account_connection_announcement,
 	plan_game_connection_announcement,
 	plan_pgn_export_message,
 )
+from ..presentation.engine_analysis_controls import project_engine_analysis_controls
 from ..presentation.engine_feedback import (
 	EngineFeedbackPresenter,
 	describe_engine_error,
 	describe_feedback_error,
+	describe_line_boundary,
 	format_variation,
 	variation_by_rank,
 )
+from ..presentation.game_clock import format_clock_seconds
+from ..presentation.game_controls import project_offline_game_controls
+from ..presentation.history_controls import project_history_controls
 from ..presentation.inspection import describe_inspection
 from ..presentation.move_confirmation import confirmed_move_record, describe_confirmation
 from ..presentation.move_speech import Verbosity, describe_move, describe_san, format_history_move
+from ..presentation.online_controls import project_challenge_controls, project_online_game_controls
 from ..presentation.position_subject import last_move_of_display
 from ..presentation.speech import (
 	AnnouncementCategory,
@@ -160,12 +167,16 @@ from ..ui.navigation import (
 	Activity,
 	FocusPolicy,
 	OngoingGameSummary,
-	WorkspacePage,
 	format_ongoing_game_label,
-	workspace_page_for,
 )
 from .accessibility import NamedAccessible as _NamedAccessible
+from .activity_state import resolve_activity_page, shows_board, workspace_pages
+from .board_grid import BoardGrid
 from .command_field import CommandField
+from .command_result_presenter import present_command_result
+from .control_visibility import set_control_visibility
+from .engine_line_control_view import EngineLineControlView
+from .focus import focus_if_available, focus_is_within
 from .keyboard_adapter import key_gesture_from_event, wx_special_key_map
 from .line_document_view import present_move_document
 from .nvda_speech import deliver_speech_message as _deliver_speech_message
@@ -295,6 +306,7 @@ class ChessDialog(wx.Dialog):
 		self._online_event_revision = 0
 		self._announced_move_states: dict[str, MoveSubmissionState] = {}
 		self._challenge_ids: list[str] = []
+		self._incoming_challenge_ids: set[str] = set()
 		self._outgoing_challenge_ids: set[str] = set()
 		self._ongoing_games: list[OngoingGame] = []
 		self._online_timer = wx.Timer(self)
@@ -314,6 +326,9 @@ class ChessDialog(wx.Dialog):
 		panel = wx.Panel(self)
 		layout = wx.BoxSizer(wx.HORIZONTAL)
 		board_container = wx.Panel(panel)
+		self._board_container = board_container
+		self._root_panel = panel
+		self._board_focus_window: wx.Window | None = None
 		board_layout = wx.BoxSizer(wx.VERTICAL)
 		instructions = wx.StaticText(
 			board_container,
@@ -337,25 +352,17 @@ class ChessDialog(wx.Dialog):
 		self.position.SetName("Chessboard position and selected square")
 		board_layout.Add(self.position, 0, wx.ALL | wx.EXPAND, 8)
 		board_layout.Add(wx.StaticText(board_container, label="Board squares"), 0, wx.LEFT | wx.RIGHT | wx.TOP, 8)
-		self.board_panel = wx.Panel(board_container)
-		self.board_panel.SetName("Chessboard squares")
-		self.board_grid = wx.GridSizer(rows=8, cols=8, vgap=1, hgap=1)
-		self.square_buttons: dict[str, wx.Button] = {}
-		self._square_accessibility: dict[str, _NamedAccessible] = {}
-		for coordinate in self.controller.ordered_squares():
-			button = wx.Button(self.board_panel, label=coordinate.upper(), style=wx.BU_EXACTFIT)
-			accessible_name = self._square_accessible_name(coordinate)
-			if hasattr(button, "SetAccessibleName"):
-				button.SetAccessibleName(accessible_name)
-			else:
-				accessible = _NamedAccessible(button, accessible_name)
-				button.SetAccessible(accessible)
-				self._square_accessibility[coordinate] = accessible
-			button.SetMinSize((64, 38))
-			button.Bind(wx.EVT_BUTTON, lambda _event, square=coordinate: self._on_square_button(square))
-			self.square_buttons[coordinate] = button
-			self.board_grid.Add(button, 1, wx.EXPAND)
-		self.board_panel.SetSizer(self.board_grid)
+		board_grid = BoardGrid(
+			board_container,
+			self.controller.ordered_squares(),
+			name_for_square=self._square_accessible_name,
+			on_square=self._on_square_button,
+		)
+		self.board_panel = board_grid.panel
+		self.board_grid = board_grid.grid
+		self.square_buttons = board_grid.buttons
+		self._square_accessibility = board_grid.accessibility
+		self._board_grid_view = board_grid
 		board_layout.Add(self.board_panel, 1, wx.ALL | wx.EXPAND, 8)
 		board_layout.Add(wx.StaticText(board_container, label="Command input"), 0, wx.LEFT | wx.RIGHT | wx.TOP, 8)
 		self.command_input = wx.TextCtrl(board_container, style=wx.TE_PROCESS_ENTER)
@@ -363,6 +370,10 @@ class ChessDialog(wx.Dialog):
 			self.command_input, self._execute_command, self.focus_selected_square, self._present_command_result,
 		)
 		board_layout.Add(self.command_input, 0, wx.ALL | wx.EXPAND, 8)
+		command_help_button = wx.Button(board_container, label="Command help")
+		command_help_button.SetName("Read available command help topics")
+		command_help_button.Bind(wx.EVT_BUTTON, lambda _event: self._read_command_help())
+		board_layout.Add(command_help_button, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
 		board_container.SetSizer(board_layout)
 		self.activity_notebook = wx.Notebook(panel)
 		self.activity_notebook.SetName("ChessBeacon activity workspace")
@@ -442,6 +453,7 @@ class ChessDialog(wx.Dialog):
 			format_line_summary=format_exploration_line,
 			format_inspection=describe_inspection,
 			format_line_details=format_line_details,
+			format_branch_choices=describe_branch_choices,
 			fallback=self._execute_source_semantic_action,
 			position_reader=self._position_source,
 			move_submitter=self._position_source,
@@ -543,16 +555,16 @@ class ChessDialog(wx.Dialog):
 
 	def _derive_display_position(self) -> DisplayPosition:
 		source_id = SourceIdentity(self._mode_source_session_id())
-		if self._variation_navigator is not None:
+		engine_preview = self._variation_navigator is not None
+		analysis_branch = self._analysis_branch is not None and self.controller.interaction_mode is InteractionMode.ANALYZE
+		display_kind = display_kind_for(engine_preview=engine_preview, analysis_branch=analysis_branch)
+		if engine_preview:
 			variation = self._variation_navigator.selected_variation
 			display_cursor = f"{self._variation_root_position_id}:pv:{variation.rank}:{self._variation_navigator.current_ply}"
-			display_kind = DisplayKind.ENGINE_PREVIEW
-		elif self._analysis_branch is not None and self.controller.interaction_mode is InteractionMode.ANALYZE:
+		elif analysis_branch:
 			display_cursor = self._analysis_branch.current_node.position_id
-			display_kind = DisplayKind.ANALYSIS_BRANCH
 		else:
 			display_cursor = self.controller.position_id
-			display_kind = DisplayKind.SOURCE
 		display = PositionRef(source_id, display_cursor, self._display_board.fen)
 		return DisplayPosition(display, self._display_square, self.controller.white_at_bottom, display_kind)
 
@@ -788,12 +800,7 @@ class ChessDialog(wx.Dialog):
 			self._square_accessibility[coordinate].name = name
 
 	def _reorder_square_buttons(self, coordinates) -> None:
-		self.board_grid.Clear(False)
-		for coordinate in coordinates:
-			self.board_grid.Add(self.square_buttons[coordinate], 1, wx.EXPAND)
-		for previous, current in pairwise(coordinates):
-			self.square_buttons[current].MoveAfterInTabOrder(self.square_buttons[previous])
-		self.board_grid.Layout()
+		self._board_grid_view.reorder(coordinates)
 
 	def focus_selected_square(self) -> None:
 		self.view.focus_square(self._display_square)
@@ -876,16 +883,35 @@ class ChessDialog(wx.Dialog):
 		return True
 
 	def show_activity(self, activity: Activity) -> None:
+		page = resolve_activity_page(
+			activity,
+			review_only=self._review_only,
+			offline_only=self._offline_only,
+		)
 		if self._review_only:
-			if activity is not Activity.REVIEW_ANALYZE:
-				raise ValueError("The review workspace only supports Review & Analyze")
 			return
-		page = workspace_page_for(activity)
-		pages = [WorkspacePage.OFFLINE, WorkspacePage.REVIEW_ANALYZE, WorkspacePage.SETTINGS]
-		if not self._offline_only:
-			pages.insert(1, WorkspacePage.ONLINE)
+		pages = workspace_pages(offline_only=self._offline_only)
 		self.activity_notebook.SetSelection(pages.index(page))
 		self._activity = activity
+		self._apply_board_visibility(shows_board(activity))
+
+	def _apply_board_visibility(self, visible: bool) -> None:
+		if self._board_container.IsShown() == visible:
+			return
+		if visible:
+			self._board_container.Show()
+			focus = self._board_focus_window
+			self._board_focus_window = None
+			focus_if_available(focus)
+		else:
+			focus = self.FindFocus()
+			self._board_focus_window = (
+				focus if focus_is_within(focus, self._board_container) else None
+			)
+			self._board_container.Hide()
+			if self._board_focus_window is not None:
+				self.activity_notebook.SetFocus()
+		self._root_panel.Layout()
 
 	@property
 	def account_username(self) -> str | None:
@@ -952,12 +978,16 @@ class ChessDialog(wx.Dialog):
 			else:
 				self._on_menu()
 			return
+		if self._activity is Activity.SETTINGS:
+			event.Skip()
+			return
 		gesture = self._gesture_from_event(event)
 		board_focused = self.FindFocus() in self.square_buttons.values()
 		engine_controls_focused = self.FindFocus() in {
-			getattr(self, "engine_toggle_button", None),
-			getattr(self, "engine_results", None),
-			getattr(self, "engine_status", None),
+			*self._engine_analysis_controls,
+			self.stop_analysis_button,
+			self.engine_results,
+			self.engine_status,
 		}
 		action = map_board_gesture(
 			gesture,
@@ -1198,6 +1228,33 @@ class ChessDialog(wx.Dialog):
 			focus_board=focus_board,
 		)
 		self.view.update_summary(summary_announcement(board))
+		self._update_engine_line_controls()
+		self._update_history_controls()
+		self._update_engine_analysis_controls()
+
+	def _update_engine_analysis_controls(self) -> None:
+		if not hasattr(self, "stop_analysis_button"):
+			return
+		controls = project_engine_analysis_controls(
+			automatic_enabled=self.engine_controller.auto_analysis_enabled,
+			branch_auto_enabled=self._branch_analysis_auto,
+			branch_search_active=self._branch_analysis_search_id is not None,
+			exploration_active=self.engine_exploration.has_active_job,
+			search_status=self.engine_service.get_analysis_status(),
+		)
+		self.stop_analysis_button.Enable(controls.stop_enabled)
+
+	def _update_history_controls(self) -> None:
+		if not hasattr(self, "previous_game_move_button") or not hasattr(self, "workspace_session"):
+			return
+		controls = project_history_controls(self.workspace_session.history_state)
+		self.previous_game_move_button.Enable(controls.previous_enabled)
+		self.next_game_move_button.Enable(controls.next_enabled)
+
+	def _update_engine_line_controls(self) -> None:
+		if not hasattr(self, "_engine_line_control_view"):
+			return
+		self._engine_line_control_view.update(self._variation_navigator)
 
 	def _update_workspace_availability_controls(self) -> None:
 		if not hasattr(self, "workspace_session"):
@@ -1428,12 +1485,7 @@ class ChessDialog(wx.Dialog):
 			self._announce_rank_or_file(command.argument)
 			return True
 		elif kind is CommandKind.HELP:
-			self._announce(
-				"Commands: SAN or UCI moves, b <square>, p <piece>, s <rank or file>, "
-				"value, threats, mobility, compare, pieces, weakpieces, "
-				"c/clock, l/last, o, eval, best [1-128], view, analyze, play, line/lines/nextline, "
-				"selectline, readline, returnline, insertline, branch, parent, root, back, undo, redo, prev, next, or help."
-			)
+			self._announce(format_command_help(command.argument))
 			return True
 		return self.workspace_session.dispatch(command) if kind is not None else False
 
@@ -1447,15 +1499,11 @@ class ChessDialog(wx.Dialog):
 
 	def _present_command_result(self, result: CommandResult) -> None:
 		"""Open a move list when the command produced one, otherwise speak its message."""
-		if result.document is not None:
-			present_move_document(result.document, self._announce)
-			return
-		message = result.message
-		if result.move is not None:
-			description = describe_move(result.move)
-			message = f"{message} {description}." if message else f"{description}."
-		if message:
-			self._announce(message)
+		present_command_result(
+			result,
+			self._announce,
+			lambda document: present_move_document(document, self._announce),
+		)
 
 	def _line_history(self) -> LineHistory:
 		"""Moves already played before the selected engine line, in source or branch order."""
@@ -2045,7 +2093,9 @@ class ChessDialog(wx.Dialog):
 			button.SetName(name)
 			button.Bind(wx.EVT_BUTTON, lambda _event, callback=handler: callback())
 			buttons.Add(button, 0, wx.EXPAND)
-			if label == "Pause / resume":
+			if label == "New game…":
+				self.new_game_button = button
+			elif label == "Pause / resume":
 				self.pause_button = button
 			elif label == "Retry engine":
 				self.retry_engine_button = button
@@ -2053,8 +2103,12 @@ class ChessDialog(wx.Dialog):
 				self.resign_button = button
 			elif label == "Undo turn":
 				self.undo_button = button
+			elif label == "Restart":
+				self.restart_button = button
 			elif label == "Claim draw":
 				self.claim_button = button
+			elif label == "Save PGN…":
+				self.save_game_button = button
 		section.Add(buttons, 0, wx.ALL | wx.EXPAND, 5)
 		self.game_status = wx.StaticText(box, label="White to move. Game active.")
 		self.game_status.SetName("Offline game status")
@@ -2070,12 +2124,22 @@ class ChessDialog(wx.Dialog):
 			return
 		snapshot = self.session.snapshot
 		analysis_only = self.session.settings.analysis_only
-		self.pause_button.SetLabel("Resume" if snapshot.status.value == "paused" else "Pause")
-		self.pause_button.Enable(snapshot.status.value in ("active", "paused"))
-		self.retry_engine_button.Enable(snapshot.status.value == "engineError")
-		self.resign_button.Enable(not analysis_only)
-		self.undo_button.Enable("undo" in {action.value for action in snapshot.actions})
-		self.claim_button.Enable(not analysis_only and "claimDraw" in {action.value for action in snapshot.actions})
+		controls = project_offline_game_controls(
+			actions=snapshot.actions,
+			analysis_only=analysis_only,
+			has_moves=bool(snapshot.move_uci),
+			save_pending=self._operations.is_active(OperationKind.PGN_SAVE),
+		)
+		self.pause_button.SetLabel(controls.pause_label)
+		self.pause_button.Enable(controls.pause_enabled)
+		self._set_optional_game_control(
+			self.retry_engine_button, controls.retry_visible, self.new_game_button,
+		)
+		self.resign_button.Enable(controls.resign_enabled)
+		self.undo_button.Enable(controls.undo_enabled)
+		self.restart_button.Enable(controls.restart_enabled)
+		self.claim_button.Enable(controls.claim_draw_enabled)
+		self.save_game_button.Enable(controls.save_enabled)
 		result = snapshot.result.result if snapshot.result is not None else None
 		self.game_status.SetLabel(format_game_status(
 			side_to_move=snapshot.turn,
@@ -2088,6 +2152,14 @@ class ChessDialog(wx.Dialog):
 			side = snapshot.clock.active_side or snapshot.turn
 			remaining = snapshot.clock.white_seconds if side == "white" else snapshot.clock.black_seconds
 			self.clock_status.SetLabel(format_clock_announcement(side, remaining))
+
+	def _set_optional_game_control(self, control: wx.Window, visible: bool, fallback: wx.Window) -> None:
+		"""Hide irrelevant actions without stranding focus on a hidden control."""
+		if self._set_control_visibility(control, visible, fallback):
+			control.GetParent().Layout()
+
+	def _set_control_visibility(self, control: wx.Window, visible: bool, fallback: wx.Window) -> bool:
+		return set_control_visibility(control, visible, fallback)
 
 	def _on_game_position_change(self) -> None:
 		if self._engine_shutdown:
@@ -2441,6 +2513,7 @@ class ChessDialog(wx.Dialog):
 		revision = session.snapshot.position_revision
 		ticket = self._operations.begin(OperationKind.PGN_SAVE, identity=str(path))
 		self._operations.start(ticket)
+		self._update_game_controls()
 		persistence_state = session.persistence_state()
 
 		def finish(success: bool, error_message: str | None = None) -> None:
@@ -2461,6 +2534,7 @@ class ChessDialog(wx.Dialog):
 				self._announce(error_message)
 			elif success and not still_current:
 				self._announce(plan_pgn_export_message(saved=False, superseded=True))
+			self._update_game_controls()
 			on_complete(success and still_current)
 
 		def worker() -> None:
@@ -2669,13 +2743,9 @@ class ChessDialog(wx.Dialog):
 			if label == "Analyze current position":
 				self._engine_analysis_controls.append(button)
 				self._engine_analysis_control_names[button] = name
+			elif label == "Stop analysis":
+				self.stop_analysis_button = button
 			buttons.Add(button, 0, wx.RIGHT, 6)
-		self.engine_toggle_button = wx.Button(box, label="Toggle local engine (Z)")
-		self.engine_toggle_button.SetName("Toggle automatic local engine analysis")
-		self.engine_toggle_button.Bind(wx.EVT_BUTTON, lambda _event: self._toggle_engine_analysis())
-		self._engine_analysis_controls.append(self.engine_toggle_button)
-		self._engine_analysis_control_names[self.engine_toggle_button] = "Toggle automatic local engine analysis"
-		buttons.Add(self.engine_toggle_button, 0, wx.RIGHT, 6)
 		section.Add(buttons, 0, wx.ALL, 5)
 		self.engine_status = wx.StaticText(box, label="Engine not configured")
 		self.engine_status.SetName("Engine analysis status")
@@ -2695,6 +2765,19 @@ class ChessDialog(wx.Dialog):
 			button.SetName(name)
 			button.Bind(wx.EVT_BUTTON, lambda _event, action=handler: action())
 			variation_row.Add(button, 0, wx.RIGHT, 6)
+			if label == "Previous engine move":
+				self.previous_engine_move_button = button
+			elif label == "Next engine move":
+				self.next_engine_move_button = button
+			else:
+				self.return_engine_line_button = button
+		self._engine_line_control_view = EngineLineControlView(
+			self.previous_engine_move_button,
+			self.next_engine_move_button,
+			self.return_engine_line_button,
+			self.engine_results,
+			lambda: self.previous_engine_move_button.GetParent().Layout(),
+		)
 		section.Add(variation_row, 0, wx.ALL, 5)
 		layout.Add(section, 0, wx.ALL | wx.EXPAND, 8)
 
@@ -2721,6 +2804,10 @@ class ChessDialog(wx.Dialog):
 			button.SetName(label)
 			button.Bind(wx.EVT_BUTTON, lambda _event, action=action: self._execute_semantic_action(action))
 			buttons.Add(button, 0, wx.EXPAND)
+			if action == "previous_move":
+				self.previous_game_move_button = button
+			else:
+				self.next_game_move_button = button
 		section.Add(buttons, 0, wx.ALL | wx.EXPAND, 5)
 		layout.Add(section, 0, wx.ALL | wx.EXPAND, 8)
 
@@ -2847,6 +2934,14 @@ class ChessDialog(wx.Dialog):
 			button.SetName(name)
 			button.Bind(wx.EVT_BUTTON, lambda _event, action=handler: action())
 			action_row.Add(button, 0, wx.RIGHT, 5)
+			if label == "Offer draw":
+				self.offer_draw_button = button
+			elif label == "Accept draw":
+				self.accept_draw_button = button
+			elif label == "Decline draw":
+				self.decline_draw_button = button
+			elif label == "Resign…":
+				self.resign_online_button = button
 		games_section.Add(action_row, 0, wx.ALL, 5)
 		layout.Add(games_section, 0, wx.ALL | wx.EXPAND, 8)
 
@@ -2884,6 +2979,7 @@ class ChessDialog(wx.Dialog):
 		challenges_section.Add(wx.StaticText(challenges_box, label="Pending challenges"), 0, wx.LEFT | wx.RIGHT | wx.TOP, 5)
 		self.challenge_list = wx.ListBox(challenges_box, name="Pending Lichess challenges", size=(-1, 80))
 		self.challenge_list.SetName("Pending Lichess challenges")
+		self.challenge_list.Bind(wx.EVT_LISTBOX, self._on_challenge_selected)
 		challenges_section.Add(self.challenge_list, 0, wx.ALL | wx.EXPAND, 5)
 		challenge_actions = wx.BoxSizer(wx.HORIZONTAL)
 		for label, name, handler in (
@@ -2895,6 +2991,12 @@ class ChessDialog(wx.Dialog):
 			button.SetName(name)
 			button.Bind(wx.EVT_BUTTON, lambda _event, action=handler: action())
 			challenge_actions.Add(button, 0, wx.RIGHT, 5)
+			if label == "Accept":
+				self.accept_challenge_button = button
+			elif label == "Decline":
+				self.decline_challenge_button = button
+			else:
+				self.cancel_challenge_button = button
 		challenges_section.Add(challenge_actions, 0, wx.ALL, 5)
 		layout.Add(challenges_section, 0, wx.ALL | wx.EXPAND, 8)
 
@@ -3152,11 +3254,13 @@ class ChessDialog(wx.Dialog):
 		)
 		self.challenge_list.Clear()
 		self._challenge_ids = []
+		self._incoming_challenge_ids = {challenge.id for challenge in challenge_lists.incoming}
 		self._outgoing_challenge_ids = {challenge.id for challenge in challenge_lists.outgoing}
 		for label, items in (("Incoming", challenge_lists.incoming), ("Outgoing", challenge_lists.outgoing)):
 			for challenge in items:
 				self.challenge_list.Append(f"{label}: {challenge.opponent}, {challenge.status}, {'rated' if challenge.rated else 'casual'}")
 				self._challenge_ids.append(challenge.id)
+		self._update_challenge_controls()
 		self.ongoing_games.Clear()
 		self.resume_game_button.Disable()
 		self._ongoing_games = list(games)
@@ -3394,6 +3498,51 @@ class ChessDialog(wx.Dialog):
 			on_finish=self._refresh_challenges_after_action,
 		)
 
+	def _on_challenge_selected(self, _event: wx.CommandEvent) -> None:
+		self._update_challenge_controls()
+
+	def _selected_challenge_id_quiet(self) -> str | None:
+		selection = self.challenge_list.GetSelection()
+		if selection == wx.NOT_FOUND or not 0 <= selection < len(self._challenge_ids):
+			return None
+		return self._challenge_ids[selection]
+
+	def _update_challenge_controls(self) -> None:
+		controls = project_challenge_controls(
+			selected_challenge_id=self._selected_challenge_id_quiet(),
+			incoming_challenge_ids=frozenset(self._incoming_challenge_ids),
+			outgoing_challenge_ids=frozenset(self._outgoing_challenge_ids),
+			busy=self._online_action_lock.locked(),
+		)
+		self.accept_challenge_button.Enable(controls.accept_enabled)
+		self.decline_challenge_button.Enable(controls.decline_enabled)
+		self.cancel_challenge_button.Enable(controls.cancel_enabled)
+
+	def _update_online_game_controls(self) -> None:
+		snapshot = self._game_session.snapshot if self._game_session is not None else None
+		controls = project_online_game_controls(
+			snapshot,
+			connected=self._online_account is not None,
+			busy=self._online_action_lock.locked(),
+		)
+		changed = False
+		for button, visible, enabled in (
+			(self.offer_draw_button, controls.offer_draw_visible, controls.offer_draw_enabled),
+			(self.accept_draw_button, controls.accept_draw_visible, controls.accept_draw_enabled),
+			(self.decline_draw_button, controls.decline_draw_visible, controls.decline_draw_enabled),
+			(self.resign_online_button, controls.resign_visible, controls.resign_enabled),
+		):
+			changed = self._set_control_visibility(button, visible, self.ongoing_games) or changed
+			button.Enable(enabled)
+		if changed:
+			self.offer_draw_button.GetParent().Layout()
+
+	def _update_online_action_controls(self) -> None:
+		if self._online_closed:
+			return
+		self._update_online_game_controls()
+		self._update_challenge_controls()
+
 	def _refresh_challenges_after_action(self) -> None:
 		if self._online_closed or self._online_account is None:
 			return
@@ -3531,6 +3680,7 @@ class ChessDialog(wx.Dialog):
 		self._game_stream = OnlineGameStreamService(self._online_api, self._game_session, game_id)
 		self._game_stream.start()
 		self.online_game_status.SetLabel(f"Connected to Lichess game {game_id}.")
+		self._update_online_game_controls()
 		if announce:
 			self._announce(announce)
 
@@ -3626,6 +3776,7 @@ class ChessDialog(wx.Dialog):
 			previous = self._last_online_snapshot
 			self._last_online_snapshot = snapshot
 			self._render_all()
+			self._update_online_game_controls()
 			self.online_clock.SetLabel(self._format_online_clock())
 			if previous is not None and snapshot.moves != previous.moves:
 				self._announce_online_moves(previous, snapshot)
@@ -3656,6 +3807,7 @@ class ChessDialog(wx.Dialog):
 				service, self._game_stream = self._game_stream, None
 				threading.Thread(target=service.close, name="ChessBeaconGameClose", daemon=True).start()
 				self._current_game_id = None
+				self._update_online_game_controls()
 				break
 
 	def _handle_account_event(self, event: AccountEvent) -> None:
@@ -3702,14 +3854,11 @@ class ChessDialog(wx.Dialog):
 		if self._game_session is None:
 			return "Clock: unavailable"
 		white, black = self._game_session.clock.remaining_white, self._game_session.clock.remaining_black
-		if white is None or black is None:
+		white_text = format_clock_seconds(white)
+		black_text = format_clock_seconds(black)
+		if white_text is None or black_text is None:
 			return "Clock: waiting for server"
-		return f"White {self._format_seconds(white)}, Black {self._format_seconds(black)}"
-
-	@staticmethod
-	def _format_seconds(seconds: float) -> str:
-		whole_seconds = max(0, int(seconds))
-		return f"{whole_seconds // 60}:{whole_seconds % 60:02d}"
+		return f"White {white_text}, Black {black_text}"
 
 	def _read_online_clock(self) -> None:
 		self._announce(
@@ -3785,6 +3934,10 @@ class ChessDialog(wx.Dialog):
 					log.warning("Could not schedule an online action completion callback after UI shutdown")
 				finally:
 					self._online_action_lock.release()
+					try:
+						wx.CallAfter(self._update_online_action_controls)
+					except RuntimeError:
+						log.warning("Could not refresh online controls after UI shutdown")
 
 		started = self._start_online_worker(run, "ChessBeaconOnlineAction")
 		if not started:
@@ -3963,7 +4116,10 @@ class ChessDialog(wx.Dialog):
 		self.challenge_list.Clear()
 		self.ongoing_games.Clear()
 		self._challenge_ids.clear()
+		self._incoming_challenge_ids.clear()
+		self._outgoing_challenge_ids.clear()
 		self._ongoing_games.clear()
+		self._update_challenge_controls()
 		self._announce("Disconnected from Lichess and revoked the access token.")
 
 	def _online_logout_failed(self, message: str) -> None:
@@ -3975,7 +4131,10 @@ class ChessDialog(wx.Dialog):
 		self.challenge_list.Clear()
 		self.ongoing_games.Clear()
 		self._challenge_ids.clear()
+		self._incoming_challenge_ids.clear()
+		self._outgoing_challenge_ids.clear()
 		self._ongoing_games.clear()
+		self._update_challenge_controls()
 		self.online_lists_status.SetLabel("Not connected. Lichess did not confirm token revocation.")
 		self._announce(f"Signed out on this device, but Lichess could not confirm token revocation. {message}")
 
@@ -3988,7 +4147,10 @@ class ChessDialog(wx.Dialog):
 		self.challenge_list.Clear()
 		self.ongoing_games.Clear()
 		self._challenge_ids.clear()
+		self._incoming_challenge_ids.clear()
+		self._outgoing_challenge_ids.clear()
 		self._ongoing_games.clear()
+		self._update_challenge_controls()
 		self.online_lists_status.SetLabel("Sign-out did not run. Connect again and retry.")
 		self._announce(f"Lichess sign-out could not start. Connect again and retry. {message}")
 
@@ -4000,6 +4162,7 @@ class ChessDialog(wx.Dialog):
 			and not self._logout_pending
 			and self.ongoing_games.GetSelection() != wx.NOT_FOUND
 		)
+		self._update_online_action_controls()
 
 	@staticmethod
 	def _add_spin(parent: wx.Window, name: str, value: int, minimum: int, maximum: int) -> wx.SpinCtrl:
@@ -4085,6 +4248,7 @@ class ChessDialog(wx.Dialog):
 				callback=lambda result: wx.CallAfter(self._on_engine_result, result),
 			)
 			self.engine_status.SetLabel("Automatic analysis enabled")
+			self._update_engine_analysis_controls()
 		except PolicyError as error:
 			self._announce(describe_feedback_error(error))
 		except (OSError, RuntimeError, ValueError):
@@ -4119,10 +4283,14 @@ class ChessDialog(wx.Dialog):
 		self._pending_engine_action = None
 		self.engine_status.SetLabel("Stopping analysis" if stopped else "No analysis is running")
 		self._announce("Stopping engine analysis." if stopped else "No engine analysis is running.")
+		self._update_engine_analysis_controls()
 
 	def _read_engine_status(self, _event: wx.CommandEvent) -> None:
 		status = self.engine_service.get_analysis_status().value.replace("_", " ")
 		self._announce(f"Engine analysis status: {status}.")
+
+	def _read_command_help(self) -> None:
+		self._announce(format_command_help(None), kind=FeedbackKind.USER_QUERY)
 
 	def _current_engine_result(
 		self,
@@ -4239,6 +4407,7 @@ class ChessDialog(wx.Dialog):
 	def _on_engine_result(self, result: AnalysisResult) -> None:
 		if self._engine_shutdown or not self.engine_controller.is_result_current(result):
 			return
+		self._update_engine_analysis_controls()
 		if result.status is AnalysisStatus.PROVISIONAL:
 			if result.variations:
 				self.engine_status.SetLabel(f"Preliminary result: {format_variation(result.variations[0], result.fen, verbosity='minimal')}")
@@ -4326,7 +4495,7 @@ class ChessDialog(wx.Dialog):
 			)
 			move = self._variation_navigator.move_forward()
 			if move is None:
-				self._announce("End of the suggested line.")
+				self._announce(describe_line_boundary("end", self._display_board.side_to_move))
 				return
 			self._render_all()
 			color = "black" if self._display_board.side_to_move == "white" else "white"
@@ -4350,7 +4519,7 @@ class ChessDialog(wx.Dialog):
 			)
 			move = self._variation_navigator.move_backward()
 			if move is None:
-				self._announce("At the start of the suggested line.")
+				self._announce(describe_line_boundary("start", self._display_board.side_to_move))
 				return
 			self._render_all()
 			color = self._display_board.side_to_move

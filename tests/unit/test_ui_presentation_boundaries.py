@@ -126,7 +126,7 @@ def test_workspace_stop_uses_the_existing_engine_stop_handler():
 	)
 
 
-def test_shared_command_field_dispatches_once_clears_input_and_restores_focus(monkeypatch):
+def test_shared_command_field_preserves_rejected_input_and_restores_focus(monkeypatch):
 	from importlib import import_module
 	from sys import modules
 	from types import SimpleNamespace
@@ -155,6 +155,9 @@ def test_shared_command_field_dispatches_once_clears_input_and_restores_focus(mo
 			def ChangeValue(self, value):
 				self.value = value
 
+			def SetInsertionPointEnd(self):
+				self.at_end = True
+
 			def SetFocus(self):
 				self.focused = True
 
@@ -163,7 +166,6 @@ def test_shared_command_field_dispatches_once_clears_input_and_restores_focus(mo
 		messages = []
 
 		def dispatch(command):
-			assert field.value == ""
 			commands.append(command.name)
 			return module.CommandResult(command.name == "move", False, "Command result")
 
@@ -173,7 +175,7 @@ def test_shared_command_field_dispatches_once_clears_input_and_restores_focus(mo
 			field.value = value
 			field.focused = False
 			field.enter(event)
-			assert field.value == "" and field.focused
+			assert field.value == value and field.focused
 
 		assert commands == ["move", "analysis_eval"]
 		assert len(messages) == 3
@@ -213,6 +215,9 @@ def test_command_field_transfers_focus_only_for_board_target(monkeypatch):
 			def ChangeValue(self, value):
 				self.value = value
 
+			def SetInsertionPointEnd(self):
+				self.at_end = True
+
 			def SetFocus(self):
 				self.focus_count += 1
 
@@ -250,12 +255,13 @@ def test_command_field_transfers_focus_only_for_board_target(monkeypatch):
 			board_focus_calls = 0
 			field.value = text
 			field.enter(event)
-			assert field.value == ""
 			assert board_focus_calls == 0
 			assert field.focus_count == 1
 			if text == "e4":
+				assert field.value == ""
 				assert len(dispatched) == 1
 			else:
+				assert field.value == text
 				assert dispatched == []
 
 		assert adapter._history.recall("", previous=True) == "e4"

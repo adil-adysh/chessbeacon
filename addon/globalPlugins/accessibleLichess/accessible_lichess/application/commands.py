@@ -181,18 +181,18 @@ def parse_board_command(text: str) -> BoardCommand:
 	if name in ("branch", "redo"):
 		if len(parts) == 1:
 			return BoardCommand(CommandKind.ANALYSIS_BRANCH if name == "branch" else "analysis_redo")
-		if len(parts) == 2 and parts[1].isdigit() and 1 <= int(parts[1]) <= 4:
+		if len(parts) == 2 and re.fullmatch(r"\d+", parts[1]) and int(parts[1]) >= 1:
 			return BoardCommand(CommandKind.ANALYSIS_BRANCH if name == "branch" else "analysis_redo", parts[1])
 		if len(parts) == 2:
-			raise ValueError(f"{name.capitalize()} branch choice must be between 1 and 4")
+			raise ValueError(f"{name.capitalize()} branch choice must be a positive number")
 	if name in EXPLORATION_ACTIONS:
 		request = parse_exploration(text.strip(), multiple=name == "lines")
 		return BoardCommand(EXPLORATION_ACTIONS[name], exploration=request)
-	if name == "selectline" and len(parts) == 2 and parts[1].isdigit():
+	if name == "selectline" and len(parts) == 2 and re.fullmatch(r"\d+", parts[1]):
 		rank = int(parts[1])
-		if 1 <= rank <= 4:
+		if rank >= 1:
 			return BoardCommand(CommandKind.ANALYSIS_SELECT_LINE, str(rank))
-		raise ValueError("Line rank must be between 1 and 4")
+		raise ValueError("Line rank must be a positive number")
 	if name in ("b", "board"):
 		if len(parts) == 1:
 			return BoardCommand(CommandKind.BOARD)
@@ -202,12 +202,12 @@ def parse_board_command(text: str) -> BoardCommand:
 			return BoardCommand(CommandKind.BOARD, coordinate)
 	if name == "p" and len(parts) == 2 and len(parts[1]) == 1 and parts[1].lower() in "kqrbnpa":
 		return BoardCommand(CommandKind.PIECES, parts[1])
-	if name == "s" and len(parts) == 2:
+	if name in ("s", "scan") and len(parts) == 2:
 		value = parts[1].lower()
 		if value in "12345678abcdefgh" and len(value) == 1:
 			return BoardCommand(CommandKind.SCAN, value)
-	if name == "help" and len(parts) == 1:
-		return BoardCommand(CommandKind.HELP)
+	if name == "help" and len(parts) <= 2:
+		return BoardCommand(CommandKind.HELP, parts[1].lower() if len(parts) == 2 else None)
 	if (name in {"c", "clock"} and (len(parts) == 1 or len(parts) == 2 and parts[1].lower() == "clock")):
 		return BoardCommand(CommandKind.ANNOUNCE_CLOCK)
 	if (name in {"l", "last"} and (len(parts) == 1 or len(parts) == 2 and parts[1].lower() == "last")):

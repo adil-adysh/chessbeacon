@@ -45,6 +45,8 @@ def test_parsed_commands_have_canonical_kinds_and_categories(text, kind, categor
 		("p a", BoardCommand("pieces", "a")),
 		("s 1", BoardCommand("scan", "1")),
 		("s H", BoardCommand("scan", "h")),
+		("scan e", BoardCommand("scan", "e")),
+		("scan 4", BoardCommand("scan", "4")),
 		("help", BoardCommand("help", None)),
 		("e4", BoardCommand("move", "e4")),
 		("Nf3", BoardCommand("move", "Nf3")),
@@ -106,12 +108,17 @@ def test_parse_board_command_rejects_non_text_input() -> None:
 		("insertline", BoardCommand("analysis_insert_line")),
 		("branch", BoardCommand("analysis_branch")),
 		("branch 2", BoardCommand("analysis_branch", "2")),
+		("branch 5", BoardCommand("analysis_branch", "5")),
+		("selectline 128", BoardCommand("analysis_select_line", "128")),
 		("parent", BoardCommand("analysis_parent")),
 		("root", BoardCommand("analysis_root")),
 		("back", BoardCommand("analysis_back")),
 		("undo", BoardCommand("analysis_undo")),
 		("redo", BoardCommand("analysis_redo")),
 		("redo 3", BoardCommand("analysis_redo", "3")),
+		("help", BoardCommand("help")),
+		("help line", BoardCommand("help", "line")),
+		("help all", BoardCommand("help", "all")),
 	],
 )
 def test_parse_analysis_mode_and_exploration_commands(text, expected):
@@ -124,12 +131,21 @@ def test_parse_analysis_mode_and_exploration_commands(text, expected):
 		"line 0(4)", "line 5(4)", "line 2>1(1)", "line 1>2>3>1>2>3>1>2>1(9)",
 		"line 1(11m)", "line 1(0)", "line 1(x)", "lines 0(4)", "lines 5(4)",
 		"lines 2(11m)", "line 1 4", "line 1((4))", "nextline 1(21)", "selectline 0",
-		"branch 0", "branch 5", "redo 0",
+		"branch 0", "branch x", "redo 0", "help too many words",
 	]
 )
 def test_parse_analysis_mode_commands_rejects_invalid_bounds(text):
 	with pytest.raises(ValueError):
 		parse_board_command(text)
+
+
+def test_exploration_errors_name_the_requested_value_and_a_recovery_example() -> None:
+	with pytest.raises(ValueError, match=r"Requested 40 plies.*Try line 2>1\(4\)"):
+		parse_board_command("line 2>1(40)")
+	with pytest.raises(ValueError, match=r"Requested 5 candidates.*Try lines 4\(8\)"):
+		parse_board_command("lines 5(8)")
+	with pytest.raises(ValueError, match=r"each from 1 to 4.*line 2>1\(4\)"):
+		parse_board_command("line 5(4)")
 
 
 def test_command_execution_calls_executor_once_and_allows_successful_input_to_clear() -> None:

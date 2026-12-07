@@ -11,10 +11,17 @@ from globalPlugins.accessibleLichess.accessible_lichess.application.workspace im
 	WorkspaceEvent,
 	WorkspaceEventKind,
 	WorkspaceSnapshot,
+	display_kind_for,
 )
 
 _START_FEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
 _AFTER_E4_FEN = "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1"
+
+
+def test_display_kind_prefers_preview_then_branch_then_source() -> None:
+	assert display_kind_for(engine_preview=True, analysis_branch=True) is DisplayKind.ENGINE_PREVIEW
+	assert display_kind_for(engine_preview=False, analysis_branch=True) is DisplayKind.ANALYSIS_BRANCH
+	assert display_kind_for(engine_preview=False, analysis_branch=False) is DisplayKind.SOURCE
 
 
 def _source_position() -> PositionRef:

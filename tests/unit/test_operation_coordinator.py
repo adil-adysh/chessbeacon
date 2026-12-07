@@ -12,11 +12,13 @@ def test_operation_ticket_completes_only_once() -> None:
 	coordinator = OperationCoordinator("workspace-1")
 	ticket = coordinator.begin(OperationKind.GAME_IMPORT, identity="abcd1234")
 	assert coordinator.status(ticket).state is OperationState.PENDING
+	assert coordinator.is_active(OperationKind.GAME_IMPORT) is True
 	assert coordinator.start(ticket) is True
 	assert coordinator.status(ticket).state is OperationState.RUNNING
 	assert coordinator.complete(ticket) is True
 	assert coordinator.status(ticket).state is OperationState.COMPLETED
 	assert coordinator.is_valid(ticket) is False
+	assert coordinator.is_active(OperationKind.GAME_IMPORT) is False
 
 
 def test_source_generation_change_supersedes_in_flight_operations() -> None:

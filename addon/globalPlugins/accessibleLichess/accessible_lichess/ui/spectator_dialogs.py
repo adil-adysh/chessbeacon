@@ -25,17 +25,18 @@ from ..application.exploration_origin import resolve_exploration_origin
 from ..application.interaction_mode import InteractionMode, InteractionModeState
 from ..application.line_document import LineHistory, branch_line_history
 from ..application.position_sources import (
+	HistoryState,
 	OfficialBroadcastPositionSource,
 	SpectatorPositionSource,
 )
 from ..application.workspace import (
-	DisplayKind,
 	DisplayPosition,
 	PositionRef,
 	SourceIdentity,
 	WorkspaceOperation,
 	WorkspaceSnapshot,
 	WorkspaceSourceBinding,
+	display_kind_for,
 )
 from ..chess_core.board import BoardState
 from ..controller.controller import ChessController
@@ -77,16 +78,21 @@ from ..presentation.announcements import (
 	square_accessible_name,
 )
 from ..presentation.board_view import BoardViewDriver, apply_display_projection
+from ..presentation.command_feedback import describe_branch_choices
+from ..presentation.command_help import format_command_help
 from ..presentation.connection_status import (
 	plan_pgn_export_message,
 	plan_spectator_connection_announcement,
 )
+from ..presentation.engine_analysis_controls import project_engine_analysis_controls
 from ..presentation.engine_feedback import (
 	EngineFeedbackPresenter,
 	describe_engine_error,
 	describe_feedback_error,
 	variation_by_rank,
 )
+from ..presentation.game_clock import format_clock_centiseconds
+from ..presentation.history_controls import project_history_controls
 from ..presentation.inspection import describe_inspection
 from ..presentation.move_speech import Verbosity, describe_move, format_history_move
 from ..presentation.position_subject import last_move_of_display
@@ -111,12 +117,22 @@ from ..ui.account_controls import LichessAccountControls
 from ..ui.dialog_lifecycle import dismiss_dialog
 from ..ui.spectator_view_state import SpectatorBoardViewState, TournamentGameListState
 from .accessibility import NamedAccessible as _NamedAccessible
+from .board_grid import BoardGrid
 from .command_field import CommandField
+from .command_result_presenter import present_command_result
+from .control_visibility import set_control_visibility
+from .engine_line_control_view import EngineLineControlView
+from .focus import focus_if_available, focus_is_within
 from .keyboard_adapter import key_gesture_from_event, wx_special_key_map
 from .line_document_view import present_move_document
 from .nvda_speech import deliver_speech_message as _deliver_speech_message
 
 log = logHandler.log
+
+_SPECTATOR_HELP_TOPICS = frozenset({
+	"board", "navigation", "modes", "analysis", "exploration",
+	"results", "branches", "inspection", "game", "help",
+})
 
 
 def _announce_browser_status(speech: SpeechCoordinator, text: str, *, source: str) -> None:
@@ -133,19 +149,10 @@ def _announce_browser_status(speech: SpeechCoordinator, text: str, *, source: st
 
 
 def _restore_modal_focus(owner: wx.Window, initiating: wx.Window | None, fallback: wx.Window) -> None:
-	window = initiating
-	while window is not None and window is not owner:
-		window = window.GetParent()
-	if (
-		window is owner
-		and initiating is not None
-		and not initiating.IsBeingDeleted()
-		and initiating.IsEnabled()
-		and initiating.IsShown()
-	):
-		initiating.SetFocus()
-	elif not fallback.IsBeingDeleted() and fallback.IsEnabled() and fallback.IsShown():
-		fallback.SetFocus()
+	if initiating is not None and focus_is_within(initiating, owner):
+		focus_if_available(initiating)
+	else:
+		focus_if_available(fallback)
 
 
 class OfficialBroadcastWorkspace(Protocol):
@@ -1273,26 +1280,19 @@ class WatchGameDialog(wx.Dialog):
 		)
 		board_instructions.Wrap(650)
 		board_layout.Add(board_instructions, 0, wx.ALL | wx.EXPAND, 5)
-		self.board_panel = wx.Panel(board_panel)
-		self.board_grid = wx.GridSizer(rows=8, cols=8, vgap=1, hgap=1)
-		self.square_buttons: dict[str, wx.Button] = {}
-		self._square_accessibility: dict[str, _NamedAccessible] = {}
 		self._display_board = BoardState()
-		for coordinate in self._display_board.ordered_squares():
-			button = wx.Button(self.board_panel, label=coordinate.upper(), style=wx.BU_EXACTFIT)
-			name = square_accessible_name(self._display_board, coordinate)
-			button.SetName(name)
-			if hasattr(button, "SetAccessibleName"):
-				button.SetAccessibleName(name)
-			else:
-				accessible = _NamedAccessible(button, name)
-				button.SetAccessible(accessible)
-				self._square_accessibility[coordinate] = accessible
-			button.SetMinSize((60, 36))
-			button.Bind(wx.EVT_BUTTON, lambda _event, square=coordinate: self._focus_square(square))
-			self.square_buttons[coordinate] = button
-			self.board_grid.Add(button, 1, wx.EXPAND)
-		self.board_panel.SetSizer(self.board_grid)
+		board_grid = BoardGrid(
+			board_panel,
+			self._display_board.ordered_squares(),
+			name_for_square=lambda coordinate: square_accessible_name(self._display_board, coordinate),
+			on_square=self._focus_square,
+			min_size=(60, 36),
+		)
+		self.board_panel = board_grid.panel
+		self.board_grid = board_grid.grid
+		self.square_buttons = board_grid.buttons
+		self._square_accessibility = board_grid.accessibility
+		self._board_grid_view = board_grid
 		board_layout.Add(self.board_panel, 1, wx.ALL | wx.EXPAND, 5)
 		self.command_input = wx.TextCtrl(board_panel, style=wx.TE_PROCESS_ENTER)
 		self._command_field = CommandField(
@@ -1300,6 +1300,10 @@ class WatchGameDialog(wx.Dialog):
 			self._present_command_result,
 		)
 		board_layout.Add(self.command_input, 0, wx.ALL | wx.EXPAND, 5)
+		command_help_button = wx.Button(board_panel, label="Command help")
+		command_help_button.SetName("Read command help topics available in Watch Game")
+		command_help_button.Bind(wx.EVT_BUTTON, lambda _event: self._read_command_help())
+		board_layout.Add(command_help_button, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 5)
 		board_panel.SetSizer(board_layout)
 		columns.Add(board_panel, 3, wx.ALL | wx.EXPAND, 8)
 		controls = wx.ScrolledWindow(self, style=wx.VSCROLL)
@@ -1318,6 +1322,16 @@ class WatchGameDialog(wx.Dialog):
 			button.SetName(name)
 			button.Bind(wx.EVT_BUTTON, lambda _event, action=callback: self._execute_semantic_action(action))
 			navigation_row.Add(button, 0, wx.RIGHT | wx.BOTTOM, 4)
+			if callback == "first_position":
+				self.first_position_button = button
+			elif callback == "previous_move":
+				self.previous_move_button = button
+			elif callback == "next_move":
+				self.next_move_button = button
+			elif callback == "latest_position":
+				self.latest_position_button = button
+			else:
+				self.return_live_button = button
 		navigation.Add(navigation_row, 0, wx.ALL | wx.EXPAND, 5)
 		control_layout.Add(navigation, 0, wx.ALL | wx.EXPAND, 5)
 		self.status_info = wx.StaticText(controls, label="History export is loading")
@@ -1328,24 +1342,18 @@ class WatchGameDialog(wx.Dialog):
 		self._engine_analysis_controls = []
 		self._engine_analysis_control_names = {}
 		for label, name, callback in (
-			("Analyze current position", "Enable automatic analysis of the viewed position", "toggle_engine_analysis"),
+			("Analyze current position", "Enable automatic analysis of the viewed position", "analysis_start"),
 			("Stop analysis", "Disable automatic analysis of the viewed position", "analysis_stop"),
 		):
 			button = wx.Button(analysis.GetStaticBox(), label=label)
 			button.SetName(name)
 			button.Bind(wx.EVT_BUTTON, lambda _event, action=callback: self._execute_semantic_action(action))
-			if callback == "toggle_engine_analysis":
+			if callback == "analysis_start":
 				self._engine_analysis_controls.append(button)
 				self._engine_analysis_control_names[button] = name
+			elif callback == "analysis_stop":
+				self.stop_analysis_button = button
 			analysis_buttons.Add(button, 0, wx.RIGHT | wx.BOTTOM, 4)
-		self.engine_toggle_button = wx.Button(analysis.GetStaticBox(), label="Toggle local engine (Z)")
-		self.engine_toggle_button.SetName("Toggle automatic local engine analysis")
-		self.engine_toggle_button.Bind(
-			wx.EVT_BUTTON, lambda _event: self._execute_semantic_action("toggle_engine_analysis")
-		)
-		self._engine_analysis_controls.append(self.engine_toggle_button)
-		self._engine_analysis_control_names[self.engine_toggle_button] = "Toggle automatic local engine analysis"
-		analysis_buttons.Add(self.engine_toggle_button, 0, wx.RIGHT | wx.BOTTOM, 4)
 		analysis.Add(analysis_buttons, 0, wx.ALL, 5)
 		self.analysis_status = wx.StaticText(analysis.GetStaticBox(), label="Engine analysis is not running")
 		self.analysis_status.SetName("Spectator engine analysis status")
@@ -1365,11 +1373,25 @@ class WatchGameDialog(wx.Dialog):
 			button.SetName(name)
 			button.Bind(wx.EVT_BUTTON, lambda _event, action=callback: self._execute_semantic_action(action))
 			pv_row.Add(button, 0, wx.RIGHT | wx.BOTTOM, 4)
+			if label == "Previous engine move":
+				self.previous_engine_move_button = button
+			elif label == "Next engine move":
+				self.next_engine_move_button = button
+			else:
+				self.return_engine_line_button = button
+		self._engine_line_control_view = EngineLineControlView(
+			self.previous_engine_move_button,
+			self.next_engine_move_button,
+			self.return_engine_line_button,
+			self.engine_results,
+			lambda: self.previous_engine_move_button.GetParent().Layout(),
+		)
 		analysis.Add(pv_row, 0, wx.ALL | wx.EXPAND, 5)
 		control_layout.Add(analysis, 0, wx.ALL | wx.EXPAND, 5)
 		save_button = wx.Button(controls, label="Save available PGN…")
 		save_button.SetName("Save the observed Lichess game as PGN when export is available")
 		save_button.Bind(wx.EVT_BUTTON, self._save_pgn)
+		self.save_pgn_button = save_button
 		control_layout.Add(save_button, 0, wx.ALL, 5)
 		close_button = wx.Button(controls, label="Close viewer")
 		close_button.SetName("Close spectator workspace without affecting the Lichess game")
@@ -1426,6 +1448,7 @@ class WatchGameDialog(wx.Dialog):
 			format_line_summary=self._describe_line_summary,
 			format_inspection=describe_inspection,
 			format_line_details=self._describe_line_details,
+			format_branch_choices=describe_branch_choices,
 			fallback=self._execute_source_semantic_action,
 			policy_revision=lambda: self.analysis_source.policy_service.revision,
 			diagnostic_sink=self.analysis_job_manager.diagnostic_sink,
@@ -1698,27 +1721,28 @@ class WatchGameDialog(wx.Dialog):
 			if self.position_source is not None
 			else self._speech_session_id
 		)
-		if self._variation_navigator is not None:
+		engine_preview = self._variation_navigator is not None
+		analysis_branch = (
+			self._analysis_branch is not None
+			and self._analysis_mode_state.mode is InteractionMode.ANALYZE
+		)
+		display_kind = display_kind_for(engine_preview=engine_preview, analysis_branch=analysis_branch)
+		if engine_preview:
 			variation = self._variation_navigator.selected_variation
 			display_cursor = f"{self._variation_root_position_id}:pv:{variation.rank}:{self._variation_navigator.current_ply}"
-			display_kind = DisplayKind.ENGINE_PREVIEW
 			fen = BoardState(self._variation_navigator.board).fen
-		elif self._analysis_branch is not None and self._analysis_mode_state.mode is InteractionMode.ANALYZE:
+		elif analysis_branch:
 			display_cursor = self._analysis_branch.current_node.position_id
-			display_kind = DisplayKind.ANALYSIS_BRANCH
 			fen = BoardState(self._analysis_branch.board).fen
 		elif self._view_snapshot_override is not None:
 			display_cursor = self._view_snapshot_override.position_id
-			display_kind = DisplayKind.SOURCE
 			fen = self._view_snapshot_override.fen
 		elif self.analysis_source.position_id != self.cursor.position_id:
 			display_cursor = self.analysis_source.position_id
-			display_kind = DisplayKind.SOURCE
 			fen = self.analysis_source.fen
 		else:
 			view = self.cursor.view
 			display_cursor = view.position_id
-			display_kind = DisplayKind.SOURCE
 			fen = view.fen
 		return DisplayPosition(
 			PositionRef(source_id, display_cursor, fen),
@@ -1813,6 +1837,51 @@ class WatchGameDialog(wx.Dialog):
 		)
 		self._board_view().update_summary(view_text)
 		self._update_workspace_availability_controls()
+		self._update_engine_line_controls()
+		self._update_history_controls()
+		self._update_engine_analysis_controls()
+		self.save_pgn_button.Enable(self._spectator_history is not None)
+
+	def _update_engine_analysis_controls(self) -> None:
+		if not hasattr(self, "stop_analysis_button"):
+			return
+		controls = project_engine_analysis_controls(
+			automatic_enabled=self.engine_controller.auto_analysis_enabled,
+			branch_auto_enabled=self._branch_analysis_auto,
+			branch_search_active=self._branch_analysis_search_id is not None,
+			exploration_active=self.engine_exploration.has_active_job,
+			search_status=self.engine_service.get_analysis_status(),
+		)
+		self.stop_analysis_button.Enable(controls.stop_enabled)
+
+	def _update_engine_line_controls(self) -> None:
+		if not hasattr(self, "_engine_line_control_view"):
+			return
+		self._engine_line_control_view.update(self._variation_navigator)
+
+	def _set_control_visibility(self, control: wx.Window, visible: bool, fallback: wx.Window) -> bool:
+		return set_control_visibility(control, visible, fallback)
+
+	def _update_history_controls(self) -> None:
+		if not hasattr(self, "first_position_button"):
+			return
+		try:
+			view = self.cursor.view
+		except RuntimeError:
+			return
+		state = HistoryState(
+			current_index=view.ply,
+			last_index=view.ply + view.plies_behind_live,
+			following_live=view.following_live,
+			available=view.history_available,
+			live_available=True,
+		)
+		controls = project_history_controls(state)
+		self.first_position_button.Enable(controls.first_enabled)
+		self.previous_move_button.Enable(controls.previous_enabled)
+		self.next_move_button.Enable(controls.next_enabled)
+		self.latest_position_button.Enable(controls.latest_enabled)
+		self.return_live_button.Enable(controls.live_enabled)
 
 	def _update_workspace_availability_controls(self) -> None:
 		if not hasattr(self, "workspace_session"):
@@ -1937,18 +2006,11 @@ class WatchGameDialog(wx.Dialog):
 
 	@staticmethod
 	def _clock_text(snapshot: SpectatorSnapshot) -> str:
-		if snapshot.white_centiseconds is None or snapshot.black_centiseconds is None:
+		white = format_clock_centiseconds(snapshot.white_centiseconds)
+		black = format_clock_centiseconds(snapshot.black_centiseconds)
+		if white is None or black is None:
 			return ""
-		return (
-			f" | White {WatchGameDialog._format_clock(snapshot.white_centiseconds)}"
-			f" | Black {WatchGameDialog._format_clock(snapshot.black_centiseconds)}"
-		)
-
-	@staticmethod
-	def _format_clock(centiseconds: int) -> str:
-		seconds = centiseconds // 100
-		minutes, seconds = divmod(seconds, 60)
-		return f"{minutes}:{seconds:02d}"
+		return f" | White {white} | Black {black}"
 
 	@property
 	def _branch_analysis_search_id(self) -> str | None:
@@ -2051,9 +2113,10 @@ class WatchGameDialog(wx.Dialog):
 			return
 		board_focused = self.FindFocus() in self.square_buttons.values()
 		engine_controls_focused = self.FindFocus() in {
-			getattr(self, "engine_toggle_button", None),
-			getattr(self, "engine_results", None),
-			getattr(self, "analysis_status", None),
+			*self._engine_analysis_controls,
+			self.stop_analysis_button,
+			self.engine_results,
+			self.analysis_status,
 		}
 		action = map_board_gesture(
 			key_gesture_from_event(event, wx_special_key_map(wx)),
@@ -2125,7 +2188,7 @@ class WatchGameDialog(wx.Dialog):
 					self._analysis_square = command.argument
 			return CommandResult(True, True, focus_target="board")
 		if command.kind is CommandKind.HELP:
-			self._announce("Commands: value, threats, mobility, compare, pieces, weakpieces, view, analyze, line, lines, nextline, selectline, readline, returnline, insertline, branch, parent, root, back, undo, redo, prev, next, live, eval, best, or stop.")
+			self._announce(format_command_help(command.argument, available_topics=_SPECTATOR_HELP_TOPICS))
 			return True
 		if (
 			command.category is not None
@@ -2145,15 +2208,11 @@ class WatchGameDialog(wx.Dialog):
 
 	def _present_command_result(self, result: CommandResult) -> None:
 		"""Open a move list when the command produced one, otherwise speak its message."""
-		if result.document is not None:
-			present_move_document(result.document, self._announce)
-			return
-		message = result.message
-		if result.move is not None:
-			description = describe_move(result.move)
-			message = f"{message} {description}." if message else f"{description}."
-		if message:
-			self._announce(message)
+		present_command_result(
+			result,
+			self._announce,
+			lambda document: present_move_document(document, self._announce),
+		)
 
 	def _line_history(self) -> LineHistory:
 		"""Moves already played before the selected line, from the exported spectator history."""
@@ -2166,6 +2225,12 @@ class WatchGameDialog(wx.Dialog):
 			return LineHistory()
 		ply = min(self.cursor.view.ply, len(history.moves))
 		return LineHistory.from_uci(history.fens[0], history.moves[:ply])
+
+	def _read_command_help(self) -> None:
+		self._announce(
+			format_command_help(None, available_topics=_SPECTATOR_HELP_TOPICS),
+			kind=FeedbackKind.USER_QUERY,
+		)
 
 	def _execute_source_semantic_action(self, command: BoardCommand) -> bool | CommandResult:
 		name, argument = command.name, command.argument
@@ -2188,6 +2253,12 @@ class WatchGameDialog(wx.Dialog):
 		if name == "analysis_play_best":
 			self._announce("Watched game positions are read only. Switch to Analyze to apply a hypothetical engine move.")
 			return False
+		if name == "analysis_start":
+			if self.engine_controller.auto_analysis_enabled or self._branch_analysis_auto:
+				self._announce("Automatic analysis is already enabled.")
+			else:
+				self._start_analysis()
+			return True
 		if name == "toggle_engine_analysis":
 			self._toggle_analysis()
 			return True
@@ -2749,21 +2820,22 @@ class WatchGameDialog(wx.Dialog):
 
 	def _flip_board(self) -> None:
 		self._white_at_bottom = not self._white_at_bottom
-		self.board_grid.Clear(False)
-		for square in self._display_board.ordered_squares(self._white_at_bottom):
-			self.board_grid.Add(self.square_buttons[square], 1, wx.EXPAND)
-		self.board_grid.Layout()
+		self._board_grid_view.reorder(self._display_board.ordered_squares(self._white_at_bottom))
 		self._focus_square(self._focused_square)
 		self._announce("Board flipped. White at bottom." if self._white_at_bottom else "Board flipped. Black at bottom.")
 
 	def _announce_clock(self) -> None:
 		snapshot = self._last_snapshot
-		if snapshot is None or snapshot.white_centiseconds is None or snapshot.black_centiseconds is None:
+		if snapshot is None:
+			self._announce("Clock information is unavailable for this position.", kind=FeedbackKind.USER_QUERY)
+			return
+		white = format_clock_centiseconds(snapshot.white_centiseconds)
+		black = format_clock_centiseconds(snapshot.black_centiseconds)
+		if white is None or black is None:
 			self._announce("Clock information is unavailable for this position.", kind=FeedbackKind.USER_QUERY)
 			return
 		self._announce(
-			f"White {self._format_clock(snapshot.white_centiseconds)}. "
-			f"Black {self._format_clock(snapshot.black_centiseconds)}.",
+			f"White {white}. Black {black}.",
 			kind=FeedbackKind.USER_QUERY,
 		)
 
@@ -2793,6 +2865,7 @@ class WatchGameDialog(wx.Dialog):
 			self.engine_results.Clear()
 			self._leave_variation()
 			self.analysis_status.SetLabel("Automatic analysis enabled")
+			self._update_engine_analysis_controls()
 			position_board = chess.Board(self.analysis_source.fen)
 			self.engine_controller.enable_auto_analysis(
 				lambda: self._engine_settings.current().options,
@@ -2851,6 +2924,7 @@ class WatchGameDialog(wx.Dialog):
 		self._pending_engine_action = None
 		self.analysis_status.SetLabel("Stopping analysis" if stopped else "No analysis is running")
 		self._announce("Stopping engine analysis." if stopped else "No engine analysis is running.")
+		self._update_engine_analysis_controls()
 
 	def _current_result(self, *, pending_action: str | None = None) -> AnalysisResult | None:
 		if self._analysis_mode_state.mode is InteractionMode.ANALYZE and self._analysis_branch is not None:
@@ -2909,6 +2983,7 @@ class WatchGameDialog(wx.Dialog):
 	def _on_engine_result(self, result: AnalysisResult) -> None:
 		if self._closing or not self.engine_controller.is_result_current(result):
 			return
+		self._update_engine_analysis_controls()
 		self.analysis_status.SetLabel(result.status.value.replace("_", " ").capitalize())
 		if result.status is AnalysisStatus.ERROR:
 			self._pending_engine_action = None

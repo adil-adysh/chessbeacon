@@ -187,7 +187,7 @@ Unit tests cover the branch/mode model, command grammar, deadlines, authorizatio
 | PGN View to Analyze | Load a PGN, type `analyze` | One Analyze mode message; board stays on source square and branch FEN matches the selected PGN position | | Not run |
 | Isolated move | In Analyze, enter `e4` or select e2/e4 | Hypothetical move is spoken; source PGN FEN/history remain unchanged | | Not run |
 | Resume branch | Type `view`, then `analyze` at the same source position | Existing branch tree and cursor return | | Not run |
-| Branch tree | Create sibling moves, type `branch`, then `branch 2` / `undo` / `redo` | Choices are spoken in SAN; selected child is rendered; focus stays on a square | | Not run |
+| Branch tree | Create sibling moves, type `branch`, then `branch 2` / `undo` / `redo` | Numbered choices are spoken as natural move descriptions; selected child is rendered; focus stays on a square | | Not run |
 | Rank path | Configure UCI, run `line 2>1(4)` | Ranks are re-searched at successive positions; final score is from the exact final FEN | | Not run |
 | Root candidates | Run `lines 4(8)`, then `selectline 2` and `readline` | Only returned candidates are available; selection speaks concise summary; the move list window opens with one heading per section | | Not run |
 | Move list window | With a line selected mid-game, type `readline` | Browseable window titled "Move list" with `Previous moves` (h1) and `Current line` (h2); each half-move is its own list item, naming the color in words; Copy and Close buttons are present and Ctrl+Shift+C copies the list | NVDA 2026.3.1 via the MCP bridge on the fifth-audit build: after a hypothetical `e4` in Analyze and `lines 1(2)`, the document read `Previous moves / 1. White pawn to e4 / Current line / 1. Black pawn to e5 / 2. White knight to f3`; reading targets reported level 1 "Previous moves" and level 2 "Current line", three list items reading "• 1. White pawn to e4" and so on; Copy placed exactly that text on the clipboard; the source square names read "E4, white pawn" | Yes |
@@ -226,3 +226,24 @@ Unit tests pin every wording and numbering rule. Live checks below must be recor
 | Clock under several thresholds | Let the clock jump from 70 seconds to 8 seconds | "White has 8 seconds remaining." is spoken once; no earlier threshold is announced | | Not run |
 | Friendly engine error | Point the engine at a missing executable and request analysis | A short explanation is spoken; no path or exception text reaches speech | | Not run |
 | Priority and interruption | Request `l` while exploration progress is being announced | The query is spoken immediately and not suppressed as background speech | | Not run |
+
+## Interaction and presentation consolidation — pending installed-build checks
+
+Automated projection and contract tests cover the state rules below. Record installed-package NVDA results here when the next manual run is available.
+
+Status 2026-12-07: NVDA 2026.3.1 is running `accessibleLichess` from the normal per-user add-on directory, which is separate from the workspace build. The current branch is therefore not loaded in that running NVDA session; installing and restarting was deferred, so none of the rows below have been exercised against this branch yet.
+
+| Scenario | Action | Expected focus/speech | Automated coverage | Pass |
+| --- | --- | --- | --- | --- |
+| Finished offline game | Finish or resign an offline game | Resign and undo are disabled; Save stays available for a played game | `test_game_control_projection.py`, `test_interaction_projection_contracts.py` | Not run |
+| Engine opponent failure | Make the engine-opponent search fail | Retry appears; focus is not stranded if it was on Retry when it hid | `test_game_control_projection.py` | Not run |
+| Save in progress | Save a PGN and immediately Tab back to Save | Save is disabled until the worker finishes | `test_operation_coordinator.py`, `test_game_control_projection.py` | Not run |
+| Online game controls | Open an online game, then finish it | Draw/resign controls appear only while active; Accept/Decline only for an opponent offer | `test_online_control_projection.py` | Not run |
+| Challenge selection | Select incoming, then outgoing challenges | Accept/Decline enable only for incoming; Cancel only for outgoing | `test_online_control_projection.py` | Not run |
+| Engine-line boundaries | Select a line and step to its start and end | Preview controls appear only with a line; each boundary disables its direction | `test_engine_line_controls.py` | Not run |
+| Stop analysis state | Start analysis, let it complete, then stop automatic analysis | Stop is enabled only while cancellable work exists | `test_engine_analysis_controls.py` | Not run |
+| History boundaries | Navigate to first and latest positions | First/Previous and Next/Latest disable at their boundaries | `test_history_controls.py` | Not run |
+| Settings activity | Open Settings and press board shortcuts | Board is hidden; board shortcuts are inactive; F1 and Escape still work; returning restores focus | `test_activity_state.py` | Not run |
+| Rejected command | Enter `line 2>1(40)` | Error names the value and recovery example; text remains editable | `test_commands.py`, `test_ui_presentation_boundaries.py` | Not run |
+| Contextual help | Enter `help`, `help line`, `help all`, `help navigaton` | Topics, shortcuts and examples are spoken; typo suggests navigation | `test_command_reference.py` | Not run |
+| Five branch alternatives | Create five root alternatives, type `branch`, then `branch 5` | All five are numbered naturally and selectable | `test_board_workspace.py` | Not run |
