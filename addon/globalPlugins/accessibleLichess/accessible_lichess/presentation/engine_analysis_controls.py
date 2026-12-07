@@ -1,0 +1,40 @@
+"""Project engine workflow state into start/stop control availability."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from ..engine.models import AnalysisStatus
+
+__all__ = ["EngineAnalysisControls", "project_engine_analysis_controls"]
+
+_ACTIVE_SEARCH_STATUSES = frozenset({
+	AnalysisStatus.STARTING,
+	AnalysisStatus.ANALYZING,
+	AnalysisStatus.PROVISIONAL,
+})
+
+
+@dataclass(frozen=True)
+class EngineAnalysisControls:
+	stop_enabled: bool
+
+
+def project_engine_analysis_controls(
+	*,
+	automatic_enabled: bool,
+	branch_auto_enabled: bool,
+	branch_search_active: bool,
+	exploration_active: bool,
+	search_status: AnalysisStatus,
+) -> EngineAnalysisControls:
+	"""Stop is meaningful only while some engine work can be cancelled."""
+	return EngineAnalysisControls(
+		stop_enabled=(
+			automatic_enabled
+			or branch_auto_enabled
+			or branch_search_active
+			or exploration_active
+			or search_status in _ACTIVE_SEARCH_STATUSES
+		)
+	)

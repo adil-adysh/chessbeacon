@@ -129,6 +129,7 @@ from ..presentation.connection_status import (
 	plan_game_connection_announcement,
 	plan_pgn_export_message,
 )
+from ..presentation.engine_analysis_controls import project_engine_analysis_controls
 from ..presentation.engine_feedback import (
 	EngineFeedbackPresenter,
 	describe_engine_error,
@@ -1207,6 +1208,19 @@ class ChessDialog(wx.Dialog):
 		self.view.update_summary(summary_announcement(board))
 		self._update_engine_line_controls()
 		self._update_history_controls()
+		self._update_engine_analysis_controls()
+
+	def _update_engine_analysis_controls(self) -> None:
+		if not hasattr(self, "stop_analysis_button"):
+			return
+		controls = project_engine_analysis_controls(
+			automatic_enabled=self.engine_controller.auto_analysis_enabled,
+			branch_auto_enabled=self._branch_analysis_auto,
+			branch_search_active=self._branch_analysis_search_id is not None,
+			exploration_active=self.engine_exploration.has_active_job,
+			search_status=self.engine_service.get_analysis_status(),
+		)
+		self.stop_analysis_button.Enable(controls.stop_enabled)
 
 	def _update_history_controls(self) -> None:
 		if not hasattr(self, "previous_game_move_button") or not hasattr(self, "workspace_session"):
@@ -2721,6 +2735,8 @@ class ChessDialog(wx.Dialog):
 			if label == "Analyze current position":
 				self._engine_analysis_controls.append(button)
 				self._engine_analysis_control_names[button] = name
+			elif label == "Stop analysis":
+				self.stop_analysis_button = button
 			buttons.Add(button, 0, wx.RIGHT, 6)
 		self.engine_toggle_button = wx.Button(box, label="Toggle local engine (Z)")
 		self.engine_toggle_button.SetName("Toggle automatic local engine analysis")
@@ -4226,6 +4242,7 @@ class ChessDialog(wx.Dialog):
 				callback=lambda result: wx.CallAfter(self._on_engine_result, result),
 			)
 			self.engine_status.SetLabel("Automatic analysis enabled")
+			self._update_engine_analysis_controls()
 		except PolicyError as error:
 			self._announce(describe_feedback_error(error))
 		except (OSError, RuntimeError, ValueError):
@@ -4260,6 +4277,7 @@ class ChessDialog(wx.Dialog):
 		self._pending_engine_action = None
 		self.engine_status.SetLabel("Stopping analysis" if stopped else "No analysis is running")
 		self._announce("Stopping engine analysis." if stopped else "No engine analysis is running.")
+		self._update_engine_analysis_controls()
 
 	def _read_engine_status(self, _event: wx.CommandEvent) -> None:
 		status = self.engine_service.get_analysis_status().value.replace("_", " ")
@@ -4380,6 +4398,7 @@ class ChessDialog(wx.Dialog):
 	def _on_engine_result(self, result: AnalysisResult) -> None:
 		if self._engine_shutdown or not self.engine_controller.is_result_current(result):
 			return
+		self._update_engine_analysis_controls()
 		if result.status is AnalysisStatus.PROVISIONAL:
 			if result.variations:
 				self.engine_status.SetLabel(f"Preliminary result: {format_variation(result.variations[0], result.fen, verbosity='minimal')}")

@@ -501,6 +501,11 @@ class EngineExplorationService:
 		"""Cancel pending speculative work without cancelling an active exploration."""
 		return self._cancel_prefetch()
 
+	@property
+	def has_active_job(self) -> bool:
+		with self._lock:
+			return self._job is not None or self._starting
+
 	def cancel(self, job_id: str | None = None) -> bool:
 		prefetch_cancelled = self._cancel_prefetch() if job_id is None else False
 		with self._lock:

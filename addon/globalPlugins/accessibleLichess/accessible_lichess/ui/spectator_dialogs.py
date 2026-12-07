@@ -83,6 +83,7 @@ from ..presentation.connection_status import (
 	plan_pgn_export_message,
 	plan_spectator_connection_announcement,
 )
+from ..presentation.engine_analysis_controls import project_engine_analysis_controls
 from ..presentation.engine_feedback import (
 	EngineFeedbackPresenter,
 	describe_engine_error,
@@ -1351,6 +1352,8 @@ class WatchGameDialog(wx.Dialog):
 			if callback == "analysis_start":
 				self._engine_analysis_controls.append(button)
 				self._engine_analysis_control_names[button] = name
+			elif callback == "analysis_stop":
+				self.stop_analysis_button = button
 			analysis_buttons.Add(button, 0, wx.RIGHT | wx.BOTTOM, 4)
 		analysis.Add(analysis_buttons, 0, wx.ALL, 5)
 		self.analysis_status = wx.StaticText(analysis.GetStaticBox(), label="Engine analysis is not running")
@@ -1829,7 +1832,20 @@ class WatchGameDialog(wx.Dialog):
 		self._update_workspace_availability_controls()
 		self._update_engine_line_controls()
 		self._update_history_controls()
+		self._update_engine_analysis_controls()
 		self.save_pgn_button.Enable(self._spectator_history is not None)
+
+	def _update_engine_analysis_controls(self) -> None:
+		if not hasattr(self, "stop_analysis_button"):
+			return
+		controls = project_engine_analysis_controls(
+			automatic_enabled=self.engine_controller.auto_analysis_enabled,
+			branch_auto_enabled=self._branch_analysis_auto,
+			branch_search_active=self._branch_analysis_search_id is not None,
+			exploration_active=self.engine_exploration.has_active_job,
+			search_status=self.engine_service.get_analysis_status(),
+		)
+		self.stop_analysis_button.Enable(controls.stop_enabled)
 
 	def _update_engine_line_controls(self) -> None:
 		if not hasattr(self, "previous_engine_move_button"):
@@ -2857,6 +2873,7 @@ class WatchGameDialog(wx.Dialog):
 			self.engine_results.Clear()
 			self._leave_variation()
 			self.analysis_status.SetLabel("Automatic analysis enabled")
+			self._update_engine_analysis_controls()
 			position_board = chess.Board(self.analysis_source.fen)
 			self.engine_controller.enable_auto_analysis(
 				lambda: self._engine_settings.current().options,
@@ -2915,6 +2932,7 @@ class WatchGameDialog(wx.Dialog):
 		self._pending_engine_action = None
 		self.analysis_status.SetLabel("Stopping analysis" if stopped else "No analysis is running")
 		self._announce("Stopping engine analysis." if stopped else "No engine analysis is running.")
+		self._update_engine_analysis_controls()
 
 	def _current_result(self, *, pending_action: str | None = None) -> AnalysisResult | None:
 		if self._analysis_mode_state.mode is InteractionMode.ANALYZE and self._analysis_branch is not None:
@@ -2973,6 +2991,7 @@ class WatchGameDialog(wx.Dialog):
 	def _on_engine_result(self, result: AnalysisResult) -> None:
 		if self._closing or not self.engine_controller.is_result_current(result):
 			return
+		self._update_engine_analysis_controls()
 		self.analysis_status.SetLabel(result.status.value.replace("_", " ").capitalize())
 		if result.status is AnalysisStatus.ERROR:
 			self._pending_engine_action = None
