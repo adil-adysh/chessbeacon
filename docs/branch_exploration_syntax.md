@@ -11,15 +11,15 @@ These are ChessBeacon-specific commands, not Lichess website shortcuts or server
 | `lines 4(8)` | Retain up to four engine-returned root candidates, each with an eight-ply PV. |
 | `nextline 2>1(4)` | Continue from the displayed preview ply. The result retains the followed prefix so you can replay it from the original board. |
 | `selectline` or `selectline 2` | Open the currently selected line or choose engine rank 2. Both begin at ply zero. |
-| `readline` | Open the selected line in NVDA's browseable move list: the moves already played under **Previous moves** and the line under **Current line**. A line that starts at the first move is listed once, under a single heading. |
-| `readline details` | Read each ranked decision, its evaluation and whether the search was cached, plus moves taken from a principal variation and the final evaluation. |
+| `readline` | Open the selected line in NVDA's browseable move list: the moves already played under **Previous moves** and the line under **Current line**. Every item names the moving color in words, for example "1. White pawn to e4". A line that starts at the first move is listed once, under a single heading. |
+| `readline details` | Read the advanced report: each ranked decision, its evaluation, whether the search was reused and the score. Normal announcements never use this engine terminology. |
 | `prev line`, `next line` | Step backward or forward through the selected temporary line. |
 | `returnline` | Leave the preview and return focus to the square where you started. The lines remain available. |
 | `insertline` | In Analyze mode, explicitly insert the selected line into the persistent branch at the position where it was explored. |
 
 ## Continue from the position you are viewing
 
-`line`, `lines` and `nextline` share one rule: they search from the position currently displayed. Open a preview with `line 1(8)`, step into it with **Alt+Shift+D** until you reach the sixth ply, then enter `line 1>2(4)`. Ranks 1 and 2 are chosen from the position at ply six, and the four new plies extend from there. The finished line still reads from where the preview began, so `readline`, `insertline` and source navigation are unaffected. ChessBeacon announces "Continuing from the current line position at ply 6" so the search root is never a surprise.
+`line`, `lines` and `nextline` share one rule: they search from the position currently displayed. Open a preview with `line 1(8)`, step into it with **Alt+Shift+D** until you reach the sixth ply, then enter `line 1>2(4)`. Ranks 1 and 2 are chosen from the position at ply six, and the four new plies extend from there. The finished line still reads from where the preview began, so `readline`, `insertline` and source navigation are unaffected. ChessBeacon announces "Continuing from move 6 of the current line" so the search root is never a surprise.
 
 At ply zero, or with no preview open, the same commands start from the branch or source position as before. To search the original position again, use `returnline` (or Escape) first, then run the command.
 
@@ -27,7 +27,7 @@ At ply zero, or with no preview open, the same commands start from the branch or
 
 `readline` opens an NVDA browseable message instead of speaking the whole line. Use browse mode to move by heading or list item:
 
-- **Previous moves** (`h1`) lists the moves already played up to the position where the line starts, one half-move per list item, numbered from the game's own move numbers.
+- **Previous moves** (`h1`) lists the moves already played up to the position where the line starts, one half-move per list item, numbered from the game's own move numbers and reading as "2. White knight to f3".
 - **Current line** (`h2`) lists the selected engine line, continuing that numbering.
 - When the line starts at the first move there is no previous-move section, so the line is listed once under a single `h1` heading.
 - In Analyze mode the branch's own move path is the previous-move section.
@@ -38,7 +38,7 @@ At ply zero, or with no preview open, the same commands start from the branch or
 
 1. Enter a command such as `lines 4(8)` and wait for the completion announcement.
 2. On the board, press **Alt+1** through **Alt+4** to choose a returned rank, or **Alt+Shift+D** to advance into the selected line.
-3. Press **Alt+Shift+D** for the next ply or **Alt+Shift+A** for the previous ply. ChessBeacon announces the move and your place in the line. Arrow keys still browse squares.
+3. Press **Alt+Shift+D** for the next move or **Alt+Shift+A** for the previous move. ChessBeacon announces the move, its color and your place in the line. Arrow keys still browse squares.
 4. Press **Escape** with a square focused to return to the position and square where you opened the preview. **Return to starting position** and `returnline` do the same. Reopen a rank to compare it from the beginning.
 
 In Analyze mode, use `insertline` when you want to add a selected continuation to your hypothetical branch.

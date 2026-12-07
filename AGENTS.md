@@ -21,9 +21,14 @@ ChessBeacon is a keyboard-first chess add-on for the NVDA screen reader. The rep
 - `addon/globalPlugins/accessibleLichess/accessible_lichess/chess_core/board.py`: `BoardState`, `SquareInfo`, `MoveRecord`, validation, legal moves, FEN, SAN/UCI, move recording.
 - `.../chess_core/pgn.py`: `PGNReview`, parsing/validation, mainline seek and previous/next.
 - `.../controller/controller.py`: `ChessController`, `AppMode`, square selection, orientation, navigation, PGN state, capability enforcement.
-- `.../engine/`: UCI engine models, configuration, asynchronous process ownership, fair-play controller, result presentation, and temporary-board variation navigation. Read `docs/engine_integration.md` before changing engine behavior.
+- `.../engine/`: UCI engine models, configuration, asynchronous process ownership, fair-play controller, temporary-board variation navigation. Engine results are spoken by `presentation.engine_feedback`, not by engine modules. Read `docs/engine_integration.md` before changing engine behavior.
 - `.../controller/commands.py`: parsed board-command grammar (`b`, `p`, `s`, game-information commands, analysis commands); keep input validation separate from wx handlers.
-- `.../presentation/announcements.py`: semantic chess information -> speech text, `Verbosity`, `PositionAnnouncement`. Keep output concise and testable.
+- `.../presentation/announcements.py`: square, clock, result and game-status speech; re-exports `Verbosity` from `move_speech`.
+- `.../presentation/move_speech.py`: the one move-wording authority, from `MoveRecord` facts or SAN text.
+- `.../presentation/engine_feedback.py`: the one engine presenter (choice, evaluation, line, advanced details, friendly errors); callers pass the analysed root FEN.
+- `.../presentation/line_document.py`: renders `MoveDocument` as NVDA HTML, plain text and numbered SAN.
+- `.../presentation/position_subject.py`: which position last-move/capture feedback describes.
+- `.../presentation/move_confirmation.py`: confirmed online move identity by submission index.
 - `.../policies/capabilities.py`: `GameContext`, `Capability`, `PolicyError`, `capability_allowed`.
 - `.../lichess/client.py`, `transport.py`: injectable synchronous urllib HTTP transport, OAuth-authenticated Board API, public user lookup, and NDJSON stream primitive.
 - `.../lichess/online_session.py`, `streams.py`: server-authoritative online state, immutable snapshots, request-specific pending moves, reconnect/reconciliation, and bounded account/game event queues. Stream workers must never mutate controller or wx state; the dialog timer applies snapshots on the UI thread.

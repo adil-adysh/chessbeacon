@@ -298,3 +298,33 @@ Known limits: account, game and spectator NDJSON streams still have no read time
 ### Deferred from this audit
 
 Capability-based OAuth scopes (3.2), a shared `GameRecord` (4.1), auth component decomposition (4.2), broader validated domain types (4.3) and a shared notification bus (4.4) remain recommendations; each needs a product decision or a larger blast radius than this pass.
+
+## Fifth audit — 2026-12-07
+
+### Verified findings and outcome
+
+| Finding | Severity | Evidence | Outcome |
+| --- | --- | --- | --- |
+| Engine variations omitted the moving color | P1 | `engine/presentation.py` passed only SAN to `speak_san_move`; `Variation` carries no root FEN | **Fixed.** `chess_core.move_line.describe_uci_line` replays UCI from the exact analysis root into `MoveRecord`s; `presentation.engine_feedback` speaks from those records and every call site supplies `result.fen`. |
+| Five independent move formatters | P1 | Board summary, history, gameplay, engine variation and exploration details each built their own text | **Fixed.** `presentation.move_speech` is the single wording authority (`describe_move`, `describe_san`, `describe_move_facts`, `format_history_move`, `move_notation`). `engine/presentation.py` was deleted. |
+| The move list depended on punctuation to show color | P1 | `MoveDocument` produced `12. Nf3` / `12... Nc6` | **Fixed.** The document carries `MoveEntry(fullmove, color, san)`; `presentation.line_document` renders "12. White knight to f3" in the same headings, list items and Copy button. |
+| Engine exploration speech exposed implementation terms | P1 | `Ply`, `rank`, `cached search`, `principal variation`, `Final position` reached normal speech | **Fixed.** Default speech says "move N of this line", "second choice", "suggested line", "Found part of the requested line"; the advanced report keeps depth, score and provenance. |
+| Both workspaces duplicated engine announcements | P1 | Identical `f"Best move {rank}: ..."` strings in `workspace_dialog` and `spectator_dialogs` | **Fixed.** `presentation.engine_feedback.describe_best_move` and `format_evaluation` are shared; both dialogs call them and pass the analysis root. |
+| Spectator could describe another position's last move | P1 | `_announce_last_move`/`_announce_capture`/`_announce_view` read `cursor.last_move_record` while legal moves used `_display_board`; `_display_board` was rebuilt from a FEN with no stack | **Fixed.** `_display_board` now keeps the variation/branch stack, `presentation.position_subject.last_move_of_display` states the subject, and `SpectatorSession.last_move_record` was removed. |
+| Confirmation searched for the first matching UCI | P2 | `_confirmed_move_announcement` returned at the first `uci == pending.uci` | **Fixed.** `presentation.move_confirmation.confirmed_move_record` locates the move at `len(pending.base_moves)`, requires the prefix and that index to agree, and falls back to a generic confirmation. |
+| Spectator queries used game-event priority | P2 | Query methods called `_announce()` with the default category and priority | **Fixed.** `presentation.speech.FeedbackKind`/`feedback_level` map interaction type to category and priority; both dialogs accept `kind=` and every user query uses `USER_QUERY`. |
+| Clock warnings lagged behind the real time | P2 | `ClockWarningTracker` returned the highest unreported threshold | **Fixed.** All crossed thresholds are marked and the actual reading is announced ("White has 8 seconds remaining"); zero components are omitted from clock speech. |
+| Raw exception text could reach speech | P2 | 22 `_announce(str(error))` sites | **Fixed.** `presentation.engine_feedback.describe_feedback_error` keeps hand-written validation text, maps filesystem failures and hides unknown internals; engine codes use `describe_engine_error`, which gained stage/overall timeout, permission and stale codes. |
+
+### Single authorities established
+
+- `chess_core.board.MoveRecord` carries move number, color, castling, en passant, promotion, check and checkmate; `record_move` is public.
+- `chess_core.move_line.describe_uci_line` is the only engine/imported-line replay rule.
+- `presentation.move_speech` owns all move wording; `presentation.engine_feedback` owns all engine speech.
+- `presentation.line_document` owns document rendering; `application.line_document` returns `MoveEntry`/`MoveSection` facts and `CommandResult.move` carries one `MoveRecord`.
+- `presentation.position_subject` owns which position feedback describes.
+- `presentation.move_confirmation` owns confirmed-move identity.
+
+### Deferred from this audit
+
+A separate "copy chess notation" action is not wired: `render_move_document_notation` exists, Copy still yields the natural-language list, and PGN export remains the notation path. "Move origin" was kept instead of renaming it "selected" because it states a different fact from focus. Full semantic feedback-event objects for every announcement were not introduced; `FeedbackKind` is the inference layer without rewriting every call site's intent. A live spectator variation, a real OAuth round trip, Windows Credential Manager and disk-failure wording remain unverified by tests.
