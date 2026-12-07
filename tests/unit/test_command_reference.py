@@ -31,6 +31,15 @@ def test_every_command_kind_maps_to_a_published_help_topic() -> None:
 		assert help_entry(topic) is not None, (kind, topic)
 
 
+def test_help_accepts_common_command_names_as_topic_aliases() -> None:
+	assert help_entry("pieces") is help_entry("board")
+	assert help_entry("scan") is help_entry("board")
+	assert help_entry("stop") is help_entry("navigation")
+	assert help_entry("best") is help_entry("analysis")
+	assert help_entry("compare") is help_entry("inspection")
+	assert help_entry("clock") is help_entry("game")
+
+
 def test_help_without_a_topic_lists_topics() -> None:
 	text = format_command_help(None)
 
