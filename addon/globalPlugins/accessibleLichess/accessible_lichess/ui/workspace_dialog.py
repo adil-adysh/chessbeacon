@@ -1243,7 +1243,14 @@ class ChessDialog(wx.Dialog):
 			exploration_active=self.engine_exploration.has_active_job,
 			search_status=self.engine_service.get_analysis_status(),
 		)
+		changed = self._set_control_visibility(
+			self.stop_analysis_button,
+			controls.stop_enabled,
+			self.engine_results,
+		)
 		self.stop_analysis_button.Enable(controls.stop_enabled)
+		if changed:
+			self.review_panel.Layout()
 
 	def _update_history_controls(self) -> None:
 		if not hasattr(self, "previous_game_move_button") or not hasattr(self, "workspace_session"):
