@@ -17,6 +17,16 @@ def _event(event_id: str) -> BroadcastTournament:
 	return BroadcastTournament(event_id, event_id, event_id, f"https://lichess.org/broadcast/{event_id}", ())
 
 
+def test_browser_validates_direct_broadcast_url_without_network_access():
+	controller = BroadcastBrowserController(_UnusedDiscovery(), OperationCoordinator("broadcast-test"))
+	link = controller.parse_broadcast_url(
+		"https://lichess.org/broadcast/fide-world-championship/round-1/02SIFgEq/DPdTyRPt"
+	)
+	assert link.round_id == "02SIFgEq"
+	assert link.game_id == "DPdTyRPt"
+	assert controller.state.all_events == ()
+
+
 class _UnusedDiscovery:
 	def list_official(self, *_args, **_kwargs):
 		raise AssertionError("controller must not perform network work implicitly")
@@ -68,6 +78,7 @@ def test_browser_rejects_stale_search_after_account_change_and_keeps_query_snaps
 		_UnusedDiscovery(), OperationCoordinator("broadcast-test"),
 		executor=executor,
 		account=BroadcastAccountState(account_id="alice", client=object()),
+		authenticated_discovery_factory=lambda *_args: _UnusedDiscovery(),
 	)
 	controller.set_editable_query("world championship")
 	ticket = controller.submit_search("world championship", page=2)
@@ -99,11 +110,13 @@ def test_public_index_and_remote_search_complete_through_background_executor():
 			return BroadcastSearchPage(query, page, 12, page - 1 if page > 1 else None, None, (_event("event2"),))
 
 	executor = _QueuedExecutor()
+	discovery = Discovery()
 	controller = BroadcastBrowserController(
-		Discovery(),
+		discovery,
 		OperationCoordinator("broadcast-test"),
 		executor=executor,
 		account=BroadcastAccountState(account_id="alice", client=object()),
+		authenticated_discovery_factory=lambda *_args: discovery,
 	)
 	controller.load_public_index()
 	assert controller.state.loading
@@ -115,3 +128,33 @@ def test_public_index_and_remote_search_complete_through_background_executor():
 	assert controller.state.search_page is not None
 	assert controller.state.search_page.current_page == 2
 	assert controller.state.submitted_query == "world championship"
+
+
+def test_remote_search_uses_authenticated_discovery_for_current_account():
+	class AuthenticatedDiscovery(_UnusedDiscovery):
+		def __init__(self):
+			self.calls = []
+
+		def search(self, query, page=1):
+			self.calls.append((query, page))
+			return BroadcastSearchPage(query, page, 12, None, page + 1, (_event("event2"),))
+
+	client = object()
+	executor = _QueuedExecutor()
+	authenticated = AuthenticatedDiscovery()
+	factory_calls = []
+	controller = BroadcastBrowserController(
+		_UnusedDiscovery(),
+		OperationCoordinator("broadcast-test"),
+		executor=executor,
+		account=BroadcastAccountState(account_id="alice", client=client),
+		authenticated_discovery_factory=lambda provided_client, account_id: (
+			factory_calls.append((provided_client, account_id)) or authenticated
+		),
+	)
+	controller.submit_search("world championship", page=2)
+	executor.finish()
+	assert factory_calls == [(client, "alice")]
+	assert authenticated.calls == [("world championship", 2)]
+	assert controller.state.search_page is not None
+	assert controller.state.search_page.current_page == 2

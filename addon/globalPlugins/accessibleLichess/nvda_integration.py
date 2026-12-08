@@ -27,6 +27,12 @@ from .accessible_lichess.ui.navigation import (
 	continue_game_choices,
 )
 from .accessible_lichess.ui.nvda_speech import deliver_speech_message as _deliver_speech_message
+from .accessible_lichess.ui.settings_adapter import (
+	create_broadcast_preferences as _create_broadcast_preferences,
+)
+from .accessible_lichess.ui.settings_adapter import (
+	register_broadcast_config as _register_broadcast_config,
+)
 from .accessible_lichess.ui.settings_adapter import register_engine_config as _register_engine_config
 from .accessible_lichess.ui.spectator_dialogs import WatchGameDialog, WatchLiveDialog
 from .accessible_lichess.ui.workspace_dialog import ChessDialog
@@ -42,6 +48,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 	def __init__(self):
 		super().__init__()
 		_register_engine_config()
+		_register_broadcast_config()
 		self._dialog: ChessDialog | None = None
 		self._review_dialog: ChessDialog | None = None
 		self._offline_dialog: ChessDialog | None = None
@@ -206,10 +213,16 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 					account_id=account_id,
 				)
 
-			round_session = BroadcastRoundSession(
-				lambda client, round_id: BroadcastRoundStreamService(client, round_id)
-			)
 			executor = ThreadBroadcastExecutor(lambda callback: wx.CallAfter(callback))
+			def load_confirmed_round(client, account_id, round_id):
+				discovery = authenticated_discovery_factory(client, account_id)
+				return discovery.get_round_pgn(round_id, force_refresh=True)
+
+			round_session = BroadcastRoundSession(
+				lambda client, round_id: BroadcastRoundStreamService(client, round_id),
+				pgn_loader=load_confirmed_round,
+				executor=executor,
+			)
 			controller = BroadcastBrowserController(
 				public_discovery,
 				OperationCoordinator("official-broadcast-browser"),
@@ -226,6 +239,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 				gui.mainFrame,
 				controller,
 				self._speech,
+				preferences=_create_broadcast_preferences(),
 				viewer_factory=lambda parent, game, round_session, on_retry: WatchGameDialog(
 					parent,
 					game.game_id,

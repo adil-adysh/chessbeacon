@@ -6,8 +6,11 @@ import threading
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from enum import Enum
+from time import monotonic
 from types import MappingProxyType
 from typing import Protocol
+
+from ..application.broadcast_models import BroadcastGame, classify_broadcast_update
 
 
 class RoundStreamService(Protocol):
@@ -16,6 +19,14 @@ class RoundStreamService(Protocol):
 	def close(self, join_timeout: float = 1.0) -> None: ...
 
 	def drain_events(self, limit: int = 256) -> tuple[object, ...]: ...
+
+
+class BroadcastExecutor(Protocol):
+	def submit(self, task: Callable[[], object], complete: Callable[[object | None, Exception | None], None]) -> None: ...
+
+
+class ScheduledCall(Protocol):
+	def cancel(self) -> None: ...
 
 
 class BroadcastRoundConnectionState(str, Enum):
@@ -42,10 +53,25 @@ class BroadcastRoundSnapshot:
 class BroadcastRoundSession:
 	"""Own one round stream and its last confirmed game collection."""
 
-	def __init__(self, service_factory: Callable[[object, str], RoundStreamService]):
+	def __init__(
+		self,
+		service_factory: Callable[[object, str], RoundStreamService],
+		*,
+		pgn_loader: Callable[[object, str | None, str], tuple[BroadcastGame, ...]] | None = None,
+		executor: BroadcastExecutor | None = None,
+		scheduler: Callable[[float, Callable[[], None]], ScheduledCall] | None = None,
+		clock: Callable[[], float] = monotonic,
+		resync_cooldown: float = 2.0,
+	):
 		self._service_factory = service_factory
+		self._pgn_loader = pgn_loader
+		self._executor = executor
+		self._scheduler = scheduler or _schedule_timer
+		self._clock = clock
+		self._resync_cooldown = max(0.0, resync_cooldown)
 		self._lock = threading.RLock()
 		self._client: object | None = None
+		self._account_id: str | None = None
 		self._service: RoundStreamService | None = None
 		self._round_id: str | None = None
 		self._generation = 0
@@ -54,6 +80,12 @@ class BroadcastRoundSession:
 		self._state = BroadcastRoundConnectionState.INACTIVE
 		self._retry_available = False
 		self._listeners: list[Callable[[BroadcastRoundSnapshot], None]] = []
+		self._pending_corrections: dict[str, tuple[int, BroadcastGame]] = {}
+		self._inflight_corrections: dict[str, tuple[int, BroadcastGame]] = {}
+		self._correction_serial = 0
+		self._resync_in_flight = False
+		self._resync_timer: ScheduledCall | None = None
+		self._last_resync_at: float | None = None
 
 	def snapshot(self) -> BroadcastRoundSnapshot:
 		with self._lock:
@@ -83,7 +115,7 @@ class BroadcastRoundSession:
 
 		return unsubscribe
 
-	def open_round(self, client: object, round_id: str) -> int:
+	def open_round(self, client: object, round_id: str, *, account_id: str | None = None) -> int:
 		if not isinstance(round_id, str) or not round_id:
 			raise ValueError("round_id must not be empty")
 		with self._lock:
@@ -92,10 +124,12 @@ class BroadcastRoundSession:
 			previous = self._service
 			self._service = None
 			self._client = client
+			self._account_id = account_id
 			self._round_id = round_id
 			self._generation += 1
 			self._revision = 0
 			self._games.clear()
+			self._reset_corrections_locked()
 			self._state = BroadcastRoundConnectionState.CONNECTING
 			self._retry_available = False
 			generation = self._generation
@@ -122,10 +156,19 @@ class BroadcastRoundSession:
 			round_id = self._round_id
 			self._generation += 1
 			generation = self._generation
+			pending_by_id = dict(self._inflight_corrections)
+			pending_by_id.update(self._pending_corrections)
+			pending = tuple(pending_by_id.values())
+			last_resync_at = self._last_resync_at
+			self._reset_corrections_locked()
+			self._pending_corrections = {game.game_id: (serial, game) for serial, game in pending}
+			self._last_resync_at = last_resync_at
 			self._state = BroadcastRoundConnectionState.RECONNECTING
 			self._retry_available = False
 			snapshot = self._publish_locked()
 		self._notify(snapshot)
+		with self._lock:
+			self._arm_resync_locked()
 		if previous is not None:
 			previous.close(join_timeout=0)
 		self._start_service(client, round_id, generation)
@@ -141,10 +184,12 @@ class BroadcastRoundSession:
 			previous = self._service
 			self._service = None
 			self._client = None
+			self._account_id = None
 			self._round_id = round_id
 			self._generation += 1
 			self._revision = 0
 			self._games.clear()
+			self._reset_corrections_locked()
 			for game in games:
 				game_id = getattr(game, "game_id", None)
 				if not isinstance(game_id, str) or not game_id:
@@ -167,10 +212,12 @@ class BroadcastRoundSession:
 			service = self._service
 			self._service = None
 			self._client = None
+			self._account_id = None
 			self._round_id = None
 			self._generation += 1
 			self._revision = 0
 			self._games.clear()
+			self._reset_corrections_locked()
 			self._state = BroadcastRoundConnectionState.INACTIVE
 			self._retry_available = False
 			snapshot = self._publish_locked()
@@ -186,8 +233,12 @@ class BroadcastRoundSession:
 			if self._state in {BroadcastRoundConnectionState.INACTIVE, BroadcastRoundConnectionState.CLOSED}:
 				return None
 			previous = self._games.get(game_id)
-			if previous is not None and not allow_correction and not _is_monotonic_update(previous, game):
-				return None
+			if previous is not None and not allow_correction:
+				classification = classify_broadcast_update(previous, game)
+				if classification == "ambiguous":
+					self._record_correction_locked(game)
+					self._arm_resync_locked()
+					return None
 			self._revision += 1
 			accepted = replace(game, revision=self._revision)
 			self._games[game_id] = accepted
@@ -209,7 +260,8 @@ class BroadcastRoundSession:
 					if not isinstance(game_id, str) or not game_id:
 						continue
 					previous = self._games.get(game_id)
-					if previous is not None and not _is_monotonic_update(previous, game):
+					if previous is not None and classify_broadcast_update(previous, game) == "ambiguous":
+						self._record_correction_locked(game)
 						continue
 					self._revision += 1
 					self._games[game_id] = replace(game, revision=self._revision)
@@ -227,6 +279,8 @@ class BroadcastRoundSession:
 					self._state = BroadcastRoundConnectionState.DISCONNECTED
 					self._retry_available = True
 			snapshot = self._publish_locked()
+			if self._pending_corrections:
+				self._arm_resync_locked()
 		self._notify(snapshot)
 		return snapshot
 
@@ -239,6 +293,18 @@ class BroadcastRoundSession:
 			snapshot = self._publish_locked()
 		self._notify(snapshot)
 
+	def drain_events(self, limit: int = 256) -> tuple[object, ...]:
+		"""Drain the active worker and apply its events under the session generation fence."""
+		with self._lock:
+			service = self._service
+			generation = self._generation
+		if service is None:
+			return ()
+		events = service.drain_events(limit)
+		if events:
+			self.apply_stream_events(events, generation=generation)
+		return events
+
 	def close(self) -> None:
 		with self._lock:
 			if self._state is BroadcastRoundConnectionState.CLOSED:
@@ -246,13 +312,112 @@ class BroadcastRoundSession:
 			service = self._service
 			self._service = None
 			self._client = None
+			self._account_id = None
 			self._generation += 1
+			self._reset_corrections_locked()
 			self._state = BroadcastRoundConnectionState.CLOSED
 			self._retry_available = False
 			snapshot = self._publish_locked()
 		if service is not None:
 			service.close(join_timeout=0)
 		self._notify(snapshot)
+
+	def _record_correction_locked(self, game: BroadcastGame) -> None:
+		self._correction_serial += 1
+		self._pending_corrections[game.game_id] = (self._correction_serial, game)
+
+	def _arm_resync_locked(self) -> None:
+		if (
+			self._pgn_loader is None
+			or self._executor is None
+			or self._state in {BroadcastRoundConnectionState.CLOSED, BroadcastRoundConnectionState.INACTIVE}
+			or self._resync_in_flight
+			or self._resync_timer is not None
+			or not self._pending_corrections
+		):
+			return
+		delay = 0.0
+		if self._last_resync_at is not None:
+			delay = max(0.0, self._resync_cooldown - (self._clock() - self._last_resync_at))
+		generation = self._generation
+		schedule = getattr(self._scheduler, "schedule", self._scheduler)
+		self._resync_timer = schedule(delay, lambda: self._begin_resync(generation))
+
+	def _begin_resync(self, generation: int) -> None:
+		with self._lock:
+			self._resync_timer = None
+			if (
+				generation != self._generation
+				or self._state in {BroadcastRoundConnectionState.CLOSED, BroadcastRoundConnectionState.INACTIVE}
+				or self._resync_in_flight
+				or not self._pending_corrections
+				or self._client is None
+				or self._round_id is None
+				or self._executor is None
+				or self._pgn_loader is None
+			):
+				return
+			client, account_id, round_id = self._client, self._account_id, self._round_id
+			requested = dict(self._pending_corrections)
+			self._pending_corrections.clear()
+			self._inflight_corrections = dict(requested)
+			base_revisions = {game_id: getattr(self._games.get(game_id), "revision", 0) for game_id in requested}
+			self._resync_in_flight = True
+			self._last_resync_at = self._clock()
+			loader, executor = self._pgn_loader, self._executor
+
+		def load_round() -> tuple[BroadcastGame, ...]:
+			return loader(client, account_id, round_id)
+
+		executor.submit(
+			load_round,
+			lambda games, error: self._finish_resync(
+				generation, requested, base_revisions, games, error
+			),
+		)
+
+	def _finish_resync(self, generation, requested, base_revisions, games, error) -> None:
+		with self._lock:
+			if generation != self._generation or self._state in {
+				BroadcastRoundConnectionState.CLOSED,
+				BroadcastRoundConnectionState.INACTIVE,
+			}:
+				return
+			self._resync_in_flight = False
+			self._inflight_corrections.clear()
+			if error is None and isinstance(games, tuple):
+				confirmed_games = {game.game_id: game for game in games if isinstance(game, BroadcastGame)}
+				for game_id in requested:
+					if game_id in self._pending_corrections:
+						continue
+					if getattr(self._games.get(game_id), "revision", 0) != base_revisions[game_id]:
+						continue
+					confirmed = confirmed_games.get(game_id)
+					if confirmed is None:
+						continue
+					current = self._games.get(game_id)
+					if current is not None and classify_broadcast_update(current, confirmed) != "ambiguous":
+						continue
+					self._revision += 1
+					self._games[game_id] = replace(confirmed, revision=self._revision)
+			self._arm_resync_locked()
+			snapshot = self._publish_locked()
+		self._notify(snapshot)
+
+	def _reset_corrections_locked(self) -> None:
+		if self._resync_timer is not None:
+			cancel = getattr(self._resync_timer, "cancel", None)
+			if cancel is not None:
+				cancel()
+			else:
+				cancel_scheduled = getattr(self._scheduler, "cancel", None)
+				if cancel_scheduled is not None:
+					cancel_scheduled(self._resync_timer)
+		self._resync_timer = None
+		self._pending_corrections.clear()
+		self._inflight_corrections.clear()
+		self._resync_in_flight = False
+		self._last_resync_at = None
 
 	def _start_service(self, client: object, round_id: str, generation: int) -> None:
 		service = self._service_factory(client, round_id)
@@ -311,3 +476,10 @@ def _is_monotonic_update(previous: object, incoming: object) -> bool:
 	old_moves = tuple(getattr(previous, "uci_moves", ()))
 	new_moves = tuple(getattr(incoming, "uci_moves", ()))
 	return len(new_moves) >= len(old_moves) and new_moves[: len(old_moves)] == old_moves
+
+
+def _schedule_timer(delay: float, callback: Callable[[], None]) -> ScheduledCall:
+	timer = threading.Timer(delay, callback)
+	timer.daemon = True
+	timer.start()
+	return timer

@@ -255,23 +255,28 @@ Live regression check 2026-12-07 after installing the fixed build and restarting
 | Contextual help | Press Command help; enter `help`, `help line`, `help all`, `help pieces`, `help navigaton` | Topics, shortcuts and examples are spoken; command-name aliases resolve to their topic; typo suggests navigation | `test_command_reference.py` | Pass for Command help (live 2026-12-07): `help` listed all topics. `help pieces` spoke "Board inspection. Focus squares, list pieces by type, or scan a rank or file. Examples: b e4, board e4, p k, pieces, s e, scan e." |
 | Five branch alternatives | Create five root alternatives, type `branch`, then `branch 5` | All five are numbered naturally and selectable | `test_board_workspace.py` | Not run |
 
-## Broadcast browser refactor acceptance — pending on the installed build
+## Broadcast browser refactor acceptance — installed build, 2026-12-08
 
-The automated suite and package checks do not verify native NVDA focus, names, speech, or installed-addon lifecycle. NVDA was not available in the implementation environment on 2026-12-08, so all scenarios below remain pending for the rebuilt package.
+Installed artifact was rebuilt from local `main`, invoked through PowerShell, and installed after the authenticated-discovery and default-round-selection fixes. SHA-256: `1A47475C05819A57B371F8DF38FB66E8412C5CB1832826933EAE552B464DB100`. NVDA 2026.3.1 restarted after installation; MCP reported exactly one `accessibleLichess` instance running from `%APPDATA%\nvda\addons\accessibleLichess`. The bridge reported zero NVDA errors. Before this rebuild, a native log scan examined 25,300 records and found zero add-on WARNING/ERROR/CRITICAL records. After this rebuild, opening Official broadcasts left public discovery at “Loading broadcast discovery in the background…” during the observed window; the newly restarted NVDA session was signed out and no add-on errors were logged. This is partial live evidence, not a full accessibility sign-off. NVDA MCP observed the event list item as a `LISTITEM` with the name “8th Yerevan Open Tournament, 9 rounds”; the new quick-command edit and action buttons were named and focusable.
 
 | Scenario | Acceptance check | Result |
 | --- | --- | --- |
-| Public discovery | Open broadcasts while signed out; filter events by text, live/upcoming/completed status; clear filters and restore selection | Pending |
-| Remote search | Sign in, search, page using the submitted query, edit the field before paging, and return to public results | Pending |
-| Preview details | Open a search preview and retrieve full rounds; verify `study:read` prompts and authorization recovery | Pending |
-| Hierarchical navigation | Enter through Events, Rounds and Games; Escape, Alt+Left and Back return one level | Pending |
-| Round and game filters | Filter round names and player names in a large round without losing the committed session | Pending |
-| Live round | Open a live game and receive confirmed moves; verify retry retains the last confirmed game and historical review | Pending |
-| Completed round | Load a completed round and review its games without a persistent stream | Pending |
-| Game details | Verify player title, rating, federation, clock, result and concise list labels | Pending |
-| PGN export | Export a completed round to a chosen path; verify multiple PGNs and the atomic save result | Pending |
-| Board return | Return from the board to the same selected game and preserved round session | Pending |
-| Speech and custom positions | Check no background chatter; verify move color/number when the initial position has Black to move | Pending |
-| Fair play | Verify spectator analysis remains read-only and account-wide competitive-game policy still controls engine access | Pending |
-| Account transitions | Verify signed-out behavior, account switch invalidation, reconnect and authorization expiry | Pending |
-| Shutdown | Close during a pending request and unload/restart NVDA; verify no orphaned workers or sockets | Pending |
+| Public discovery | Open broadcasts while signed out | Pass: browser opened; public list loaded 100 events; account status said “Not connected.” |
+| Local event filter | Filter text, then clear it | Pass: “yerevan open” reduced the list to 1 of 100; clearing restored 100. The page stayed open. |
+| Event status filters | Select Live, Upcoming and Completed; restore All | Pass: Live showed 9, Upcoming 88, Completed showed no matches; All restored the public list. |
+| New control accessibility | Inspect quick command, Recently watched and Event details | Pass: controls had accessible names and were focusable buttons/edit fields. |
+| Broadcast command | Run `events upcoming` with Enter | Pass: status control changed to Upcoming and visible list count updated. |
+| Startup/log regression | Install, restart NVDA, open Official broadcasts | Pass: add-on loaded; MCP error count remained zero; NVDA log search returned zero accessibleLichess ERROR/CRITICAL records. |
+| Default round action | Open an event with a default round | Regression test confirmed that the default round is now highlighted in controller state and enables the Load selected round games action; the rebuilt package is installed. Live repeat could not proceed because public discovery stayed loading after restart. |
+| Remote search and pagination | Sign in, search, page after editing the query | Partial: before the final default-round fix, installed build `3207E615…` returned 20 of 20 results for `world chess championship` on page 1, confirming authenticated remote search. A subsequent `unrelated` query remained at “Loading broadcast discovery in the background…” for more than 40 seconds; NVDA logged no add-on warning/error. Pagination after editing the query remains unverified. |
+| Preview details and `study:read` | Open a remote preview and retrieve complete event/round details | Not run: requires an authenticated account. |
+| Hierarchical navigation | Enter Events/Rounds/Games and return with Escape, Alt+Left and Back | Not run: opening round details requires authentication in this session. |
+| Round/game filtering | Filter round names and players while preserving the round | Not run: requires authenticated round details. |
+| Live round and retry | Receive confirmed moves, retry, preserve history | Not run: requires an authenticated live round. |
+| Completed round | Review a completed broadcast without a persistent stream | Not run: requires authenticated round details. |
+| Game details and PGN export | Inspect metadata; export multiple PGNs atomically | Not run: requires authenticated round details and a chosen save path. |
+| Return from game | Return to the same selected game and round | Not run on the rebuilt artifact. A prior installed build loaded live game `CGzsDd3j`; that result predates this artifact. |
+| Speech and custom starts | Verify no background chatter and Black-to-move move numbering | Not run: current observation was structural; no audio transcript was captured. |
+| Fair play | Verify read-only spectator and account-wide engine policy | Automated policy tests passed; live account transition not run. |
+| Account transitions | Switch accounts, reconnect, test authorization expiry | Partial: existing account connected as `adish2026`; account switching and authorization expiry were not tested. |
+| Shutdown with pending request | Close during pending work; verify no orphaned resources | Restart after install passed; pending-request shutdown was not exercised. |

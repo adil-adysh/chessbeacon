@@ -1,15 +1,18 @@
 from __future__ import annotations
 
+import pytest
 from globalPlugins.accessibleLichess.accessible_lichess.application.broadcast_models import (
 	BroadcastEventStatus,
 	BroadcastGame,
 	BroadcastGameStatus,
 	BroadcastGameSummary,
+	BroadcastLinkKind,
 	BroadcastPlayer,
 	BroadcastRound,
 	BroadcastRoundStatus,
 	BroadcastTournament,
 	MetadataCompleteness,
+	parse_broadcast_url,
 )
 
 
@@ -76,3 +79,36 @@ def test_validated_game_history_retains_initial_position_and_starting_turn() -> 
 
 	assert game.initial_fen == "fen"
 	assert game.starting_turn == "black"
+
+
+def test_broadcast_url_parser_accepts_event_round_and_game_routes() -> None:
+	event = parse_broadcast_url("https://lichess.org/broadcast/fide-world-championship/laGyMZbx")
+	assert event.kind is BroadcastLinkKind.EVENT
+	assert event.tournament_id == "laGyMZbx"
+	round_link = parse_broadcast_url(
+		"https://www.lichess.org/broadcast/fide-world-championship/round-1/02SIFgEq"
+	)
+	assert round_link.kind is BroadcastLinkKind.ROUND
+	assert round_link.round_id == "02SIFgEq"
+	game = parse_broadcast_url(
+		"https://lichess.org/broadcast/fide-world-championship/round-1/02SIFgEq/DPdTyRPt"
+	)
+	assert game.kind is BroadcastLinkKind.GAME
+	assert game.game_id == "DPdTyRPt"
+
+
+@pytest.mark.parametrize(
+	"value",
+	(
+		"http://lichess.org/broadcast/event/laGyMZbx",
+		"https://lichess.org.evil.example/broadcast/event/laGyMZbx",
+		"https://user@lichess.org/broadcast/event/laGyMZbx",
+		"https://lichess.org:8443/broadcast/event/laGyMZbx",
+		"https://lichess.org/broadcast/event/laGyMZbx?next=https://example.com",
+		"https://lichess.org/broadcast/event/not-an-id",
+		"https://lichess.org/game/game0001",
+	),
+)
+def test_broadcast_url_parser_rejects_untrusted_or_malformed_routes(value: str) -> None:
+	with pytest.raises(ValueError):
+		parse_broadcast_url(value)

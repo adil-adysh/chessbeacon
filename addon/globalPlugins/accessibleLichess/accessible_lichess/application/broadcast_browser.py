@@ -15,7 +15,14 @@ from .broadcast_filters import (
 	filter_games,
 	filter_rounds,
 )
-from .broadcast_models import BroadcastGame, BroadcastRound, BroadcastSearchPage, BroadcastTournament
+from .broadcast_models import (
+	BroadcastGame,
+	BroadcastLink,
+	BroadcastRound,
+	BroadcastSearchPage,
+	BroadcastTournament,
+	parse_broadcast_url,
+)
 from .broadcast_navigation import BroadcastNavigationState, ListSelectionState
 from .broadcast_ports import (
 	BroadcastAccountPort,
@@ -99,6 +106,11 @@ class BroadcastBrowserController:
 	@property
 	def state(self) -> BroadcastBrowserState:
 		return self._state
+
+	@staticmethod
+	def parse_broadcast_url(value: str) -> BroadcastLink:
+		"""Validate an external URL as one of the supported Lichess broadcast routes."""
+		return parse_broadcast_url(value)
 
 	@property
 	def account(self) -> BroadcastAccountState:
@@ -287,15 +299,17 @@ class BroadcastBrowserController:
 	def submit_search(self, query: str, page: int = 1) -> OperationTicket:
 		if self._executor is None:
 			raise RuntimeError("A background broadcast executor is required")
-		if self._account.client is None:
+		client = self._account.client
+		if client is None:
 			raise PermissionError("Connect a Lichess account before searching all broadcasts")
+		discovery = self.authenticated_discovery(client, self._account.account_id)
 		self._cancel.set()
 		self._cancel = Event()
 		ticket = self._operations.begin(OperationKind.BROADCAST_DISCOVERY, identity=f"{query.strip()}:{page}")
 		self._operations.start(ticket)
 		self._publish(replace(self._state, editable_query=query, submitted_query=query.strip(), loading=True, error=None))
 		self._executor.submit(
-			lambda: self._discovery.search(query.strip(), page=page),
+			lambda: discovery.search(query.strip(), page=page),
 			lambda result, error: self._search_complete(ticket, result, error),
 		)
 		return ticket

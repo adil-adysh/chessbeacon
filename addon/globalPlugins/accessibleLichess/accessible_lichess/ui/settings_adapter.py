@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import config
 
+from ..application.broadcast_preferences import BroadcastPreferences
 from ..engine.settings import EngineSettingsStore
 
 ENGINE_CONFIG_SECTION = "chessbeaconEngine"
 GAME_CONFIG_SECTION = "chessbeaconOfflineGame"
+BROADCAST_CONFIG_SECTION = "chessbeaconBroadcast"
 
 
 def create_engine_settings_store() -> EngineSettingsStore:
@@ -38,3 +40,12 @@ def register_engine_config() -> None:
 		"whiteName": 'string(default="White")',
 		"blackName": 'string(default="Black")',
 	}
+
+
+def register_broadcast_config() -> None:
+	config.conf.spec[BROADCAST_CONFIG_SECTION] = {"recentlyWatched": 'string(default="")'}
+
+
+def create_broadcast_preferences() -> BroadcastPreferences:
+	"""Bind recent broadcast history to the user's existing NVDA preferences."""
+	return BroadcastPreferences(config.conf[BROADCAST_CONFIG_SECTION])

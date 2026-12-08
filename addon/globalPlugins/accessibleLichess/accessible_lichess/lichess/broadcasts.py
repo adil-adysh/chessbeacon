@@ -23,6 +23,7 @@ from ..application.broadcast_models import (
 	BroadcastTournament,
 	MetadataCompleteness,
 	classify_broadcast_update,  # noqa: F401 - compatibility re-export
+	parse_broadcast_url,  # noqa: F401 - compatibility re-export
 )
 from .cache import LichessDataCache
 from .client import AuthenticatedLichessClient, LichessClient

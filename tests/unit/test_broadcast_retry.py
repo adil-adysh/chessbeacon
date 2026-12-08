@@ -236,9 +236,9 @@ class _FakeRoundService:
 	def close(self, join_timeout: float = 1.0) -> None:
 		self.closed = True
 
-	def drain_events(self) -> list[SimpleNamespace]:
-		drained = list(self.events)
-		self.events.clear()
+	def drain_events(self, limit: int = 256) -> list[SimpleNamespace]:
+		drained = list(self.events[:limit])
+		del self.events[:limit]
 		return drained
 
 
@@ -277,14 +277,10 @@ def _make_bare_broadcast_dialog():
 		lambda client, round_id: _FakeRoundService(client, round_id, [])
 	)
 	dlg._authenticated_discovery_factory = lambda *_args: SimpleNamespace(get_round_pgn=lambda _round_id: ())
-	dlg._round_service = None
 	dlg._round_client = None
 	dlg._active_round_id = None
-	dlg._broadcast_game_revision = 0
-	dlg._round_generation = 0
-	dlg._resync_in_flight = set()
-	dlg._pending_resync = {}
-	dlg._last_resync_at = {}
+	dlg._direct_game_id = None
+	dlg._direct_url_generation = 0
 	dlg._round_connection_status = "Waiting for live updates."
 	dlg._round_retry_available = False
 	dlg._round_retry_connecting = False
@@ -318,6 +314,7 @@ def _make_bare_broadcast_dialog():
 	dlg.status = SimpleNamespace(SetLabel=lambda _s: None)
 	dlg.game_list = sys.modules["wx"].ListBox()
 	dlg._game_rows = AccessibleListAdapter(dlg.game_list)
+	dlg.event_details_button = sys.modules["wx"].Button()
 	dlg.watch_button = sys.modules["wx"].Button()
 	dlg.game_details_button = sys.modules["wx"].Button()
 	dlg.previous_game_button = sys.modules["wx"].Button()
@@ -338,6 +335,23 @@ def _make_bare_broadcast_dialog():
 	return dlg
 
 
+def test_open_event_highlights_default_round_for_load_action():
+	dlg = _make_bare_broadcast_dialog()
+	round_item = BroadcastRound("round-1", "Round 1", "round-1", "https://lichess.org", False)
+	event = broadcast_dialog.BroadcastTournament(
+		"event001", "Event", "event", "https://lichess.org", (round_item,), default_round_id="round-1"
+	)
+	dlg._controller.set_events((event,), source=DiscoverySource.PUBLIC_INDEX)
+	dlg._controller.highlight_event(event.id)
+	dlg._controller.commit_event()
+
+	dlg._show_event_rounds(event)
+
+	assert dlg._controller.state.round_selection.highlighted_id == "round-1"
+	assert broadcast_dialog.project_broadcast_browser(dlg._controller.state).controls.primary.enabled
+	assert dlg.load_round_button.IsEnabled()
+
+
 def test_broadcast_monotonic_revision_and_identity_discard(monkeypatch):
 	dlg = _make_bare_broadcast_dialog()
 	created: list[_FakeRoundService] = []
@@ -356,7 +370,7 @@ def test_broadcast_monotonic_revision_and_identity_discard(monkeypatch):
 	dlg._poll_round_stream(None)
 
 	assert dlg._games["g1"].revision == 2
-	assert dlg._broadcast_game_revision == 2
+	assert dlg._round_session.snapshot().revision == 2
 
 	# Retry is ignored when retry is not available
 	dlg._retry_round_stream()
@@ -368,10 +382,10 @@ def test_broadcast_monotonic_revision_and_identity_discard(monkeypatch):
 	assert dlg._round_retry_available is True
 	dlg._retry_round_stream()
 	second_svc = created[1]
-	assert dlg._round_service is second_svc
+	assert dlg._round_session.active_service is second_svc
 	assert "g1" in dlg._games  # retry keeps _games intact
 
-	# Old service event is ignored if _round_service is not that service
+	# Old service events cannot refill the active round session
 	first_svc.events.append(SimpleNamespace(kind="error", message="stale"))
 	second_svc.events.append(SimpleNamespace(kind="game", game=_make_game("g1", revision=1)))
 	dlg._poll_round_stream(None)
@@ -402,7 +416,7 @@ def test_broadcast_account_change_closes_stream_and_invalidates_account_work(mon
 	dlg._poll_round_stream(None)
 
 	assert created[0].closed is True
-	assert dlg._round_service is None
+	assert dlg._round_session.active_service is None
 	assert dlg._active_round_id is None
 	assert dlg._games == {}
 	assert dlg._list_cancel is not old_cancel
@@ -506,7 +520,7 @@ def test_broadcast_rejects_shorter_stale_pgn_history(monkeypatch):
 	svc.events.append(SimpleNamespace(kind="game", game=shorter))
 	dlg._poll_round_stream(None)
 	assert len(dlg._games["g1"].uci_moves) == 2
-	assert dlg._broadcast_game_revision == 1
+	assert dlg._round_session.snapshot().revision == 1
 	assert snapshots[-1].games["g1"].uci_moves == longer.uci_moves
 
 
@@ -577,7 +591,7 @@ def test_event_selection_and_filter_preserve_round_stream_and_prevent_stale_refi
 	# Highlighting another event preserves the committed round and its confirmed games.
 	dlg.tournament_list.SetSelection(1)
 	dlg._on_tournament_selected(None)
-	assert dlg._round_service is svc1
+	assert dlg._round_session.active_service is svc1
 	assert dlg._active_round_id == "round-1"
 	assert dlg._games == {}
 	assert dlg.game_list.GetCount() == 0
@@ -589,7 +603,7 @@ def test_event_selection_and_filter_preserve_round_stream_and_prevent_stale_refi
 	# Filtering only changes the event projection; the opened round remains active.
 	svc2 = svc1
 	dlg._apply_local_filter()
-	assert dlg._round_service is svc2
+	assert dlg._round_session.active_service is svc2
 	assert dlg._active_round_id == "round-1"
 	assert dlg._games == {game.game_id: game}
 
@@ -599,29 +613,13 @@ def test_event_selection_and_filter_preserve_round_stream_and_prevent_stale_refi
 	dlg.round_list.Set(["Round 2"])
 	dlg.round_list.SetSelection(0)
 	dlg._on_round_selected(None)
-	assert dlg._round_service is svc3
+	assert dlg._round_session.active_service is svc3
 	assert dlg._active_round_id == "round-3"
 	assert dlg.load_round_button.IsEnabled() is True
 	svc2.events.append(SimpleNamespace(kind="game", game=game))
 	dlg._poll_round_stream(None)
-	assert dlg._games == {game.game_id: game}
-	assert dlg.game_list.GetCount() == 1
-
-
-def test_pending_correction_retries_after_cooldown_without_another_stream_event(monkeypatch):
-	dlg = _make_bare_broadcast_dialog()
-	candidate = _make_game("g1", revision=2)
-	dlg._pending_resync["g1"] = candidate
-	dlg._last_resync_at["g1"] = 10.0
-	started = []
-	dlg._schedule_broadcast_resync = lambda service, game: started.append((service, game))
-	monkeypatch.setattr(broadcast_dialog.time, "monotonic", lambda: 12.1)
-	service = object()
-
-	dlg._drain_pending_broadcast_resync(service)
-
-	assert started == [(service, candidate)]
-	assert dlg._pending_resync == {}
+	assert dlg._games == {}
+	assert dlg.game_list.GetCount() == 0
 
 
 def test_game_update_replaces_only_its_visible_row(monkeypatch):
@@ -700,10 +698,10 @@ def test_official_broadcasts_dialog_reconnecting_preserves_last_confirmed_state(
 		def start(self):
 			pass
 
-		def drain_events(self):
+		def drain_events(self, limit=256):
 			out = tuple(self.events)
 			self.events.clear()
-			return out
+			return out[:limit]
 
 		def close(self):
 			self.closed = True
@@ -711,7 +709,7 @@ def test_official_broadcasts_dialog_reconnecting_preserves_last_confirmed_state(
 	dlg = _make_bare_broadcast_dialog()
 	monkeypatch.setattr(dlg._round_session, "_service_factory", FakeService)
 	assert dlg._start_round_stream(object(), "round-1") is True
-	svc = dlg._round_service
+	svc = dlg._round_session.active_service
 
 	game = BroadcastGame(
 		game_id="game-1",
@@ -755,10 +753,10 @@ def test_official_broadcasts_dialog_reconnected_restores_connected_status_withou
 		def start(self):
 			pass
 
-		def drain_events(self):
+		def drain_events(self, limit=256):
 			out = tuple(self.events)
 			self.events.clear()
-			return out
+			return out[:limit]
 
 		def close(self):
 			self.closed = True
@@ -766,7 +764,7 @@ def test_official_broadcasts_dialog_reconnected_restores_connected_status_withou
 	dlg = _make_bare_broadcast_dialog()
 	monkeypatch.setattr(dlg._round_session, "_service_factory", FakeService)
 	assert dlg._start_round_stream(object(), "round-1") is True
-	svc = dlg._round_service
+	svc = dlg._round_session.active_service
 
 	game = BroadcastGame(
 		game_id="game-1",
@@ -782,7 +780,7 @@ def test_official_broadcasts_dialog_reconnected_restores_connected_status_withou
 	)
 	svc.events.append(SimpleNamespace(kind="game", game=game))
 	dlg._poll_round_stream(None)
-	assert dlg._broadcast_game_revision == 1
+	assert dlg._round_session.snapshot().revision == 1
 
 	svc.events.append(SimpleNamespace(kind="reconnecting", message="Reconnecting to broadcast stream (attempt 1 of 3)..."))
 	dlg._poll_round_stream(None)
@@ -791,39 +789,9 @@ def test_official_broadcasts_dialog_reconnected_restores_connected_status_withou
 	svc.events.append(SimpleNamespace(kind="reconnected", message="Reconnected to broadcast stream."))
 	dlg._poll_round_stream(None)
 	assert dlg._round_connection_status == "Connected."
-	assert dlg._broadcast_game_revision == 1
+	assert dlg._round_session.snapshot().revision == 1
 	assert dlg._round_retry_connecting is False
 	assert dlg._round_retry_available is False
-
-
-def test_broadcast_resync_bypasses_120s_cache_for_corrections() -> None:
-	from accessible_lichess.lichess.broadcasts import parse_broadcast_pgn
-
-	dlg = _make_bare_broadcast_dialog()
-	assert dlg._start_round_stream(object(), "round-1") is True
-	svc = dlg._round_service
-	assert svc is not None
-
-	seen_force_refresh: list[bool] = []
-	corrected_path = (
-		Path(__file__).resolve().parents[1] / "fixtures" / "lichess" / "synthetic" / "broadcast_corrected_pgn.pgn"
-	)
-	corrected_game = parse_broadcast_pgn(corrected_path.read_text(encoding="utf-8"))
-	previous_game = replace(corrected_game, result="*")
-	dlg._round_session.install_completed_games("round-1", (previous_game,))
-	dlg._games[previous_game.game_id] = previous_game
-	dlg._controller.set_games((previous_game,))
-
-	class RecordingDiscovery:
-		def get_round_pgn(self, _round_id: str, *, force_refresh: bool = False):
-			seen_force_refresh.append(force_refresh)
-			return (corrected_game,)
-
-	dlg._controller.set_discovery_factory(lambda *_args: RecordingDiscovery())
-	dlg._schedule_broadcast_resync(svc, corrected_game)
-
-	assert seen_force_refresh == [True]
-	assert dlg._games["game0001"].result == "1-0"
 
 
 def test_watch_dialog_batches_midgame_stream_burst_into_single_announcement() -> None:

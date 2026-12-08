@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import dataclasses
 import threading
-import time
 from collections.abc import Callable
 from pathlib import Path
 from uuid import uuid4
@@ -12,6 +10,11 @@ from uuid import uuid4
 import wx
 
 from ..application.broadcast_browser import BroadcastBrowserController, DiscoverySource
+from ..application.broadcast_commands import (
+	BroadcastCommandKind,
+	parse_broadcast_command,
+	resolve_broadcast_round,
+)
 from ..application.broadcast_filters import (
 	EventFilter,
 	EventSortOrder,
@@ -22,15 +25,24 @@ from ..application.broadcast_filters import (
 )
 from ..application.broadcast_models import (
 	BroadcastGame,
+	BroadcastLink,
+	BroadcastLinkKind,
 	BroadcastRound,
+	BroadcastRoundDetails,
 	BroadcastTournament,
-	classify_broadcast_update,
+	MetadataCompleteness,
 )
 from ..application.broadcast_navigation import BroadcastPage, adjacent_visible_identity
+from ..application.broadcast_preferences import BroadcastPreferences, RecentlyWatchedBroadcast
 from ..offline.persistence import write_pgn_atomically
-from ..presentation.broadcast_browser import project_broadcast_browser
+from ..presentation.broadcast_browser import (
+	BroadcastAction,
+	BroadcastBrowserPresentation,
+	project_broadcast_browser,
+)
 from ..presentation.broadcast_labels import (
 	describe_broadcast_game_details,
+	describe_broadcast_tournament_details,
 	format_broadcast_game,
 	format_broadcast_round,
 	format_broadcast_tournament,
@@ -62,11 +74,14 @@ class OfficialBroadcastsDialog(wx.Dialog):
 		controller: BroadcastBrowserController,
 		speech: SpeechCoordinator,
 		viewer_factory: BroadcastViewerFactory,
+		*,
+		preferences: BroadcastPreferences | None = None,
 	):
 		super().__init__(parent, title="ChessBeacon — Official broadcasts", size=(980, 680))
 		self._controller = controller
 		self._speech = speech
 		self._viewer_factory = viewer_factory
+		self._preferences = preferences
 		self._round_session = controller.round_session
 		self._executor = controller.executor
 		if self._round_session is None or self._executor is None:
@@ -87,17 +102,11 @@ class OfficialBroadcastsDialog(wx.Dialog):
 		self._event_detail_generation = 0
 		self._event_details_loading = False
 		self._list_accessibility: list[wx.Accessible] = []
-		self._round_service: object | None = None
-		self._round_client: object | None = None
-		self._round_account_id: str | None = None
 		self._active_round_id: str | None = None
-		self._broadcast_game_revision = 0
-		self._round_generation = 0
 		self._completed_round_generation = 0
 		self._round_export_generation = 0
-		self._resync_in_flight: set[str] = set()
-		self._pending_resync: dict[str, BroadcastGame] = {}
-		self._last_resync_at: dict[str, float] = {}
+		self._direct_url_generation = 0
+		self._direct_game_id: str | None = None
 		self._round_connection_status = "Waiting for live updates."
 		self._round_retry_available = False
 		self._round_retry_connecting = False
@@ -171,24 +180,46 @@ class OfficialBroadcastsDialog(wx.Dialog):
 		search_row.Add(self.search_query_input, 1, wx.RIGHT, 6)
 		search_button = wx.Button(self, label="Search all broadcasts")
 		search_button.SetName("Search recent official broadcasts on Lichess using study:read")
-		search_button.Bind(wx.EVT_BUTTON, self._search_all)
+		search_button.Bind(wx.EVT_BUTTON, lambda _event: self.dispatch(BroadcastAction.SEARCH))
 		search_row.Add(search_button, 0, wx.RIGHT, 6)
+		open_url_button = wx.Button(self, label="Open broadcast URL")
+		open_url_button.SetName("Open a validated Lichess broadcast, round or game URL")
+		open_url_button.Bind(wx.EVT_BUTTON, lambda _event: self._open_broadcast_url())
+		search_row.Add(open_url_button, 0, wx.RIGHT, 6)
+		recent_button = wx.Button(self, label="Recently watched")
+		recent_button.SetName("Open one of the recently watched broadcast games")
+		recent_button.Bind(wx.EVT_BUTTON, lambda _event: self._open_recently_watched())
+		search_row.Add(recent_button, 0, wx.RIGHT, 6)
 		refresh_button = wx.Button(self, label="Refresh official list")
 		refresh_button.SetName("Refresh the public official broadcasts list")
-		refresh_button.Bind(wx.EVT_BUTTON, lambda _event: self._load_official(force_refresh=True))
+		refresh_button.Bind(wx.EVT_BUTTON, lambda _event: self.dispatch(BroadcastAction.REFRESH))
 		search_row.Add(refresh_button)
 		self._event_search_row = search_row
 		root.Add(search_row, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 8)
+		command_row = wx.BoxSizer(wx.HORIZONTAL)
+		command_label = wx.StaticText(self, label="Broadcast command:")
+		command_label.SetName("Keyboard command input for broadcast browsing")
+		self.command_input = wx.TextCtrl(self, style=wx.TE_PROCESS_ENTER)
+		self.command_input.SetName("Type an event, player, round, game status, sort or open URL command")
+		self.command_input.SetHint('Try events live championship, player gukesh, round latest, or open <URL>')
+		self.command_input.Bind(wx.EVT_TEXT_ENTER, self._run_broadcast_command)
+		command_button = wx.Button(self, label="Run command")
+		command_button.SetName("Run the typed broadcast browser command")
+		command_button.Bind(wx.EVT_BUTTON, self._run_broadcast_command)
+		command_row.Add(command_label, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
+		command_row.Add(self.command_input, 1, wx.RIGHT, 6)
+		command_row.Add(command_button)
+		root.Add(command_row, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 8)
 		page_row = wx.BoxSizer(wx.HORIZONTAL)
 		self.previous_page_button = wx.Button(self, label="Previous search results")
 		self.previous_page_button.SetName("Show the previous page of remote broadcast search results")
 		self.previous_page_button.Disable()
-		self.previous_page_button.Bind(wx.EVT_BUTTON, lambda _event: self._search_page_by(-1))
+		self.previous_page_button.Bind(wx.EVT_BUTTON, lambda _event: self.dispatch(BroadcastAction.PREVIOUS_PAGE))
 		page_row.Add(self.previous_page_button, 0, wx.RIGHT, 6)
 		self.next_page_button = wx.Button(self, label="Next search results")
 		self.next_page_button.SetName("Show the next page of remote broadcast search results")
 		self.next_page_button.Disable()
-		self.next_page_button.Bind(wx.EVT_BUTTON, lambda _event: self._search_page_by(1))
+		self.next_page_button.Bind(wx.EVT_BUTTON, lambda _event: self.dispatch(BroadcastAction.NEXT_PAGE))
 		page_row.Add(self.next_page_button)
 		self._event_page_row = page_row
 		root.Add(page_row, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
@@ -273,12 +304,17 @@ class OfficialBroadcastsDialog(wx.Dialog):
 		self.open_event_button = wx.Button(self, label="Open selected event")
 		self.open_event_button.SetName("Load the complete round list for the selected official broadcast")
 		self.open_event_button.Disable()
-		self.open_event_button.Bind(wx.EVT_BUTTON, lambda _event: self._open_selected_event())
+		self.open_event_button.Bind(wx.EVT_BUTTON, lambda _event: self.dispatch(BroadcastAction.OPEN_EVENT))
 		buttons.Add(self.open_event_button, 0, wx.RIGHT, 8)
+		self.event_details_button = wx.Button(self, label="Event details")
+		self.event_details_button.SetName("Read the selected broadcast tournament description and schedule")
+		self.event_details_button.Disable()
+		self.event_details_button.Bind(wx.EVT_BUTTON, lambda _event: self._show_selected_event_details())
+		buttons.Add(self.event_details_button, 0, wx.RIGHT, 8)
 		self.load_round_button = wx.Button(self, label="Load selected round games")
 		self.load_round_button.SetName("Open the authenticated live PGN stream for the selected round")
 		self.load_round_button.Disable()
-		self.load_round_button.Bind(wx.EVT_BUTTON, lambda _event: self._load_selected_round())
+		self.load_round_button.Bind(wx.EVT_BUTTON, lambda _event: self.dispatch(BroadcastAction.OPEN_ROUND))
 		buttons.Add(self.load_round_button, 0, wx.RIGHT, 8)
 		self.export_round_button = wx.Button(self, label="Export round PGN")
 		self.export_round_button.SetName("Save all available games in the selected round as a PGN file")
@@ -288,7 +324,7 @@ class OfficialBroadcastsDialog(wx.Dialog):
 		self.watch_button = wx.Button(self, label="Watch selected game")
 		self.watch_button.SetName("Open the selected broadcast game in a read-only chess board")
 		self.watch_button.Disable()
-		self.watch_button.Bind(wx.EVT_BUTTON, lambda _event: self._watch_selected_game())
+		self.watch_button.Bind(wx.EVT_BUTTON, lambda _event: self.dispatch(BroadcastAction.OPEN_GAME))
 		buttons.Add(self.watch_button, 0, wx.RIGHT, 8)
 		self.game_details_button = wx.Button(self, label="Game details")
 		self.game_details_button.SetName("Read player titles, ratings, federation, clocks and result for the selected game")
@@ -307,10 +343,11 @@ class OfficialBroadcastsDialog(wx.Dialog):
 		buttons.Add(self.next_game_button, 0, wx.RIGHT, 8)
 		self.back_button = wx.Button(self, label="Main menu")
 		self.back_button.SetName("Return to the previous official broadcast page or the ChessBeacon main menu")
-		self.back_button.Bind(wx.EVT_BUTTON, lambda _event: self._navigate_back())
+		self.back_button.Bind(wx.EVT_BUTTON, lambda _event: self.dispatch(BroadcastAction.BACK))
 		buttons.Add(self.back_button)
 		self._browser_buttons = (
 			self.open_event_button,
+			self.event_details_button,
 			self.load_round_button,
 			self.export_round_button,
 			self.watch_button,
@@ -428,6 +465,9 @@ class OfficialBroadcastsDialog(wx.Dialog):
 		open_event_button = getattr(self, "open_event_button", None)
 		if open_event_button is not None:
 			open_event_button.Enable(self.tournament_list.GetSelection() != wx.NOT_FOUND)
+		event_details_button = getattr(self, "event_details_button", None)
+		if event_details_button is not None:
+			event_details_button.Enable(self.tournament_list.GetSelection() != wx.NOT_FOUND)
 		if not self._all_tournaments:
 			if self._result_source == "public list":
 				message = "The public list contains no official broadcasts. Refresh the public list or search all broadcasts."
@@ -490,6 +530,199 @@ class OfficialBroadcastsDialog(wx.Dialog):
 		query = self._controller.state.submitted_query
 		self._request_search(query, page)
 
+	def _open_broadcast_url(self) -> None:
+		entry = wx.TextEntryDialog(
+			self,
+			"Paste a Lichess broadcast, round or game URL.",
+			"Open Lichess broadcast URL",
+		)
+		try:
+			if entry.ShowModal() != wx.ID_OK:
+				return
+			try:
+				link = self._controller.parse_broadcast_url(entry.GetValue())
+			except ValueError as error:
+				self._set_status(str(error), announce=True)
+				return
+		finally:
+			entry.Destroy()
+		self._open_broadcast_link(link)
+
+	def _open_broadcast_link(self, link: BroadcastLink) -> None:
+		if link.kind is BroadcastLinkKind.EVENT:
+			self._open_direct_event(link)
+		else:
+			self._open_direct_round(link)
+
+	def _run_broadcast_command(self, _event: wx.CommandEvent | None = None) -> None:
+		try:
+			command = parse_broadcast_command(self.command_input.GetValue())
+		except ValueError as error:
+			self._set_status(str(error), announce=True)
+			return
+		if command.kind is BroadcastCommandKind.EVENT_FILTER and command.event_filter is not None:
+			self._event_filter = command.event_filter
+			self.event_filter_input.SetValue(command.event_filter.text)
+			self.event_status_choice.SetSelection({None: 0, "live": 1, "upcoming": 2, "completed": 3}.get(
+				command.event_filter.status, 0
+			))
+			self.event_sort_choice.SetSelection({
+				EventSortOrder.LIVE_FIRST: 0,
+				EventSortOrder.DATE_ASCENDING: 1,
+				EventSortOrder.DATE_DESCENDING: 2,
+				EventSortOrder.NAME: 3,
+			}.get(command.event_filter.sort_order, 0))
+			self._controller.set_event_filter(command.event_filter)
+			self._apply_local_filter()
+		elif command.kind is BroadcastCommandKind.GAME_FILTER and command.game_filter is not None:
+			self._game_filter = command.game_filter
+			self.game_filter_input.SetValue(command.game_filter.player)
+			self.game_status_choice.SetSelection({
+				None: 0,
+				"unfinished": 1,
+				"white_won": 2,
+				"black_won": 3,
+				"draw": 4,
+			}.get(command.game_filter.status, 0))
+			self._controller.set_game_filter(command.game_filter)
+			self._render_game_projection()
+		elif command.kind is BroadcastCommandKind.OPEN_URL:
+			try:
+				self._open_broadcast_link(self._controller.parse_broadcast_url(command.value))
+			except ValueError as error:
+				self._set_status(str(error), announce=True)
+		elif command.kind is BroadcastCommandKind.OPEN_ROUND:
+			self._open_round_command(command.value)
+
+	def _open_round_command(self, value: str) -> None:
+		index = resolve_broadcast_round(self._rounds, value)
+		if not self._rounds:
+			self._set_status("Open a broadcast event before choosing one of its rounds.", announce=True)
+			return
+		if index < 0:
+			self._set_status(f"No loaded broadcast round matches {value}.", announce=True)
+			return
+		self.round_list.SetSelection(index)
+		self._load_selected_round()
+
+	def _open_recently_watched(self) -> None:
+		if self._preferences is None:
+			self._set_status("Recently watched broadcasts are unavailable in this session.", announce=True)
+			return
+		items = self._preferences.recently_watched()
+		if not items:
+			self._set_status("No broadcast games have been watched on this device yet.", announce=True)
+			return
+		choices = tuple(
+			f"{item.game_name} — {item.round_name} — {item.tournament_name}"
+			for item in items
+		)
+		choice = wx.SingleChoiceDialog(self, "Choose a recently watched game.", "Recently watched broadcasts", choices)
+		try:
+			if choice.ShowModal() != wx.ID_OK:
+				return
+			item = items[choice.GetSelection()]
+		finally:
+			choice.Destroy()
+		self._open_direct_round(
+			BroadcastLink(
+				BroadcastLinkKind.GAME,
+				item.tournament_slug or "",
+				item.tournament_id,
+				round_id=item.round_id,
+				game_id=item.game_id,
+			)
+		)
+
+	def _open_direct_event(self, link: BroadcastLink) -> None:
+		if link.tournament_id is None:
+			return
+		events = list(self._controller.state.all_events)
+		if not any(item.id == link.tournament_id for item in events):
+			events.append(
+				BroadcastTournament(
+					link.tournament_id,
+					link.tournament_slug.replace("-", " "),
+					link.tournament_slug,
+					f"https://lichess.org/broadcast/{link.tournament_slug}/{link.tournament_id}",
+					(),
+					metadata_completeness=MetadataCompleteness.PREVIEW,
+				)
+			)
+		self._event_filter = EventFilter()
+		self.event_filter_input.SetValue("")
+		self._controller.set_event_filter(self._event_filter)
+		self._controller.set_events(tuple(events), source=DiscoverySource.PUBLIC_INDEX)
+		self._all_tournaments = tuple(events)
+		self._result_source = "public list"
+		self._tournaments = self._controller.state.events
+		self._event_rows.render(tuple(
+			AccessibleListItem(event.id, format_broadcast_tournament(event)) for event in self._tournaments
+		))
+		if not self._event_rows.select(link.tournament_id):
+			self._set_status("The broadcast event is hidden by the current event list.", announce=True)
+			return
+		self._open_selected_event()
+
+	def _open_direct_round(self, link: BroadcastLink) -> None:
+		if link.round_id is None:
+			return
+		client = self._auth_client()
+		if client is None:
+			self._set_status(
+				"Opening a broadcast round URL requires a connected Lichess account with study:read.",
+				announce=True,
+			)
+			self._controller.connect_account()
+			return
+		account_id = self._controller.account.account_id
+		self._direct_url_generation += 1
+		self._direct_game_id = None
+		generation = self._direct_url_generation
+		self._set_status("Loading the linked broadcast round in the background…", announce=True)
+		discovery = self._controller.authenticated_discovery(client, account_id)
+		self._executor.submit(
+			lambda: discovery.get_round(link.round_id),
+			lambda result, error: self._direct_round_loaded(
+				generation,
+				account_id,
+				link.round_id,
+				link.game_id,
+				result if isinstance(result, BroadcastRoundDetails) else None,
+				str(error) if error is not None else None,
+			),
+		)
+
+	def _direct_round_loaded(
+		self,
+		generation: int,
+		account_id: str | None,
+		round_id: str,
+		game_id: str | None,
+		details: object | None,
+		error: str | None,
+	) -> None:
+		if self._closing or generation != self._direct_url_generation:
+			return
+		if account_id != self._controller.account.account_id:
+			return
+		if error or details is None or details.round.id != round_id:
+			self._set_status(error or "Lichess returned no data for the linked round.", announce=True)
+			return
+		self._rounds = (details.round,)
+		self._all_rounds = self._rounds
+		self._round_filter = RoundFilter()
+		self.round_filter_input.SetValue("")
+		self._controller.set_round_filter(self._round_filter)
+		self._controller.set_rounds(self._rounds)
+		self._round_rows.render((AccessibleListItem(details.round.id, format_broadcast_round(details.round)),))
+		self._round_rows.select(round_id)
+		self.game_filter_input.SetValue("")
+		self._game_filter = GameFilter()
+		self._controller.set_game_filter(self._game_filter)
+		self._direct_game_id = game_id
+		self._load_selected_round()
+
 	def _request_search(self, query: str, page: int) -> None:
 		self._controller.refresh_account()
 		if self._controller.account.client is None:
@@ -506,6 +739,13 @@ class OfficialBroadcastsDialog(wx.Dialog):
 		self._cancel_filter_announcement()
 		self._set_status("Searching recent official broadcasts in the background…", announce=True)
 		self._controller.submit_search(query, page)
+
+	def _show_selected_event_details(self) -> None:
+		index = self.tournament_list.GetSelection()
+		if index == wx.NOT_FOUND or index >= len(self._tournaments):
+			self._set_status("Choose a broadcast event first.", announce=True)
+			return
+		self._set_status(describe_broadcast_tournament_details(self._tournaments[index]), announce=True)
 
 	def _open_selected_event(self) -> None:
 		index = self.tournament_list.GetSelection()
@@ -602,7 +842,9 @@ class OfficialBroadcastsDialog(wx.Dialog):
 				wx.NOT_FOUND,
 			)
 			if default_index != wx.NOT_FOUND:
-				self._round_rows.select(self._rounds[default_index].id)
+				default_round_id = self._rounds[default_index].id
+				self._round_rows.select(default_round_id)
+				self._controller.highlight_round(default_round_id)
 				self.load_round_button.Enable()
 		self.export_round_button.Enable(
 			self.round_list.GetSelection() != wx.NOT_FOUND and self._auth_client() is not None
@@ -621,6 +863,7 @@ class OfficialBroadcastsDialog(wx.Dialog):
 		tournament = self._tournaments[index] if 0 <= index < len(self._tournaments) else None
 		self._controller.highlight_event(tournament.id if tournament is not None else None)
 		self.open_event_button.Enable(tournament is not None)
+		self.event_details_button.Enable(tournament is not None)
 		self.load_round_button.Disable()
 		if tournament is None:
 			return
@@ -759,6 +1002,13 @@ class OfficialBroadcastsDialog(wx.Dialog):
 		self._game_rows.render(tuple(
 			AccessibleListItem(game.game_id, format_broadcast_game(game)) for game in self._visible_games
 		))
+		if self._direct_game_id is not None:
+			if self._game_rows.select(self._direct_game_id):
+				self._direct_game_id = None
+				self._watch_selected_game()
+			else:
+				self._set_status("The linked game is not present in the completed round PGN.", announce=True)
+				self._direct_game_id = None
 		self._game_rows.select(selected_id)
 		if self.game_list.GetSelection() == wx.NOT_FOUND and len(self._visible_games) == 1:
 			self.game_list.SetSelection(0)
@@ -881,15 +1131,10 @@ class OfficialBroadcastsDialog(wx.Dialog):
 		self._controller.open_round(round_id)
 		self._controller.set_games(tuple(self._games.values()))
 		self._active_round_id = round_id
-		self._round_generation = snapshot.generation
-		self._round_service = None
 		self._browser_page = "games"
 		self._update_back_control()
 		if should_focus:
 			self.game_list.SetFocus()
-		self._round_client = None
-		self._resync_in_flight.clear()
-		self._pending_resync.clear()
 		self._visible_games = self._controller.state.games
 		self._game_rows.render(tuple(
 			AccessibleListItem(game.game_id, format_broadcast_game(game)) for game in self._visible_games
@@ -915,11 +1160,6 @@ class OfficialBroadcastsDialog(wx.Dialog):
 				round_session.deactivate()
 			else:
 				round_session.close()
-		self._round_service = None
-		self._round_client = None
-		self._round_account_id = None
-		self._resync_in_flight.clear()
-		self._pending_resync.clear()
 		if clear_active_round:
 			self._active_round_id = None
 			self._games.clear()
@@ -934,13 +1174,8 @@ class OfficialBroadcastsDialog(wx.Dialog):
 			)
 
 	def _start_round_stream(self, client: object, round_id: str) -> bool:
-		self._round_session.open_round(client, round_id)
 		self._active_round_id = round_id
-		self._round_client = client
-		self._round_account_id = self._controller.account.account_id
-		snapshot = self._round_session.snapshot()
-		self._round_generation = snapshot.generation
-		self._round_service = self._round_session.active_service
+		self._round_session.open_round(client, round_id, account_id=self._controller.account.account_id)
 		self._set_round_connection_status(
 			"Waiting for live updates.",
 			retry_available=False,
@@ -972,13 +1207,8 @@ class OfficialBroadcastsDialog(wx.Dialog):
 			)
 			self._controller.connect_account()
 			return
-		self._round_client = client
-		self._round_account_id = self._controller.account.account_id
 		if not self._round_session.retry(client):
 			return
-		snapshot = self._round_session.snapshot()
-		self._round_generation = snapshot.generation
-		self._round_service = self._round_session.active_service
 		self._set_round_connection_status(
 			"Reconnecting. Last confirmed position is available.",
 		retry_available=False,
@@ -1009,7 +1239,7 @@ class OfficialBroadcastsDialog(wx.Dialog):
 				"The Lichess account changed. The previous round stream was closed; open a round again to continue.",
 				announce=True,
 			)
-		service = self._round_service
+		service = self._round_session.active_service
 		if service is None:
 			return
 		if (
@@ -1022,18 +1252,14 @@ class OfficialBroadcastsDialog(wx.Dialog):
 				retry_available=False,
 				retry_connecting=False,
 			)
-		for event in service.drain_events():
-			if self._closing or self._round_service is not service:
+		events = self._round_session.drain_events()
+		self._on_round_session_snapshot(self._round_session.snapshot())
+		for event in events:
+			if self._closing or self._round_session.active_service is not service:
 				return
 			if event.kind == "game" and event.game is not None:
-				existing = self._games.get(event.game.game_id)
-				classification = classify_broadcast_update(existing, event.game)
-				if classification == "ambiguous":
-					self._schedule_broadcast_resync(service, event.game)
-					continue
-				self._apply_confirmed_broadcast_game(event.game, authoritative_correction=False)
+				continue
 			elif event.kind == "reconnected":
-				self._round_session.apply_stream_events((event,), generation=self._round_generation)
 				self._set_round_connection_status(
 					"Connected.",
 					retry_available=False,
@@ -1043,7 +1269,6 @@ class OfficialBroadcastsDialog(wx.Dialog):
 					event.message or "Reconnected to broadcast stream.",
 				)
 			elif event.kind == "reconnecting":
-				self._round_session.apply_stream_events((event,), generation=self._round_generation)
 				self._set_round_connection_status(
 					"Reconnecting. Last confirmed position is available.",
 					retry_available=False,
@@ -1053,7 +1278,6 @@ class OfficialBroadcastsDialog(wx.Dialog):
 					event.message or "Reconnecting to broadcast stream...",
 				)
 			elif event.kind == "error":
-				self._round_session.apply_stream_events((event,), generation=self._round_generation)
 				self._set_round_connection_status(
 					"Disconnected. Last confirmed position is available.",
 					retry_available=True,
@@ -1069,7 +1293,6 @@ class OfficialBroadcastsDialog(wx.Dialog):
 					announce=True,
 				)
 			elif event.kind == "complete":
-				self._round_session.apply_stream_events((event,), generation=self._round_generation)
 				self._set_round_connection_status(
 					"Stream ended. Last confirmed position is available.",
 					retry_available=True,
@@ -1084,7 +1307,6 @@ class OfficialBroadcastsDialog(wx.Dialog):
 					f"Broadcast round stream ended. {retry_hint}",
 					announce=True,
 				)
-		self._drain_pending_broadcast_resync(service)
 
 	def _invalidate_account_bound_work(self) -> None:
 		"""Fence requests and streams that were authorized by the previous account."""
@@ -1092,32 +1314,29 @@ class OfficialBroadcastsDialog(wx.Dialog):
 		self._event_detail_generation += 1
 		self._completed_round_generation += 1
 		self._round_export_generation += 1
+		self._direct_url_generation += 1
+		self._direct_game_id = None
 		self._list_cancel.set()
 		self._list_cancel = threading.Event()
 		self._loading = False
 		self._event_details_loading = False
 		self._retire_round_stream(clear_active_round=True)
 
-	def _apply_confirmed_broadcast_game(
-		self,
-		incoming: BroadcastGame,
-		*,
-		authoritative_correction: bool,
-	) -> None:
-		if hasattr(self, "_round_session"):
-			game = self._round_session.apply_confirmed_game(
-				incoming,
-				allow_correction=authoritative_correction,
-			)
-			if game is None:
-				return
-		else:
-			self._broadcast_game_revision += 1
-			game = dataclasses.replace(incoming, revision=self._broadcast_game_revision)
-		self._broadcast_game_revision = max(self._broadcast_game_revision, game.revision)
+	def _on_round_session_snapshot(self, snapshot: object) -> None:
+		if (
+			self._closing
+			or getattr(snapshot, "round_id", None) != self._active_round_id
+			or not hasattr(self, "_game_rows")
+		):
+			return
+		games = dict(snapshot.games)
+		if {game_id: game.revision for game_id, game in games.items()} == {
+			game_id: game.revision for game_id, game in self._games.items()
+		}:
+			return
+		self._games = games
 		selected_id = self._game_rows.selected_id()
-		self._games[game.game_id] = game
-		self._controller.set_games(tuple(self._games.values()))
+		self._controller.set_games(tuple(games.values()))
 		self._visible_games = self._controller.state.games
 		visible_ids = tuple(item.game_id for item in self._visible_games)
 		self._game_rows.render(tuple(
@@ -1130,90 +1349,12 @@ class OfficialBroadcastsDialog(wx.Dialog):
 		self.watch_button.Enable(self.game_list.GetSelection() != wx.NOT_FOUND)
 		self.game_details_button.Enable(self.game_list.GetSelection() != wx.NOT_FOUND)
 		self._update_game_navigation_buttons()
-		self._set_round_connection_status(
-			"Connected.",
-			retry_available=False,
-			retry_connecting=False,
-		)
-		self._set_status(f"Received live update for {game.white} versus {game.black}.")
-
-	def _schedule_broadcast_resync(
-		self,
-		service: object,
-		candidate: BroadcastGame,
-	) -> None:
-		client = self._round_client
-		account_id = self._round_account_id
-		round_id = self._active_round_id
-		if client is None or account_id is None or not round_id:
-			return
-		game_id = candidate.game_id
-		if game_id in self._resync_in_flight:
-			self._pending_resync[game_id] = candidate
-			return
-		now = time.monotonic()
-		last_at = self._last_resync_at.get(game_id)
-		if last_at is not None and (now - last_at) < 2.0:
-			self._pending_resync[game_id] = candidate
-			return
-		self._resync_in_flight.add(game_id)
-		self._last_resync_at[game_id] = now
-		generation = self._round_generation
-		discovery = self._controller.authenticated_discovery(client, account_id)
-
-		def load_confirmed_game() -> BroadcastGame | None:
-			try:
-				games = discovery.get_round_pgn(round_id, force_refresh=True)
-			except TypeError:
-				games = discovery.get_round_pgn(round_id)
-			return next((game for game in games if game.game_id == candidate.game_id), None)
-
-		self._executor.submit(
-			load_confirmed_game,
-			lambda confirmed, error: self._on_broadcast_resync_complete(
-				service,
-				round_id,
-				generation,
-				game_id,
-				confirmed if isinstance(confirmed, BroadcastGame) and error is None else None,
-			),
-		)
-
-	def _drain_pending_broadcast_resync(self, service: object) -> None:
-		"""Start corrections whose per-game cooldown expired while the stream stayed open."""
-		now = time.monotonic()
-		for game_id, candidate in tuple(self._pending_resync.items()):
-			if game_id in self._resync_in_flight:
-				continue
-			last_at = self._last_resync_at.get(game_id)
-			if last_at is not None and now - last_at < 2.0:
-				continue
-			self._pending_resync.pop(game_id, None)
-			self._schedule_broadcast_resync(service, candidate)
-
-	def _on_broadcast_resync_complete(
-		self,
-		service: object,
-		round_id: str,
-		generation: int,
-		game_id: str,
-		confirmed_game: BroadcastGame | None,
-	) -> None:
-		if (
-			self._closing
-			or self._round_service is not service
-			or self._active_round_id != round_id
-			or self._round_generation != generation
-		):
-			return
-		self._resync_in_flight.discard(game_id)
-		if confirmed_game is not None:
-			self._apply_confirmed_broadcast_game(confirmed_game, authoritative_correction=True)
-		pending = self._pending_resync.pop(game_id, None)
-		if pending is not None:
-			existing = self._games.get(game_id)
-			if classify_broadcast_update(existing, pending) == "ambiguous":
-				self._schedule_broadcast_resync(service, pending)
+		if self._direct_game_id is not None and self._direct_game_id in visible_ids:
+			self._game_rows.select(self._direct_game_id)
+			self._direct_game_id = None
+			self._watch_selected_game()
+		if snapshot.state.value == "connected":
+			self._set_round_connection_status("Connected.", retry_available=False, retry_connecting=False)
 
 	def _set_round_connection_status(
 		self,
@@ -1249,6 +1390,7 @@ class OfficialBroadcastsDialog(wx.Dialog):
 			return
 		self._controller.highlight_game(game.game_id)
 		self._controller.open_game(game.game_id)
+		self._record_recent_game(game)
 		initiating_control = wx.Window.FindFocus()
 		watcher = self._viewer_factory(self, game, self._round_session, self._retry_round_stream)
 		self._watcher = watcher
@@ -1268,6 +1410,39 @@ class OfficialBroadcastsDialog(wx.Dialog):
 			if set_foreground is not None:
 				set_foreground(self._speech_session_id)
 			_restore_modal_focus(self, initiating_control, self.game_list)
+
+	def _record_recent_game(self, game: BroadcastGame) -> None:
+		if self._preferences is None or self._active_round_id is None:
+			return
+		state = self._controller.state
+		round_item = next(
+			(item for item in (*self._all_rounds, *self._rounds) if item.id == self._active_round_id),
+			None,
+		)
+		event = next(
+			(
+				item
+				for item in self._all_tournaments
+				if item.id == state.selected_event_id
+				and any(round_item.id == self._active_round_id for round_item in item.rounds)
+			),
+			None,
+		)
+		try:
+			self._preferences.record(
+				RecentlyWatchedBroadcast(
+					event.id if event is not None else None,
+					event.name if event is not None else "Official broadcast",
+					event.slug if event is not None else None,
+					self._active_round_id,
+					round_item.name if round_item is not None else f"Round {self._active_round_id}",
+					game.game_id,
+					f"{game.white} versus {game.black}",
+					0,
+				)
+			)
+		except ValueError as error:
+			self._set_status(f"Could not save recently watched broadcast: {error}")
 
 	def _begin_close(self) -> None:
 		if self._closing:
@@ -1299,10 +1474,10 @@ class OfficialBroadcastsDialog(wx.Dialog):
 		self.back_button.SetLabel(labels[self._browser_page])
 		self._update_browser_page_layout()
 
-	def _update_browser_page_layout(self) -> None:
+	def render(self, presentation: BroadcastBrowserPresentation) -> None:
+		"""Render the already-projected browser state into native wx controls."""
 		if not hasattr(self, "_browser_columns"):
 			return
-		presentation = project_broadcast_browser(self._controller.state)
 		page = self._controller.state.navigation.page
 		self._browser_page = page.value
 		show = getattr(self._browser_columns, "Show", None)
@@ -1315,6 +1490,7 @@ class OfficialBroadcastsDialog(wx.Dialog):
 			show(self._event_page_row, presentation.controls.previous_page.visible or presentation.controls.next_page.visible)
 		for control, visible in zip(self._browser_buttons, (
 			presentation.controls.primary.visible and page is BroadcastPage.EVENTS,
+			page is BroadcastPage.EVENTS,
 			presentation.controls.primary.visible and page is BroadcastPage.ROUNDS,
 			page is BroadcastPage.ROUNDS,
 			presentation.controls.primary.visible and page is BroadcastPage.GAMES,
@@ -1326,6 +1502,9 @@ class OfficialBroadcastsDialog(wx.Dialog):
 		self.open_event_button.Enable(
 			page is BroadcastPage.EVENTS and presentation.controls.primary.enabled
 		)
+		self.event_details_button.Enable(
+			page is BroadcastPage.EVENTS and self.tournament_list.GetSelection() != wx.NOT_FOUND
+		)
 		self.load_round_button.Enable(
 			page is BroadcastPage.ROUNDS and presentation.controls.primary.enabled
 		)
@@ -1336,6 +1515,61 @@ class OfficialBroadcastsDialog(wx.Dialog):
 		self.next_page_button.Enable(presentation.controls.next_page.enabled)
 		self.back_button.Enable(presentation.controls.back.enabled)
 		self.Layout()
+
+	def dispatch(self, action: BroadcastAction) -> None:
+		"""Translate a semantic broadcast action into the corresponding browser operation."""
+		action = BroadcastAction(action)
+		if action is BroadcastAction.OPEN_EVENT:
+			self._open_selected_event()
+		elif action is BroadcastAction.OPEN_ROUND:
+			self._load_selected_round()
+		elif action is BroadcastAction.OPEN_GAME:
+			self._watch_selected_game()
+		elif action is BroadcastAction.SEARCH:
+			self._search_all(None)
+		elif action is BroadcastAction.PREVIOUS_PAGE:
+			self._search_page_by(-1)
+		elif action is BroadcastAction.NEXT_PAGE:
+			self._search_page_by(1)
+		elif action is BroadcastAction.RETURN_PUBLIC:
+			self._return_to_official()
+		elif action is BroadcastAction.REFRESH:
+			self._load_official(force_refresh=True)
+		elif action is BroadcastAction.RETRY:
+			self._retry_round_stream()
+		elif action is BroadcastAction.SIGN_IN:
+			self._controller.connect_account()
+		elif action is BroadcastAction.CLEAR_FILTERS:
+			self._clear_filters()
+		elif action is BroadcastAction.BACK:
+			self._navigate_back()
+
+	def _clear_filters(self) -> None:
+		self.event_filter_input.SetValue("")
+		self.event_status_choice.SetSelection(0)
+		self.round_filter_input.SetValue("")
+		self.game_filter_input.SetValue("")
+		self._event_filter = EventFilter()
+		self._round_filter = RoundFilter()
+		self._game_filter = GameFilter()
+		self._controller.set_event_filter(self._event_filter)
+		self._controller.set_round_filter(self._round_filter)
+		self._controller.set_game_filter(self._game_filter)
+		self._apply_local_filter()
+		self._apply_round_filter()
+		self._on_game_filter(None)
+
+	def _return_to_official(self) -> None:
+		self.search_query_input.SetValue("")
+		self._search_query = ""
+		self._search_page = 1
+		self._result_source = "public list"
+		self._controller.load_public_index()
+
+	def _update_browser_page_layout(self) -> None:
+		if not hasattr(self, "_browser_columns"):
+			return
+		self.render(project_broadcast_browser(self._controller.state))
 
 	def _navigate_back(self) -> None:
 		if not self._controller.state.navigation.can_go_back:

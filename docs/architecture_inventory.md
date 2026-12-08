@@ -328,3 +328,9 @@ Capability-based OAuth scopes (3.2), a shared `GameRecord` (4.1), auth component
 ### Deferred from this audit
 
 A separate "copy chess notation" action is not wired: `render_move_document_notation` exists, Copy still yields the natural-language list, and PGN export remains the notation path. "Move origin" was kept instead of renaming it "selected" because it states a different fact from focus. Full semantic feedback-event objects for every announcement were not introduced; `FeedbackKind` is the inference layer without rewriting every call site's intent. A live spectator variation, a real OAuth round trip, Windows Credential Manager and disk-failure wording remain unverified by tests.
+
+### Official broadcast browser refactor — 2026-12-08
+
+Official broadcasts remain distinct from the Arena flow. The round session now owns stream event draining, generation fencing, confirmed history, cooldown-scheduled PGN correction and stale-result checks. The wx dialog timer applies bounded batches and renders snapshots. Direct Lichess event/round/game URLs are validated before resolving through the authenticated client; recent preferences contain bounded identities/display names only; typed commands reuse the filter and navigation contracts. Architecture checks cover model/presentation and UI/network/session ownership boundaries.
+
+`docs/superpowers/specs/2026-12-08-broadcast-browser-refactor-design.md` captures the target boundaries. `scripts/benchmark_broadcast_updates.py` measures synthetic queue and bounded-drain behavior, with rendering count explicitly estimated from dispatch batches rather than measured in wx. The benchmark compares the earlier 256-event queue threshold with the production 2048-event capacity; results and limits are recorded in `docs/broadcast_performance_benchmark.md`.

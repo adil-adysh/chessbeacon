@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from enum import Enum
+from urllib.parse import urlsplit
 
 
 class BroadcastEventStatus(str, Enum):
@@ -32,6 +34,71 @@ class BroadcastGameStatus(str, Enum):
 class MetadataCompleteness(str, Enum):
 	PREVIEW = "preview"
 	COMPLETE = "complete"
+
+
+class BroadcastLinkKind(str, Enum):
+	EVENT = "event"
+	ROUND = "round"
+	GAME = "game"
+
+
+@dataclass(frozen=True)
+class BroadcastLink:
+	kind: BroadcastLinkKind
+	tournament_slug: str
+	tournament_id: str | None
+	round_slug: str | None = None
+	round_id: str | None = None
+	game_id: str | None = None
+
+
+_BROADCAST_ID = re.compile(r"^[A-Za-z0-9_-]{8}$")
+_BROADCAST_SLUG = re.compile(r"^[A-Za-z0-9-]+$")
+
+
+def parse_broadcast_url(value: str) -> BroadcastLink:
+	"""Parse a copied Lichess broadcast URL without making a network request."""
+	if not isinstance(value, str) or len(value) > 2048:
+		raise ValueError("Enter a valid Lichess broadcast URL")
+	try:
+		parsed = urlsplit(value.strip())
+		port = parsed.port
+	except ValueError as error:
+		raise ValueError("Enter a valid Lichess broadcast URL") from error
+	if (
+		parsed.scheme.casefold() != "https"
+		or parsed.hostname not in {"lichess.org", "www.lichess.org"}
+		or parsed.username is not None
+		or parsed.password is not None
+		or port not in {None, 443}
+		or parsed.query
+		or parsed.fragment
+	):
+		raise ValueError("Only HTTPS Lichess broadcast URLs are supported")
+	parts = [part for part in parsed.path.split("/") if part]
+	if not parts or parts[0] != "broadcast":
+		raise ValueError("The URL must point to a Lichess broadcast")
+	segments = parts[1:]
+	if len(segments) == 2 and _BROADCAST_SLUG.fullmatch(segments[0]) and _BROADCAST_ID.fullmatch(segments[1]):
+		return BroadcastLink(BroadcastLinkKind.EVENT, segments[0], segments[1])
+	if len(segments) == 3 and _BROADCAST_SLUG.fullmatch(segments[0]) and _BROADCAST_SLUG.fullmatch(segments[1]) and _BROADCAST_ID.fullmatch(segments[2]):
+		return BroadcastLink(BroadcastLinkKind.ROUND, segments[0], None, segments[1], segments[2])
+	if (
+		len(segments) == 4
+		and _BROADCAST_SLUG.fullmatch(segments[0])
+		and _BROADCAST_SLUG.fullmatch(segments[1])
+		and _BROADCAST_ID.fullmatch(segments[2])
+		and _BROADCAST_ID.fullmatch(segments[3])
+	):
+		return BroadcastLink(
+			BroadcastLinkKind.GAME,
+			segments[0],
+			None,
+			segments[1],
+			segments[2],
+			segments[3],
+		)
+	raise ValueError("The URL does not contain a supported broadcast, round or game identity")
 
 
 @dataclass(frozen=True)

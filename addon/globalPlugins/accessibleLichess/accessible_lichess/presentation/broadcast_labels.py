@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import datetime
+
 from ..application.broadcast_models import BroadcastGame, BroadcastRound, BroadcastTournament
 from .game_clock import format_clock_centiseconds
 
@@ -12,6 +14,24 @@ def format_broadcast_round(round_item: BroadcastRound) -> str:
 
 def format_broadcast_tournament(tournament: BroadcastTournament) -> str:
 	return f"{tournament.name}, {len(tournament.rounds)} rounds"
+
+
+def describe_broadcast_tournament_details(tournament: BroadcastTournament) -> str:
+	parts = [tournament.name, f"{len(tournament.rounds)} rounds"]
+	if tournament.description:
+		parts.append(tournament.description)
+	if tournament.dates:
+		dates = []
+		for value in tournament.dates:
+			try:
+				dates.append(datetime.fromtimestamp(value / 1000).astimezone().strftime("%B %d, %Y"))
+			except (OSError, OverflowError, ValueError):
+				continue
+		if dates:
+			parts.append(f"Scheduled dates: {', '.join(dates)}")
+	if tournament.rounds:
+		parts.append("Rounds: " + "; ".join(item.name for item in tournament.rounds))
+	return ". ".join(parts)
 
 
 def format_broadcast_game(game: BroadcastGame) -> str:
