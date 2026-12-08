@@ -27,7 +27,7 @@ def test_spectator_session_rejects_duplicate_events_and_increments_revision() ->
 	session = SpectatorSession("abcd1234")
 	assert session.apply_event(event()) is True
 	assert session.apply_event(event()) is False
-	assert session.apply_event({"fen": AFTER_E4, "lm": "e2e4", "wc": 29000, "bc": 30000}) is True
+	assert session.apply_event({"fen": AFTER_E4, "lm": "e2e4", "wc": 290, "bc": 300}) is True
 	assert session.snapshot.revision == 2
 	assert session.snapshot.fen == AFTER_E4
 	assert session.snapshot.turns == 1

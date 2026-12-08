@@ -62,6 +62,16 @@ def test_application_cannot_import_ui_nvdas_or_concrete_network_clients() -> Non
 	assert all(violation.code == "application-import" for violation in violations)
 
 
+def test_application_cannot_import_the_native_accessible_list_adapter() -> None:
+	violations = check_source_boundaries({
+		f"{PACKAGE}/application/broadcast_browser.py": (
+			"from ..ui.accessible_list import AccessibleListAdapter\n"
+		),
+	})
+
+	assert [violation.code for violation in violations] == ["application-import"]
+
+
 def test_policy_cannot_depend_on_wx_or_dialog_modules() -> None:
 	violations = check_source_boundaries(
 		{

@@ -1,0 +1,10 @@
+[Event "Round 1: Corrected"]
+[Site "https://lichess.org/broadcast/synthetic-open/round-1/round001/game0001"]
+[Round "1.1"]
+[White "Player One"]
+[Black "Player Two"]
+[Result "1-0"]
+[Variant "Standard"]
+[GameURL "https://lichess.org/broadcast/synthetic-open/round-1/round001/game0001"]
+
+1. e4 { [%clk 0:04:55] } 1... c5 { [%clk 0:04:50] } 2. Nf3 { [%clk 0:04:48] } 1-0

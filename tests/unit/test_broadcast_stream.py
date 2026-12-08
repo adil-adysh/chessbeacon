@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import threading
 import time
+from dataclasses import replace
 from importlib import import_module, util
 
 import pytest
@@ -473,3 +474,19 @@ def test_broadcast_stream_handles_quiet_heartbeat_then_valid_move():
 	assert events[0].game is not None and events[0].game.revision == 1
 	assert events[1].game is not None and events[1].game.revision == 2
 	assert "2. Nf3" in events[1].game.pgn
+
+
+def test_broadcast_stream_accepts_one_thousand_initial_games_without_queue_overflow():
+	from globalPlugins.accessibleLichess.accessible_lichess.lichess.broadcasts import parse_broadcast_pgn
+
+	module = stream_module()
+	service = module.BroadcastRoundStreamService(object(), "round001")
+	base_game = parse_broadcast_pgn(PGN)
+	for index in range(1000):
+		game = replace(base_game, game_id=f"{index:08d}", pgn=f"{PGN}\n{{index {index}}}")
+		assert service._publish_game(game)
+	events = service.drain_events(limit=1100)
+	service.close()
+
+	assert len(events) == 1000
+	assert all(event.kind == "game" and event.game is not None for event in events)

@@ -4,69 +4,32 @@
 from __future__ import annotations
 
 import io
+import math
 import re
-from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlencode, urlsplit
 
 import chess
 import chess.pgn
 
+from ..application.broadcast_models import (
+	BroadcastGame,
+	BroadcastGameStatus,
+	BroadcastGameSummary,
+	BroadcastPlayer,
+	BroadcastRound,
+	BroadcastRoundDetails,
+	BroadcastSearchPage,
+	BroadcastTournament,
+	MetadataCompleteness,
+	classify_broadcast_update,  # noqa: F401 - compatibility re-export
+)
 from .cache import LichessDataCache
 from .client import AuthenticatedLichessClient, LichessClient
 from .spectator import SpectatorPlayer
 from .spectator_stream import SpectatorSnapshot
 
 _BROADCAST_ID = re.compile(r"^[A-Za-z0-9]{8}$")
-
-
-@dataclass(frozen=True)
-class BroadcastRound:
-	id: str
-	name: str
-	slug: str
-	url: str
-	ongoing: bool
-	starts_at: int | None = None
-	finished_at: int | None = None
-
-	@property
-	def label(self) -> str:
-		state = "live" if self.ongoing else "finished" if self.finished_at is not None else "scheduled"
-		return f"{self.name}, {state}"
-
-
-@dataclass(frozen=True)
-class BroadcastTournament:
-	id: str
-	name: str
-	slug: str
-	url: str
-	rounds: tuple[BroadcastRound, ...]
-	dates: tuple[int, ...] = ()
-	description: str | None = None
-
-	@property
-	def label(self) -> str:
-		return f"{self.name}, {len(self.rounds)} rounds"
-
-
-@dataclass(frozen=True)
-class BroadcastGame:
-	game_id: str
-	white: str
-	black: str
-	fen: str
-	fens: tuple[str, ...]
-	uci_moves: tuple[str, ...]
-	last_move_san: str | None
-	result: str
-	pgn: str
-	revision: int = 0
-
-	@property
-	def label(self) -> str:
-		return f"{self.white} versus {self.black}, {self.result}, game {self.game_id}"
 
 
 def parse_broadcast_round(data: Any) -> BroadcastRound:
@@ -76,12 +39,21 @@ def parse_broadcast_round(data: Any) -> BroadcastRound:
 	name = _required_text(data.get("name"), "broadcast round name")
 	slug = _optional_text(data.get("slug")) or round_id
 	url = _lichess_url(data.get("url"), "broadcast round URL")
-	ongoing = data.get("ongoing", False)
-	if not isinstance(ongoing, bool):
-		raise ValueError("Lichess broadcast round has an invalid ongoing flag")
-	starts_at = _optional_timestamp(data.get("startsAt"), "round start")
-	finished_at = _optional_timestamp(data.get("finishedAt"), "round finish")
-	return BroadcastRound(round_id, name, slug, url, ongoing, starts_at, finished_at)
+	ongoing_value = data.get("ongoing", False)
+	ongoing = ongoing_value if isinstance(ongoing_value, bool) else False
+	starts_at = _safe_timestamp(data.get("startsAt"))
+	finished_at = _safe_timestamp(data.get("finishedAt"))
+	awaiting_previous = data.get("startsAfterPrevious", False)
+	return BroadcastRound(
+		round_id,
+		name,
+		slug,
+		url,
+		ongoing,
+		starts_at,
+		finished_at,
+		awaiting_previous if isinstance(awaiting_previous, bool) else False,
+	)
 
 
 def parse_official_broadcast(data: Any) -> BroadcastTournament:
@@ -98,19 +70,35 @@ def parse_official_broadcast(data: Any) -> BroadcastTournament:
 	rounds = tuple(parse_broadcast_round(item) for item in rounds_data)
 	dates_data = tour.get("dates", [])
 	if not isinstance(dates_data, list):
-		raise ValueError("Lichess broadcast dates are not a list")
-	dates = tuple(_optional_timestamp(value, "tournament date") for value in dates_data)
-	if any(value is None for value in dates):
-		raise ValueError("Lichess broadcast contains an invalid tournament date")
-	description = tour.get("description")
-	if description is not None and not isinstance(description, str):
-		raise ValueError("Lichess broadcast description is invalid")
-	return BroadcastTournament(tournament_id, name, slug, url, rounds, dates, description)
+		dates_data = []
+	dates = tuple(value for value in (_safe_timestamp(item) for item in dates_data) if value is not None)
+	description = _optional_text(tour.get("description"))
+	default_round_id = data.get("defaultRoundId", tour.get("defaultRoundId"))
+	if default_round_id is not None and (not isinstance(default_round_id, str) or not _BROADCAST_ID.fullmatch(default_round_id)):
+		default_round_id = None
+	return BroadcastTournament(
+		tournament_id,
+		name,
+		slug,
+		url,
+		rounds,
+		dates,
+		description,
+		default_round_id,
+	)
 
 
-def parse_broadcast_search_page(data: Any) -> tuple[BroadcastTournament, ...]:
+def parse_broadcast_search_page(data: Any, *, query: str = "") -> BroadcastSearchPage:
 	if not isinstance(data, dict) or not isinstance(data.get("currentPageResults"), list):
 		raise ValueError("Lichess broadcast search response is invalid")
+	current_page = _required_page(data.get("currentPage"), "current page")
+	max_per_page = _required_page(data.get("maxPerPage"), "maximum page size")
+	previous_page = _optional_page(data.get("previousPage"), "previous page")
+	next_page = _optional_page(data.get("nextPage"), "next page")
+	if (previous_page is not None and previous_page >= current_page) or (
+		next_page is not None and next_page <= current_page
+	):
+		raise ValueError("Lichess broadcast search pagination is inconsistent")
 	results: dict[str, BroadcastTournament] = {}
 	for item in data["currentPageResults"]:
 		if not isinstance(item, dict) or not isinstance(item.get("tour"), dict):
@@ -123,16 +111,76 @@ def parse_broadcast_search_page(data: Any) -> tuple[BroadcastTournament, ...]:
 		if previous is not None and rounds:
 			known_round_ids = {round_item.id for round_item in previous.rounds}
 			rounds = previous.rounds + tuple(round_item for round_item in rounds if round_item.id not in known_round_ids)
+		dates_data = tour.get("dates", [])
+		dates = tuple(value for value in (_safe_timestamp(item) for item in dates_data) if value is not None) if isinstance(dates_data, list) else ()
 		results[tournament_id] = BroadcastTournament(
 			id=tournament_id,
 			name=_required_text(tour.get("name"), "broadcast tournament name"),
 			slug=_optional_text(tour.get("slug")) or tournament_id,
 			url=_lichess_url(tour.get("url"), "broadcast tournament URL"),
 			rounds=rounds if rounds else previous.rounds if previous is not None else (),
-			dates=(),
+			dates=tuple(value for value in dates if value is not None),
 			description=_optional_text(tour.get("description")),
+			metadata_completeness=MetadataCompleteness.PREVIEW,
 		)
-	return tuple(results.values())
+	return BroadcastSearchPage(query, current_page, max_per_page, previous_page, next_page, tuple(results.values()))
+
+
+def parse_broadcast_round_details(data: Any) -> BroadcastRoundDetails:
+	if not isinstance(data, dict) or not isinstance(data.get("games"), list):
+		raise ValueError("Lichess broadcast round details are invalid")
+	round_item = parse_broadcast_round(data.get("round"))
+	games = tuple(_parse_broadcast_game_summary(item) for item in data["games"])
+	return BroadcastRoundDetails(round_item, games)
+
+
+def _parse_broadcast_game_summary(data: Any) -> BroadcastGameSummary:
+	if not isinstance(data, dict):
+		raise ValueError("Lichess broadcast game summary is not an object")
+	game_id = _required_id(data.get("id"), "broadcast game")
+	players_data = data.get("players", [])
+	if not isinstance(players_data, list) or len(players_data) > 2:
+		players_data = []
+	players = tuple(_parse_broadcast_player(item) for item in players_data[:2])
+	white = players[0] if players else BroadcastPlayer()
+	black = players[1] if len(players) > 1 else BroadcastPlayer()
+	status_value = data.get("status")
+	status = {
+		"*": BroadcastGameStatus.UNFINISHED,
+		"1-0": BroadcastGameStatus.WHITE_WON,
+		"0-1": BroadcastGameStatus.BLACK_WON,
+		"1/2-1/2": BroadcastGameStatus.DRAW,
+		"½-½": BroadcastGameStatus.DRAW,
+	}.get(status_value, BroadcastGameStatus.UNKNOWN)
+	return BroadcastGameSummary(
+		game_id,
+		white,
+		black,
+		status,
+		white_clock_centiseconds=_clock_centiseconds(white_clock=players_data[0].get("clock") if players_data and isinstance(players_data[0], dict) else None),
+		black_clock_centiseconds=_clock_centiseconds(white_clock=players_data[1].get("clock") if len(players_data) > 1 and isinstance(players_data[1], dict) else None),
+	)
+
+
+def _parse_broadcast_player(data: Any) -> BroadcastPlayer:
+	if not isinstance(data, dict):
+		return BroadcastPlayer()
+	return BroadcastPlayer(
+		name=_optional_text(data.get("name")),
+		title=_optional_text(data.get("title")),
+		rating=_optional_positive_int(data.get("rating")),
+		fide_id=_optional_positive_int(data.get("fideId")),
+		federation=_optional_text(data.get("fed")),
+	)
+
+
+def _clock_centiseconds(*, white_clock: Any) -> int | None:
+	"""Convert Lichess broadcast detail `players[*].clock` (already centiseconds) safely."""
+	if isinstance(white_clock, bool) or not isinstance(white_clock, (int, float)):
+		return None
+	if not math.isfinite(white_clock) or white_clock < 0:
+		return None
+	return round(white_clock)
 
 
 def parse_broadcast_pgn(text: str) -> BroadcastGame:
@@ -149,29 +197,68 @@ def parse_broadcast_pgn(text: str) -> BroadcastGame:
 		raise ValueError("Lichess broadcast PGN contains illegal moves") from game.errors[0]
 	if chess.pgn.read_game(stream) is not None:
 		raise ValueError("Lichess broadcast PGN update contains more than one game")
-	variant = game.headers.get("Variant", "Standard").casefold()
+	variant = game.headers.get("Variant", "Standard").replace(" ", "").casefold()
 	if variant not in {"standard", "fromposition"}:
 		raise ValueError("Only standard chess broadcast games are supported")
 	game_id = _game_id_from_headers(game.headers)
 	try:
 		board = game.board()
-		fens = [board.fen()]
+		initial_fen = board.fen()
+		starting_turn = "white" if board.turn else "black"
+		fens = [initial_fen]
 		moves = []
 		last_move = None
-		for move in game.mainline_moves():
+		white_clock = None
+		black_clock = None
+		for node in game.mainline():
+			move = node.move
+			moving_color = board.turn
 			last_move = board.san(move)
 			moves.append(move.uci())
 			board.push(move)
 			fens.append(board.fen())
+			clock_seconds = node.clock()
+			if clock_seconds is not None:
+				clock_centiseconds = max(0, round(clock_seconds * 100))
+				if moving_color:
+					white_clock = clock_centiseconds
+				else:
+					black_clock = clock_centiseconds
 		fen = board.fen()
 	except (ValueError, AssertionError) as error:
 		raise ValueError("Lichess broadcast PGN contains an invalid position") from error
-	white = _optional_text(game.headers.get("White")) or "White"
-	black = _optional_text(game.headers.get("Black")) or "Black"
+	white = _optional_player_name(game.headers.get("White")) or "White"
+	black = _optional_player_name(game.headers.get("Black")) or "Black"
 	result = game.headers.get("Result", "*")
 	if result not in {"*", "1-0", "0-1", "1/2-1/2", "½-½"}:
 		result = "*"
-	return BroadcastGame(game_id, white, black, fen, tuple(fens), tuple(moves), last_move, result, text)
+	return BroadcastGame(
+		game_id,
+		white,
+		black,
+		fen,
+		tuple(fens),
+		tuple(moves),
+		last_move,
+		result,
+		text,
+		initial_fen=initial_fen,
+		starting_turn=starting_turn,
+		white_title=_optional_text(game.headers.get("WhiteTitle")),
+		black_title=_optional_text(game.headers.get("BlackTitle")),
+		white_rating=_optional_positive_int(game.headers.get("WhiteElo")),
+		black_rating=_optional_positive_int(game.headers.get("BlackElo")),
+		white_fide_id=_optional_positive_int(game.headers.get("WhiteFideId")),
+		black_fide_id=_optional_positive_int(game.headers.get("BlackFideId")),
+		white_federation=_optional_text(game.headers.get("WhiteFederation") or game.headers.get("WhiteCountry")),
+		black_federation=_optional_text(game.headers.get("BlackFederation") or game.headers.get("BlackCountry")),
+		white_clock_centiseconds=white_clock,
+		black_clock_centiseconds=black_clock,
+		board_number=(
+			_optional_positive_int(game.headers.get("Board"))
+			or _board_number_from_round_header(game.headers.get("Round"))
+		),
+	)
 
 
 def broadcast_game_snapshot(game: BroadcastGame) -> SpectatorSnapshot:
@@ -181,21 +268,27 @@ def broadcast_game_snapshot(game: BroadcastGame) -> SpectatorSnapshot:
 	if last_move is not None and len(game.fens) > 1:
 		before_last = chess.Board(game.fens[-2])
 		last_move_capture = before_last.is_capture(chess.Move.from_uci(last_move))
+	initial_fen = game.initial_fen or (game.fens[0] if game.fens else None)
+	variant = (
+		"fromPosition"
+		if initial_fen is not None and initial_fen != chess.STARTING_FEN
+		else "standard"
+	)
 	return SpectatorSnapshot(
 		game_id=game.game_id,
 		fen=game.fen,
-		initial_fen=game.fens[0] if game.fens else None,
+		initial_fen=initial_fen,
 		turns=len(game.uci_moves),
 		status="started" if game.result == "*" else "finished",
 		last_move=last_move,
 		last_move_capture=last_move_capture,
-		white=SpectatorPlayer(name=game.white),
-		black=SpectatorPlayer(name=game.black),
-		variant="standard",
+		white=SpectatorPlayer(name=game.white, rating=game.white_rating, title=game.white_title),
+		black=SpectatorPlayer(name=game.black, rating=game.black_rating, title=game.black_title),
+		variant=variant,
 		speed=None,
 		rated=None,
-		white_centiseconds=None,
-		black_centiseconds=None,
+		white_centiseconds=game.white_clock_centiseconds,
+		black_centiseconds=game.black_clock_centiseconds,
 		revision=game.revision,
 	)
 
@@ -206,7 +299,7 @@ def iter_broadcast_pgn_games(lines):
 	has_moves = False
 	for raw_line in lines:
 		line = raw_line.rstrip("\r\n")
-		if line.startswith('[Event ') and has_moves:
+		if line.startswith("[Event ") and buffer:
 			game = _parse_buffer(buffer)
 			if game is not None:
 				yield game
@@ -226,21 +319,6 @@ def iter_broadcast_pgn_games(lines):
 		game = _parse_buffer(buffer)
 		if game is not None:
 			yield game
-
-
-def classify_broadcast_update(existing: BroadcastGame | None, incoming: BroadcastGame) -> str:
-	"""Classify a streamed broadcast game update relative to the current game."""
-	if existing is None:
-		return "initial"
-	if incoming.game_id != existing.game_id:
-		raise ValueError("Broadcast game update belongs to a different game")
-	existing_len = len(existing.uci_moves)
-	incoming_len = len(incoming.uci_moves)
-	if incoming_len >= existing_len and incoming.uci_moves[:existing_len] == existing.uci_moves:
-		if incoming_len > existing_len:
-			return "continuation"
-		return "metadata"
-	return "ambiguous"
 
 
 def confirm_broadcast_correction(round_pgn_text: str, candidate: BroadcastGame) -> BroadcastGame | None:
@@ -278,13 +356,57 @@ class LichessBroadcastClient:
 			self._cache.put(cache_key, result, ttl_seconds=300)
 		return result
 
+	def get_tournament(self, tournament_id: str, *, force_refresh: bool = False) -> BroadcastTournament:
+		tournament_id = _required_id(tournament_id, "broadcast tournament")
+		client = self._authenticated_client
+		if client is None:
+			raise PermissionError("Connect a Lichess account with the study:read scope to load broadcast details")
+		cache_key = self._detail_cache_key("tournament", tournament_id)
+		cached = self._cache.get_fresh(cache_key)
+		if cached is not None and not force_refresh:
+			return cached.value
+		result = parse_official_broadcast(client.get_json(f"/api/broadcast/{tournament_id}"))
+		self._cache.put(cache_key, result, ttl_seconds=300)
+		return result
+
+	def get_round(self, round_id: str, *, force_refresh: bool = False) -> BroadcastRoundDetails:
+		round_id = _required_id(round_id, "broadcast round")
+		client = self._authenticated_client
+		if client is None:
+			raise PermissionError("Connect a Lichess account with the study:read scope to load broadcast details")
+		cache_key = self._detail_cache_key("round", round_id)
+		cached = self._cache.get_fresh(cache_key)
+		if cached is not None and not force_refresh:
+			return cached.value
+		path = f"/api/broadcast/-/-/{round_id}"
+		result = parse_broadcast_round_details(client.get_json(path))
+		self._cache.put(cache_key, result, ttl_seconds=120)
+		return result
+
+	def get_round_pgn(self, round_id: str, *, force_refresh: bool = False) -> tuple[BroadcastGame, ...]:
+		round_id = _required_id(round_id, "broadcast round")
+		client = self._authenticated_client
+		if client is None:
+			raise PermissionError("Connect a Lichess account with the study:read scope to export broadcast PGN")
+		cache_key = self._detail_cache_key("round-pgn", round_id)
+		cached = self._cache.get_fresh(cache_key)
+		if cached is not None and not force_refresh:
+			return cached.value
+		path = f"/api/broadcast/round/{round_id}.pgn?clocks=1"
+		text = client.get_text(path, accept="application/x-chess-pgn")
+		games = tuple(iter_broadcast_pgn_games(text.splitlines()))
+		if text.strip() and not games:
+			raise ValueError("Lichess broadcast round PGN contains no valid games")
+		self._cache.put(cache_key, games, ttl_seconds=120)
+		return games
+
 	def search(
 		self,
 		query: str,
 		page: int = 1,
 		*,
 		force_refresh: bool = False,
-	) -> tuple[BroadcastTournament, ...]:
+	) -> BroadcastSearchPage:
 		if self._authenticated_client is None:
 			raise PermissionError("Connect a Lichess account with the study:read scope to search all broadcasts")
 		if not isinstance(query, str) or not query.strip() or len(query.strip()) > 100:
@@ -304,9 +426,13 @@ class LichessBroadcastClient:
 		if cached is not None and not force_refresh:
 			return cached.value
 		path = "/api/broadcast/search?" + urlencode({"q": normalized_query, "page": page})
-		result = parse_broadcast_search_page(self._authenticated_client.get_json(path))
+		result = parse_broadcast_search_page(self._authenticated_client.get_json(path), query=normalized_query)
 		self._cache.put(cache_key, result, ttl_seconds=60)
 		return result
+
+	def _detail_cache_key(self, kind: str, identity: str) -> tuple[str, ...]:
+		account = self._account_id or f"client:{id(self._authenticated_client)}"
+		return ("account", account, "broadcast", kind, identity)
 
 
 def _parse_buffer(lines: list[str]) -> BroadcastGame | None:
@@ -342,12 +468,47 @@ def _optional_text(value: Any) -> str | None:
 	return value.strip() if isinstance(value, str) and value.strip() else None
 
 
-def _optional_timestamp(value: Any, label: str) -> int | None:
+def _optional_player_name(value: Any) -> str | None:
+	text = _optional_text(value)
+	return None if text in (None, "?") else text
+
+
+def _safe_timestamp(value: Any) -> int | None:
 	if value is None:
 		return None
 	if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-		raise ValueError(f"Lichess {label} timestamp is invalid")
+		return None
 	return value
+
+
+def _required_page(value: Any, label: str) -> int:
+	if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+		raise ValueError(f"Lichess broadcast search {label} is invalid")
+	return value
+
+
+def _optional_page(value: Any, label: str) -> int | None:
+	if value is None:
+		return None
+	return _required_page(value, label)
+
+
+def _optional_positive_int(value: Any) -> int | None:
+	if isinstance(value, bool):
+		return None
+	try:
+		parsed = int(value)
+	except (TypeError, ValueError):
+		return None
+	return parsed if parsed > 0 else None
+
+
+def _board_number_from_round_header(value: Any) -> int | None:
+	"""Extract the board number from Lichess broadcast `[Round "10.20"]` headers."""
+	if not isinstance(value, str) or "." not in value:
+		return None
+	suffix = value.rsplit(".", 1)[-1].strip()
+	return _optional_positive_int(suffix)
 
 
 def _lichess_url(value: Any, label: str) -> str:

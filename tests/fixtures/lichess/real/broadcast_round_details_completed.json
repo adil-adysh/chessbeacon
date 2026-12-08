@@ -1,0 +1,84 @@
+{
+  "round": {
+    "id": "xLgOJ6cb",
+    "name": "Game 1",
+    "slug": "game-1",
+    "finishedAt": 1795542064354,
+    "finished": true,
+    "startsAt": 1795528800000,
+    "url": "https://lichess.org/broadcast/fide-world-chess-championship-2026/game-1/xLgOJ6cb"
+  },
+  "tour": {
+    "id": "qfkdt8mn",
+    "name": "FIDE World Chess Championship 2026",
+    "slug": "fide-world-chess-championship-2026",
+    "info": {
+      "format": "Match",
+      "tc": "120 min / 40 moves + 30 min / rest + 30 sec / move starting 41",
+      "fideTC": "standard",
+      "location": "Geneva, Switzerland",
+      "timeZone": "Europe/Zurich",
+      "players": "Gukesh Dommaraju vs Javokhir Sindarov",
+      "website": "https://worldchampionship.fide.com/",
+      "regulations": "https://worldchampionship.fide.com/regulations"
+    },
+    "createdAt": 1794427016637,
+    "url": "https://lichess.org/broadcast/fide-world-chess-championship-2026/qfkdt8mn",
+    "tier": 5,
+    "dates": [
+      1795528800000,
+      1796997600000
+    ],
+    "image": "https://image.lichess.org/display?fmt=webp&h=400&op=thumbnail&path=wWyTgO4wWJRR.webp&w=800&sig=5cce9d6cae22a523107dec9d706f38f851aa6ec9",
+    "description": "Photos: [Dominik T\u00f6pfer](https://www.instagram.com/dominik.toepfer/) / Lichess"
+  },
+  "study": {
+    "writeable": false,
+    "features": {
+      "chat": true,
+      "computer": true,
+      "explorer": true
+    },
+    "pinnedComment": "Game 1 annotated by GM David Navara: https://lichess.org/study/iCORwmvf/ZAXqJeZX"
+  },
+  "games": [
+    {
+      "id": "j7pdr7s2",
+      "name": "Sindarov, Javokhir - Gukesh D",
+      "fen": "r2r2k1/1pp2p2/2n4B/2p4R/2P3P1/1PbN3P/8/3R2K1 w - - 13 39",
+      "players": [
+        {
+          "name": "Sindarov, Javokhir",
+          "title": "GM",
+          "rating": 2782,
+          "fideId": 14205483,
+          "fed": "UZB",
+          "clock": 95100
+        },
+        {
+          "name": "Gukesh D",
+          "title": "GM",
+          "rating": 2710,
+          "fideId": 46616543,
+          "fed": "IND",
+          "clock": 39200
+        }
+      ],
+      "lastMove": "h7g8",
+      "status": "\u00bd-\u00bd"
+    }
+  ],
+  "photos": {
+    "14205483": {
+      "small": "https://image.lichess.org/display?fmt=webp&h=100&op=thumbnail&path=4C67mDv4iClZ.webp&w=100&sig=76a6adc8dd84347897a147fb22b73e8bda234bdf",
+      "medium": "https://image.lichess.org/display?fmt=webp&h=500&op=thumbnail&path=4C67mDv4iClZ.webp&w=500&sig=f9adb4374db11dd8b0c56f53596b19c960020b57",
+      "credit": "Dominik T\u00f6pfer"
+    },
+    "46616543": {
+      "small": "https://image.lichess.org/display?fmt=webp&h=100&op=thumbnail&path=BMgtsjYW0uMf.webp&w=100&sig=6a2bc6e5d516008d09ed443d9deefa6e476a92eb",
+      "medium": "https://image.lichess.org/display?fmt=webp&h=500&op=thumbnail&path=BMgtsjYW0uMf.webp&w=500&sig=8551ae3db03884f408ba4c4067ffb74dc9825dcd",
+      "credit": "Dominik T\u00f6pfer"
+    }
+  },
+  "isSubscribed": false
+}

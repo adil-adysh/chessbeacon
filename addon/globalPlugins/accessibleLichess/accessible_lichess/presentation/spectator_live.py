@@ -29,6 +29,7 @@ def plan_spectator_live_announcement(
 	reconnected: bool = False,
 	move_text: str | None = None,
 	source_prefix: str = "spectator",
+	starting_turn: str = "white",
 ) -> SpectatorLiveAnnouncement | None:
 	"""Return at most one concise announcement for a live spectator/broadcast update.
 
@@ -56,7 +57,8 @@ def plan_spectator_live_announcement(
 	if not move_text:
 		return None
 
-	color = "White" if current_turns % 2 else "Black"
+	first_color = starting_turn.casefold() if starting_turn.casefold() in {"white", "black"} else "white"
+	color = first_color.title() if current_turns % 2 else ("Black" if first_color == "white" else "White")
 	return SpectatorLiveAnnouncement(
 		text=f"{color} played {move_text}.",
 		category=AnnouncementCategory.GAME_EVENT,

@@ -10,11 +10,11 @@ Implemented: optional Lichess OAuth with PKCE and Windows Credential Manager sto
 
 Watch Live lists current Arena tournaments from Lichess and the currently started games in a selected tournament, then opens standard chess games in the public read-only spectator viewer. Other variants remain listed but cannot be opened in this standard-board viewer. History navigation, Home/End return positions, and engine analysis of other users' games are available while the user's own account has no active competitive game. Installed NVDA acceptance confirmed tournament/game discovery, a connected public spectator stream, PGN history, previous-move review, and Home return on 2026-11-29. Engine search results still need a configured UCI executable for manual acceptance.
 
-Not implemented in this phase: matchmaking, broad completed-game browsing UI, abort/claim-victory controls, and official broadcast discovery or round viewing.
+Not implemented in this phase: matchmaking, abort/claim-victory controls, and public puzzles.
 
 ## M2 — live broadcast reader
 
-Official broadcasts now have a separate browser with public index/local filtering, paged authenticated search, round selection, a cancellable live PGN stream and read-only move history. Live positions update from complete validated PGNs off the UI thread. Remaining acceptance is to validate the installed browser/game experience under NVDA and exercise an available live broadcast; see the manual checklist.
+Official broadcasts have a separate browser with public event discovery, local filtering and status/sort options, paged authenticated search, full event and round detail reads, round/player filters, completed-round PGN loading, a cancellable live PGN stream and read-only move history. Live positions update from complete validated PGNs off the UI thread; retry preserves confirmed games, account changes retire authenticated streams, and search results retain server pagination metadata. Native list adapters preserve stable row identities and selection; previous/next game buttons follow the visible filtered order. A framework-independent broadcast model, filter layer, operation-ticket controller, navigation state, round-session owner and presentation labels are in place. The current dialog still composes services directly, so complete controller/projection integration and extraction to a focused broadcast dialog remain. Installed NVDA acceptance remains outstanding for the new behavior; see the manual checklist.
 
 ## M3 — local engine analysis
 

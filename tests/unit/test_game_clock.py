@@ -9,6 +9,8 @@ def test_clock_seconds_format_as_minutes_and_zero_padded_seconds() -> None:
 	assert format_clock_seconds(5.9) == "0:05"
 	assert format_clock_seconds(60) == "1:00"
 	assert format_clock_seconds(3599) == "59:59"
+	assert format_clock_seconds(3600) == "1:00:00"
+	assert format_clock_seconds(5457) == "1:30:57"
 
 
 def test_negative_or_missing_clocks_are_handled_predictably() -> None:

@@ -10,6 +10,10 @@ class OperationKind(str, Enum):
 	GAME_IMPORT = "game_import"
 	PGN_LOAD = "pgn_load"
 	PGN_SAVE = "pgn_save"
+	BROADCAST_DISCOVERY = "broadcast_discovery"
+	BROADCAST_EVENT_DETAILS = "broadcast_event_details"
+	BROADCAST_ROUND_DETAILS = "broadcast_round_details"
+	BROADCAST_ROUND_PGN = "broadcast_round_pgn"
 	BROADCAST_RESYNC = "broadcast_resync"
 
 

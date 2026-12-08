@@ -48,13 +48,25 @@ class SpectatorSnapshot:
 	white_centiseconds: int | None
 	black_centiseconds: int | None
 	revision: int
+	winner: str | None = None
+	history_fens: tuple[str, ...] = ()
+	history_moves: tuple[str, ...] = ()
 
 	@property
 	def move_number(self) -> int:
+		parts = self.fen.split()
+		if len(parts) >= 6:
+			try:
+				return int(parts[5])
+			except ValueError:
+				pass
 		return self.turns // 2 + 1
 
 	@property
 	def side_to_move(self) -> str:
+		parts = self.fen.split()
+		if len(parts) >= 2 and parts[1] in {"w", "b"}:
+			return "white" if parts[1] == "w" else "black"
 		return "white" if self.turns % 2 == 0 else "black"
 
 
@@ -70,6 +82,9 @@ class SpectatorSession:
 		self._synchronized = False
 		self._fingerprints: deque[str] = deque(maxlen=128)
 		self._fingerprint_set: set[str] = set()
+		self._history_fens: list[str] = []
+		self._history_moves: list[str] = []
+		self._history_contiguous = False
 
 	@property
 	def snapshot(self) -> SpectatorSnapshot | None:
@@ -130,30 +145,69 @@ class SpectatorSession:
 				if parsed.variant is not None and parsed.variant.casefold() not in {"standard", "fromposition"}:
 					raise ValueError("Only standard chess spectator games are supported")
 				self._description = parsed
+				initial_fen = parsed.initial_fen or (previous.initial_fen if previous else None)
 				if parsed.fen is None:
 					if previous is not None:
+						new_turns = parsed.turns if parsed.turns is not None else previous.turns
+						new_status = parsed.status if parsed.status is not None else previous.status
+						new_winner = parsed.winner if parsed.winner is not None else previous.winner
+						new_last_move = parsed.last_move or previous.last_move
+						new_white = parsed.white if parsed.white != SpectatorPlayer() else previous.white
+						new_black = parsed.black if parsed.black != SpectatorPlayer() else previous.black
+						new_variant = parsed.variant or previous.variant
+						new_speed = parsed.speed or previous.speed
+						new_rated = parsed.rated if parsed.rated is not None else previous.rated
+						if (
+							initial_fen == previous.initial_fen
+							and new_turns == previous.turns
+							and new_status == previous.status
+							and new_winner == previous.winner
+							and new_last_move == previous.last_move
+							and new_white == previous.white
+							and new_black == previous.black
+							and new_variant == previous.variant
+							and new_speed == previous.speed
+							and new_rated == previous.rated
+						):
+							self._remember_fingerprint(fingerprint)
+							return False
 						snapshot = replace(
 							previous,
-							initial_fen=parsed.initial_fen or previous.initial_fen,
-							turns=parsed.turns if parsed.turns is not None else previous.turns,
-							status=parsed.status or previous.status,
-							last_move=parsed.last_move or previous.last_move,
+							initial_fen=initial_fen,
+							turns=new_turns,
+							status=new_status,
+							winner=new_winner,
+							last_move=new_last_move,
 							last_move_capture=_capture_from_transition(previous.fen, parsed.last_move) if parsed.last_move else previous.last_move_capture,
-							white=parsed.white if parsed.white != SpectatorPlayer() else previous.white,
-							black=parsed.black if parsed.black != SpectatorPlayer() else previous.black,
-							variant=parsed.variant or previous.variant,
-							speed=parsed.speed or previous.speed,
-							rated=parsed.rated if parsed.rated is not None else previous.rated,
+							white=new_white,
+							black=new_black,
+							variant=new_variant,
+							speed=new_speed,
+							rated=new_rated,
 							revision=previous.revision + 1,
 						)
 						self._snapshot = snapshot
 					self._remember_fingerprint(fingerprint)
 					return True
+				desc_turns = (
+					parsed.turns
+					if parsed.turns is not None
+					else _turns_from_fen(parsed.fen, initial_fen=initial_fen)
+				)
+				if (
+					previous is not None
+					and desc_turns < previous.turns
+					and parsed.status in (None, previous.status)
+					and parsed.winner in (None, previous.winner)
+				):
+					return False
+				if previous is None:
+					self._init_history_from_fen(parsed.fen, parsed.last_move)
 				snapshot = SpectatorSnapshot(
 					game_id=self.game_id,
 					fen=parsed.fen,
-					initial_fen=parsed.initial_fen or (previous.initial_fen if previous else None),
-					turns=parsed.turns if parsed.turns is not None else _ply_from_fen(parsed.fen),
+					initial_fen=initial_fen,
+					turns=max(desc_turns, previous.turns) if previous is not None else desc_turns,
 					status=parsed.status if parsed.status is not None else (previous.status if previous else None),
 					last_move=parsed.last_move or (previous.last_move if previous else None),
 					last_move_capture=(
@@ -169,18 +223,28 @@ class SpectatorSession:
 					white_centiseconds=previous.white_centiseconds if previous else None,
 					black_centiseconds=previous.black_centiseconds if previous else None,
 					revision=(previous.revision + 1) if previous else 1,
+					winner=parsed.winner if parsed.winner is not None else (previous.winner if previous else None),
+					history_fens=tuple(self._history_fens) if self._history_contiguous else (),
+					history_moves=tuple(self._history_moves) if self._history_contiguous else (),
 				)
 			else:
 				if previous is None and self._description is None:
 					raise ValueError("Spectator position update arrived before the game description")
+				initial_fen = (
+					self._description.initial_fen
+					if self._description is not None
+					else (previous.initial_fen if previous is not None else None)
+				)
+				incoming_turns = _turns_from_fen(parsed.fen, initial_fen=initial_fen)
 				if previous is None:
 					description = self._description
 					assert description is not None
+					self._init_history_from_fen(parsed.fen, parsed.last_move)
 					snapshot = SpectatorSnapshot(
 						game_id=self.game_id,
 						fen=parsed.fen,
 						initial_fen=description.initial_fen,
-						turns=_ply_from_fen(parsed.fen),
+						turns=incoming_turns,
 						status=description.status,
 						last_move=parsed.last_move,
 						last_move_capture=None,
@@ -192,19 +256,33 @@ class SpectatorSession:
 						white_centiseconds=parsed.white_centiseconds,
 						black_centiseconds=parsed.black_centiseconds,
 						revision=1,
+						winner=description.winner,
+						history_fens=tuple(self._history_fens) if self._history_contiguous else (),
+						history_moves=tuple(self._history_moves) if self._history_contiguous else (),
 					)
 					self._snapshot = snapshot
 					self._synchronized = True
 					self._remember_fingerprint(fingerprint)
 					return True
+				if incoming_turns < previous.turns:
+					return False
+				if (
+					incoming_turns == previous.turns
+					and _normalized_fen(parsed.fen) == _normalized_fen(previous.fen)
+					and parsed.last_move == previous.last_move
+					and parsed.white_centiseconds in (None, previous.white_centiseconds)
+					and parsed.black_centiseconds in (None, previous.black_centiseconds)
+				):
+					return False
+				self._advance_history(previous.fen, parsed.fen, parsed.last_move, incoming_turns - previous.turns)
 				snapshot = replace(
 					previous,
 					fen=parsed.fen,
-					turns=_ply_from_fen(parsed.fen),
-					last_move=parsed.last_move,
+					turns=incoming_turns,
+					last_move=parsed.last_move if parsed.last_move is not None else previous.last_move,
 					last_move_capture=(
 						_capture_from_transition(previous.fen, parsed.last_move)
-						if parsed.last_move
+						if parsed.last_move and incoming_turns > previous.turns
 						else previous.last_move_capture
 					),
 					white_centiseconds=(
@@ -214,11 +292,54 @@ class SpectatorSession:
 						parsed.black_centiseconds if parsed.black_centiseconds is not None else previous.black_centiseconds
 					),
 					revision=previous.revision + 1,
+					history_fens=tuple(self._history_fens) if self._history_contiguous else (),
+					history_moves=tuple(self._history_moves) if self._history_contiguous else (),
 				)
 			self._snapshot = snapshot
 			self._synchronized = True
 			self._remember_fingerprint(fingerprint)
 			return True
+
+	def _init_history_from_fen(self, fen: str, last_move: str | None) -> None:
+		if last_move is not None:
+			self._history_fens = []
+			self._history_moves = []
+			self._history_contiguous = False
+			return
+		self._history_fens = [_normalized_fen(fen)]
+		self._history_moves = []
+		self._history_contiguous = True
+
+	def _advance_history(
+		self,
+		previous_fen: str,
+		current_fen: str,
+		last_move: str | None,
+		ply_delta: int,
+	) -> None:
+		if ply_delta == 0:
+			return
+		if not self._history_contiguous or ply_delta != 1 or not last_move or not self._history_fens:
+			self._history_contiguous = False
+			return
+		import chess
+
+		board = chess.Board(previous_fen)
+		try:
+			move = chess.Move.from_uci(last_move)
+			if move not in board.legal_moves:
+				self._history_contiguous = False
+				return
+			board.push(move)
+		except ValueError:
+			self._history_contiguous = False
+			return
+		expected = _normalized_fen(current_fen)
+		if board.fen() != expected:
+			self._history_contiguous = False
+			return
+		self._history_moves.append(last_move)
+		self._history_fens.append(expected)
 
 	def _remember_fingerprint(self, fingerprint: str) -> None:
 		if len(self._fingerprints) == self._fingerprints.maxlen:
@@ -302,7 +423,8 @@ class SpectatorStreamService:
 		policy = RetryPolicy(
 			max_consecutive_failures=self._max_reconnects,
 			base_delay=self._reconnect_delay,
-			backoff=Backoff.FIXED,
+			max_delay=max(30.0, self._reconnect_delay),
+			backoff=Backoff.EXPONENTIAL,
 			rate_limit_floor=60.0,
 		)
 
@@ -326,7 +448,7 @@ class SpectatorStreamService:
 					snapshot = self.session.snapshot
 					if snapshot is not None:
 						self._publish(snapshot)
-					if self.session.game_status not in (None, "started"):
+					if self.session.game_status not in (None, "started", "created"):
 						self.session.mark_ended()
 						return True
 			return False
@@ -357,10 +479,13 @@ class SpectatorStreamService:
 	def _publish(self, snapshot: SpectatorSnapshot) -> None:
 		while not self._cancel.is_set():
 			try:
-				self._events.put(snapshot, timeout=0.05)
+				self._events.put_nowait(snapshot)
 				return
 			except queue.Full:
-				continue
+				try:
+					self._events.get_nowait()
+				except queue.Empty:
+					continue
 
 	def _wait_for_retry(self, delay: float) -> bool:
 		return self._cancel.wait(delay)
@@ -383,11 +508,24 @@ def _stream_events(stream: object, cancel: threading.Event):
 		yield event
 
 
+def _normalized_fen(fen: str) -> str:
+	import chess
+
+	return chess.Board(fen).fen()
+
+
 def _ply_from_fen(fen: str) -> int:
 	import chess
 
 	board = chess.Board(fen)
 	return (board.fullmove_number - 1) * 2 + (board.turn == chess.BLACK)
+
+
+def _turns_from_fen(fen: str, *, initial_fen: str | None = None) -> int:
+	ply = _ply_from_fen(fen)
+	if initial_fen is None:
+		return ply
+	return max(0, ply - _ply_from_fen(initial_fen))
 
 
 def _capture_from_transition(previous_fen: str, last_move: str) -> bool | None:

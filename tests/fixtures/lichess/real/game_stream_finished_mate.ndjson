@@ -1,0 +1,16 @@
+{"id":"D79x06l0","variant":{"key":"standard","name":"Standard","short":"Std"},"speed":"bullet","perf":"bullet","rated":true,"source":"arena","createdAt":1796707564445,"tournamentId":"kDFJf4Pq","players":{"white":{"user":{"name":"WhitePlayer","id":"whiteplayer"},"rating":1470,"ratingDiff":5},"black":{"user":{"name":"BlackPlayer","id":"blackplayer"},"rating":1421,"ratingDiff":-4}}}
+{"fen":"rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1","wc":60,"bc":60}
+{"fen":"rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1","lm":"e2e4","wc":60,"bc":60}
+{"fen":"rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2","lm":"e7e5","wc":60,"bc":60}
+{"fen":"rnbqkbnr/pppp1ppp/8/4p3/2B1P3/8/PPPP1PPP/RNBQK1NR b KQkq - 1 2","lm":"f1c4","wc":60,"bc":60}
+{"fen":"rnbqk1nr/pppp1ppp/8/4p3/1bB1P3/8/PPPP1PPP/RNBQK1NR w KQkq - 2 3","lm":"f8b4","wc":60,"bc":59}
+{"fen":"rnbqk1nr/pppp1ppp/8/4p2Q/1bB1P3/8/PPPP1PPP/RNB1K1NR b KQkq - 3 3","lm":"d1h5","wc":59,"bc":59}
+{"fen":"rnbqk1nr/pppp1p1p/6p1/4p2Q/1bB1P3/8/PPPP1PPP/RNB1K1NR w KQkq - 0 4","lm":"g7g6","wc":59,"bc":57}
+{"fen":"rnbqk1nr/pppp1p1p/6p1/4Q3/1bB1P3/8/PPPP1PPP/RNB1K1NR b KQkq - 0 4","lm":"h5e5","wc":58,"bc":57}
+{"fen":"rnbqk1nr/ppppbp1p/6p1/4Q3/2B1P3/8/PPPP1PPP/RNB1K1NR w KQkq - 1 5","lm":"b4e7","wc":58,"bc":51}
+{"fen":"rnbqk1nQ/ppppbp1p/6p1/8/2B1P3/8/PPPP1PPP/RNB1K1NR b KQq - 0 5","lm":"e5h8","wc":58,"bc":51}
+{"fen":"rnbq1knQ/ppppbp1p/6p1/8/2B1P3/8/PPPP1PPP/RNB1K1NR w KQ - 1 6","lm":"e8f8","wc":58,"bc":49}
+{"fen":"rnbq1kn1/ppppbp1Q/6p1/8/2B1P3/8/PPPP1PPP/RNB1K1NR b KQ - 0 6","lm":"h8h7","wc":56,"bc":49}
+{"fen":"rnbq1kn1/pppp1p1Q/5bp1/8/2B1P3/8/PPPP1PPP/RNB1K1NR w KQ - 1 7","lm":"e7f6","wc":56,"bc":49}
+{"fen":"rnbq1kn1/pppp1Q2/5bp1/8/2B1P3/8/PPPP1PPP/RNB1K1NR b KQ - 0 7","lm":"h7f7","wc":54,"bc":49}
+{"id":"D79x06l0","variant":{"key":"standard","name":"Standard","short":"Std"},"speed":"bullet","perf":"bullet","rated":true,"source":"arena","createdAt":1796707564445,"tournamentId":"kDFJf4Pq","fen":"rnbq1kn1/pppp1Q2/5bp1/8/2B1P3/8/PPPP1PPP/RNB1K1NR b KQ - 0 7","turns":13,"status":{"id":30,"name":"mate"},"winner":"white","players":{"white":{"user":{"name":"WhitePlayer","id":"whiteplayer"},"rating":1470,"ratingDiff":5},"black":{"user":{"name":"BlackPlayer","id":"blackplayer"},"rating":1421,"ratingDiff":-4}}}

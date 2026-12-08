@@ -32,6 +32,7 @@ class ClockReading:
 	increment_seconds: float
 	turn: str
 	received_at: float
+	running: bool = True
 
 
 @dataclass(frozen=True)
@@ -127,11 +128,26 @@ class OnlineClock:
 		self._reading: ClockReading | None = None
 		self._lock = threading.Lock()
 
-	def update(self, white_ms: int, black_ms: int, increment_seconds: float, turn: str) -> None:
+	def update(
+		self,
+		white_ms: int,
+		black_ms: int,
+		increment_seconds: float,
+		turn: str,
+		*,
+		running: bool = True,
+	) -> None:
 		if min(white_ms, black_ms) < 0 or increment_seconds < 0 or turn not in {"white", "black"}:
 			raise ValueError("invalid server clock values")
 		with self._lock:
-			self._reading = ClockReading(white_ms / 1000.0, black_ms / 1000.0, increment_seconds, turn, self._clock())
+			self._reading = ClockReading(
+				white_ms / 1000.0,
+				black_ms / 1000.0,
+				increment_seconds,
+				turn,
+				self._clock(),
+				running=running,
+			)
 
 	@property
 	def reading(self) -> ClockReading | None:
@@ -152,7 +168,11 @@ class OnlineClock:
 		if reading is None:
 			return None
 		base = reading.white_seconds if color == "white" else reading.black_seconds
-		elapsed = max(0.0, self._clock() - reading.received_at) if color == reading.turn else 0.0
+		elapsed = (
+			max(0.0, self._clock() - reading.received_at)
+			if reading.running and color == reading.turn
+			else 0.0
+		)
 		return max(0.0, base - elapsed)
 
 
@@ -445,12 +465,16 @@ class OnlineGameSession:
 				return False
 			previous_revision = self._snapshot.revision
 		white_id, black_id = white.get("id"), black.get("id")
-		if not isinstance(white_id, str) or not isinstance(black_id, str):
-			raise ValueError("gameFull event is missing player ids")
-		if self._account_id == white_id.casefold():
+		if white_id is not None and not isinstance(white_id, str):
+			raise ValueError("gameFull event contains an invalid white player id")
+		if black_id is not None and not isinstance(black_id, str):
+			raise ValueError("gameFull event contains an invalid black player id")
+		if isinstance(white_id, str) and self._account_id == white_id.casefold():
 			player_color, opponent_data = "white", black
-		elif self._account_id == black_id.casefold():
+		elif isinstance(black_id, str) and self._account_id == black_id.casefold():
 			player_color, opponent_data = "black", white
+		elif white_id is None and black_id is None:
+			raise ValueError("gameFull event is missing player ids")
 		else:
 			raise ValueError("Lichess game does not include the connected account")
 		initial_fen = event.get("initialFen", "startpos")
@@ -465,14 +489,18 @@ class OnlineGameSession:
 			or increment < 0
 		):
 			raise ValueError("gameFull event contains an invalid clock increment")
+		increment_seconds = float(increment) / 1000.0
 		try:
 			board = chess.Board() if initial_fen_value is None else chess.Board(initial_fen_value)
 		except ValueError as error:
 			raise ValueError("gameFull event contains an invalid FEN") from error
+		opponent_label = opponent_data.get("name") or opponent_data.get("id")
+		if not opponent_label and isinstance(opponent_data.get("aiLevel"), int):
+			opponent_label = f"Stockfish level {opponent_data['aiLevel']}"
 		base_snapshot = OnlineGameSnapshot(
 			game_id=game_id,
 			player_color=player_color,
-			opponent=str(opponent_data.get("name") or opponent_data.get("id") or "Opponent"),
+			opponent=str(opponent_label or "Opponent"),
 			variant="standard",
 			rated=event.get("rated") is True,
 			moves=(),
@@ -489,12 +517,12 @@ class OnlineGameSession:
 			base_snapshot,
 			board,
 			initial_fen=initial_fen_value,
-			increment_seconds=float(increment),
+			increment_seconds=increment_seconds,
 		)
 		if updated is None:
 			return False
 		self._initial_fen = initial_fen_value
-		self._increment_seconds = float(increment)
+		self._increment_seconds = increment_seconds
 		self._fresh_full_pending = False
 		self._commit_state(*updated, increment_seconds=self._increment_seconds)
 		return True
@@ -580,7 +608,14 @@ class OnlineGameSession:
 		self._board = board
 		self._snapshot = snapshot
 		if clock_values is not None:
-			self._clock.update(clock_values[0], clock_values[1], increment_seconds, snapshot.turn)
+			clock_running = snapshot.status == "started"
+			self._clock.update(
+				clock_values[0],
+				clock_values[1],
+				increment_seconds,
+				snapshot.turn,
+				running=clock_running,
+			)
 		if self._pending and self._pending.state in {
 			MoveSubmissionState.SUBMITTING,
 			MoveSubmissionState.PENDING_CONFIRMATION,

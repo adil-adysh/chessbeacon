@@ -167,11 +167,14 @@ def format_clock_announcement(side: str, seconds: float) -> str:
 	if side not in ("white", "black"):
 		raise ValueError("Side must be white or black")
 	total = max(int(seconds), 0)
-	minutes, remaining_seconds = divmod(total, 60)
+	hours, rem = divmod(total, 3600)
+	minutes, remaining_seconds = divmod(rem, 60)
 	parts: list[str] = []
+	if hours:
+		parts.append(f"{hours} hour" if hours == 1 else f"{hours} hours")
 	if minutes:
 		parts.append(f"{minutes} minute" if minutes == 1 else f"{minutes} minutes")
-	if remaining_seconds or not minutes:
+	if remaining_seconds or (not hours and not minutes):
 		parts.append(f"{remaining_seconds} second" if remaining_seconds == 1 else f"{remaining_seconds} seconds")
 	return f"{side.capitalize()} has {' and '.join(parts)} remaining."
 

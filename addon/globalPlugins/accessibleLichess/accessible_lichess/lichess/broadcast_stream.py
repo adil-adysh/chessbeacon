@@ -11,7 +11,7 @@ from .client import AuthenticatedLichessClient
 from .streaming.lifecycle import StreamRunner, StreamTerminal, StreamTerminalReason
 from .streaming.retry_policy import Backoff, RetryPolicy, StreamFailure, classify_stream_failure
 
-BROADCAST_STREAM_READ_TIMEOUT_SECONDS = 75.0
+BROADCAST_STREAM_READ_TIMEOUT_SECONDS = 300.0
 
 
 @dataclass(frozen=True)
@@ -29,7 +29,7 @@ class BroadcastRoundStreamService:
 		client: AuthenticatedLichessClient,
 		round_id: str,
 		*,
-		queue_capacity: int = 256,
+		queue_capacity: int = 2048,
 		max_reconnect_attempts: int = 3,
 		retry_delay_seconds: float = 1.0,
 		max_retry_delay_seconds: float = 8.0,
@@ -63,10 +63,16 @@ class BroadcastRoundStreamService:
 		self._read_timeout_seconds = read_timeout_seconds
 		self._terminal_reason: StreamTerminalReason | None = None
 		self._reconnected_pending = False
+		self._connected = False
 
 	@property
 	def finished(self) -> bool:
 		return self._finished.is_set()
+
+	@property
+	def connected(self) -> bool:
+		with self._lock:
+			return self._connected
 
 	@property
 	def terminal_reason(self) -> StreamTerminalReason | None:
@@ -152,7 +158,13 @@ class BroadcastRoundStreamService:
 				self._publish(BroadcastStreamEvent("complete"))
 			return True
 
+		def on_opened() -> None:
+			with self._lock:
+				self._connected = True
+
 		def on_retrying(attempt: int, _delay: float, _failure) -> None:
+			with self._lock:
+				self._connected = False
 			self._reconnected_pending = True
 			self._publish(
 				BroadcastStreamEvent(
@@ -166,6 +178,7 @@ class BroadcastRoundStreamService:
 
 		def on_terminal(terminal: StreamTerminal) -> None:
 			with self._lock:
+				self._connected = False
 				self._terminal_reason = terminal.reason
 			self._publish(BroadcastStreamEvent("error", message=_terminal_message(terminal)))
 
@@ -176,7 +189,7 @@ class BroadcastRoundStreamService:
 				open_stream=open_stream,
 				consume=consume,
 				close_stream=close_stream,
-				on_opened=lambda: None,
+				on_opened=on_opened,
 				on_retrying=on_retrying,
 				on_terminal=on_terminal,
 				sleep=self._cancel.wait,

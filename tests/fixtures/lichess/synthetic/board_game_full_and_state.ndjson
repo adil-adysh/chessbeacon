@@ -1,0 +1,5 @@
+{"type":"gameFull","id":"board001","rated":false,"variant":{"key":"standard","name":"Standard"},"clock":{"initial":300000,"increment":3000},"white":{"id":"localplayer","name":"LocalPlayer","rating":1800},"black":{"aiLevel":3},"initialFen":"startpos","state":{"type":"gameState","moves":"","wtime":300000,"btime":300000,"winc":3000,"binc":3000,"status":"started"}}
+{"type":"gameState","moves":"e2e4","wtime":300000,"btime":300000,"winc":3000,"binc":3000,"status":"started"}
+{"type":"gameState","moves":"e2e4 e7e5","wtime":300000,"btime":300000,"winc":3000,"binc":3000,"status":"started"}
+{"type":"gameState","moves":"e2e4 e7e5 g1f3","wtime":298500,"btime":300000,"winc":3000,"binc":3000,"wdraw":true,"status":"started"}
+{"type":"gameState","moves":"e2e4 e7e5 g1f3","wtime":298500,"btime":297000,"winc":3000,"binc":3000,"status":"draw"}

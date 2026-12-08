@@ -254,3 +254,24 @@ Live regression check 2026-12-07 after installing the fixed build and restarting
 | Rejected command | Enter `line 2>1(40)` | Error names the value and recovery example; text remains editable | `test_commands.py`, `test_ui_presentation_boundaries.py` | Pass (live 2026-12-07): text stayed `line 2>1(40)`; NVDA spoke "Requested 40 plies, but line and nextline allow 1 to 20. Try line 2>1(4)." |
 | Contextual help | Press Command help; enter `help`, `help line`, `help all`, `help pieces`, `help navigaton` | Topics, shortcuts and examples are spoken; command-name aliases resolve to their topic; typo suggests navigation | `test_command_reference.py` | Pass for Command help (live 2026-12-07): `help` listed all topics. `help pieces` spoke "Board inspection. Focus squares, list pieces by type, or scan a rank or file. Examples: b e4, board e4, p k, pieces, s e, scan e." |
 | Five branch alternatives | Create five root alternatives, type `branch`, then `branch 5` | All five are numbered naturally and selectable | `test_board_workspace.py` | Not run |
+
+## Broadcast browser refactor acceptance — pending on the installed build
+
+The automated suite and package checks do not verify native NVDA focus, names, speech, or installed-addon lifecycle. NVDA was not available in the implementation environment on 2026-12-08, so all scenarios below remain pending for the rebuilt package.
+
+| Scenario | Acceptance check | Result |
+| --- | --- | --- |
+| Public discovery | Open broadcasts while signed out; filter events by text, live/upcoming/completed status; clear filters and restore selection | Pending |
+| Remote search | Sign in, search, page using the submitted query, edit the field before paging, and return to public results | Pending |
+| Preview details | Open a search preview and retrieve full rounds; verify `study:read` prompts and authorization recovery | Pending |
+| Hierarchical navigation | Enter through Events, Rounds and Games; Escape, Alt+Left and Back return one level | Pending |
+| Round and game filters | Filter round names and player names in a large round without losing the committed session | Pending |
+| Live round | Open a live game and receive confirmed moves; verify retry retains the last confirmed game and historical review | Pending |
+| Completed round | Load a completed round and review its games without a persistent stream | Pending |
+| Game details | Verify player title, rating, federation, clock, result and concise list labels | Pending |
+| PGN export | Export a completed round to a chosen path; verify multiple PGNs and the atomic save result | Pending |
+| Board return | Return from the board to the same selected game and preserved round session | Pending |
+| Speech and custom positions | Check no background chatter; verify move color/number when the initial position has Black to move | Pending |
+| Fair play | Verify spectator analysis remains read-only and account-wide competitive-game policy still controls engine access | Pending |
+| Account transitions | Verify signed-out behavior, account switch invalidation, reconnect and authorization expiry | Pending |
+| Shutdown | Close during a pending request and unload/restart NVDA; verify no orphaned workers or sockets | Pending |

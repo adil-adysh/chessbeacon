@@ -2,7 +2,7 @@
 
 ## Purpose and current scope
 
-ChessBeacon is a keyboard-first chess add-on for the NVDA screen reader. The repository is [adil-adysh/chessbeacon](https://github.com/adil-adysh/chessbeacon). Its current implementation includes offline chess, PGN review, local UCI engine analysis, authenticated standard Lichess gameplay, and read-only spectating of active Arena tournament games. Preserve offline functionality as other online features evolve; broadcast round browsing remains separate and is not implemented.
+ChessBeacon is a keyboard-first chess add-on for the NVDA screen reader. The repository is [adil-adysh/chessbeacon](https://github.com/adil-adysh/chessbeacon). Its current implementation includes offline chess, PGN review, local UCI engine analysis, authenticated standard Lichess gameplay, read-only spectating of active Arena tournament games, and a separate Lichess official-broadcast browser. Preserve offline functionality as other online features evolve; broadcast browsing remains separate from Watch Live's Arena flow.
 
 **Names in the code are not fully rebranded:** the NVDA global-plugin package and installed add-on ID are currently `accessibleLichess`, its pure-Python package is `accessible_lichess`, and the artifact is `accessibleLichess-*.nvda-addon`. ChessBeacon is the product/repository name. Do not rename import paths or the manifest ID incidentally; coordinate changes across imports, SCons, packaging checks, docs, and upgrade compatibility.
 
@@ -30,8 +30,8 @@ ChessBeacon is a keyboard-first chess add-on for the NVDA screen reader. The rep
 - `.../presentation/position_subject.py`: which position last-move/capture feedback describes.
 - `.../presentation/move_confirmation.py`: confirmed online move identity by submission index.
 - `.../policies/capabilities.py`: `GameContext`, `Capability`, `PolicyError`, `capability_allowed`.
-- `.../lichess/client.py`, `transport.py`: injectable synchronous urllib HTTP transport, OAuth-authenticated Board API, public user lookup, and NDJSON stream primitive.
-- `.../lichess/online_session.py`, `streams.py`: server-authoritative online state, immutable snapshots, request-specific pending moves, reconnect/reconciliation, and bounded account/game event queues. Stream workers must never mutate controller or wx state; the dialog timer applies snapshots on the UI thread.
+- `.../lichess/client.py`, `transport.py`: injectable synchronous urllib HTTP transport, OAuth-authenticated Board API, public user lookup, official-broadcast discovery/detail/PGN endpoints, and NDJSON stream primitive.
+- `.../lichess/online_session.py`, `streams.py`: server-authoritative online state, immutable snapshots, request-specific pending moves, reconnect/reconciliation, and bounded account/game event queues. `.../sessions/broadcast_round.py` owns confirmed official-broadcast round history and stream lifecycle. Stream workers must never mutate controller or wx state; the dialog timer applies snapshots on the UI thread.
 - `.../vendor/chess/`: vendored python-chess (README identifies 1.11.2), including license/attribution. Do not edit vendor code for product logic.
 - `tests/unit/`, `tests/integration/`: pytest tests without requiring the NVDA runtime; integration tests currently use mocked HTTP.
 - `buildVars.py`, `sconstruct`, `site_scons/`, `manifest.ini.tpl`: SCons add-on packaging and manifest.

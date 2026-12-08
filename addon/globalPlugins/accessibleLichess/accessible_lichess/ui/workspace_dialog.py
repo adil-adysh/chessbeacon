@@ -3715,27 +3715,30 @@ class ChessDialog(wx.Dialog):
 			return
 		if self._account_events is not None:
 			account_state = self._account_events.state
+			clean_eof_reconnect = getattr(self._account_events, "last_failure_was_clean_eof", False)
 			if account_state is not self._last_account_connection:
 				self._online_event_revision += 1
 			if account_state is AccountConnectionState.RECONNECTING and self._last_account_connection is not account_state:
 				self.controller.policy_service.mark_account_activity_unknown()
 				self._schedule_active_game_marker_persist()
-				self._announce_connection(
-					plan_account_connection_announcement(
-						self._last_account_connection.value if self._last_account_connection is not None else None,
-						account_state.value,
+				if not clean_eof_reconnect:
+					self._announce_connection(
+						plan_account_connection_announcement(
+							self._last_account_connection.value if self._last_account_connection is not None else None,
+							account_state.value,
+						)
 					)
-				)
 			elif account_state is AccountConnectionState.CONNECTED and self._last_account_connection is AccountConnectionState.RECONNECTING:
 				self.controller.policy_service.mark_account_activity_unknown()
 				self._schedule_active_game_marker_persist()
-				self._announce_connection(
-					plan_account_connection_announcement(
-						AccountConnectionState.RECONNECTING.value,
-						account_state.value,
+				if not clean_eof_reconnect:
+					self._announce_connection(
+						plan_account_connection_announcement(
+							AccountConnectionState.RECONNECTING.value,
+							account_state.value,
+						)
 					)
-				)
-				self._refresh_lichess_lists()
+					self._refresh_lichess_lists()
 			elif account_state is AccountConnectionState.FAILED and self._last_account_connection is not account_state:
 				self.controller.policy_service.mark_account_activity_unknown()
 				self._schedule_active_game_marker_persist()
@@ -3748,6 +3751,10 @@ class ChessDialog(wx.Dialog):
 					)
 				)
 			self._last_account_connection = account_state
+		if self._game_session is not None and self._game_session.state is OnlineSessionState.PLAYING:
+			clock_label = self._format_online_clock()
+			if self.online_clock.GetLabel() != clock_label:
+				self.online_clock.SetLabel(clock_label)
 		if self._game_session is not None:
 			game_state = self._game_session.state
 			if game_state is not self._last_game_connection:

@@ -29,6 +29,23 @@ def test_single_ply_synchronized_live_announces_move() -> None:
 	assert announcement.event_id == "broadcast-move:game1:2"
 
 
+def test_single_ply_from_custom_black_to_move_position_announces_black():
+	announcement = plan_spectator_live_announcement(
+		game_id="game1",
+		revision=3,
+		previous_turns=0,
+		previous_fen="custom-start",
+		current_turns=1,
+		current_fen="after-black-move",
+		current_move_number=18,
+		following_live=True,
+		move_text="Nf6",
+		starting_turn="black",
+	)
+	assert announcement is not None
+	assert announcement.text == "Black played Nf6."
+
+
 def test_repeated_history_and_metadata_only_updates_are_suppressed() -> None:
 	# Repeated PGN / same turns and FEN
 	assert (

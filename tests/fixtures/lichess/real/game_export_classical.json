@@ -1,0 +1,69 @@
+{
+  "id": "Z13z2r0c",
+  "rated": true,
+  "variant": "standard",
+  "speed": "classical",
+  "perf": "classical",
+  "createdAt": 1796707541426,
+  "lastMoveAt": 1796707910628,
+  "status": "started",
+  "source": "pool",
+  "players": {
+    "white": {
+      "user": {
+        "name": "ClassicalW",
+        "id": "classicalw"
+      },
+      "rating": 2047
+    },
+    "black": {
+      "user": {
+        "name": "ClassicalB",
+        "id": "classicalb"
+      },
+      "rating": 1905
+    }
+  },
+  "opening": {
+    "eco": "C30",
+    "name": "King's Gambit",
+    "ply": 3
+  },
+  "moves": "e4 e5 f4 d6 Nf3 Nc6 Bb5 exf4 d4 Bd7 Bxf4 a6 Bc4 Be7 O-O Nf6 e5 dxe5 Bxe5 O-O c3 Bg4 Nbd2 Nxe5 dxe5 Nd5 Qb3 Ne3",
+  "clocks": [
+    180000,
+    180000,
+    179814,
+    179772,
+    179576,
+    179391,
+    179027,
+    179205,
+    178579,
+    178924,
+    177716,
+    178362,
+    177493,
+    178039,
+    177276,
+    177462,
+    176762,
+    177017,
+    175495,
+    168478,
+    174858,
+    163922,
+    172616,
+    160022,
+    172371,
+    159578,
+    171609,
+    157368
+  ],
+  "clock": {
+    "initial": 1800,
+    "increment": 0,
+    "totalTime": 1800
+  },
+  "division": {}
+}

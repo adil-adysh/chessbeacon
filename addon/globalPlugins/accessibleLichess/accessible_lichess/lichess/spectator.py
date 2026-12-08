@@ -51,6 +51,7 @@ class SpectatorDescription:
 	variant: str | None
 	speed: str | None
 	rated: bool | None
+	winner: str | None = None
 
 	@property
 	def time_control(self) -> str | None:
@@ -80,6 +81,14 @@ class SpectatorPositionUpdate:
 	white_centiseconds: int | None
 	black_centiseconds: int | None
 
+	@property
+	def white_seconds(self) -> float | None:
+		return self.white_centiseconds / 100.0 if self.white_centiseconds is not None else None
+
+	@property
+	def black_seconds(self) -> float | None:
+		return self.black_centiseconds / 100.0 if self.black_centiseconds is not None else None
+
 
 def parse_spectator_event(data: Mapping[str, object]) -> SpectatorDescription | SpectatorPositionUpdate:
 	"""Validate one official `/api/stream/game/{id}` NDJSON entry."""
@@ -87,12 +96,23 @@ def parse_spectator_event(data: Mapping[str, object]) -> SpectatorDescription | 
 		raise ValueError("Spectator event must be a JSON object")
 	is_description = "id" in data
 	fen = data.get("fen")
-	initial_fen = data.get("initialFen") if is_description else None
+	raw_initial_fen = data.get("initialFen") if is_description else None
+	initial_fen: str | None = None
+	if raw_initial_fen is not None:
+		if not isinstance(raw_initial_fen, str):
+			raise ValueError("Spectator description contains an invalid initial FEN")
+		if raw_initial_fen == "startpos":
+			initial_fen = None
+		else:
+			initial_fen = raw_initial_fen
 	turns = data.get("turns") if is_description else None
 	if turns is not None and (not isinstance(turns, int) or isinstance(turns, bool) or turns < 0):
 		raise ValueError("Spectator description contains an invalid turn count")
-	if fen is None and isinstance(initial_fen, str) and turns in (None, 0):
-		fen = initial_fen
+	if fen is None and is_description and turns in (None, 0):
+		if initial_fen is not None:
+			fen = initial_fen
+		elif raw_initial_fen == "startpos":
+			fen = chess.STARTING_FEN
 	if fen is None and not is_description:
 		raise ValueError("Spectator event is missing a valid FEN")
 	if fen is not None:
@@ -114,8 +134,8 @@ def parse_spectator_event(data: Mapping[str, object]) -> SpectatorDescription | 
 			raise ValueError("Spectator event contains an invalid last move") from error
 		if move.uci() != last_move:
 			raise ValueError("Spectator event contains an invalid last move")
-	white_centiseconds = _optional_nonnegative_int(data.get("wc"), "white clock")
-	black_centiseconds = _optional_nonnegative_int(data.get("bc"), "black clock")
+	white_centiseconds = _optional_clock_seconds_to_centiseconds(data.get("wc"), "white clock")
+	black_centiseconds = _optional_clock_seconds_to_centiseconds(data.get("bc"), "black clock")
 	if not is_description:
 		assert isinstance(fen, str)
 		return SpectatorPositionUpdate(fen, last_move, white_centiseconds, black_centiseconds)
@@ -123,15 +143,16 @@ def parse_spectator_event(data: Mapping[str, object]) -> SpectatorDescription | 
 	if not isinstance(game_id, str) or not _GAME_ID.fullmatch(game_id):
 		raise ValueError("Spectator description is missing a valid game id")
 	if initial_fen is not None:
-		if not isinstance(initial_fen, str):
-			raise ValueError("Spectator description contains an invalid initial FEN")
 		try:
 			initial_board = chess.Board(initial_fen)
 		except ValueError as error:
 			raise ValueError("Spectator description contains an invalid initial FEN") from error
 		if not initial_board.is_valid():
 			raise ValueError("Spectator description contains an invalid initial FEN")
-	status = _optional_string(data.get("status"), "status")
+	status = _parse_status(data.get("status"))
+	winner = data.get("winner")
+	if winner is not None and winner not in {"white", "black"}:
+		raise ValueError("Spectator description contains an invalid winner")
 	variant = data.get("variant")
 	variant_key = variant.get("key") if isinstance(variant, Mapping) else None
 	if variant_key is not None and not isinstance(variant_key, str):
@@ -156,6 +177,7 @@ def parse_spectator_event(data: Mapping[str, object]) -> SpectatorDescription | 
 		variant=variant_key,
 		speed=speed,
 		rated=rated,
+		winner=winner,
 	)
 
 
@@ -192,13 +214,36 @@ def _parse_player(value: object) -> SpectatorPlayer:
 	return SpectatorPlayer(name, username, rating, title)
 
 
+def _parse_status(value: object) -> str | None:
+	if value is None:
+		return None
+	if isinstance(value, str):
+		return value
+	if isinstance(value, Mapping):
+		status_id = value.get("id")
+		if status_id is not None and (not isinstance(status_id, int) or isinstance(status_id, bool)):
+			raise ValueError("Spectator description contains an invalid status")
+		name = value.get("name")
+		if not isinstance(name, str) or not name:
+			raise ValueError("Spectator description contains an invalid status")
+		return name
+	raise ValueError("Spectator description contains an invalid status")
+
+
 def _optional_string(value: object, label: str) -> str | None:
 	if value is not None and not isinstance(value, str):
 		raise ValueError(f"Spectator description contains an invalid {label}")
 	return value
 
 
-def _optional_nonnegative_int(value: object, label: str) -> int | None:
-	if value is not None and (not isinstance(value, int) or isinstance(value, bool) or value < 0):
+def _optional_clock_seconds_to_centiseconds(value: object, label: str) -> int | None:
+	"""Convert `/api/stream/game/{id}` `wc`/`bc` integer seconds to centiseconds."""
+	if value is None:
+		return None
+	if isinstance(value, bool) or not isinstance(value, (int, float)):
 		raise ValueError(f"Spectator event contains an invalid {label}")
-	return value
+	import math
+
+	if not math.isfinite(value) or value < 0:
+		raise ValueError(f"Spectator event contains an invalid {label}")
+	return round(value * 100)

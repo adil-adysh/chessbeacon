@@ -1,0 +1,19 @@
+[Event "Round 4: Alpha - Beta"]
+[Site "https://lichess.org/broadcast/synthetic-open/round-4/round004/game0004"]
+[Round "4.12"]
+[White "Alpha"]
+[Black "Beta"]
+[Result "*"]
+[Variant "From Position"]
+[SetUp "1"]
+[FEN "r1bqkbnr/pppp1ppp/2n5/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 2 3"]
+[GameURL "https://lichess.org/broadcast/synthetic-open/round-4/round004/game0004"]
+
+3. Bb5 { [%eval 0.25] } { Theoretical sideline } { [%clk 1:29:45.50] } 3... a6 { [%clk 1:28:10] } *
+
+
+[Event "Round 4: Minimal - Entry"]
+[GameURL "https://lichess.org/broadcast/synthetic-open/round-4/round004/game0005"]
+[Result "*"]
+
+ *

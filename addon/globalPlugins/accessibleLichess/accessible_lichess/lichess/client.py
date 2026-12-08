@@ -148,6 +148,10 @@ class LichessClient:
 							line = next(lines)
 						except StopIteration:
 							break
+						except (AttributeError, ValueError, OSError):
+							if cancel_event.is_set():
+								return
+							raise
 						if cancel_event.is_set():
 							return
 						if not line.strip():
@@ -212,7 +216,16 @@ class LichessStream:
 	def iter_events(self, cancel_event: threading.Event | None = None) -> Iterator[dict[str, Any]]:
 		if self._closed:
 			return
-		for line in self._response.iter_lines():
+		lines = iter(self._response.iter_lines())
+		while not self._closed and (cancel_event is None or not cancel_event.is_set()):
+			try:
+				line = next(lines)
+			except StopIteration:
+				return
+			except (AttributeError, ValueError, OSError):
+				if self._closed or (cancel_event is not None and cancel_event.is_set()):
+					return
+				raise
 			if self._closed or (cancel_event is not None and cancel_event.is_set()):
 				return
 			if not line.strip():
@@ -247,11 +260,20 @@ class LichessTextStream:
 		self._response = response
 		self._closed = False
 
-	def iter_lines(self) -> Iterator[str]:
+	def iter_lines(self, cancel_event: threading.Event | None = None) -> Iterator[str]:
 		if self._closed:
 			return
-		for line in self._response.iter_lines():
-			if self._closed:
+		lines = iter(self._response.iter_lines())
+		while not self._closed and (cancel_event is None or not cancel_event.is_set()):
+			try:
+				line = next(lines)
+			except StopIteration:
+				return
+			except (AttributeError, ValueError, OSError):
+				if self._closed or (cancel_event is not None and cancel_event.is_set()):
+					return
+				raise
+			if self._closed or (cancel_event is not None and cancel_event.is_set()):
 				return
 			try:
 				yield line.decode("utf-8")

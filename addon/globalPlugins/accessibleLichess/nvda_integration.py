@@ -15,6 +15,7 @@ from .accessible_lichess.presentation.speech import (
 	SpeechCoordinator,
 	SpeechEvent,
 )
+from .accessible_lichess.ui.broadcast_dialog import OfficialBroadcastsDialog
 from .accessible_lichess.ui.main_menu import MainMenuDialog
 from .accessible_lichess.ui.navigation import (
 	Activity,
@@ -27,11 +28,7 @@ from .accessible_lichess.ui.navigation import (
 )
 from .accessible_lichess.ui.nvda_speech import deliver_speech_message as _deliver_speech_message
 from .accessible_lichess.ui.settings_adapter import register_engine_config as _register_engine_config
-from .accessible_lichess.ui.spectator_dialogs import (
-	OfficialBroadcastsDialog,
-	WatchGameDialog,
-	WatchLiveDialog,
-)
+from .accessible_lichess.ui.spectator_dialogs import WatchGameDialog, WatchLiveDialog
 from .accessible_lichess.ui.workspace_dialog import ChessDialog
 from .infrastructure.logging_diagnostics import LoggingDiagnosticSink
 
@@ -186,7 +183,61 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 				)
 			self._navigation.open(Activity.OFFICIAL_BROADCASTS)
 			self._menu.hide()
-			browser = OfficialBroadcastsDialog(gui.mainFrame, self._dialog, self._speech)
+			from .accessible_lichess.application.broadcast_browser import (
+				BroadcastAccountState,
+				BroadcastBrowserController,
+			)
+			from .accessible_lichess.application.broadcast_ports import ThreadBroadcastExecutor
+			from .accessible_lichess.application.operations import OperationCoordinator
+			from .accessible_lichess.lichess.broadcast_stream import BroadcastRoundStreamService
+			from .accessible_lichess.lichess.broadcasts import LichessBroadcastClient
+			from .accessible_lichess.lichess.client import LichessClient
+			from .accessible_lichess.sessions.broadcast_round import BroadcastRoundSession
+
+			public_client = LichessClient()
+			cache = self._dialog.lichess_data_cache
+			public_discovery = LichessBroadcastClient(public_client, cache=cache)
+
+			def authenticated_discovery_factory(client, account_id):
+				return LichessBroadcastClient(
+					public_client,
+					client,
+					cache=cache,
+					account_id=account_id,
+				)
+
+			round_session = BroadcastRoundSession(
+				lambda client, round_id: BroadcastRoundStreamService(client, round_id)
+			)
+			executor = ThreadBroadcastExecutor(lambda callback: wx.CallAfter(callback))
+			controller = BroadcastBrowserController(
+				public_discovery,
+				OperationCoordinator("official-broadcast-browser"),
+				executor=executor,
+				account=BroadcastAccountState(
+					account_id=self._dialog.account_id,
+					client=self._dialog.authenticated_client(),
+				),
+				account_port=self._dialog,
+				authenticated_discovery_factory=authenticated_discovery_factory,
+				round_session=round_session,
+			)
+			browser = OfficialBroadcastsDialog(
+				gui.mainFrame,
+				controller,
+				self._speech,
+				viewer_factory=lambda parent, game, round_session, on_retry: WatchGameDialog(
+					parent,
+					game.game_id,
+					self._dialog.controller,
+					self._dialog.engine_settings,
+					self._speech,
+					broadcast_game=game,
+					broadcast_session=round_session,
+					analysis_job_manager=self._dialog.analysis_job_manager,
+					on_retry_broadcast=on_retry,
+				),
+			)
 			self._broadcast_window = browser
 			try:
 				browser.ShowModal()

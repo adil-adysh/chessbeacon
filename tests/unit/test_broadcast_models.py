@@ -1,0 +1,78 @@
+from __future__ import annotations
+
+from globalPlugins.accessibleLichess.accessible_lichess.application.broadcast_models import (
+	BroadcastEventStatus,
+	BroadcastGame,
+	BroadcastGameStatus,
+	BroadcastGameSummary,
+	BroadcastPlayer,
+	BroadcastRound,
+	BroadcastRoundStatus,
+	BroadcastTournament,
+	MetadataCompleteness,
+)
+
+
+def _round(**kwargs) -> BroadcastRound:
+	ongoing = kwargs.pop("ongoing", False)
+	return BroadcastRound(
+		"round001",
+		"Round 1",
+		"round-1",
+		"https://lichess.org/broadcast/round/round001",
+		ongoing,
+		**kwargs,
+	)
+
+
+def test_round_status_distinguishes_live_scheduled_waiting_and_finished() -> None:
+	assert _round(ongoing=True).status is BroadcastRoundStatus.LIVE
+	assert _round(starts_at=100).status is BroadcastRoundStatus.UPCOMING
+	assert _round(awaiting_previous_round=True).status is BroadcastRoundStatus.AWAITING_PREVIOUS_ROUND
+	assert _round(finished_at=100).status is BroadcastRoundStatus.COMPLETED
+	assert _round().status is BroadcastRoundStatus.UNKNOWN
+
+
+def test_event_status_comes_from_available_rounds_and_preview_is_explicit() -> None:
+	event = BroadcastTournament("tour0001", "Event", "event", "https://lichess.org", (_round(ongoing=True),))
+	preview = BroadcastTournament(
+		"tour0001", "Event", "event", "https://lichess.org", (), metadata_completeness=MetadataCompleteness.PREVIEW
+	)
+
+	assert event.status is BroadcastEventStatus.LIVE
+	assert preview.status is BroadcastEventStatus.UNKNOWN
+	assert preview.rounds_complete is False
+
+
+def test_game_summary_has_no_authoritative_chess_history() -> None:
+	summary = BroadcastGameSummary(
+		game_id="game0001",
+		white=BroadcastPlayer("Player A", title="GM", rating=2700),
+		black=BroadcastPlayer("Player B", federation="USA"),
+		status=BroadcastGameStatus.UNFINISHED,
+		white_clock_centiseconds=120000,
+	)
+
+	assert summary.white.name == "Player A"
+	assert summary.white.rating == 2700
+	assert not hasattr(summary, "fens")
+	assert not hasattr(summary, "uci_moves")
+
+
+def test_validated_game_history_retains_initial_position_and_starting_turn() -> None:
+	game = BroadcastGame(
+		game_id="game0001",
+		white="Player A",
+		black="Player B",
+		fen="fen",
+		fens=("fen",),
+		uci_moves=(),
+		last_move_san=None,
+		result="*",
+		pgn="*",
+		initial_fen="fen",
+		starting_turn="black",
+	)
+
+	assert game.initial_fen == "fen"
+	assert game.starting_turn == "black"

@@ -84,6 +84,7 @@ def plan_spectator_connection_announcement(
 	synchronized: bool,
 	terminal_reason: str | None = None,
 	announced_sync: bool = False,
+	result_text: str | None = None,
 ) -> ConnectionAnnouncement | None:
 	"""Plan speech for one public spectator connection transition."""
 	if previous == current:
@@ -110,8 +111,9 @@ def plan_spectator_connection_announcement(
 			"spectator-connection-transition",
 		)
 	if current == "ended":
+		detail = f" {result_text}" if result_text else ""
 		return ConnectionAnnouncement(
-			"Game finished. The spectator stream has ended.",
+			f"Game finished.{detail} The spectator stream has ended.",
 			AnnouncementCategory.APPLICATION_STATE,
 			AnnouncementPriority.CRITICAL,
 			"spectator-game-finished",

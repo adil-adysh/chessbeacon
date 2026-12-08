@@ -45,15 +45,57 @@ def test_spectator_dialogs_do_not_import_global_plugin() -> None:
 	assert not any("nvda_integration" in module for module in imports)
 
 
-def test_spectator_account_actions_use_the_public_workspace_contract() -> None:
+def test_broadcast_viewer_consumes_round_session_snapshots() -> None:
 	source = (UI / "spectator_dialogs.py").read_text(encoding="utf-8")
+
+	assert "broadcast_session.subscribe(" in source
+	assert "def _on_broadcast_round_snapshot(" in source
+	assert "wx.CallAfter(self._apply_broadcast_round_snapshot" in source
+	assert "self._watcher.apply_broadcast_game(" not in source
+
+
+def test_accessible_list_adapter_remains_testable_without_wx_or_nvda() -> None:
+	imports = _imports(UI / "accessible_list.py")
+	assert not any(module == "wx" or module.startswith(("NVDAObjects", "api", "speech")) for module in imports)
+
+
+def test_broadcast_account_actions_use_the_public_workspace_contract() -> None:
+	source = (UI / "broadcast_dialog.py").read_text(encoding="utf-8")
 	assert "_online_account" not in source
 	assert "_online_oauth" not in source
 	assert "_connect_lichess" not in source
 	assert "_disconnect_lichess" not in source
 	assert "connect_account()" in source
-	assert "workspace.disconnect_account" in source
-	assert "authenticated_client()" in source
+	assert "controller.disconnect_account" in source
+	assert "authenticated_client()" not in source
+
+
+def test_official_broadcast_dialog_injects_the_spectator_viewer() -> None:
+	tree = ast.parse((UI / "broadcast_dialog.py").read_text(encoding="utf-8"))
+	dialog = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "OfficialBroadcastsDialog")
+	methods = {node.name: node for node in dialog.body if isinstance(node, ast.FunctionDef)}
+	constructor = methods["__init__"]
+	assert any(arg.arg == "viewer_factory" for arg in constructor.args.args)
+	assert "WatchGameDialog(" not in ast.get_source_segment(
+		(UI / "broadcast_dialog.py").read_text(encoding="utf-8"), methods["_watch_selected_game"]
+	)
+	assert "self._viewer_factory(" in ast.get_source_segment(
+		(UI / "broadcast_dialog.py").read_text(encoding="utf-8"), methods["_watch_selected_game"]
+	)
+
+
+def test_official_broadcast_dialog_does_not_construct_network_services() -> None:
+	source = (UI / "broadcast_dialog.py").read_text(encoding="utf-8")
+	imports = _imports(UI / "broadcast_dialog.py")
+
+	assert not any(module.endswith(("lichess.broadcasts", "lichess.broadcast_stream", "lichess.client")) for module in imports)
+	assert "LichessBroadcastClient(" not in source
+	assert "LichessClient(" not in source
+	assert "BroadcastRoundStreamService(" not in source
+	assert "BroadcastRoundSession(" not in source
+	assert "threading.Thread(" not in source
+	assert "controller.executor" in source
+	assert "self._executor.submit(" in source
 
 
 def test_global_plugin_reexports_the_dialog_compatibility_names() -> None:

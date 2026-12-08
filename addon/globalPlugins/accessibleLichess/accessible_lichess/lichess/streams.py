@@ -21,7 +21,7 @@ from .streaming.lifecycle import (
 	StreamTerminalReason,
 )
 from .streaming.rate_limit import rate_limit_cooldown
-from .streaming.retry_policy import Backoff, RetryPolicy
+from .streaming.retry_policy import Backoff, RetryPolicy, StreamFailure
 
 log = logging.getLogger(__name__)
 
@@ -136,6 +136,8 @@ class AccountEventService:
 		self._thread: threading.Thread | None = None
 		self._state = AccountConnectionState.DISCONNECTED
 		self._terminal_reason: StreamTerminalReason | None = None
+		self._last_failure: StreamFailure | None = None
+		self._consecutive_clean_eofs = 0
 
 	@property
 	def state(self) -> AccountConnectionState:
@@ -146,6 +148,16 @@ class AccountEventService:
 	def terminal_reason(self) -> StreamTerminalReason | None:
 		with self._lock:
 			return self._terminal_reason
+
+	@property
+	def last_failure_was_clean_eof(self) -> bool:
+		with self._lock:
+			return self._last_failure is StreamFailure.END_OF_STREAM
+
+	@property
+	def consecutive_clean_eofs(self) -> int:
+		with self._lock:
+			return self._consecutive_clean_eofs
 
 	def start(self) -> None:
 		with self._lock:
@@ -181,7 +193,8 @@ class AccountEventService:
 		policy = RetryPolicy(
 			max_consecutive_failures=self._max_reconnects,
 			base_delay=self._reconnect_delay,
-			backoff=Backoff.FIXED,
+			max_delay=max(60.0, self._reconnect_delay),
+			backoff=Backoff.EXPONENTIAL,
 			rate_limit_floor=1.0,
 		)
 
@@ -212,14 +225,27 @@ class AccountEventService:
 				except ValueError:
 					continue
 				if event is not None:
+					with self._lock:
+						self._consecutive_clean_eofs = 0
 					self._publish(event)
 			return False
 
-		def on_retrying(_attempt: int, _delay: float, _failure) -> None:
+		def on_retrying(_attempt: int, _delay: float, failure: StreamFailure) -> None:
+			with self._lock:
+				self._last_failure = failure
+				if failure is StreamFailure.END_OF_STREAM:
+					self._consecutive_clean_eofs += 1
+				else:
+					self._consecutive_clean_eofs = 0
 			self._set_state(AccountConnectionState.RECONNECTING)
 
 		def on_terminal(terminal: StreamTerminal) -> None:
 			with self._lock:
+				self._last_failure = terminal.failure
+				if terminal.failure is StreamFailure.END_OF_STREAM:
+					self._consecutive_clean_eofs += 1
+				else:
+					self._consecutive_clean_eofs = 0
 				self._terminal_reason = terminal.reason
 			self._set_state(AccountConnectionState.FAILED)
 
@@ -340,7 +366,8 @@ class OnlineGameStreamService:
 		policy = RetryPolicy(
 			max_consecutive_failures=self._max_reconnects,
 			base_delay=self._reconnect_delay,
-			backoff=Backoff.FIXED,
+			max_delay=max(30.0, self._reconnect_delay),
+			backoff=Backoff.EXPONENTIAL,
 			rate_limit_floor=1.0,
 		)
 

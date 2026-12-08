@@ -31,7 +31,7 @@ def test_spectator_event_parser_accepts_description_and_position_update() -> Non
 	})
 	update = parse_spectator_event({
 		"fen": "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1",
-		"lm": "e2e4", "wc": 29900, "bc": 30000,
+		"lm": "e2e4", "wc": 299, "bc": 300,
 	})
 	assert description.game_id == "abcd1234"
 	assert description.turns == 0
@@ -39,6 +39,7 @@ def test_spectator_event_parser_accepts_description_and_position_update() -> Non
 	assert description.white_rating == 1700
 	assert update.last_move == "e2e4"
 	assert update.white_centiseconds == 29900
+	assert update.white_seconds == 299.0
 
 
 def test_spectator_parser_keeps_optional_metadata_absent_and_rejects_bad_fen() -> None:

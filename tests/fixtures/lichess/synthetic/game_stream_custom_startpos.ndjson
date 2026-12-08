@@ -1,0 +1,4 @@
+{"id":"cust0001","variant":{"key":"fromPosition","name":"From Position"},"speed":"rapid","perf":"rapid","rated":false,"initialFen":"rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2","players":{"white":{"user":{"name":"WhiteCust","id":"whitecust"},"rating":2100},"black":{"user":{"name":"BlackCust","id":"blackcust"},"rating":2050}}}
+{"fen":"rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2","wc":600,"bc":600}
+{"fen":"rnbqkbnr/pppp1ppp/8/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R b KQkq - 1 2","lm":"g1f3","wc":595,"bc":600}
+{"id":"cust0001","variant":{"key":"fromPosition","name":"From Position"},"speed":"rapid","perf":"rapid","rated":false,"initialFen":"startpos","fen":"rnbqkbnr/pppp1ppp/8/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R b KQkq - 1 2","turns":1,"status":{"id":30,"name":"mate"},"winner":"white"}

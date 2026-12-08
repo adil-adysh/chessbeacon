@@ -1,0 +1,80 @@
+{
+  "currentPage": 1,
+  "maxPerPage": 24,
+  "currentPageResults": [
+    {
+      "tour": {
+        "id": "qfkdt8mn",
+        "name": "FIDE World Chess Championship 2026",
+        "slug": "fide-world-chess-championship-2026",
+        "info": {
+          "format": "Match",
+          "tc": "120 min / 40 moves + 30 min / rest + 30 sec / move starting 41",
+          "fideTC": "standard",
+          "location": "Geneva, Switzerland",
+          "timeZone": "Europe/Zurich",
+          "players": "Gukesh Dommaraju vs Javokhir Sindarov",
+          "website": "https://worldchampionship.fide.com/",
+          "regulations": "https://worldchampionship.fide.com/regulations"
+        },
+        "createdAt": 1794427016637,
+        "url": "https://lichess.org/broadcast/fide-world-chess-championship-2026/qfkdt8mn",
+        "tier": 5,
+        "dates": [
+          1795528800000,
+          1796997600000
+        ],
+        "image": "https://image.lichess.org/display?fmt=webp&h=400&op=thumbnail&path=wWyTgO4wWJRR.webp&w=800&sig=5cce9d6cae22a523107dec9d706f38f851aa6ec9"
+      },
+      "round": {
+        "id": "vRbnvNEi",
+        "name": "Game 12",
+        "slug": "game-12",
+        "startsAt": 1796738400000,
+        "url": "https://lichess.org/broadcast/fide-world-chess-championship-2026/game-12/vRbnvNEi"
+      },
+      "roundToLink": {
+        "id": "bAU22Apj",
+        "name": "Game 11",
+        "slug": "game-11",
+        "finishedAt": 1796671455464,
+        "finished": true,
+        "startsAt": 1796652000000
+      }
+    },
+    {
+      "tour": {
+        "id": "6PTzCQFL",
+        "name": "Total Chess World Championship Tour Pilot 2026 | Finals",
+        "slug": "total-chess-world-championship-tour-pilot-2026-finals",
+        "info": {
+          "format": "6x 4-player Knockout",
+          "fideTC": "standard",
+          "location": "Budapest, Hungary",
+          "timeZone": "Europe/Budapest",
+          "players": "Carlsen, Caruana, Abdusattorov, So, Praggnanandhaa, Keymer, Firouzja, Giri",
+          "website": "https://www.totalchess.com/tournaments/budapest-2026"
+        },
+        "createdAt": 1794761217452,
+        "url": "https://lichess.org/broadcast/total-chess-world-championship-tour-pilot-2026-finals/6PTzCQFL",
+        "tier": 5,
+        "dates": [
+          1795096800000,
+          1795201200000
+        ],
+        "image": "https://image.lichess.org/display?fmt=webp&h=400&op=thumbnail&path=jWkPUSVnnT9p.webp&w=800&sig=0a3ed4d93fe61b2646da0f79e5b8e2f039582e66"
+      },
+      "round": {
+        "id": "NP95wvlW",
+        "name": "Armageddon",
+        "slug": "armageddon",
+        "finishedAt": 1795204772484,
+        "finished": true,
+        "startsAt": 1795201200000,
+        "url": "https://lichess.org/broadcast/total-chess-world-championship-tour-pilot-2026-finals/armageddon/NP95wvlW"
+      }
+    }
+  ],
+  "previousPage": null,
+  "nextPage": 2
+}
