@@ -27,4 +27,8 @@ A missing, malformed, negative, NaN or infinite `Retry-After` is treated as the 
 
 The failure budget is consecutive: it resets after a connection stays healthy for 30 seconds, so transient infrastructure failures spread across a long session do not exhaust automatic recovery.
 
+The UI treats each validated stream or broadcast snapshot as authoritative input. Revision-only clock/player updates refresh metadata without creating a position event or move sound. Full confirmed move history is required to reconcile multiple missed plies; the UI does not fabricate moves from a final FEN. Public and broadcast watchers preserve their independent displayed review cursor while their live source advances. See [live board synchronization](live_board_synchronization.md).
+
 See [Lichess streaming behavior](lichess_streaming_behavior.md) for empirical wire-protocol findings, clock unit conventions (`wc`/`bc` seconds on `/api/stream/game/{id}`, centiseconds on `/api/broadcast/-/-/{roundId}`, milliseconds on Board API `gameFull`/`gameState`), exponential stream backoff, and the 300-second broadcast stream read timeout.
+
+The 2026-12-08 live-round check is recorded in [live board synchronization](live_board_synchronization.md): the round stream returned complete game PGNs with usable IDs and both `%clk` values. Its first UI attempt showed a missing-game-ID stream error that did not reproduce in a subsequent seven-game capture; the failing payload was not retained. A later incremental move and its UI clock/speech update were not observed, so those remain installed-NVDA acceptance items.

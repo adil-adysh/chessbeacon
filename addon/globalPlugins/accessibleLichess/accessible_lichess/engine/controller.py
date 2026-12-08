@@ -60,6 +60,7 @@ class EngineAnalysisController:
 		self._active_search_id: str | None = None
 		self._active_job_ticket: AnalysisJobTicket | None = None
 		self._active_policy_revision: int | None = None
+		self._active_analysis_target: tuple[str, str, str] | None = None
 		self._policy_service = getattr(position_source, "policy_service", None)
 		self._auto_options: EngineOptions | None = None
 		self._auto_options_provider: Callable[[], EngineOptions] | None = None
@@ -141,6 +142,7 @@ class EngineAnalysisController:
 				return ticket.job_id
 			self._active_search_id = None
 			self._active_job_ticket = ticket
+			self._active_analysis_target = (self._source_identity_provider(), position_id, fen)
 		pending_results: list[AnalysisResult] = []
 
 		def deliver(result: AnalysisResult) -> None:
@@ -236,6 +238,7 @@ class EngineAnalysisController:
 			self._active_search_id = None
 			self._active_job_ticket = None
 			self._active_policy_revision = None
+			self._active_analysis_target = None
 			self._generation += 1
 			self._auto_options = None
 			self._auto_options_provider = None
@@ -283,6 +286,7 @@ class EngineAnalysisController:
 			ticket = self._active_job_ticket
 			self._active_job_ticket = None
 			self._active_policy_revision = None
+			self._active_analysis_target = None
 			self._auto_options = None
 			self._auto_options_provider = None
 			self._auto_callback = None
@@ -321,13 +325,21 @@ class EngineAnalysisController:
 			self._service.stop_analysis(search_id)
 
 	def _on_position_change(self) -> None:
+		try:
+			fen, position_id = self._position_source.engine_position_snapshot()
+			current_target = (self._source_identity_provider(), position_id, fen)
+		except (OSError, RuntimeError, ValueError):
+			current_target = None
 		with self._lock:
+			if current_target is not None and current_target == self._active_analysis_target:
+				return
 			self._generation += 1
 			search_id = self._active_search_id
 			ticket = self._active_job_ticket
 			self._active_search_id = None
 			self._active_job_ticket = None
 			self._active_policy_revision = None
+			self._active_analysis_target = None
 			auto_options = self._auto_options
 			auto_provider = self._auto_options_provider
 			auto_callback = self._auto_callback

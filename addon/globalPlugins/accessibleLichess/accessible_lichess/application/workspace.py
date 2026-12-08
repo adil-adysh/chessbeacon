@@ -62,6 +62,14 @@ class PositionRef:
 		if self.revision < 0:
 			raise ValueError("Position revision must be nonnegative")
 
+	def same_analysis_target(self, other: PositionRef) -> bool:
+		"""Compare semantic targets while ignoring transport-only revision changes."""
+		return (
+			self.source_id == other.source_id
+			and self.cursor_id == other.cursor_id
+			and self.fen == other.fen
+		)
+
 
 class WorkspaceOperation(str, Enum):
 	BOARD_NAVIGATION = "boardNavigation"

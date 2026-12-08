@@ -22,6 +22,8 @@ Review & Analyze opens a separate local workspace for PGN files and position ana
 
 Opening a local game selects Play automatically. PGN and eligible spectator positions open in Analyze without requiring a mode command; hypothetical moves use an independent branch and do not require an installed engine. Online games switch to Play after their first server-authoritative position arrives. Engine assistance remains a separate permission from board navigation and hypothetical branch editing.
 
+Live spectator and broadcast boards follow confirmed positions automatically while preserving a pinned historical review or analysis variation. Clock and metadata updates refresh their own controls without invalidating the engine target or rebuilding the board. The Settings page includes shared chess sound controls and a preview; the bundled original synthesized pack works offline. Optional user packs can be selected from a local folder. See [live board synchronization](docs/live_board_synchronization.md) and [board sound architecture](docs/board_sound_architecture.md).
+
 ## Development
 
 Requires Python 3.11 or newer for development. `python-chess` 1.11.2 is bundled with its license because NVDA does not install Python package dependencies when an add-on is installed. The library itself supports Python 3.8 and newer.
@@ -33,7 +35,7 @@ python -m ruff check addon/globalPlugins/accessibleLichess tests scripts
 scons
 ```
 
-The NVDA dialog itself requires a running NVDA instance and is not verified by the normal Python unit tests. Tests cover chess rules, offline sessions and clocks, PGN persistence, mocked UCI requests, fair-play policy, and mocked Lichess HTTP/stream clients. Real Stockfish, Lichess account authorization, Credential Manager behavior, focus, and speech still require manual NVDA acceptance. See [docs/nvda_accessibility_test_checklist.md](docs/nvda_accessibility_test_checklist.md) for the gameplay checks.
+The NVDA dialog and native audio backend require a running NVDA instance and are not verified by Python unit tests. Tests cover chess rules, offline sessions and clocks, PGN persistence, mocked UCI requests, fair-play policy, mocked Lichess HTTP/stream clients, semantic sound routing and fake-player playback. Real Stockfish, Lichess account authorization, Credential Manager behavior, focus, sound and speech still require manual NVDA acceptance. See [docs/nvda_accessibility_test_checklist.md](docs/nvda_accessibility_test_checklist.md) for the gameplay checks.
 
 ## Scope
 

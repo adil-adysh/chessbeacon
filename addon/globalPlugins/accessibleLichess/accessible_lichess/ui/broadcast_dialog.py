@@ -1342,10 +1342,11 @@ class OfficialBroadcastsDialog(wx.Dialog):
 		self._game_rows.render(tuple(
 			AccessibleListItem(item.game_id, format_broadcast_game(item)) for item in self._visible_games
 		))
-		if selected_id is not None and selected_id in visible_ids:
+		if selected_id not in visible_ids:
+			selected_id = visible_ids[0] if visible_ids else None
+		if selected_id is not None:
 			self._game_rows.select(selected_id)
-		elif self.game_list.GetSelection() == wx.NOT_FOUND and len(self._visible_games) == 1:
-			self.game_list.SetSelection(0)
+			self._controller.highlight_game(selected_id)
 		self.watch_button.Enable(self.game_list.GetSelection() != wx.NOT_FOUND)
 		self.game_details_button.Enable(self.game_list.GetSelection() != wx.NOT_FOUND)
 		self._update_game_navigation_buttons()
@@ -1389,7 +1390,6 @@ class OfficialBroadcastsDialog(wx.Dialog):
 			self._set_status("Choose a game from the selected broadcast round.", announce=True)
 			return
 		self._controller.highlight_game(game.game_id)
-		self._controller.open_game(game.game_id)
 		self._record_recent_game(game)
 		initiating_control = wx.Window.FindFocus()
 		watcher = self._viewer_factory(self, game, self._round_session, self._retry_round_stream)
@@ -1404,7 +1404,6 @@ class OfficialBroadcastsDialog(wx.Dialog):
 		finally:
 			watcher.Destroy()
 			self._watcher = None
-			self._controller.back()
 		if not self._closing:
 			set_foreground = getattr(self._speech, "set_foreground_session", None)
 			if set_foreground is not None:

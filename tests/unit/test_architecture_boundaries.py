@@ -101,6 +101,14 @@ def test_ui_cannot_assign_to_authoritative_private_state() -> None:
 	assert all(violation.code == "ui-state-mutation" for violation in violations)
 
 
+def test_ui_sound_events_must_use_shared_presentation_planner() -> None:
+	violations = check_source_boundaries({
+		f"{PACKAGE}/ui/spectator_dialogs.py": "cue = plan_move_sounds(records, context, preferences)\n",
+	})
+
+	assert [violation.code for violation in violations] == ["ui-sound-classification"]
+
+
 def test_engine_workers_cannot_import_or_mutate_ui_objects() -> None:
 	violations = check_source_boundaries(
 		{

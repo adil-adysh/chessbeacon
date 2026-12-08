@@ -3,11 +3,13 @@ from __future__ import annotations
 import config
 
 from ..application.broadcast_preferences import BroadcastPreferences
+from ..application.sound_preferences import SoundPreferencesStore
 from ..engine.settings import EngineSettingsStore
 
 ENGINE_CONFIG_SECTION = "chessbeaconEngine"
 GAME_CONFIG_SECTION = "chessbeaconOfflineGame"
 BROADCAST_CONFIG_SECTION = "chessbeaconBroadcast"
+SOUND_CONFIG_SECTION = "chessbeaconSounds"
 
 
 def create_engine_settings_store() -> EngineSettingsStore:
@@ -40,6 +42,21 @@ def register_engine_config() -> None:
 		"whiteName": 'string(default="White")',
 		"blackName": 'string(default="Black")',
 	}
+	config.conf.spec[SOUND_CONFIG_SECTION] = {
+		"enabled": "boolean(default=True)",
+		"volume": "integer(default=70, min=0, max=100)",
+		"theme": 'option("chessbeacon", "custom", default="chessbeacon")',
+		"customPackPath": 'string(default="")',
+		"playHistory": "boolean(default=False)",
+		"playHypothetical": "boolean(default=True)",
+		"playVariations": "boolean(default=False)",
+		"playResults": "boolean(default=True)",
+		"playLowTime": "boolean(default=True)",
+	}
+
+
+def create_sound_preferences_store() -> SoundPreferencesStore:
+	return SoundPreferencesStore(config.conf[SOUND_CONFIG_SECTION])
 
 
 def register_broadcast_config() -> None:

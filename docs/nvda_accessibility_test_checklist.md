@@ -8,6 +8,16 @@ The main workspace and spectator dialogs now live in `ui.workspace_dialog` and `
 
 Record one run per built add-on package. Use NVDA Speech Viewer and note its exact text; also note the focused control's name and role after each action. Speech Viewer records text submitted to NVDA speech. It does not independently prove audible playback.
 
+The live-sync, audio and variation checks in this change have not been run in an installed NVDA session. Headless tests and package validation are tracked separately; use the scenarios below and record focused control identity, Speech Viewer text and audible output.
+
+| Scenario | Action | Expected focus/speech/sound | Observed result | Pass |
+| --- | --- | --- | --- | --- |
+| Following broadcast | Focus a board square and wait for a confirmed update | Board and square names update, one cue plays, focus and orientation remain | Not run in this session | |
+| Pinned history | Review an earlier position while live updates arrive | Displayed board stays pinned; history grows; no unsolicited live cue | Not run in this session | |
+| Analysis variation | Open a PV and wait for metadata and live moves | PV root/cursor remain available until explicit return | Not run in this session | |
+| Sound settings | Change volume, mute, theme, choose a valid custom pack and preview | Changes apply in existing and newly opened workspaces; muted playback is silent | Not run in this session | |
+| Shutdown | Close watcher and unload/restart NVDA after audio | Audio worker, streams and subscriptions close without errors | Not run in this session | |
+
 ## Run details
 
 - Date/time: 2026-11-29 (local runtime session)

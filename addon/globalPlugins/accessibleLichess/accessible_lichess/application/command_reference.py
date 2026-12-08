@@ -46,9 +46,9 @@ COMMAND_HELP: tuple[CommandHelpEntry, ...] = (
 	CommandHelpEntry(
 		topic="navigation",
 		label="Game navigation",
-		summary="Move through source history, return to live, or stop engine work.",
-		examples=("prev", "next", "live", "stop"),
-		aliases=("prev", "next", "live", "stop"),
+		summary="Move through source history, return to the latest live position, or stop engine work.",
+		examples=("prev", "next", "live", "return live", "stop"),
+		aliases=("prev", "next", "live", "return live", "stop"),
 		shortcuts=("Shift+A / Shift+D", "Page Up / Page Down"),
 	),
 	CommandHelpEntry(
@@ -98,9 +98,9 @@ COMMAND_HELP: tuple[CommandHelpEntry, ...] = (
 	CommandHelpEntry(
 		topic="game",
 		label="Game information",
-		summary="Read clocks, the last move, or opponent information.",
-		examples=("c", "clock", "l", "last", "o"),
-		aliases=("c", "clock", "l", "last", "o"),
+		summary="Read clocks, the last move, opponent information, or live position status.",
+		examples=("c", "clock", "l", "last", "o", "status", "sync"),
+		aliases=("c", "clock", "l", "last", "o", "status", "sync"),
 	),
 	CommandHelpEntry(
 		topic="help",
@@ -172,6 +172,7 @@ COMMAND_HELP_TOPIC: dict[CommandKind, str] = {
 	CommandKind.ANNOUNCE_CLOCK: "game",
 	CommandKind.ANNOUNCE_LAST_MOVE: "game",
 	CommandKind.ANNOUNCE_OPPONENT: "game",
+	CommandKind.ANNOUNCE_POSITION_STATUS: "game",
 	CommandKind.HELP: "help",
 }
 

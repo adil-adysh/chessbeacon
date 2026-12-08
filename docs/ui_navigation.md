@@ -41,6 +41,8 @@ Review & Analyze uses its own modeless window. Offline, Online, and Settings sha
 
 Board keys are scoped to a board square. Command text controls and other native controls retain normal typing and navigation. Escape from a board returns to the menu; Escape in the command field clears/leaves the field according to its existing command-input behavior. F1 opens contextual help. Tab/Shift+Tab use native wx control traversal.
 
+The shared Settings page exposes chess sound enable, theme, volume, custom-pack folder, preview, history, hypothetical, variation, result and low-time choices. Settings apply immediately across all open activities. Custom WAV packs use a local `soundpack.json` manifest and remain outside the add-on. See [board sound architecture](board_sound_architecture.md).
+
 ## Window lifecycle and speech
 
 The main menu and workspace are modeless top-level dialogs owned by the global plugin. Navigation uses `Show()` and `Hide()`; hiding does not tear down sessions or workers. A user close request runs the dialog's `EVT_CLOSE` cleanup and destroys the window with `Destroy()`. If a vetoable close is prevented by a save or policy guard, the handler calls `Veto()` and leaves the window alive. Forced closes are never vetoed. Add-on termination is final cleanup, not Back: it stops workspace timers and services, invalidates speech sessions, then destroys the owned modeless windows.

@@ -5,6 +5,7 @@ import uuid
 from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass
+from hashlib import sha256
 from threading import RLock
 from typing import Protocol, runtime_checkable
 
@@ -311,7 +312,8 @@ class OfflineGamePositionSource:
 			return
 		position = self.current_position
 		with self._lock:
-			if self._closed or position == self._last_published:
+			if self._closed or position.same_analysis_target(self._last_published):
+				self._last_published = position
 				return
 			self._last_published = position
 		self._listeners.publish(position)
@@ -414,7 +416,7 @@ class PGNReviewPositionSource:
 		if self._closed:
 			return
 		position = self.current_position
-		if position != self._last_published:
+		if not position.same_analysis_target(self._last_published):
 			self._last_published = position
 			self._listeners.publish(position)
 
@@ -506,10 +508,12 @@ class OnlineGamePositionSource:
 		with self._lock:
 			index = len(self._fens) - 1 if self._viewed_ply is None else self._viewed_ply
 			fen = self._fens[index]
+			history_prefix = " ".join(self._snapshot.moves[:index])
+			history_id = sha256(history_prefix.encode("ascii")).hexdigest()[:16]
 			cursor_id = (
-				f"online:{self._game_id}:live:{index}:{fen}"
+				f"online:{self._game_id}:live:{index}:{history_id}:{fen}"
 				if self._viewed_ply is None
-				else f"online:{self._game_id}:ply:{index}:{fen}"
+				else f"online:{self._game_id}:ply:{index}:{history_id}:{fen}"
 			)
 			return PositionRef(self._identity, cursor_id, fen, self._snapshot.revision)
 
@@ -631,7 +635,8 @@ class OnlineGamePositionSource:
 			if self._closed:
 				return
 			position = self.current_position
-			if position == self._last_published:
+			if position.same_analysis_target(self._last_published):
+				self._last_published = position
 				return
 			self._last_published = position
 		self._listeners.publish(position)
@@ -684,10 +689,9 @@ class SpectatorPositionSource:
 	@property
 	def current_position(self) -> PositionRef:
 		view = self._cursor.view
-		kind = "live" if view.following_live else "ply"
 		return PositionRef(
 			self._identity,
-			f"{kind}:{view.ply}:{view.fen}",
+			view.position_id,
 			view.fen,
 			view.revision,
 		)
@@ -742,7 +746,8 @@ class SpectatorPositionSource:
 			if self._closed:
 				return
 			position = self.current_position
-			if position == self._last_published:
+			if position.same_analysis_target(self._last_published):
+				self._last_published = position
 				return
 			self._last_published = position
 		self._listeners.publish(position)

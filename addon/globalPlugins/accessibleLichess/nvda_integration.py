@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 import globalPluginHandler
 import gui
 import logHandler
@@ -7,8 +9,10 @@ import wx
 from scriptHandler import script
 
 from .accessible_lichess.application.diagnostics import DiagnosticEvent, DiagnosticKind, record_diagnostic
+from .accessible_lichess.application.sound_coordinator import SoundCoordinator
 from .accessible_lichess.lichess.credentials import WindowsCredentialStore
 from .accessible_lichess.policies.service import PolicyService, decode_protected_account_marker
+from .accessible_lichess.presentation.sound_feedback_service import SoundFeedbackService
 from .accessible_lichess.presentation.speech import (
 	AnnouncementCategory,
 	AnnouncementPriority,
@@ -30,10 +34,12 @@ from .accessible_lichess.ui.nvda_speech import deliver_speech_message as _delive
 from .accessible_lichess.ui.settings_adapter import (
 	create_broadcast_preferences as _create_broadcast_preferences,
 )
+from .accessible_lichess.ui.settings_adapter import create_sound_preferences_store
 from .accessible_lichess.ui.settings_adapter import (
 	register_broadcast_config as _register_broadcast_config,
 )
 from .accessible_lichess.ui.settings_adapter import register_engine_config as _register_engine_config
+from .accessible_lichess.ui.sound_player import NVDAWaveSoundSink
 from .accessible_lichess.ui.spectator_dialogs import WatchGameDialog, WatchLiveDialog
 from .accessible_lichess.ui.workspace_dialog import ChessDialog
 from .infrastructure.logging_diagnostics import LoggingDiagnosticSink
@@ -57,6 +63,12 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		self._broadcast_window: OfficialBroadcastsDialog | None = None
 		self._navigation = NavigationModel()
 		self._speech = SpeechCoordinator()
+		self._sound_preferences = create_sound_preferences_store()
+		self._sound_sink = NVDAWaveSoundSink(
+			Path(__file__).parent / "sounds" / "chessbeacon",
+			Path(__file__).parent / "sounds" / "packs",
+		)
+		self._sound_feedback = SoundFeedbackService(SoundCoordinator(self._sound_sink), self._sound_preferences)
 		self._diagnostics = LoggingDiagnosticSink()
 		self._account_policy_service: PolicyService | None = None
 		self._coordinator: ApplicationCoordinator | None = None
@@ -145,6 +157,8 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 					self._speech,
 					diagnostic_sink=self._diagnostics,
 					policy_service=self._account_policy(),
+					sound_feedback=self._sound_feedback,
+					sound_preferences=self._sound_preferences,
 				)
 			self._navigation.open(Activity.WATCH_LIVE)
 			self._menu.hide()
@@ -155,6 +169,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 				self._speech,
 				analysis_job_manager=self._dialog.analysis_job_manager,
 				cache=self._dialog.lichess_data_cache,
+				sound_feedback=self._sound_feedback,
 			)
 			self._watch_live_window = browser
 			try:
@@ -250,6 +265,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 					broadcast_session=round_session,
 					analysis_job_manager=self._dialog.analysis_job_manager,
 					on_retry_broadcast=on_retry,
+					sound_feedback=self._sound_feedback,
 				),
 			)
 			self._broadcast_window = browser
@@ -288,6 +304,8 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 					policy_service=None if review_only or offline_only else self._account_policy(),
 					review_only=review_only,
 					offline_only=offline_only,
+					sound_feedback=self._sound_feedback,
+					sound_preferences=self._sound_preferences,
 				)
 				if offline_only:
 					self._offline_dialog = workspace
@@ -423,6 +441,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			),
 		)
 		self._terminated = True
+		self._sound_sink.close()
 		self._navigation.close_chessbeacon()
 		if self._watch_live_window is not None:
 			watch_live, self._watch_live_window = self._watch_live_window, None

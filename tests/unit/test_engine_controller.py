@@ -67,6 +67,22 @@ def test_position_change_cancels_search_and_rejects_its_result() -> None:
 	assert not engine_controller.is_result_current(result)
 
 
+def test_redundant_same_target_position_notification_does_not_cancel_analysis() -> None:
+	service = FakeService()
+	controller = ChessController()
+	engine_controller = EngineAnalysisController(controller, service)
+	search_id = engine_controller.start_analysis(EngineOptions(path="unused"), callback=lambda _result: None)
+	ticket = engine_controller.active_job_ticket
+
+	controller.select_square("a2")
+
+	assert engine_controller.active_job_ticket == ticket
+	assert service.stop_calls == 0
+	assert engine_controller.is_result_current(
+		AnalysisResult(controller.fen, search_id, service.starts[0][2], 1, 10, None, (), AnalysisStatus.COMPLETE)
+	)
+
+
 def test_engine_reported_cancellation_is_not_recorded_as_worker_failure() -> None:
 	class RecordingSink:
 		def __init__(self):

@@ -32,6 +32,39 @@ def test_historical_cursor_stays_put_while_live_position_advances() -> None:
 	assert cursor.view.plies_behind_live == 1
 
 
+def test_cursor_rejects_stale_live_snapshot_without_rolling_back_position_or_revision() -> None:
+	cursor = SpectatorCursor("abcd1234")
+	cursor.update_live(_snapshot(AFTER_E5, 2, revision=5))
+
+	cursor.update_live(_snapshot(AFTER_E4, 1, revision=4))
+
+	assert cursor.view.fen == AFTER_E5
+	assert cursor.view.ply == 2
+	assert cursor.view.revision == 5
+
+
+def test_live_snapshot_batch_rejects_stale_entries_and_notifies_once_for_final_position() -> None:
+	cursor = SpectatorCursor("abcd1234")
+	cursor.load_pgn(PGN, expected_fen=AFTER_E4)
+	cursor.update_live(_snapshot(AFTER_E4, 1, revision=1))
+	position_changes = []
+	source_changes = []
+	cursor.subscribe_position_changes(lambda: position_changes.append(cursor.view.position_id))
+	cursor.subscribe_source_changes(lambda: source_changes.append(cursor.view.revision))
+
+	accepted = cursor.update_live_batch((
+		_snapshot(AFTER_E5, 2, revision=2),
+		_snapshot(AFTER_E4, 1, revision=1),
+		_snapshot(AFTER_E5, 2, revision=3),
+	))
+
+	assert [snapshot.revision for snapshot in accepted] == [2, 3]
+	assert cursor.view.fen == AFTER_E5
+	assert cursor.view.revision == 3
+	assert len(position_changes) == 1
+	assert source_changes == [3]
+
+
 def test_cursor_last_move_record_tracks_the_displayed_ply() -> None:
 	cursor = SpectatorCursor("abcd1234")
 	cursor.load_pgn(PGN, expected_fen=AFTER_E5)
@@ -252,6 +285,31 @@ def test_spectator_analysis_can_target_a_temporary_variation_position() -> None:
 	assert changes == [cursor.position_id]
 	source.set_analysis_position(None, None)
 	assert source.engine_position_snapshot() == (AFTER_E4, cursor.position_id)
+	source.close()
+
+
+def test_live_advance_preserves_explicit_analysis_variation_until_user_returns_to_history() -> None:
+	from dataclasses import replace
+
+	cursor = SpectatorCursor("abcd1234")
+	cursor.load_pgn(PGN, expected_fen=AFTER_E5)
+	cursor.update_live(_snapshot(AFTER_E5, 2))
+	source = SpectatorAnalysisPositionSource(cursor, ChessController())
+	changes = []
+	source.subscribe_position_changes(lambda: changes.append(source.engine_position_snapshot()))
+	variation_id = f"{cursor.position_id}:pv:1:1:{AFTER_E4}"
+	source.set_analysis_position(AFTER_E4, variation_id)
+	changes.clear()
+	after_nf3 = "rnbqkbnr/pppp1ppp/8/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R b KQkq - 1 2"
+
+	cursor.update_live(replace(_snapshot(after_nf3, 3, revision=2), last_move="g1f3"))
+
+	assert cursor.view.fen == after_nf3
+	assert source.engine_position_snapshot() == (AFTER_E4, variation_id)
+	assert changes == []
+	assert cursor.previous_move() is True
+	assert source.engine_position_snapshot() == (AFTER_E5, cursor.position_id)
+	assert changes == [(AFTER_E5, cursor.position_id)]
 	source.close()
 
 

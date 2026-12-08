@@ -36,6 +36,8 @@ from ..application.position_sources import (
 	OnlineGamePositionSource,
 	PGNReviewPositionSource,
 )
+from ..application.sound_events import FeedbackOrigin, SoundCue
+from ..application.sound_preferences import SoundPreferencesStore
 from ..application.workspace import (
 	DisplayPosition,
 	PositionRef,
@@ -146,6 +148,7 @@ from ..presentation.move_confirmation import confirmed_move_record, describe_con
 from ..presentation.move_speech import Verbosity, describe_move, format_history_move
 from ..presentation.online_controls import project_challenge_controls, project_online_game_controls
 from ..presentation.position_subject import last_move_of_display
+from ..presentation.sound_feedback_service import SoundFeedbackService
 from ..presentation.speech import (
 	AnnouncementCategory,
 	AnnouncementPriority,
@@ -159,7 +162,7 @@ from ..presentation.speech import (
 	format_interaction_mode,
 	format_line_details,
 )
-from ..sessions.models import MoveRejected, SessionStatus
+from ..sessions.models import MoveRejected, PlayerKind, SessionStatus
 from ..sessions.offline import OfflineGameSession
 from ..ui.account_control_state import AccountControlState
 from ..ui.account_controls import LichessAccountControls
@@ -204,6 +207,8 @@ class ChessDialog(wx.Dialog):
 		review_only: bool = False,
 		offline_only: bool = False,
 		policy_service: PolicyService | None = None,
+		sound_feedback: SoundFeedbackService | None = None,
+		sound_preferences: SoundPreferencesStore | None = None,
 	):
 		display = wx.GetDisplaySize()
 		size = (min(1440, max(800, display.width - 48)), min(900, max(560, display.height - 80)))
@@ -215,6 +220,8 @@ class ChessDialog(wx.Dialog):
 		self.SetMinSize((min(size[0], 960), min(size[1], 640)))
 		self.Centre()
 		self._diagnostic_sink = diagnostic_sink
+		self._sound_feedback = sound_feedback
+		self._sound_preferences = sound_preferences
 		self.controller = ChessController(
 			policy_service=policy_service or PolicyService(diagnostic_sink=diagnostic_sink),
 		)
@@ -1197,6 +1204,13 @@ class ChessDialog(wx.Dialog):
 			finally:
 				dialog.Destroy()
 		result = self.workspace_session.dispatch(BoardCommand("move", move.uci()))
+		if result.accepted and result.move is not None and self._sound_feedback is not None:
+			self._sound_feedback.moves(
+				self._analysis_job_workspace_id,
+				(result.move,),
+				origin=FeedbackOrigin.HYPOTHETICAL,
+				move_ids=(f"branch:{branch.source_position_id}:{branch.current_node_id}",),
+			)
 		if result.message:
 			self._announce(result.message, category=AnnouncementCategory.USER_REQUESTED)
 
@@ -1542,6 +1556,17 @@ class ChessDialog(wx.Dialog):
 			return True
 		if name == "announce_opponent":
 			self._announce_opponent()
+			return True
+		if name == "announce_position_status":
+			if self.controller.mode is AppMode.ONLINE_GAME:
+				message = (
+					"Following the latest server-confirmed online game position."
+					if self.controller.is_live_online_position
+					else "Reviewing a historical online game position. Return to the live position before moving."
+				)
+			else:
+				message = "Live spectator sync status is available in Watch Live or an official broadcast game."
+			self._announce(message)
 			return True
 		if name == "analysis_eval":
 			return self._announce_current_evaluation()
@@ -2213,14 +2238,36 @@ class ChessDialog(wx.Dialog):
 				common += 1
 			if len(moves) > common:
 				announcement_board = BoardState(snapshot.initial_fen)
+				confirmed_records = []
 				for index, uci in enumerate(moves):
 					move = announcement_board.push_uci(uci)
 					if index >= common:
+						confirmed_records.append(move)
 						self._announce(format_move_announcement(move, announcement_board))
+				if self._sound_feedback is not None and confirmed_records:
+					for offset, record in enumerate(confirmed_records):
+						move_index = common + offset
+						player = snapshot.white if record.color == "white" else snapshot.black
+						self._sound_feedback.moves(
+							snapshot.session_id,
+							(record,),
+							origin=(
+								FeedbackOrigin.ENGINE_MOVE
+								if player.kind is PlayerKind.ENGINE
+								else FeedbackOrigin.OFFLINE
+							),
+							move_ids=(f"{snapshot.session_id}:ply:{move_index + 1}:{moves[move_index]}",),
+						)
 			self._last_announced_moves = moves
 			self._dirty = True
 		if snapshot.result != self._last_announced_result and snapshot.result is not None:
 			self._dirty = True
+			if self._sound_feedback is not None:
+				self._sound_feedback.cue(
+					snapshot.session_id,
+					SoundCue.DRAW if snapshot.result.winner is None else SoundCue.GAME_COMPLETED,
+					event_id=f"result:{snapshot.session_id}:{snapshot.result.result}",
+				)
 			self._announce(format_game_status(
 				side_to_move=snapshot.turn,
 				status=snapshot.status.value,
@@ -2261,6 +2308,13 @@ class ChessDialog(wx.Dialog):
 			warning = self._clock_warnings.warning(side, seconds)
 			if warning:
 				self._announce(warning)
+				if self._sound_feedback is not None:
+					threshold = next((limit for limit in (10, 30, 60) if seconds <= limit), 60)
+					self._sound_feedback.cue(
+						self.session.snapshot.session_id,
+						SoundCue.LOW_TIME,
+						event_id=f"low-time:{side}:{threshold}",
+					)
 		self._update_game_controls()
 
 	def _toggle_pause(self) -> None:
@@ -2693,6 +2747,13 @@ class ChessDialog(wx.Dialog):
 		self._reset_ray_cycle()
 		self._render_move(move)
 		self.focus_selected_square()
+		if self._sound_feedback is not None:
+			self._sound_feedback.moves(
+				self._speech_session_id,
+				(move,),
+				origin=FeedbackOrigin.HISTORY,
+				move_ids=(f"manual-history:{uuid4().hex}",),
+			)
 		self._announce(format_history_move(move))
 		return True
 
@@ -2859,6 +2920,64 @@ class ChessDialog(wx.Dialog):
 		edit_engine.Bind(wx.EVT_BUTTON, lambda _event: self._open_engine_settings())
 		engine_section.Add(edit_engine, 0, wx.ALL, 5)
 		layout.Add(engine_section, 0, wx.ALL | wx.EXPAND, 8)
+
+		if self._sound_preferences is not None:
+			sound_section = wx.StaticBoxSizer(wx.VERTICAL, parent, label="Chess sounds")
+			sound_box = sound_section.GetStaticBox()
+			prefs = self._sound_preferences.current()
+			enabled = wx.CheckBox(sound_box, label="Play chess sounds")
+			enabled.SetName("Enable ChessBeacon chess sounds")
+			enabled.SetValue(prefs.enabled)
+			enabled.Bind(wx.EVT_CHECKBOX, lambda event: self._sound_preferences.update(enabled=event.IsChecked()))
+			sound_section.Add(enabled, 0, wx.ALL, 5)
+			volume = wx.Slider(sound_box, value=round(prefs.volume * 100), minValue=0, maxValue=100)
+			volume.SetName("Chess sound volume, percent")
+			volume.Bind(wx.EVT_SLIDER, lambda event: self._sound_preferences.update(volume=event.GetInt() / 100))
+			sound_section.Add(wx.StaticText(sound_box, label="Volume"), 0, wx.LEFT | wx.RIGHT, 5)
+			sound_section.Add(volume, 0, wx.ALL | wx.EXPAND, 5)
+			theme = wx.Choice(sound_box, choices=["ChessBeacon original sounds", "Custom sound pack"])
+			theme.SetName("Chess sound pack")
+			theme.SetSelection(1 if prefs.theme == "custom" else 0)
+			theme.Bind(
+				wx.EVT_CHOICE,
+				lambda event: self._sound_preferences.update(
+					theme="custom" if event.GetSelection() == 1 else "chessbeacon"
+				),
+			)
+			sound_section.Add(theme, 0, wx.ALL | wx.EXPAND, 5)
+			choose_pack = wx.Button(sound_box, label="Choose custom sound pack folder…")
+			choose_pack.SetName("Choose a folder containing custom chess cue WAV files")
+			choose_pack.Bind(wx.EVT_BUTTON, lambda _event: self._choose_sound_pack())
+			sound_section.Add(choose_pack, 0, wx.ALL, 5)
+			for key, label in (
+				("play_history", "Play sounds while reviewing history"),
+				("play_hypothetical", "Play sounds for hypothetical moves"),
+				("play_variations", "Play sounds while navigating engine variations"),
+				("play_results", "Play game result sounds"),
+				("play_low_time", "Play low time alerts"),
+			):
+				control = wx.CheckBox(sound_box, label=label)
+				control.SetName(label)
+				control.SetValue(getattr(prefs, key))
+				control.Bind(wx.EVT_CHECKBOX, lambda event, setting=key: self._sound_preferences.update(**{setting: event.IsChecked()}))
+				sound_section.Add(control, 0, wx.ALL, 4)
+			preview = wx.Button(sound_box, label="Preview sound")
+			preview.SetName("Preview the selected chess sound pack")
+			preview.Bind(wx.EVT_BUTTON, lambda _event: self._preview_chess_sound())
+			sound_section.Add(preview, 0, wx.ALL, 5)
+			layout.Add(sound_section, 0, wx.ALL | wx.EXPAND, 8)
+
+	def _choose_sound_pack(self) -> None:
+		if self._sound_preferences is None:
+			return
+		current = self._sound_preferences.current()
+		with wx.DirDialog(self, "Choose a folder containing cue WAV files", defaultPath=current.custom_pack_path) as dialog:
+			if dialog.ShowModal() == wx.ID_OK:
+				self._sound_preferences.update(custom_pack_path=dialog.GetPath(), theme="custom")
+
+	def _preview_chess_sound(self) -> None:
+		if self._sound_feedback is not None:
+			self._sound_feedback.cue(self._speech_session_id, SoundCue.MOVE, event_id=f"preview:{uuid4().hex}")
 
 	def _edit_game_defaults(self) -> None:
 		settings = self._collect_game_settings(title="Offline game defaults")
@@ -3797,6 +3916,7 @@ class ChessDialog(wx.Dialog):
 			snapshot = self._game_stream.get_snapshot(timeout=0)
 			if snapshot is None:
 				break
+			previous = self._last_online_snapshot
 			if not self.controller.apply_online_snapshot(snapshot):
 				continue
 			if self._game_session is not None and not isinstance(self._position_source, OnlineGamePositionSource):
@@ -3806,13 +3926,35 @@ class ChessDialog(wx.Dialog):
 					interaction_mode=lambda: self.controller.interaction_mode,
 				)
 				self._bind_position_source(online_source, online_source)
-			previous = self._last_online_snapshot
 			self._last_online_snapshot = snapshot
-			self._render_all()
+			position_changed = previous is None or (
+				snapshot.fen != previous.fen or snapshot.moves != previous.moves
+			)
+			if position_changed:
+				self._render_all()
 			self._update_online_game_controls()
 			self.online_clock.SetLabel(self._format_online_clock())
 			if previous is not None and snapshot.moves != previous.moves:
 				self._announce_online_moves(previous, snapshot)
+				if (
+					self._sound_feedback is not None
+					and
+					snapshot.moves[: len(previous.moves)] == previous.moves
+					and snapshot.initial_fen is not None
+				):
+					new_uci = snapshot.moves[len(previous.moves):]
+					board = BoardState(snapshot.initial_fen)
+					records = tuple(board.push_uci(uci) for uci in snapshot.moves)
+					records = records[len(previous.moves):]
+					self._sound_feedback.moves(
+						snapshot.game_id,
+						records,
+						origin=FeedbackOrigin.CATCH_UP if len(new_uci) > 1 else FeedbackOrigin.LIVE,
+						move_ids=tuple(
+							f"{snapshot.game_id}:ply:{len(previous.moves) + index + 1}:{uci}"
+							for index, uci in enumerate(new_uci)
+						),
+					)
 			if (
 				previous is not None
 				and snapshot.draw_offered_by is not None
@@ -3825,6 +3967,20 @@ class ChessDialog(wx.Dialog):
 					revision=snapshot.revision,
 				)
 			if snapshot.status != "started":
+				if self._sound_feedback is not None:
+					if snapshot.winner is None:
+						result_cue = SoundCue.DRAW
+					else:
+						result_cue = (
+							SoundCue.VICTORY
+							if snapshot.winner == snapshot.player_color
+							else SoundCue.DEFEAT
+						)
+					self._sound_feedback.cue(
+						snapshot.game_id,
+						result_cue,
+						event_id=f"result:{snapshot.game_id}:{snapshot.status}:{snapshot.winner}",
+					)
 				self.controller.finish_online_game(snapshot.game_id, snapshot.status)
 				if self.controller.interaction_mode is InteractionMode.PLAY:
 					self.workspace_session.dispatch(BoardCommand("mode_view"))
@@ -4508,10 +4664,29 @@ class ChessDialog(wx.Dialog):
 			self._announce("Unable to open this engine variation.")
 
 	def _step_variation_forward(self) -> None:
-		self._run_workspace_command(BoardCommand("analysis_next_line"))
+		self._step_variation_sound("analysis_next_line")
 
 	def _step_variation_backward(self) -> None:
-		self._run_workspace_command(BoardCommand("analysis_prev_line"))
+		self._step_variation_sound("analysis_prev_line")
+
+	def _step_variation_sound(self, command: str) -> None:
+		viewer = self._variation_navigator
+		previous_ply = viewer.current_ply if viewer is not None else None
+		self._run_workspace_command(BoardCommand(command))
+		if (
+			self._sound_feedback is None
+			or viewer is None
+			or viewer.current_ply == previous_ply
+		):
+			return
+		move = viewer.current_move()
+		if move is not None:
+			self._sound_feedback.moves(
+				self._analysis_job_workspace_id,
+				(move,),
+				origin=FeedbackOrigin.VARIATION,
+				move_ids=(f"variation-navigation:{uuid4().hex}",),
+			)
 
 	def _return_from_line_preview(self) -> bool:
 		viewer = self._variation_navigator

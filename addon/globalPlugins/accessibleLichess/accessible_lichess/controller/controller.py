@@ -63,6 +63,8 @@ class ChessController:
 		self._online_revision = -1
 		self._online_history_game_id: str | None = None
 		self._online_history: list[BoardState] = []
+		self._online_moves: tuple[str, ...] = ()
+		self._online_initial_fen: str | None = None
 		self._online_history_cursor: int | None = None
 
 	@property
@@ -205,6 +207,8 @@ class ChessController:
 		self._policy_service.register_active_competitive_game(game_id)
 		if self._online_history_game_id != game_id:
 			self._online_history = []
+			self._online_moves = ()
+			self._online_initial_fen = None
 			self._online_history_cursor = None
 		self._online_history_game_id = game_id
 		self._online_game_id = game_id
@@ -291,8 +295,17 @@ class ChessController:
 			return False
 		if snapshot.revision <= self._online_revision:
 			return False
+		initial_fen = snapshot.initial_fen
+		if (
+			snapshot.moves == self._online_moves
+			and initial_fen == self._online_initial_fen
+			and self._online_history
+			and self._online_history[-1].fen == snapshot.fen
+		):
+			self._online_revision = snapshot.revision
+			return True
 		try:
-			board = chess.Board(snapshot.initial_fen) if snapshot.initial_fen else chess.Board()
+			board = chess.Board(initial_fen) if initial_fen else chess.Board()
 			history = [BoardState(board)]
 			for uci in snapshot.moves:
 				board.push_uci(uci)
@@ -301,16 +314,36 @@ class ChessController:
 			raise ValueError("Online snapshot contains an invalid server move history") from error
 		if board.fen() != snapshot.fen:
 			raise ValueError("Online snapshot FEN does not match its server move history")
+		previous_index = (
+			len(self._online_history) - 1
+			if self._online_history_cursor is None
+			else self._online_history_cursor
+		)
+		previous_prefix = self._online_moves[:previous_index]
+		previous_fen = self._board.fen
 		self._online_history = history
+		self._online_moves = tuple(snapshot.moves)
+		self._online_initial_fen = initial_fen
 		self._online_history_game_id = snapshot.game_id
 		if self._online_history_cursor is not None:
 			self._online_history_cursor = min(self._online_history_cursor, len(history) - 1)
 			self._board = history[self._online_history_cursor]
 		else:
 			self._board = history[-1]
+		displayed_index = (
+			len(history) - 1
+			if self._online_history_cursor is None
+			else self._online_history_cursor
+		)
+		displayed_changed = (
+			previous_index != displayed_index
+			or previous_fen != self._board.fen
+			or previous_prefix != self._online_moves[:displayed_index]
+		)
 		self._online_revision = snapshot.revision
-		self._move_origin = None
-		self._notify_position_changed()
+		if displayed_changed:
+			self._move_origin = None
+			self._notify_position_changed()
 		return True
 
 	@_controller_locked

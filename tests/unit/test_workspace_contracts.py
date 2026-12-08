@@ -97,6 +97,23 @@ def test_workspace_snapshot_rejects_a_display_from_another_source() -> None:
 		)
 
 
+def test_snapshot_revision_does_not_change_analysis_target_identity() -> None:
+	first = PositionRef(SourceIdentity("online:game-1"), "online:game-1:live:2:path-a", _AFTER_E4_FEN, 3)
+	newer = PositionRef(first.source_id, first.cursor_id, first.fen, 4)
+
+	assert first != newer
+	assert first.same_analysis_target(newer)
+
+
+def test_analysis_target_identity_includes_source_and_history_location() -> None:
+	position = PositionRef(SourceIdentity("online:game-1"), "online:game-1:ply:2:path-a", _AFTER_E4_FEN, 3)
+	same_fen_other_game = PositionRef(SourceIdentity("online:game-2"), position.cursor_id, position.fen, 3)
+	same_fen_other_history = PositionRef(position.source_id, "online:game-1:ply:4:path-b", position.fen, 3)
+
+	assert not position.same_analysis_target(same_fen_other_game)
+	assert not position.same_analysis_target(same_fen_other_history)
+
+
 def test_workspace_source_binding_keeps_source_ports_and_intent_immutable() -> None:
 	class Reader:
 		pass

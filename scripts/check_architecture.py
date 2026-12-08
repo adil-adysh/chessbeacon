@@ -426,6 +426,11 @@ def check_source_boundaries(sources: Mapping[str, str]) -> list[ArchitectureViol
 		try:
 			imports = _import_targets(source, module_name)
 			if _is_ui_path(normalized_path):
+				for line, name in _ui_sound_classification_calls(source):
+					violations.append(ArchitectureViolation(
+						"ui-sound-classification", normalized_path,
+						f"UI code must route semantic moves through the shared sound presenter, not {name}().", line,
+					))
 				for line, field in _private_state_mutations(source):
 					violations.append(ArchitectureViolation(
 						"ui-state-mutation", normalized_path,
@@ -509,6 +514,21 @@ def check_source_boundaries(sources: Mapping[str, str]) -> list[ArchitectureViol
 			"import-cycle", path, f"Internal module import cycle detected: {closed_cycle}."
 		))
 	return violations
+
+
+def _ui_sound_classification_calls(source: str) -> list[tuple[int, str]]:
+	"""Keep chess move-to-cue mapping out of individual dialogs."""
+	tree = ast.parse(source)
+	classifier_names = {"_cue_for_move", "plan_move_sounds"}
+	return [
+		(node.lineno, node.func.attr if isinstance(node.func, ast.Attribute) else node.func.id)
+		for node in ast.walk(tree)
+		if isinstance(node, ast.Call)
+		and (
+			(isinstance(node.func, ast.Name) and node.func.id in classifier_names)
+			or (isinstance(node.func, ast.Attribute) and node.func.attr in classifier_names)
+		)
+	]
 
 
 def check_workspace_contracts(sources: Mapping[str, str]) -> list[ArchitectureViolation]:

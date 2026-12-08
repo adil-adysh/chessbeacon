@@ -27,6 +27,7 @@ from ..application.position_sources import (
 	OfficialBroadcastPositionSource,
 	SpectatorPositionSource,
 )
+from ..application.sound_events import FeedbackOrigin, SoundCue
 from ..application.workspace import (
 	DisplayPosition,
 	PositionRef,
@@ -89,6 +90,7 @@ from ..presentation.history_controls import project_history_controls
 from ..presentation.inspection import describe_inspection
 from ..presentation.move_speech import Verbosity, describe_move, format_history_move
 from ..presentation.position_subject import last_move_of_display
+from ..presentation.sound_feedback_service import SoundFeedbackService
 from ..presentation.spectator_live import plan_spectator_live_announcement
 from ..presentation.speech import (
 	AnnouncementCategory,
@@ -167,12 +169,14 @@ class WatchLiveDialog(wx.Dialog):
 		speech: SpeechCoordinator | None = None,
 		analysis_job_manager: AnalysisJobManager | None = None,
 		cache: LichessDataCache | None = None,
+		sound_feedback: SoundFeedbackService | None = None,
 	):
 		super().__init__(parent, title="ChessBeacon — Watch Live", size=(760, 640))
 		self._account_guard = account_guard
 		self._engine_settings = engine_settings
 		self._speech = speech or SpeechCoordinator()
 		self._analysis_job_manager = analysis_job_manager or AnalysisJobManager()
+		self._sound_feedback = sound_feedback
 		self._service = TournamentDiscoveryService(LichessTournamentClient(cache=cache))
 		self._tournaments = []
 		self._games: list[TournamentGame] = []
@@ -181,6 +185,7 @@ class WatchLiveDialog(wx.Dialog):
 		self._tournament_request_id: int | None = None
 		self._watcher: WatchGameDialog | None = None
 		self._closing = False
+		self._defer_live_render = False
 		layout = wx.BoxSizer(wx.VERTICAL)
 		heading = wx.StaticText(self, label="Choose a live tournament, then choose a game in progress")
 		heading.SetName("Watch Live tournament instructions")
@@ -398,6 +403,7 @@ class WatchLiveDialog(wx.Dialog):
 			self._engine_settings,
 			self._speech,
 			analysis_job_manager=self._analysis_job_manager,
+			sound_feedback=self._sound_feedback,
 		)
 		self._watcher = watcher
 		try:
@@ -457,6 +463,7 @@ class WatchGameDialog(wx.Dialog):
 		analysis_job_manager: AnalysisJobManager | None = None,
 		on_retry_broadcast: Callable[[], None] | None = None,
 		broadcast_session: BroadcastRoundSession | None = None,
+		sound_feedback: SoundFeedbackService | None = None,
 	):
 		title = "Watch Official Broadcast Game" if broadcast_game is not None else "Watch Lichess Game"
 		super().__init__(parent, title=title, size=(1120, 760), style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER)
@@ -467,7 +474,9 @@ class WatchGameDialog(wx.Dialog):
 		)
 		self._speech = speech or SpeechCoordinator()
 		self._broadcast_mode = broadcast_game is not None
+		self._sound_feedback = sound_feedback
 		self._broadcast_session = broadcast_session
+		self._broadcast_connection_status = "Waiting for official broadcast PGN updates."
 		self._unsubscribe_broadcast_session: Callable[[], None] = lambda: None
 		self._on_retry_broadcast = on_retry_broadcast
 		self._speech_session_id = f"spectator-{game_id}-{uuid4().hex}"
@@ -513,6 +522,7 @@ class WatchGameDialog(wx.Dialog):
 		self._analysis_move_origin: str | None = None
 		self._view_snapshot_override: ViewSnapshot | None = None
 		self._branch_analysis_auto = False
+		self._defer_live_render = False
 		self._analysis_mode_state = InteractionModeState(InteractionMode.VIEW)
 		self._unsubscribe_policy_revision = self._account_guard.policy_service.subscribe_revision_changes(
 			self._on_policy_revision_changed
@@ -808,6 +818,10 @@ class WatchGameDialog(wx.Dialog):
 		snapshot = broadcast_game_snapshot(game)
 		previous = self._last_snapshot
 		was_displaying_live = previous is not None and self._is_displaying_live_source()
+		try:
+			displayed_before = self.cursor.view.position_id
+		except RuntimeError:
+			displayed_before = None
 		history = SpectatorHistory(game.fens, game.uci_moves, None)
 		installed = (
 			self.cursor.replace_snapshot_with_history(snapshot, history)
@@ -822,8 +836,39 @@ class WatchGameDialog(wx.Dialog):
 		self._spectator_history = history
 		self._pgn_text = game.pgn
 		self._last_snapshot = snapshot
-		self._render_position()
+		if (
+			self._sound_feedback is not None
+			and previous is not None
+			and not authoritative_correction
+			and game.uci_moves[: len(previous.history_moves)] == previous.history_moves
+		):
+			moves = game.uci_moves[len(previous.history_moves):]
+			if moves:
+				board = BoardState(previous.fen)
+				records = tuple(board.push_uci(uci) for uci in moves)
+				self._sound_feedback.moves(
+					self._speech_session_id,
+					records,
+					origin=FeedbackOrigin.LIVE,
+					confirmed=True,
+					pinned=not was_displaying_live,
+					move_ids=tuple(
+						f"{game.game_id}:ply:{previous.turns + i + 1}:{uci}"
+						for i, uci in enumerate(moves)
+					),
+				)
+		if displayed_before != self.cursor.view.position_id:
+			self._render_position()
+		else:
+			self._update_game_info(snapshot)
+			self._update_history_controls()
 		self.status_info.SetLabel("Validated live broadcast PGN history is available through the latest update.")
+		if snapshot.status not in (None, "started", "created") and self._sound_feedback is not None:
+			self._sound_feedback.cue(
+				self._speech_session_id,
+				SoundCue.GAME_COMPLETED,
+				event_id=f"result:{game.game_id}:{snapshot.status}:{snapshot.winner}",
+			)
 		if previous is None:
 			self._announce(
 				f"Official broadcast game loaded. {game.white} versus {game.black}. Latest available position: move "
@@ -867,6 +912,7 @@ class WatchGameDialog(wx.Dialog):
 		retry_connecting: bool = False,
 	) -> None:
 		if self._broadcast_mode and not self._closing:
+			self._broadcast_connection_status = status
 			self.connection_info.SetLabel(f"Broadcast connection: {status}")
 			if self.retry_broadcast_button is not None:
 				show_retry = retry_available or retry_connecting
@@ -884,9 +930,12 @@ class WatchGameDialog(wx.Dialog):
 			self.status_info.SetLabel("PGN does not contain the latest confirmed position. History remains unavailable.")
 			return
 		self.status_info.SetLabel("Validated PGN history is available through the latest confirmed position.")
-		self._render_position()
+		if not getattr(self, "_defer_live_render", False):
+			self._render_position()
 
 	def _poll_stream(self, _event: wx.TimerEvent) -> None:
+		if self._closing:
+			return
 		connection = self.session.connection_state
 		reconnected = (
 			self._last_connection is SpectatorConnectionState.RECONNECTING
@@ -902,11 +951,56 @@ class WatchGameDialog(wx.Dialog):
 		if batch:
 			previous = self._last_snapshot
 			was_displaying_live = previous is not None and self._is_displaying_live_source()
-			for snapshot in batch:
-				self.cursor.update_live(snapshot)
+			try:
+				displayed_before = self.cursor.view.position_id
+			except RuntimeError:
+				displayed_before = None
+			self._defer_live_render = True
+			accepted_batch = self.cursor.update_live_batch(tuple(batch))
+			self._defer_live_render = False
+			if not accepted_batch:
+				batch = []
+			else:
 				self._ensure_position_source()
-				self._last_snapshot = snapshot
-			latest = batch[-1]
+				latest = accepted_batch[-1]
+				self._last_snapshot = latest
+		if batch:
+			if self._sound_feedback is not None and previous is not None:
+				new_moves = (
+					latest.history_moves[len(previous.history_moves):]
+					if latest.history_moves[: len(previous.history_moves)] == previous.history_moves
+					else ()
+				)
+				if new_moves:
+					board = BoardState(previous.fen)
+					records = tuple(board.push_uci(uci) for uci in new_moves)
+					self._sound_feedback.moves(
+						self._speech_session_id,
+						records,
+						origin=FeedbackOrigin.CATCH_UP if reconnected else FeedbackOrigin.LIVE,
+						confirmed=True,
+						pinned=not was_displaying_live,
+						move_ids=tuple(
+							f"{latest.game_id}:ply:{previous.turns + i + 1}:{uci}"
+							for i, uci in enumerate(new_moves)
+						),
+					)
+				elif latest.turns == previous.turns + 1 and latest.last_move:
+					board = BoardState(previous.fen)
+					try:
+						record = board.push_uci(latest.last_move)
+					except ValueError:
+						pass
+					else:
+						self._sound_feedback.moves(
+							self._speech_session_id,
+							(record,),
+							origin=FeedbackOrigin.CATCH_UP if reconnected else FeedbackOrigin.LIVE,
+							confirmed=True,
+							pinned=not was_displaying_live,
+							move_ids=(f"{latest.game_id}:ply:{latest.turns}:{latest.last_move}",),
+						)
+			self._defer_live_render = True
 			if (
 				not self.cursor.view.history_available
 				and latest.history_fens
@@ -920,7 +1014,12 @@ class WatchGameDialog(wx.Dialog):
 						"Validated stream move history is available through the latest confirmed position."
 					)
 			self._reconcile_export_history()
-			self._render_position()
+			self._defer_live_render = False
+			if displayed_before != self.cursor.view.position_id:
+				self._render_position()
+			else:
+				self._update_game_info(latest)
+				self._update_history_controls()
 			if previous is None:
 				self._announce(
 					f"Game loaded. {self._player_label(latest.white, 'White')} versus "
@@ -973,6 +1072,15 @@ class WatchGameDialog(wx.Dialog):
 				result_text = format_online_result(
 					self._last_snapshot.status, self._last_snapshot.winner
 				)
+				if self._sound_feedback is not None:
+					self._sound_feedback.cue(
+						self._speech_session_id,
+						SoundCue.GAME_COMPLETED,
+						event_id=(
+							f"result:{self._last_snapshot.game_id}:"
+							f"{self._last_snapshot.status}:{self._last_snapshot.winner}"
+						),
+					)
 			announcement = plan_spectator_connection_announcement(
 				self._last_connection.value if self._last_connection is not None else None,
 				connection.value,
@@ -990,10 +1098,13 @@ class WatchGameDialog(wx.Dialog):
 					revision=self._connection_revision,
 				)
 			self._last_connection = connection
-		status = connection.value.replace("_", " ")
-		if connection is SpectatorConnectionState.CONNECTED:
-			status += " and synchronized" if self.session.synchronized else " and awaiting the first confirmed position"
-		self.connection_info.SetLabel(f"Spectator connection: {status}")
+		if self._broadcast_mode:
+			self.connection_info.SetLabel(f"Broadcast connection: {self._broadcast_connection_status}")
+		else:
+			status = connection.value.replace("_", " ")
+			if connection is SpectatorConnectionState.CONNECTED:
+				status += " and synchronized" if self.session.synchronized else " and awaiting the first confirmed position"
+			self.connection_info.SetLabel(f"Spectator connection: {status}")
 
 	@staticmethod
 	def _player_label(player, color: str) -> str:
@@ -1168,23 +1279,7 @@ class WatchGameDialog(wx.Dialog):
 			)
 		snapshot = self._last_snapshot
 		if snapshot is not None:
-			clock_text = self._clock_text(snapshot)
-			if snapshot.status in (None, "started", "created"):
-				status_label = "In progress"
-			elif snapshot.status == "finished":
-				status_label = "Finished"
-			else:
-				status_label = format_online_result(snapshot.status, snapshot.winner)
-			tc_label = (
-				f"Official broadcast game {snapshot.game_id}"
-				if self._broadcast_mode
-				else (self._time_control or snapshot.speed or "Time control unavailable")
-			)
-			self.game_info.SetLabel(
-				f"{self._player_label(snapshot.white, 'White')} versus {self._player_label(snapshot.black, 'Black')}"
-				f" | {tc_label}"
-				f" | {status_label}{clock_text}"
-			)
+			self._update_game_info(snapshot)
 		apply_display_projection(
 			self._board_view(),
 			display,
@@ -1198,6 +1293,25 @@ class WatchGameDialog(wx.Dialog):
 		self._update_history_controls()
 		self._update_engine_analysis_controls()
 		self.save_pgn_button.Enable(self._spectator_history is not None)
+
+	def _update_game_info(self, snapshot: SpectatorSnapshot) -> None:
+		clock_text = self._clock_text(snapshot)
+		if snapshot.status in (None, "started", "created"):
+			status_label = "In progress"
+		elif snapshot.status == "finished":
+			status_label = "Finished"
+		else:
+			status_label = format_online_result(snapshot.status, snapshot.winner)
+		tc_label = (
+			f"Official broadcast game {snapshot.game_id}"
+			if self._broadcast_mode
+			else (self._time_control or snapshot.speed or "Time control unavailable")
+		)
+		self.game_info.SetLabel(
+			f"{self._player_label(snapshot.white, 'White')} versus {self._player_label(snapshot.black, 'Black')}"
+			f" | {tc_label}"
+			f" | {status_label}{clock_text}"
+		)
 
 	def _update_engine_analysis_controls(self) -> None:
 		if not hasattr(self, "stop_analysis_button"):
@@ -1376,6 +1490,19 @@ class WatchGameDialog(wx.Dialog):
 	def _on_view_position_changed(self) -> None:
 		if self._closing or not hasattr(self, "engine_results"):
 			return
+		if (
+			getattr(self, "_variation_navigator", None) is not None
+			or getattr(self, "_view_snapshot_override", None) is not None
+			or (
+				getattr(self, "_analysis_branch", None) is not None
+				and getattr(getattr(self, "_analysis_mode_state", None), "mode", None)
+				is InteractionMode.ANALYZE
+			)
+		):
+			# The cursor notification describes the live source, which may advance while
+			# the user is inspecting a pinned variation, branch, or historical position.
+			# Workspace navigation and correction handlers own invalidation of those views.
+			return
 		if hasattr(self, "analysis_modes"):
 			self.analysis_modes.clear_exploration_lines()
 		self._analysis_result = None
@@ -1391,7 +1518,8 @@ class WatchGameDialog(wx.Dialog):
 			"Analyzing the new position" if self.engine_controller.auto_analysis_enabled
 			else "Position changed. Start analysis to inspect this position."
 		)
-		self._render_position()
+		if not getattr(self, "_defer_live_render", False):
+			self._render_position()
 
 	def _on_square_button(self, coordinate: str) -> None:
 		self._focus_square(coordinate)
@@ -1445,6 +1573,13 @@ class WatchGameDialog(wx.Dialog):
 			finally:
 				dialog.Destroy()
 		result = self.workspace_session.dispatch(BoardCommand("move", move.uci()))
+		if result.accepted and result.move is not None and self._sound_feedback is not None:
+			self._sound_feedback.moves(
+				self._speech_session_id,
+				(result.move,),
+				origin=FeedbackOrigin.HYPOTHETICAL,
+				move_ids=(f"branch:{branch.source_position_id}:{branch.current_node_id}",),
+			)
 		if result.message:
 			self._announce(result.message, category=AnnouncementCategory.USER_REQUESTED)
 
@@ -1547,6 +1682,9 @@ class WatchGameDialog(wx.Dialog):
 		if command.kind is CommandKind.HELP:
 			self._announce(format_command_help(command.argument, available_topics=_SPECTATOR_HELP_TOPICS))
 			return True
+		if command.kind is CommandKind.ANNOUNCE_POSITION_STATUS:
+			self._announce_live_position_status()
+			return True
 		if (
 			command.category is not None
 			and command.category is not CommandCategory.GAME_INFORMATION
@@ -1559,8 +1697,24 @@ class WatchGameDialog(wx.Dialog):
 		return self._run_workspace_command(BoardCommand(name, argument))
 
 	def _run_workspace_command(self, command: BoardCommand) -> bool:
+		viewer = self._variation_navigator
+		previous_ply = viewer.current_ply if viewer is not None else None
 		result = self.workspace_session.dispatch(command)
 		self._present_command_result(result)
+		if (
+			self._sound_feedback is not None
+			and viewer is not None
+			and viewer.current_ply != previous_ply
+			and command.name in {"analysis_next_line", "analysis_prev_line"}
+		):
+			move = viewer.current_move()
+			if move is not None:
+				self._sound_feedback.moves(
+					self._speech_session_id,
+					(move,),
+					origin=FeedbackOrigin.VARIATION,
+					move_ids=(f"variation-navigation:{uuid4().hex}",),
+				)
 		return result.accepted
 
 	def _present_command_result(self, result: CommandResult) -> None:
@@ -2077,6 +2231,7 @@ class WatchGameDialog(wx.Dialog):
 			self._announce("Earlier game history is unavailable.")
 			return False
 		self._leave_variation()
+		self._play_history_navigation_sound()
 		self._render_position()
 		self._announce_view()
 		return True
@@ -2087,6 +2242,7 @@ class WatchGameDialog(wx.Dialog):
 			self._announce("No later position is available in the exported game history.")
 			return False
 		self._leave_variation()
+		self._play_history_navigation_sound()
 		self._render_position()
 		self._announce_view()
 		return True
@@ -2123,6 +2279,16 @@ class WatchGameDialog(wx.Dialog):
 			return True
 		self._announce("Live position is unavailable.")
 		return False
+
+	def _play_history_navigation_sound(self) -> None:
+		move = self.cursor.last_move_record
+		if self._sound_feedback is not None and move is not None:
+			self._sound_feedback.moves(
+				self._speech_session_id,
+				(move,),
+				origin=FeedbackOrigin.HISTORY,
+				move_ids=(f"manual-history:{uuid4().hex}",),
+			)
 
 	def _announce_view(self) -> None:
 		view = self.cursor.view
@@ -2195,6 +2361,51 @@ class WatchGameDialog(wx.Dialog):
 			f"White {white}. Black {black}.",
 			kind=FeedbackKind.USER_QUERY,
 		)
+
+	def _announce_live_position_status(self) -> None:
+		if self._last_snapshot is None or not self.cursor.position_available:
+			self._announce("No confirmed game position is available yet.", kind=FeedbackKind.USER_QUERY)
+			return
+		view = self.cursor.view
+		snapshot = self._last_snapshot
+		latest_board = BoardState(snapshot.fen).board
+		latest_move = latest_board.fullmove_number
+		if self._broadcast_mode and self._broadcast_session is not None:
+			connection = self._broadcast_session.snapshot().state.value.replace("_", " ")
+		else:
+			connection = self.session.connection_state.value.replace("_", " ")
+		if connection == "connected" and self.session.synchronized:
+			connection_text = "The stream is connected and synchronized."
+		elif self.session.synchronized:
+			connection_text = f"The stream is {connection}; the last position is confirmed."
+		else:
+			connection_text = f"The stream is {connection}; synchronization is not confirmed."
+		if self._variation_navigator is not None:
+			position_text = (
+				f"Viewing an engine variation at ply {self._variation_navigator.current_ply}; "
+				f"the latest confirmed game position is move {latest_move}. Use live to return."
+			)
+		elif self._analysis_branch is not None and self._analysis_mode_state.mode is InteractionMode.ANALYZE:
+			position_text = (
+				f"Viewing a hypothetical analysis branch; the latest confirmed game position is move {latest_move}. "
+				"Use live to return."
+			)
+		elif self._view_snapshot_override is not None:
+			position_text = (
+				f"Viewing a saved position; the latest confirmed game position is move {latest_move}. Use live to return."
+			)
+		elif view.following_live:
+			position_text = (
+				f"Following the latest confirmed position, move {view.full_move_number}, "
+				f"{view.side_to_move} to move."
+			)
+		else:
+			position_text = (
+				f"Reviewing move {view.full_move_number}, {view.side_to_move} to move, "
+				f"{view.plies_behind_live} plies behind the latest confirmed position, move {latest_move}. "
+				"Use live to return."
+			)
+		self._announce(f"{position_text} {connection_text}", kind=FeedbackKind.USER_QUERY)
 
 	def _cycle_piece(self, symbol: str, *, reverse: bool) -> None:
 		board = self._display_board.board

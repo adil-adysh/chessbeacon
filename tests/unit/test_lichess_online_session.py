@@ -308,6 +308,66 @@ def test_controller_rejects_stale_online_snapshot_revisions() -> None:
 	assert controller.fen == second.fen
 
 
+def test_online_clock_only_snapshot_keeps_board_identity_and_does_not_notify_position() -> None:
+	controller = ChessController()
+	controller.begin_online_game("game-1")
+	session = OnlineGameSession(FakeAPI(), "me", controller)
+	session.apply_event(game_full())
+	assert controller.apply_online_snapshot(session.snapshot) is True
+	notifications = []
+	controller.subscribe_position_changes(lambda: notifications.append(controller.fen))
+	board = controller.board
+	first = session.snapshot
+	session.apply_event(
+		{"type": "gameState", "moves": "", "wtime": 299000, "btime": 298000, "status": "started"}
+	)
+	assert session.snapshot.revision > first.revision
+	assert controller.apply_online_snapshot(session.snapshot) is True
+	assert controller.board is board
+	assert notifications == []
+
+	session.apply_event(
+		{"type": "gameState", "moves": "e2e4", "wtime": 299000, "btime": 298000, "status": "started"}
+	)
+	assert controller.apply_online_snapshot(session.snapshot) is True
+	assert controller.fen == session.snapshot.fen
+	assert notifications == [session.snapshot.fen]
+
+
+def test_online_metadata_snapshot_does_not_notify_position_change_or_clear_selection() -> None:
+	controller = ChessController()
+	controller.begin_online_game("game-1")
+	session = OnlineGameSession(FakeAPI(), "me", controller)
+	session.apply_event(game_full())
+	controller.apply_online_snapshot(session.snapshot)
+	changes = []
+	controller.subscribe_position_changes(lambda: changes.append(controller.fen))
+	controller.select_move_origin("e2")
+	selection = controller.move_origin
+
+	session.apply_event({"type": "gameState", "moves": "", "wtime": 299000, "btime": 300000, "status": "started"})
+	assert controller.apply_online_snapshot(session.snapshot) is True
+
+	assert controller.fen == session.snapshot.fen
+	assert controller.move_origin == selection == "e2"
+	assert changes == []
+
+
+def test_online_new_move_notifies_position_change_once() -> None:
+	controller = ChessController()
+	controller.begin_online_game("game-1")
+	session = OnlineGameSession(FakeAPI(), "me", controller)
+	session.apply_event(game_full())
+	controller.apply_online_snapshot(session.snapshot)
+	changes = []
+	controller.subscribe_position_changes(lambda: changes.append(controller.fen))
+
+	session.apply_event({"type": "gameState", "moves": "e2e4", "wtime": 299000, "btime": 300000, "status": "started"})
+	assert controller.apply_online_snapshot(session.snapshot) is True
+
+	assert changes == [session.snapshot.fen]
+
+
 def test_reconnected_game_full_keeps_revisions_monotonic_for_controller() -> None:
 	controller = ChessController()
 	controller.begin_online_game("game-1")

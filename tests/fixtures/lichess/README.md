@@ -33,3 +33,4 @@ Deterministic synthetic payloads covering protocol edge cases, error/exceptional
 | `broadcast_corrected_pgn.pgn` | Authoritative round PGN correcting a divergent move in an earlier broadcast stream update. |
 | `broadcast_custom_fen_and_missing_meta.pgn` | Broadcast PGN with `[Variant "From Position"]`, `[FEN]`, `[SetUp "1"]`, multi-block `{ [%eval] } { comment } { [%clk] }` annotations, `[Round "4.12"]`, and minimal metadata. |
 | `board_game_full_and_state.ndjson` | Board API `gameFull` (millisecond `clock.initial`/`increment`, `aiLevel` opponent) and `gameState` (`wtime`/`btime`/`winc`/`binc`, `wdraw`/`bdraw`, terminal `status`). |
+| `game_stream_revision_only_and_duplicate.ndjson` | Synthetic spectator sequence with an initial position, a duplicated move event, two confirmed moves, and newer clock snapshots at unchanged positions. |

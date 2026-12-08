@@ -3,6 +3,7 @@ from __future__ import annotations
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
+from hashlib import sha256
 
 import chess
 
@@ -59,6 +60,8 @@ class SpectatorCursor:
 		self._viewed_ply: int | None = None
 		self._listeners: list[Callable[[], None]] = []
 		self._source_listeners: list[Callable[[], None]] = []
+		self._navigation_listeners: list[Callable[[], None]] = []
+		self._correction_listeners: list[Callable[[int], None]] = []
 
 	@property
 	def view(self) -> SpectatorView:
@@ -70,7 +73,9 @@ class SpectatorCursor:
 			ply = live.turns if following_live else self._viewed_ply
 			fen = live.fen if following_live or not self._history_available else self._fens[ply]
 			board = chess.Board(fen)
-			position_id = f"{self.game_id}:{ply}:{fen}"
+			history_prefix = " ".join(self._moves[:ply]) if self._history_available else ""
+			history_id = sha256(history_prefix.encode("ascii")).hexdigest()[:16]
+			position_id = f"{self.game_id}:{ply}:{history_id}:{fen}"
 			return SpectatorView(
 				fen=fen,
 				ply=ply,
@@ -134,6 +139,23 @@ class SpectatorCursor:
 					self._source_listeners.remove(listener)
 
 		return unsubscribe
+
+	def subscribe_navigation_changes(self, listener: Callable[[], None]) -> Callable[[], None]:
+		"""Subscribe to explicit user history navigation, not incoming live updates."""
+		with self._lock:
+			self._navigation_listeners.append(listener)
+		return lambda: self._remove_listener(self._navigation_listeners, listener)
+
+	def subscribe_history_corrections(self, listener: Callable[[int], None]) -> Callable[[], None]:
+		"""Subscribe to authoritative corrections and their first changed ply."""
+		with self._lock:
+			self._correction_listeners.append(listener)
+		return lambda: self._remove_listener(self._correction_listeners, listener)
+
+	def _remove_listener(self, listeners: list, listener: Callable) -> None:
+		with self._lock:
+			if listener in listeners:
+				listeners.remove(listener)
 
 	def load_pgn(self, text: str, *, expected_fen: str) -> bool:
 		try:
@@ -203,22 +225,21 @@ class SpectatorCursor:
 			if previous is not None and snapshot.revision < previous.revision:
 				return False
 			before = self._current_position_id_locked()
+			old_moves = self._moves
+			shared_prefix = 0
+			while (
+				shared_prefix < len(old_moves)
+				and shared_prefix < len(new_moves)
+				and old_moves[shared_prefix] == new_moves[shared_prefix]
+				and self._fens[shared_prefix + 1] == new_fens[shared_prefix + 1]
+			):
+				shared_prefix += 1
 			if self._viewed_ply is not None:
-				old_fens = self._fens
-				old_moves = self._moves
-				shared_prefix = 0
-				while (
-					shared_prefix < len(old_moves)
-					and shared_prefix < len(new_moves)
-					and old_moves[shared_prefix] == new_moves[shared_prefix]
-					and old_fens[shared_prefix + 1] == new_fens[shared_prefix + 1]
-				):
-					shared_prefix += 1
 				if self._viewed_ply > shared_prefix:
 					if (
-						self._viewed_ply < len(old_fens)
+						self._viewed_ply < len(self._fens)
 						and self._viewed_ply < len(new_fens)
-						and old_fens[self._viewed_ply] == new_fens[self._viewed_ply]
+						and self._fens[self._viewed_ply] == new_fens[self._viewed_ply]
 					):
 						pass
 					else:
@@ -232,25 +253,47 @@ class SpectatorCursor:
 			after = self._current_position_id_locked()
 			listeners = tuple(self._listeners) if before != after else ()
 			source_listeners = tuple(self._source_listeners)
+			correction_listeners = (
+				tuple(self._correction_listeners)
+				if previous is not None and old_moves != new_moves
+				else ()
+			)
 		self._notify(listeners)
 		self._notify(source_listeners)
+		for listener in correction_listeners:
+			listener(shared_prefix)
 		return True
 
-	def update_live(self, snapshot: SpectatorSnapshot) -> None:
-		if snapshot.game_id != self.game_id:
-			raise ValueError("Spectator snapshot belongs to a different game")
-		BoardState(snapshot.fen)
+	def update_live(self, snapshot: SpectatorSnapshot) -> bool:
+		return bool(self.update_live_batch((snapshot,)))
+
+	def update_live_batch(self, snapshots: tuple[SpectatorSnapshot, ...]) -> tuple[SpectatorSnapshot, ...]:
+		"""Apply an ordered UI batch atomically and notify each subscriber at most once."""
+		if not snapshots:
+			return ()
+		for snapshot in snapshots:
+			if snapshot.game_id != self.game_id:
+				raise ValueError("Spectator snapshot belongs to a different game")
+			BoardState(snapshot.fen)
 		with self._lock:
 			before = self._current_position_id_locked()
-			previous = self._snapshot
-			if previous is not None and self._history_available and snapshot.revision > previous.revision:
-				self._extend_history_locked(previous, snapshot)
-			self._snapshot = snapshot
+			accepted: list[SpectatorSnapshot] = []
+			for snapshot in snapshots:
+				previous = self._snapshot
+				if previous is not None and (
+					snapshot.revision <= previous.revision or snapshot.turns < previous.turns
+				):
+					continue
+				if previous is not None and self._history_available:
+					self._extend_history_locked(previous, snapshot)
+				self._snapshot = snapshot
+				accepted.append(snapshot)
 			after = self._current_position_id_locked()
-			listeners = tuple(self._listeners) if before != after else ()
-			source_listeners = tuple(self._source_listeners)
+			listeners = tuple(self._listeners) if accepted and before != after else ()
+			source_listeners = tuple(self._source_listeners) if accepted else ()
 		self._notify(listeners)
 		self._notify(source_listeners)
+		return tuple(accepted)
 
 	def previous_move(self) -> bool:
 		with self._lock:
@@ -267,7 +310,9 @@ class SpectatorCursor:
 			before = self._current_position_id_locked()
 			self._viewed_ply = current - 1
 			listeners = tuple(self._listeners) if before != self._current_position_id_locked() else ()
+			navigation_listeners = tuple(self._navigation_listeners)
 		self._notify(listeners)
+		self._notify(navigation_listeners)
 		return True
 
 	def next_move(self) -> bool:
@@ -285,7 +330,9 @@ class SpectatorCursor:
 			before = self._current_position_id_locked()
 			self._viewed_ply = current + 1
 			listeners = tuple(self._listeners) if before != self._current_position_id_locked() else ()
+			navigation_listeners = tuple(self._navigation_listeners)
 		self._notify(listeners)
+		self._notify(navigation_listeners)
 		return True
 
 	def first_position(self) -> bool:
@@ -295,7 +342,9 @@ class SpectatorCursor:
 			before = self._current_position_id_locked()
 			self._viewed_ply = 0
 			listeners = tuple(self._listeners) if before != self._current_position_id_locked() else ()
+			navigation_listeners = tuple(self._navigation_listeners)
 		self._notify(listeners)
+		self._notify(navigation_listeners)
 		return True
 
 	def latest_position(self) -> bool:
@@ -306,7 +355,9 @@ class SpectatorCursor:
 			before = self._current_position_id_locked()
 			self._viewed_ply = ply
 			listeners = tuple(self._listeners) if before != self._current_position_id_locked() else ()
+			navigation_listeners = tuple(self._navigation_listeners)
 		self._notify(listeners)
+		self._notify(navigation_listeners)
 		return True
 
 	def return_to_live(self) -> bool:
@@ -316,7 +367,9 @@ class SpectatorCursor:
 			before = self._current_position_id_locked()
 			self._viewed_ply = None
 			listeners = tuple(self._listeners) if before != self._current_position_id_locked() else ()
+			navigation_listeners = tuple(self._navigation_listeners)
 		self._notify(listeners)
+		self._notify(navigation_listeners)
 		return True
 
 	def _extend_history_locked(self, previous: SpectatorSnapshot, current: SpectatorSnapshot) -> None:
@@ -344,7 +397,9 @@ class SpectatorCursor:
 			return None
 		ply = self._snapshot.turns if self._viewed_ply is None else self._viewed_ply
 		fen = self._current_fen_locked()
-		return f"{self.game_id}:{ply}:{fen}"
+		history_prefix = " ".join(self._moves[:ply]) if self._history_available else ""
+		history_id = sha256(history_prefix.encode("ascii")).hexdigest()[:16]
+		return f"{self.game_id}:{ply}:{history_id}:{fen}"
 
 	@staticmethod
 	def _notify(listeners: tuple[Callable[[], None], ...]) -> None:
@@ -371,8 +426,11 @@ class SpectatorAnalysisPositionSource:
 		self._lock = threading.RLock()
 		self._analysis_fen: str | None = None
 		self._analysis_position_id: str | None = None
+		self._analysis_anchor_ply: int | None = None
 		self._listeners: list[Callable[[], None]] = []
 		self._unsubscribe_cursor = cursor.subscribe_position_changes(self._on_cursor_changed)
+		self._unsubscribe_navigation = cursor.subscribe_navigation_changes(self._on_navigation)
+		self._unsubscribe_correction = cursor.subscribe_history_corrections(self._on_history_correction)
 
 	@property
 	def context(self) -> GameContext:
@@ -421,16 +479,41 @@ class SpectatorAnalysisPositionSource:
 				return
 			self._analysis_fen = fen
 			self._analysis_position_id = position_id
+			self._analysis_anchor_ply = self._cursor.view.ply if fen is not None else None
 			listeners = tuple(self._listeners)
 		self._notify(listeners)
 
 	def close(self) -> None:
 		self._unsubscribe_cursor()
+		self._unsubscribe_navigation()
+		self._unsubscribe_correction()
 
 	def _on_cursor_changed(self) -> None:
 		with self._lock:
+			if self._analysis_fen is not None:
+				return
+			listeners = tuple(self._listeners)
+		self._notify(listeners)
+
+	def _on_navigation(self) -> None:
+		with self._lock:
+			if self._analysis_fen is None:
+				return
 			self._analysis_fen = None
 			self._analysis_position_id = None
+			self._analysis_anchor_ply = None
+			listeners = tuple(self._listeners)
+		self._notify(listeners)
+
+	def _on_history_correction(self, first_changed_ply: int) -> None:
+		with self._lock:
+			if self._analysis_fen is None or self._analysis_anchor_ply is None:
+				return
+			if self._analysis_anchor_ply < first_changed_ply:
+				return
+			self._analysis_fen = None
+			self._analysis_position_id = None
+			self._analysis_anchor_ply = None
 			listeners = tuple(self._listeners)
 		self._notify(listeners)
 

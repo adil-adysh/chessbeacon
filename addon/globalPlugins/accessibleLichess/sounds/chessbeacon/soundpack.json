@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "events": {
+    "move": "move.wav",
+    "capture": "capture.wav",
+    "castle": "castle.wav",
+    "promotion": "promotion.wav",
+    "check": "check.wav",
+    "game_start": "game_start.wav",
+    "game_completed": "game_completed.wav",
+    "victory": "victory.wav",
+    "defeat": "defeat.wav",
+    "draw": "draw.wav",
+    "illegal_move": "illegal_move.wav",
+    "low_time": "low_time.wav"
+  }
+}

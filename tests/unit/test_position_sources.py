@@ -35,7 +35,10 @@ from globalPlugins.accessibleLichess.accessible_lichess.policies.capabilities im
 from globalPlugins.accessibleLichess.accessible_lichess.policies.service import PolicyRequest, PolicyService
 from globalPlugins.accessibleLichess.accessible_lichess.sessions.models import SessionAction
 from globalPlugins.accessibleLichess.accessible_lichess.sessions.offline import OfflineGameSession
-from globalPlugins.accessibleLichess.accessible_lichess.sessions.spectator import SpectatorCursor
+from globalPlugins.accessibleLichess.accessible_lichess.sessions.spectator import (
+	SpectatorAnalysisPositionSource,
+	SpectatorCursor,
+)
 
 START = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
 AFTER_E4 = "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1"
@@ -371,6 +374,22 @@ def test_online_adapter_preserves_server_revision_live_follow_and_request_identi
 	source.close()
 
 
+def test_online_clock_update_refreshes_revision_without_position_notification() -> None:
+	session = OnlineGameSession(FakeAPI(), "me")
+	session.apply_event(game_full())
+	source = OnlineGamePositionSource(session, game_id="game-1")
+	changes = []
+	source.subscribe_position_changes(changes.append)
+	initial = source.current_position
+
+	session.apply_event({"type": "gameState", "moves": "", "wtime": 299000, "btime": 300000, "status": "started"})
+
+	assert source.current_position.revision > initial.revision
+	assert source.current_position.same_analysis_target(initial)
+	assert changes == []
+	source.close()
+
+
 def test_online_adapter_rejects_real_moves_outside_play_mode() -> None:
 	session = OnlineGameSession(FakeAPI(), "me")
 	session.apply_event(game_full())
@@ -441,6 +460,8 @@ def test_spectator_and_broadcast_adapters_share_navigation_but_not_move_submissi
 	assert source.default_mode_intent is InteractionMode.VIEW
 	assert source.play_ready is False
 	assert source.history_state.following_live is True
+	analysis_source = SpectatorAnalysisPositionSource(cursor, PolicyService())
+	assert source.current_position.cursor_id == analysis_source.position_id
 	assert source.previous_position() is True
 	assert source.current_position.fen == AFTER_E4
 	assert source.history_state.following_live is False
@@ -451,10 +472,12 @@ def test_spectator_and_broadcast_adapters_share_navigation_but_not_move_submissi
 	assert source.current_position.cursor_id == changes[0].cursor_id
 	assert source.return_to_live() is True
 	assert source.current_position.fen == after_nf3
-	assert len(changes) == 3
+	assert source.current_position.revision == 8
+	assert len(changes) == 2
 	unsubscribe()
 	cursor.previous_move()
-	assert len(changes) == 3
+	assert len(changes) == 2
+	analysis_source.close()
 	source.close()
 
 

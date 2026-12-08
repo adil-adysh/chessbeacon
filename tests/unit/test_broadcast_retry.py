@@ -441,6 +441,87 @@ def test_watch_game_initial_render_uses_initialized_engine_service():
 	assert dlg.stop_analysis_button.IsEnabled() is False
 
 
+def test_watch_game_position_listener_handles_early_initial_snapshot():
+	dlg = spectator_dialogs.WatchGameDialog.__new__(spectator_dialogs.WatchGameDialog)
+	dlg._closing = False
+	dlg.engine_results = sys.modules["wx"].ListBox()
+	dlg._analysis_result = None
+	dlg._analysis_mode_state = SimpleNamespace(mode=None)
+	dlg.engine_controller = SimpleNamespace(auto_analysis_enabled=False)
+	dlg.analysis_status = sys.modules["wx"].StaticText()
+	renders = []
+	dlg._render_position = lambda: renders.append(True)
+
+	dlg._on_view_position_changed()
+
+	assert renders == [True]
+
+
+def test_live_source_advance_preserves_selected_engine_variation():
+	dlg = spectator_dialogs.WatchGameDialog.__new__(spectator_dialogs.WatchGameDialog)
+	dlg._closing = False
+	dlg.engine_results = sys.modules["wx"].ListBox()
+	dlg.engine_results.Set(["candidate"])
+	dlg._analysis_result = object()
+	dlg._analysis_mode_state = SimpleNamespace(mode=None)
+	dlg.analysis_modes = SimpleNamespace(clear_exploration_lines=lambda: None)
+	dlg._pending_engine_action = None
+	dlg._variation_navigator = object()
+	dlg._variation_from_branch = False
+	dlg._variation_root_fen = "root fen"
+	dlg._variation_root_position_id = "root position"
+	dlg.engine_controller = SimpleNamespace(auto_analysis_enabled=False)
+	dlg.analysis_status = sys.modules["wx"].StaticText()
+	renders = []
+	dlg._render_position = lambda: renders.append(True)
+
+	dlg._on_view_position_changed()
+
+	assert dlg._variation_navigator is not None
+	assert dlg._variation_root_fen == "root fen"
+	assert dlg._analysis_result is not None
+	assert dlg.engine_results._items == ["candidate"]
+	assert renders == []
+
+
+def test_spectator_sync_command_reports_following_or_review_distance():
+	dlg = spectator_dialogs.WatchGameDialog.__new__(spectator_dialogs.WatchGameDialog)
+	dlg._last_snapshot = SimpleNamespace(fen="rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 41")
+	dlg._broadcast_mode = False
+	dlg._broadcast_session = None
+	dlg.session = SimpleNamespace(connection_state=SimpleNamespace(value="connected"), synchronized=True)
+	dlg._variation_navigator = None
+	dlg._analysis_branch = None
+	dlg._analysis_mode_state = SimpleNamespace(mode=None)
+	dlg._view_snapshot_override = None
+	spoken = []
+	dlg._announce = lambda text, **_kw: spoken.append(text)
+
+	dlg.cursor = SimpleNamespace(
+		position_available=True,
+		view=SimpleNamespace(
+			following_live=True,
+			full_move_number=41,
+			side_to_move="white",
+			plies_behind_live=0,
+		),
+	)
+	dlg._announce_live_position_status()
+	assert "Following the latest confirmed position, move 41, white to move." in spoken[-1]
+	assert "connected and synchronized" in spoken[-1]
+
+	dlg.cursor.view = SimpleNamespace(
+		following_live=False,
+		full_move_number=40,
+		side_to_move="black",
+		plies_behind_live=3,
+	)
+	dlg._announce_live_position_status()
+	assert "Reviewing move 40, black to move, 3 plies behind" in spoken[-1]
+	assert "latest confirmed position, move 41" in spoken[-1]
+	assert "Use live to return" in spoken[-1]
+
+
 def test_watch_dialog_retry_button_lifecycle():
 	wx_mod = sys.modules["wx"]
 	dlg = spectator_dialogs.WatchGameDialog.__new__(spectator_dialogs.WatchGameDialog)
@@ -467,6 +548,29 @@ def test_watch_dialog_retry_button_lifecycle():
 
 	dlg.set_broadcast_connection_status("Connected.", retry_available=False, retry_connecting=False)
 	assert dlg.retry_broadcast_button.IsShown() is False
+
+
+def test_broadcast_poll_does_not_replace_round_stream_connection_status():
+	wx_mod = sys.modules["wx"]
+	dlg = spectator_dialogs.WatchGameDialog.__new__(spectator_dialogs.WatchGameDialog)
+	dlg._broadcast_mode = True
+	dlg._closing = False
+	dlg.connection_info = wx_mod.StaticText()
+	dlg.retry_broadcast_button = None
+	dlg._on_retry_broadcast = None
+	dlg.set_broadcast_connection_status("Disconnected.", retry_available=True, retry_connecting=False)
+
+	connected = SimpleNamespace(value="connected")
+	dlg._last_connection = connected
+	dlg.session = SimpleNamespace(connection_state=connected, synchronized=True)
+	dlg.stream = None
+	dlg._last_snapshot = None
+	dlg._connection_revision = 0
+	dlg._sound_feedback = None
+
+	dlg._poll_stream(None)
+
+	assert dlg.connection_info.GetLabel() == "Broadcast connection: Disconnected."
 
 
 def test_broadcast_rejects_shorter_stale_pgn_history(monkeypatch):
@@ -687,6 +791,65 @@ def test_browser_keyboard_enter_and_escape_follow_list_and_page_semantics(monkey
 	assert calls == ["round"]
 
 
+def test_watching_game_keeps_browser_on_games_page_while_viewer_is_modal(monkeypatch):
+	dlg = _make_bare_broadcast_dialog()
+	game = _make_game("game-1")
+	dlg._games = {game.game_id: game}
+	dlg._visible_games = (game,)
+	dlg._preferences = None
+	dlg.game_list = SimpleNamespace(GetSelection=lambda: 0)
+	dlg._controller.set_games((game,))
+	dlg._controller.highlight_game(game.game_id)
+	dlg._controller.open_round("round-1")
+	assert dlg._controller.state.navigation.page.value == "games"
+
+	page_seen_by_viewer = []
+
+	class Viewer:
+		def set_broadcast_connection_status(self, *_args, **_kwargs):
+			pass
+
+		def ShowModal(self):
+			page_seen_by_viewer.append(dlg._controller.state.navigation.page.value)
+
+		def Destroy(self):
+			pass
+
+	dlg._viewer_factory = lambda *_args: Viewer()
+	monkeypatch.setattr(broadcast_dialog, "_restore_modal_focus", lambda *_args: None)
+
+	dlg._watch_selected_game()
+
+	assert page_seen_by_viewer == ["games"]
+	assert dlg._controller.state.navigation.page.value == "games"
+
+
+def test_first_arriving_game_is_selected_and_watchable(monkeypatch):
+	dlg = _make_bare_broadcast_dialog()
+	first = _make_game("game-1")
+	second = _make_game("game-2")
+	dlg._active_round_id = "round-1"
+	dlg.game_list = sys.modules["wx"].ListBox()
+	dlg._game_rows = AccessibleListAdapter(dlg.game_list)
+	dlg.watch_button = sys.modules["wx"].Button()
+	dlg.game_details_button = sys.modules["wx"].Button()
+	dlg.previous_game_button = sys.modules["wx"].Button()
+	dlg.next_game_button = sys.modules["wx"].Button()
+	dlg._set_round_connection_status = lambda *_args, **_kwargs: None
+
+	dlg._on_round_session_snapshot(SimpleNamespace(
+		round_id="round-1",
+		games={first.game_id: first, second.game_id: second},
+		state=SimpleNamespace(value="connected"),
+	))
+
+	assert dlg.game_list.GetSelection() == 0
+	assert dlg._game_rows.selected_id() == "game-1"
+	assert dlg._controller.state.game_selection.highlighted_id == "game-1"
+	assert dlg.watch_button.IsEnabled()
+	assert dlg.game_details_button.IsEnabled()
+
+
 def test_official_broadcasts_dialog_reconnecting_preserves_last_confirmed_state(monkeypatch) -> None:
 	_ensure_fake_wx_and_nvda()
 
@@ -826,6 +989,7 @@ def test_watch_dialog_batches_midgame_stream_burst_into_single_announcement() ->
 	dlg = spectator_dialogs.WatchGameDialog.__new__(spectator_dialogs.WatchGameDialog)
 	dlg._broadcast_mode = False
 	dlg._closing = False
+	dlg._sound_feedback = None
 	dlg.session = session
 	dlg.cursor = SpectatorCursor("24WZaDdO")
 	dlg.stream = FakeStream(snapshots)
