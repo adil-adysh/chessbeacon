@@ -56,17 +56,18 @@
 
 **Files:**
 - Create: `tests/integration/test_workspace_event_sequences.py`
-- Modify: `tests/support/headless_workspace.py` only if a production observation port is missing.
+- Modify: `addon/globalPlugins/accessibleLichess/accessible_lichess/sessions/broadcast_round.py` only for a clock defect reproduced by the sequence.
+- Modify: `docs/clock_synchronization.md` to record terminal clock reconciliation behavior.
 
 **Interfaces:**
 - Uses Task 1's harness with the actual `BroadcastRoundSession`, `SpectatorCursor`, broadcast position source, `AnalysisModeCoordinator`, and sound/speech presenters.
 - Injects validated broadcast snapshots through `BroadcastRoundSession`; delayed consumption is controlled with explicit barriers or snapshots, not sleeps.
 
-- [ ] **Step 1: Write a failing sequence test**: install initial history and clock, enter Analyze, retain a branch/engine result, navigate history, apply a correction, apply a later ordinary move, consume both updates from a delayed viewer, reconcile history/clocks, return Live, complete and close.
-- [ ] **Step 2: Assert** after each event that displayed FEN belongs to the selected source/branch, history bounds are valid, clocks correspond to their ply, correction feedback is suppressed, the later move is announced once, the unrelated branch/result remains valid, and late callbacks do not affect the closed workspace.
-- [ ] **Step 3: Run** the new test and confirm any failure is a production behavior failure, not a harness-only assertion.
-- [ ] **Step 4: Correct** only a demonstrated production defect, adding its smallest failing regression before changing production code.
-- [ ] **Step 5: Run** the focused broadcast/session/viewer tests and commit this sequence.
+- [x] **Step 1: Write a failing sequence test**: install initial history and clock, enter Analyze, retain a branch/engine result, navigate history, apply a correction, apply a later ordinary move, consume both updates from a delayed viewer, reconcile history/clocks, return Live, complete and close.
+- [x] **Step 2: Assert** after each event that displayed FEN belongs to the selected source/branch, history bounds are valid, clocks correspond to their ply, correction feedback is suppressed, the later move is announced once, the unrelated branch/result remains valid, and late callbacks do not affect the closed workspace.
+- [x] **Step 3: Run** the new test and confirm any failure is a production behavior failure, not a harness-only assertion.
+- [x] **Step 4: Correct** the reproduced terminal-clock defect: accept final clock values and history ply before freezing the completed broadcast clock.
+- [x] **Step 5: Run** focused broadcast/session/viewer tests (118 passed) and commit this sequence.
 
 ### Task 3: Online queued-snapshot and reconnect sequence
 

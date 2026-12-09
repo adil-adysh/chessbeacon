@@ -400,10 +400,7 @@ class BroadcastRoundSession:
 		if not isinstance(game_id, str):
 			return
 		clock = self._clocks.get(game_id)
-		if getattr(game, "result", None) not in (None, "*"):
-			if clock is not None:
-				clock.finish()
-			return
+		completed = getattr(game, "result", None) not in (None, "*")
 		white_centiseconds = getattr(game, "white_clock_centiseconds", None)
 		black_centiseconds = getattr(game, "black_clock_centiseconds", None)
 		moves = tuple(getattr(game, "uci_moves", ()))
@@ -414,7 +411,9 @@ class BroadcastRoundSession:
 			and moves[: len(previous_moves)] == previous_moves
 		)
 		if white_centiseconds is None and black_centiseconds is None:
-			if clock is not None and new_move:
+			if completed and clock is not None:
+				clock.finish()
+			elif clock is not None and new_move:
 				clock.mark_stale()
 			return
 		if clock is None:
@@ -428,11 +427,17 @@ class BroadcastRoundSession:
 		)
 		fen_parts = getattr(game, "fen", "").split()
 		turn = fen_parts[1] if len(fen_parts) > 1 else None
-		active_color = (
-			("white" if turn == "w" else "black")
-			if new_move and turn in {"w", "b"}
-			else prior.active_color if prior is not None and prior.running is True else None
-		)
+		active_color = None
+		if not completed:
+			if new_move and turn in {"w", "b"}:
+				active_color = "white" if turn == "w" else "black"
+			elif prior is not None and prior.running is True:
+				active_color = prior.active_color
+		running = False if completed else (
+				True
+				if active_color is not None and (new_move or prior is not None and prior.running is True)
+				else None
+			)
 		received_at = getattr(event, "received_at", None) if event is not None else None
 		if not isinstance(received_at, (int, float)) or isinstance(received_at, bool):
 			received_at = self._clock()
@@ -446,13 +451,19 @@ class BroadcastRoundSession:
 				revision=getattr(game, "revision", self._revision),
 				measurement_id=measurement_id,
 				received_at=float(received_at),
-				running=True if active_color is not None and (new_move or prior is not None and prior.running is True) else None,
+				running=running,
 				source=ClockSource.OFFICIAL_BROADCAST,
-				freshness=ClockFreshness.ESTIMATED if active_color is not None else ClockFreshness.RETAINED,
+				freshness=(
+					ClockFreshness.ESTIMATED
+					if active_color is not None or completed
+					else ClockFreshness.RETAINED
+				),
 				history_ply=len(moves),
 				precision_ms=10,
 			)
 		)
+		if completed:
+			clock.finish()
 
 	def _mark_clocks_stale_locked(self, *, reconnecting: bool = False) -> None:
 		for clock in self._clocks.values():
