@@ -1200,13 +1200,22 @@ class WatchGameDialog(wx.Dialog):
 			if connection is SpectatorConnectionState.CONNECTED:
 				status += " and synchronized" if self.session.synchronized else " and awaiting the first confirmed position"
 			self.connection_info.SetLabel(f"Spectator connection: {status}")
-		if self._last_snapshot is not None and monotonic() - self._last_clock_render_at >= 1.0:
-			self._last_clock_render_at = monotonic()
-			self._update_game_info(self._last_snapshot)
+		self._refresh_clock_presentation()
 		if not self._broadcast_mode and (
 			not self.cursor.position_available or self.cursor.view.history_reconciliation_required
 		):
 			self._request_history_reconciliation()
+
+	def _refresh_clock_presentation(self) -> None:
+		"""Refresh a running clock label without rebuilding the board or changing source state."""
+		snapshot = self._last_snapshot
+		if snapshot is None:
+			return
+		now = monotonic()
+		if now - self._last_clock_render_at < 1.0:
+			return
+		self._last_clock_render_at = now
+		self._update_game_info(snapshot)
 
 	@staticmethod
 	def _player_label(player, color: str) -> str:
@@ -1852,31 +1861,37 @@ class WatchGameDialog(wx.Dialog):
 			and command.category is not CommandCategory.GAME_INFORMATION
 			and command.kind not in {CommandKind.BOARD, CommandKind.PIECES, CommandKind.SCAN}
 		):
-			return self.workspace_session.dispatch(command)
+			return self._run_workspace_command(command)
 		raise ValueError("That command is unavailable in the read-only spectator workspace.")
 
 	def _execute_semantic_action(self, name: str, argument: str | None = None) -> bool:
 		return self._run_workspace_command(BoardCommand(name, argument))
 
 	def _run_workspace_command(self, command: BoardCommand) -> bool:
-		viewer = self._variation_navigator
-		previous_ply = viewer.current_ply if viewer is not None else None
 		result = self.workspace_session.dispatch(command)
-		self._present_command_result(result)
-		if (
-			self._sound_feedback is not None
-			and viewer is not None
-			and viewer.current_ply != previous_ply
-			and command.name in {"analysis_next_line", "analysis_prev_line"}
-		):
-			move = viewer.current_move()
-			if move is not None:
+		navigation_commands = {
+			"analysis_parent", "analysis_undo", "analysis_redo", "analysis_branch",
+			"analysis_prev_line", "analysis_next_line",
+		}
+		if result.accepted and result.move is not None and command.name in navigation_commands:
+			backward = command.name in {"analysis_parent", "analysis_undo", "analysis_prev_line"}
+			text = format_navigation_move(result.move, backward=backward)
+			if result.message:
+				text += f" {result.message}"
+			self._announce(text)
+			if self._sound_feedback is not None:
 				self._sound_feedback.moves(
 					self._speech_session_id,
-					(move,),
-					origin=FeedbackOrigin.VARIATION,
-					move_ids=(f"variation-navigation:{uuid4().hex}",),
+					(result.move,),
+					origin=(
+						FeedbackOrigin.VARIATION
+						if command.name in {"analysis_prev_line", "analysis_next_line"}
+						else FeedbackOrigin.HYPOTHETICAL
+					),
+					move_ids=(f"spectator-navigation:{uuid4().hex}",),
 				)
+		else:
+			self._present_command_result(result)
 		return result.accepted
 
 	def _present_command_result(self, result: CommandResult) -> None:

@@ -99,7 +99,8 @@
 - [x] Add a session-owned reconciliation state machine with bounded backoff, `Retry-After`, generation fencing, one in-flight fetch and close cancellation.
 - [x] Drive retries from the dialog timer so an initial failure or reconciliation failure can retry without another stream event; keep export and PGN parsing on a worker.
 - [x] Verify a returned PGN against the current authoritative snapshot before applying and reject stale callbacks.
-- [ ] Add a headless dialog-adapter test for no-event retry success, 429 timing, close during fetch and close while retrying; current tests cover the session policy and generation fence.
+- [x] Add production-adapter regressions for retry scheduling without another stream event, stale export rejection against the latest live FEN, and default Lichess 429 cooldown.
+- [ ] Verify a scheduled retry successfully installs history and cancellation while closing during fetch or while waiting to retry.
 
 ### Task 6: Remote clock display lifecycle (P1)
 
@@ -108,7 +109,7 @@
 - [x] Refresh spectator and broadcast clock labels on a presentation-only interval without rendering the board; use existing one-second online clock timer.
 - [x] Keep historical values paused and prevent real-game clock labels on branches and engine variations.
 - [x] Re-anchor broadcast estimates after authoritative correction, mark old observations stale when corrected clock data is missing, and stop at game completion/close.
-- [ ] Add a fake-timer integration test for quiet-stream labels, focus, speech and workspace position revision; current unit tests cover the clock projections and correction model.
+- [x] Add a fake-clock `_poll_stream` test for quiet-stream label refresh interval, focus, speech suppression and unchanged spectator cursor position/revision. The label projection itself is stubbed, so changing displayed clock values remain unverified.
 - [ ] Run synchronized and presentation clock tests with fake monotonic time.
 
 ### Task 7: Semantic operation parity, navigation feedback, and sound lifecycle (P2)
@@ -116,8 +117,10 @@
 **Files:** `application/board_workspace.py`, command/reference and UI adapters, navigation/sound presentation, `application/sound_coordinator.py`, `ui/sound_player.py`, tests.
 
 - [ ] Build a complete executable operation capability/adapter matrix; current tests and code inspection do not prove every typed, keyboard, native and programmatic path equivalent.
+- [x] Route typed workspace commands through the shared command runner and compare typed/shortcut/native PGN previous/next outcomes plus engine-line wording/sound origins across workspace and spectator dialog adapters.
 - [x] Standardize forward/backward source-history wording in PGN, online and spectator callbacks; a formatter test verifies direction and moving color.
-- [ ] Verify branch and engine-line wording, focus, and sound preference across all source adapters; current behavior remains partially adapter-specific.
+- [x] Verify typed/shortcut/native engine-line wording and variation sound origin at the workspace and spectator dialog presenter boundaries using deterministic command outcomes.
+- [ ] Verify branch navigation and engine-line feedback from real workspace results, focus restoration, sound preferences across source adapters, and installed NVDA speech behavior.
 - [x] Add workspace cancellation to queued sound events and reject late callbacks after workspace close.
 - [ ] Re-read preference changes at playback and safely interrupt active NVDA audio if supported; current sound events retain preference snapshot and active playback is not interrupted.
 - [x] Test queued sound removal, late-event rejection, queue saturation and result priority with fake players; close-during-active playback and playback failures remain unverified.
@@ -130,6 +133,6 @@
 - [x] Revisit prior CB-01â€“14 residuals and document the previous report's remaining engine, offline/PGN ownership, accessibility, and failure-isolation limits without claiming a full re-audit.
 - [x] Verify official current game-stream delay and broadcast-stream PGN semantics from the Lichess API spec; no authenticated or mutating API request was made.
 - [ ] Build a broader production-components headless integration harness; this phase adds deterministic source/session/UI-adapter regressions, not a general harness.
-- [x] Run full pytest, Ruff, architecture, Pyright, SCons and package validation; record exact skips and manual NVDA limitations.
+- [x] Run full pytest, Ruff, architecture, Pyright, SCons and package validation after the final parity/retry/clock changes; record exact skips and manual NVDA limitations (1,502 passed, 3 skipped).
 - [x] Link the exact prior NVDA acceptance checklist and explicitly state actual installed runtime behavior was not exercised.
 - [x] Review `git diff --check`, commit the verified work to the authorized current `main` checkout, and report branch/commit; push only if separately requested.

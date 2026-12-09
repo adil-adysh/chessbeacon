@@ -511,6 +511,326 @@ def test_broadcast_viewer_replays_skipped_correction_before_later_normal_update(
 	]
 
 
+def test_history_retry_is_scheduled_by_poll_timer_without_another_stream_event(monkeypatch):
+	from globalPlugins.accessibleLichess.accessible_lichess.lichess.spectator_stream import (
+		SpectatorConnectionState,
+	)
+	from globalPlugins.accessibleLichess.accessible_lichess.sessions.spectator import SpectatorCursor
+
+	now = [0.0]
+	threads = []
+
+	class FakeThread:
+		def __init__(self, *, target, args, name, daemon):
+			self.target = target
+			self.args = args
+			self.name = name
+			self.daemon = daemon
+			self.started = False
+			threads.append(self)
+
+		def start(self):
+			self.started = True
+
+	class EmptyStream:
+		terminal_reason = None
+
+		def get_snapshot(self, timeout=0):
+			return None
+
+	monkeypatch.setattr(spectator_dialogs, "monotonic", lambda: now[0])
+	monkeypatch.setattr(spectator_dialogs.threading, "Thread", FakeThread)
+
+	dlg = spectator_dialogs.WatchGameDialog.__new__(spectator_dialogs.WatchGameDialog)
+	dlg._closing = False
+	dlg._broadcast_mode = False
+	dlg.cursor = SpectatorCursor("retry001")
+	dlg.session = SimpleNamespace(
+		connection_state=SpectatorConnectionState.CONNECTED,
+		synchronized=True,
+	)
+	dlg.stream = EmptyStream()
+	dlg._last_connection = SpectatorConnectionState.CONNECTED
+	dlg._last_snapshot = None
+	dlg._connection_revision = 0
+	dlg._last_clock_render_at = float("-inf")
+	dlg.status_info = sys.modules["wx"].StaticText()
+	dlg.connection_info = sys.modules["wx"].StaticText()
+	dlg._poll_stream(None)
+	assert len(threads) == 1
+	first_generation = threads[0].args[0]
+	assert dlg.cursor.history_reconciliation.fail(first_generation, now=now[0])
+
+	now[0] = 0.99
+	dlg._poll_stream(None)
+	assert len(threads) == 1
+	now[0] = 1.0
+	dlg._poll_stream(None)
+
+	assert len(threads) == 2
+	assert threads[1].args[0] == first_generation + 1
+	assert all(thread.started for thread in threads)
+
+
+def test_spectator_export_is_validated_against_latest_live_position_before_install(monkeypatch):
+	from globalPlugins.accessibleLichess.accessible_lichess.chess_core.board import BoardState
+	from globalPlugins.accessibleLichess.accessible_lichess.lichess.spectator import SpectatorPlayer
+	from globalPlugins.accessibleLichess.accessible_lichess.lichess.spectator_stream import SpectatorSnapshot
+	from globalPlugins.accessibleLichess.accessible_lichess.sessions.spectator import (
+		SpectatorCursor,
+		parse_spectator_history,
+	)
+
+	game_id = "retry002"
+	start_fen = BoardState().fen
+	after_e4 = BoardState()
+	after_e4.push_uci("e2e4")
+	after_e5 = BoardState(after_e4.fen)
+	after_e5.push_uci("e7e5")
+	current = SpectatorSnapshot(
+		game_id,
+		after_e5.fen,
+		start_fen,
+		2,
+		"started",
+		"e7e5",
+		SpectatorPlayer(),
+		SpectatorPlayer(),
+		"standard",
+		None,
+		False,
+		None,
+		None,
+		None,
+		4,
+	)
+
+	cursor = SpectatorCursor(game_id)
+	assert cursor.update_live(current)
+	generation = cursor.history_reconciliation.begin(0.0)
+	assert generation is not None
+	dlg = spectator_dialogs.WatchGameDialog.__new__(spectator_dialogs.WatchGameDialog)
+	dlg._closing = False
+	dlg.cursor = cursor
+	dlg._last_snapshot = current
+	dlg._spectator_history = None
+	dlg._time_control = None
+	dlg.status_info = sys.modules["wx"].StaticText()
+	dlg._render_position = lambda: None
+	monkeypatch.setattr(spectator_dialogs, "monotonic", lambda: 5.0)
+	stale_history = parse_spectator_history('[Event "Old export"]\n\n1. e4 *\n')
+
+	dlg._export_loaded('[Event "Old export"]\n\n1. e4 *\n', stale_history, generation)
+
+	assert cursor.view.fen == current.fen
+	assert cursor.view.history_available is False
+	assert cursor.view.history_reconciliation_required is True
+	assert cursor.history_reconciliation.state.value == "waiting_for_retry"
+
+
+def test_history_export_rate_limit_uses_lichess_default_cooldown(monkeypatch):
+	from accessible_lichess.lichess.client import LichessRateLimitError
+	from globalPlugins.accessibleLichess.accessible_lichess.sessions.spectator import SpectatorCursor
+
+	now = [100.0]
+	monkeypatch.setattr(spectator_dialogs, "monotonic", lambda: now[0])
+	dlg = spectator_dialogs.WatchGameDialog.__new__(spectator_dialogs.WatchGameDialog)
+	def rate_limited_export(_game_id):
+		raise LichessRateLimitError(None)
+
+	dlg._client = SimpleNamespace(export_pgn=rate_limited_export)
+	dlg.session = SimpleNamespace(game_id="retry003")
+	dlg.cursor = SpectatorCursor("retry003")
+	generation = dlg.cursor.history_reconciliation.begin(now[0])
+	assert generation is not None
+	dlg._load_export(generation)
+
+	assert dlg.cursor.history_reconciliation.state.value == "waiting_for_retry"
+	assert dlg.cursor.history_reconciliation.retry_at == 160.0
+
+
+def test_quiet_stream_clock_refresh_updates_only_the_label_projection(monkeypatch):
+	from accessible_lichess.lichess.spectator import SpectatorPlayer
+	from accessible_lichess.lichess.spectator_stream import SpectatorConnectionState, SpectatorSnapshot
+	from accessible_lichess.sessions.spectator import SpectatorCursor
+
+	now = [0.0]
+	monkeypatch.setattr(spectator_dialogs, "monotonic", lambda: now[0])
+	fen = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
+	snapshot = SpectatorSnapshot(
+		"clock001", fen, fen, 0, "started", None,
+		SpectatorPlayer(), SpectatorPlayer(), "blitz", None, False, None, None, None, 4,
+	)
+	cursor = SpectatorCursor("clock001")
+	assert cursor.update_live(snapshot)
+	updates = []
+	focus = object()
+
+	class EmptyStream:
+		terminal_reason = None
+
+		def get_snapshot(self, timeout=0):
+			return None
+
+	dlg = spectator_dialogs.WatchGameDialog.__new__(spectator_dialogs.WatchGameDialog)
+	dlg._closing = False
+	dlg._broadcast_mode = True
+	dlg._broadcast_connection_status = "connected"
+	dlg.cursor = cursor
+	dlg.stream = EmptyStream()
+	dlg.session = SimpleNamespace(
+		connection_state=SpectatorConnectionState.CONNECTED,
+		synchronized=True,
+	)
+	dlg._last_connection = SpectatorConnectionState.CONNECTED
+	dlg._last_snapshot = snapshot
+	dlg._last_clock_render_at = 0.0
+	dlg._connection_revision = 0
+	dlg._focused_square = focus
+	dlg._sound_feedback = None
+	dlg.connection_info = sys.modules["wx"].StaticText()
+	dlg._update_game_info = updates.append
+	dlg._announce = lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("clock ticks must not speak"))
+	dlg._render_position = lambda: (_ for _ in ()).throw(AssertionError("clock ticks must not render the board"))
+	position_before = cursor.view.position_id
+	revision_before = cursor.view.revision
+
+	for tick in (0.5, 1.0, 1.5, 2.0):
+		now[0] = tick
+		dlg._poll_stream(None)
+
+	assert updates == [snapshot, snapshot]
+	assert cursor.view.position_id == position_before
+	assert cursor.view.revision == revision_before
+	assert dlg._focused_square is focus
+
+
+def test_engine_line_navigation_feedback_matches_typed_shortcut_and_native_button(monkeypatch):
+	from accessible_lichess.application.commands import CommandResult, NavigationEffect, parse_board_command
+	from accessible_lichess.application.sound_events import FeedbackOrigin
+	from accessible_lichess.chess_core.board import BoardState
+	from accessible_lichess.controller.keyboard import KeyGesture, map_board_gesture
+	monkeypatch.setitem(sys.modules, "config", SimpleNamespace(conf={}))
+	from accessible_lichess.ui import workspace_dialog
+
+	monkeypatch.setattr(spectator_dialogs.wx, "NOT_FOUND", -1, raising=False)
+	record = BoardState().push_uci("g1f3")
+
+	def invoke(adapter: str):
+		spoken = []
+		sounds = []
+
+		class FakeWorkspace:
+			def dispatch(self, command):
+				assert command.name == "analysis_prev_line"
+				return CommandResult(
+					True,
+					True,
+					"Position 0 of 3 in this engine line.",
+					navigation_effect=NavigationEffect.CHANGED,
+					move=record,
+				)
+
+		dlg = SimpleNamespace(
+			workspace_session=FakeWorkspace(),
+			_last_command_presentation=None,
+			_speech_session_id=f"line-{adapter}",
+			_announce=spoken.append,
+			_present_command_result=lambda result: spoken.append(result.message),
+			_sound_feedback=SimpleNamespace(
+				moves=lambda workspace_id, moves, **kwargs: sounds.append(
+					(workspace_id, moves, kwargs["origin"])
+				)
+			),
+		)
+		dlg._run_workspace_command = lambda command: workspace_dialog.ChessDialog._run_workspace_command(dlg, command)
+		if adapter == "typed":
+			accepted = workspace_dialog.ChessDialog._execute_command(dlg, parse_board_command("prev line"))
+		elif adapter == "keyboard":
+			action = map_board_gesture(
+				KeyGesture("A", shift=True, alt=True),
+				board_focused=True,
+				command_focused=False,
+			)
+			assert action is not None and action.workspace_command is not None
+			accepted = dlg._run_workspace_command(action.workspace_command)
+		else:
+			accepted = workspace_dialog.ChessDialog._execute_semantic_action(dlg, "analysis_prev_line")
+		return accepted, spoken, [(items, origin) for _workspace, items, origin in sounds]
+
+	typed = invoke("typed")
+	keyboard = invoke("keyboard")
+	button = invoke("button")
+
+	assert typed == keyboard == button
+	assert typed[0] is True
+	assert typed[1] == ["Back. White knight from g1 to f3 undone. Position 0 of 3 in this engine line."]
+	assert typed[2] == [((record,), FeedbackOrigin.VARIATION)]
+
+
+def test_spectator_engine_line_navigation_uses_the_same_move_outcome_for_each_adapter():
+	from accessible_lichess.application.commands import CommandResult, NavigationEffect, parse_board_command
+	from accessible_lichess.application.sound_events import FeedbackOrigin
+	from accessible_lichess.chess_core.board import BoardState
+	from accessible_lichess.controller.keyboard import KeyGesture, map_board_gesture
+
+	record = BoardState().push_uci("g1f3")
+
+	def invoke(adapter: str):
+		spoken = []
+		sounds = []
+		class FakeWorkspace:
+			def dispatch(self, command):
+				assert command.name == "analysis_prev_line"
+				return CommandResult(
+					True,
+					True,
+					"Position 0 of 3 in this engine line.",
+					navigation_effect=NavigationEffect.CHANGED,
+					move=record,
+				)
+
+		dlg = SimpleNamespace(
+			workspace_session=FakeWorkspace(),
+			_speech_session_id=f"spectator-line-{adapter}",
+			_announce=spoken.append,
+			_present_command_result=lambda result: spoken.append(result.message),
+			_sound_feedback=SimpleNamespace(
+				moves=lambda workspace_id, moves, **kwargs: sounds.append(
+					(workspace_id, moves, kwargs["origin"])
+				)
+			),
+		)
+		dlg._run_workspace_command = lambda command: spectator_dialogs.WatchGameDialog._run_workspace_command(
+			dlg, command
+		)
+		if adapter == "typed":
+			accepted = spectator_dialogs.WatchGameDialog._execute_command(
+				dlg, parse_board_command("prev line")
+			)
+		elif adapter == "keyboard":
+			action = map_board_gesture(
+				KeyGesture("A", shift=True, alt=True),
+				board_focused=True,
+				command_focused=False,
+				spectator_mode=True,
+			)
+			assert action is not None and action.workspace_command is not None
+			accepted = dlg._run_workspace_command(action.workspace_command)
+		else:
+			accepted = spectator_dialogs.WatchGameDialog._execute_semantic_action(
+				dlg, "analysis_prev_line"
+			)
+		return accepted, spoken, [(items, origin) for _workspace, items, origin in sounds]
+
+	typed = invoke("typed")
+	keyboard = invoke("keyboard")
+	button = invoke("button")
+	assert typed == keyboard == button
+	assert typed[1] == ["Back. White knight from g1 to f3 undone. Position 0 of 3 in this engine line."]
+	assert typed[2] == [((record,), FeedbackOrigin.VARIATION)]
+
+
 def test_authoritative_broadcast_correction_does_not_announce_as_a_live_move():
 	from globalPlugins.accessibleLichess.accessible_lichess.lichess.broadcasts import (
 		broadcast_game_snapshot,

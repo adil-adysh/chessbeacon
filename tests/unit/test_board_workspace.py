@@ -665,6 +665,65 @@ def test_workspace_navigates_pgn_through_source_adapter_and_publishes_its_positi
 	source.close()
 
 
+@pytest.mark.parametrize(
+	("operation", "typed", "gesture"),
+	(
+		("previous_move", "prev", KeyGesture("A", shift=True)),
+		("next_move", "next", KeyGesture("D", shift=True)),
+	),
+)
+def test_pgn_history_semantics_match_typed_shortcut_and_native_control(
+	operation: str,
+	typed: str,
+	gesture: KeyGesture,
+) -> None:
+	from globalPlugins.accessibleLichess.accessible_lichess.application.commands import NavigationEffect
+
+	def invoke(adapter: str):
+		source = PGNReviewPositionSource(
+			PGNReview.from_text('[Event "Adapter parity"]\n\n1. e4 e5 *\n'),
+			source_id=f"pgn:{adapter}",
+		)
+		assert source.next_position()
+		changed = []
+		workspace, *_ = _workspace(
+			position_reader=source,
+			history_navigator=source,
+			on_source_position_changed=lambda command, position, following: changed.append(
+				(command.name, position.fen, following)
+			),
+		)
+		if adapter == "typed":
+			result = execute_board_command(typed, workspace.dispatch)
+		elif adapter == "keyboard":
+			key_action = map_board_gesture(gesture, board_focused=True, command_focused=False)
+			assert key_action is not None and key_action.workspace_command is not None
+			result = workspace.dispatch(key_action.workspace_command)
+		else:
+			# Native history buttons call the same semantic action with this command identity.
+			result = workspace.dispatch(BoardCommand(operation))
+		projection = (
+			result.accepted,
+			result.navigation_effect,
+			source.history_state.current_index,
+			source.current_position.fen,
+			changed,
+		)
+		source.close()
+		workspace.close()
+		return projection
+
+	typed_result = invoke("typed")
+	keyboard_result = invoke("keyboard")
+	button_result = invoke("native")
+
+	assert typed_result == keyboard_result == button_result
+	assert typed_result[0] is True
+	assert typed_result[1] is NavigationEffect.CHANGED
+	assert typed_result[2] == (0 if operation == "previous_move" else 2)
+	assert typed_result[4][0][0] == operation
+
+
 def test_source_navigation_restores_the_existing_branch_for_each_pgn_position() -> None:
 	from globalPlugins.accessibleLichess.accessible_lichess.chess_core.pgn import PGNReview
 

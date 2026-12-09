@@ -1546,7 +1546,7 @@ class ChessDialog(wx.Dialog):
 		elif kind is CommandKind.HELP:
 			self._announce(format_command_help(command.argument))
 			return True
-		return self.workspace_session.dispatch(command) if kind is not None else False
+		return self._run_workspace_command(command) if kind is not None else False
 
 	def _execute_semantic_action(self, name: str, argument: str | None = None) -> bool:
 		return self._run_workspace_command(BoardCommand(name, argument))
@@ -1559,7 +1559,28 @@ class ChessDialog(wx.Dialog):
 		if message and last is not None and last[0] == message and now - last[1] < 0.2:
 			return result.accepted
 		self._last_command_presentation = (message, now)
-		self._present_command_result(result)
+		if result.accepted and result.move is not None and command.name in {
+			"analysis_parent", "analysis_undo", "analysis_redo", "analysis_branch",
+			"analysis_prev_line", "analysis_next_line",
+		}:
+			backward = command.name in {"analysis_parent", "analysis_undo", "analysis_prev_line"}
+			text = format_navigation_move(result.move, backward=backward)
+			if result.message:
+				text += f" {result.message}"
+			self._announce(text)
+			if self._sound_feedback is not None:
+				self._sound_feedback.moves(
+					self._speech_session_id,
+					(result.move,),
+					origin=(
+						FeedbackOrigin.VARIATION
+						if command.name in {"analysis_prev_line", "analysis_next_line"}
+						else FeedbackOrigin.HYPOTHETICAL
+					),
+					move_ids=(f"workspace-navigation:{uuid4().hex}",),
+				)
+		else:
+			self._present_command_result(result)
 		return result.accepted
 
 	def _present_command_result(self, result: CommandResult) -> None:
