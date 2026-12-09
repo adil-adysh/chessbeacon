@@ -962,6 +962,30 @@ def test_spectator_engine_line_navigation_uses_the_same_move_outcome_for_each_ad
 	assert typed[2] == [((record,), FeedbackOrigin.VARIATION)]
 
 
+def test_typed_last_move_command_matches_spectator_keyboard_query():
+	from accessible_lichess.application.commands import parse_board_command
+	from accessible_lichess.controller.keyboard import KeyGesture, map_board_gesture
+
+	spoken = []
+	dlg = spectator_dialogs.WatchGameDialog.__new__(spectator_dialogs.WatchGameDialog)
+	dlg._announce_last_move = lambda: spoken.append("last move")
+	shortcut = map_board_gesture(
+		KeyGesture("L"),
+		board_focused=True,
+		command_focused=False,
+		spectator_mode=True,
+	)
+	assert shortcut is not None and shortcut.name == "announce_last_move"
+
+	accepted = spectator_dialogs.WatchGameDialog._execute_command(
+		dlg,
+		parse_board_command("last"),
+	)
+
+	assert accepted is True
+	assert spoken == ["last move"]
+
+
 def test_authoritative_broadcast_correction_does_not_announce_as_a_live_move():
 	from globalPlugins.accessibleLichess.accessible_lichess.lichess.broadcasts import (
 		broadcast_game_snapshot,

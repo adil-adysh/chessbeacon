@@ -1850,6 +1850,9 @@ class WatchGameDialog(wx.Dialog):
 		if command.kind is CommandKind.ANNOUNCE_POSITION_STATUS:
 			self._announce_live_position_status()
 			return True
+		if command.kind is CommandKind.ANNOUNCE_LAST_MOVE:
+			self._announce_last_move()
+			return True
 		if command.kind is CommandKind.ANNOUNCE_CLOCK:
 			self._announce_clock()
 			return True
