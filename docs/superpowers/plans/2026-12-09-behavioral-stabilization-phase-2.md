@@ -101,7 +101,7 @@
 - [x] Verify a returned PGN against the current authoritative snapshot before applying and reject stale callbacks.
 - [x] Add production-adapter regressions for retry scheduling without another stream event, stale export rejection against the latest live FEN, and default Lichess 429 cooldown.
 - [x] Verify a failed initial export is retried and successful history is installed without an intervening stream event.
-- [ ] Verify cancellation while closing during fetch or while waiting to retry.
+- [x] Verify dialog close cancels reconciliation while fetching or waiting to retry; fake-thread tests confirm close fences future generations (a blocked real network request was not exercised).
 
 ### Task 6: Remote clock display lifecycle (P1)
 
@@ -126,7 +126,7 @@
 - [x] Re-read sound preferences when queued playback begins; an integration regression verifies queued cues are dropped after mute.
 - [ ] Verify queued theme/volume changes and determine whether active NVDA audio can be interrupted safely; active playback is not currently interrupted.
 - [x] Test queued sound removal, late-event rejection, queue saturation and result priority with fake players; close-during-active playback and playback failures remain unverified.
-- [ ] Run all command, workspace, feedback, and audio tests.
+- [x] Run the full pytest suite, which includes command, workspace, feedback, and audio regressions.
 
 ### Task 8: Remaining audit, report, and package verification
 
@@ -135,6 +135,6 @@
 - [x] Revisit prior CB-01â€“14 residuals and document the previous report's remaining engine, offline/PGN ownership, accessibility, and failure-isolation limits without claiming a full re-audit.
 - [x] Verify official current game-stream delay and broadcast-stream PGN semantics from the Lichess API spec; no authenticated or mutating API request was made.
 - [ ] Build a broader production-components headless integration harness; this phase adds deterministic source/session/UI-adapter regressions, not a general harness.
-- [x] Run full pytest, Ruff, architecture, Pyright, SCons and package validation after the final parity/retry/clock/sound changes; record exact skips and manual NVDA limitations (1,512 passed, 3 skipped).
-- [x] Link the exact prior NVDA acceptance checklist and explicitly state actual installed runtime behavior was not exercised.
+- [x] Run full pytest, Ruff, architecture, Pyright, SCons and package validation after the final spectator metadata/correction, partial-history offset, clock ordering, and close-cancellation changes; record exact skips and manual NVDA limitations (1,523 passed, 3 skipped).
+- [x] Link the prior NVDA acceptance checklist and record the limited installed runtime smoke check (main-menu gesture only; no game board or updated archive).
 - [x] Review `git diff --check`, commit the verified work to the authorized current `main` checkout, and report branch/commit; push only if separately requested.

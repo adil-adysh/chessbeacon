@@ -161,7 +161,9 @@ class SpectatorSession:
 				initial_fen = parsed.initial_fen or (previous.initial_fen if previous else None)
 				if parsed.fen is None:
 					if previous is not None:
-						new_turns = parsed.turns if parsed.turns is not None else previous.turns
+						# A turn count without a FEN describes transport metadata, not a
+						# coherent new position. Keep the position ply until its FEN arrives.
+						new_turns = previous.turns
 						new_status = parsed.status if parsed.status is not None else previous.status
 						new_winner = parsed.winner if parsed.winner is not None else previous.winner
 						new_last_move = parsed.last_move or previous.last_move
@@ -170,6 +172,23 @@ class SpectatorSession:
 						new_variant = parsed.variant or previous.variant
 						new_speed = parsed.speed or previous.speed
 						new_rated = parsed.rated if parsed.rated is not None else previous.rated
+						reported_clock_ply = parsed.turns if parsed.turns is not None else previous.turns
+						clock_measurement = self._clock.measurement
+						clock_changed = (
+							(parsed.white_centiseconds is not None or parsed.black_centiseconds is not None)
+							and (
+								clock_measurement is None
+								or clock_measurement.history_ply != reported_clock_ply
+								or (
+									parsed.white_centiseconds is not None
+									and clock_measurement.white_ms != parsed.white_centiseconds * 10
+								)
+								or (
+									parsed.black_centiseconds is not None
+									and clock_measurement.black_ms != parsed.black_centiseconds * 10
+								)
+							)
+						)
 						if (
 							initial_fen == previous.initial_fen
 							and new_turns == previous.turns
@@ -181,6 +200,7 @@ class SpectatorSession:
 							and new_variant == previous.variant
 							and new_speed == previous.speed
 							and new_rated == previous.rated
+							and not clock_changed
 						):
 							self._remember_fingerprint(fingerprint)
 							return False
@@ -197,10 +217,26 @@ class SpectatorSession:
 							variant=new_variant,
 							speed=new_speed,
 							rated=new_rated,
+							white_centiseconds=(
+								parsed.white_centiseconds
+								if parsed.white_centiseconds is not None
+								else previous.white_centiseconds
+							),
+							black_centiseconds=(
+								parsed.black_centiseconds
+								if parsed.black_centiseconds is not None
+								else previous.black_centiseconds
+							),
 							revision=previous.revision + 1,
 						)
 						self._snapshot = snapshot
-						self._update_clock(parsed, snapshot, fingerprint, received_at)
+						self._update_clock(
+							parsed,
+							snapshot,
+							fingerprint,
+							received_at,
+						history_ply=reported_clock_ply,
+						)
 					self._remember_fingerprint(fingerprint)
 					return True
 				desc_turns = (
@@ -330,11 +366,22 @@ class SpectatorSession:
 		snapshot: SpectatorSnapshot,
 		fingerprint: str,
 		received_at: float,
+		*,
+		history_ply: int | None = None,
 	) -> None:
 		white_centiseconds = getattr(parsed, "white_centiseconds", None)
 		black_centiseconds = getattr(parsed, "black_centiseconds", None)
 		previous = self._clock.measurement
 		if white_centiseconds is not None or black_centiseconds is not None:
+			measurement_ply = snapshot.turns if history_ply is None else history_ply
+			if (
+				previous is not None
+				and previous.game_id == snapshot.game_id
+				and previous.source is ClockSource.PUBLIC_SPECTATOR
+				and previous.history_ply is not None
+				and previous.history_ply > measurement_ply
+			):
+				return
 			white_ms = (
 				white_centiseconds * 10
 				if white_centiseconds is not None
@@ -359,7 +406,7 @@ class SpectatorSession:
 				running=False,
 					source=ClockSource.PUBLIC_SPECTATOR,
 				freshness=ClockFreshness.HISTORICAL,
-					history_ply=snapshot.turns,
+						history_ply=measurement_ply,
 					precision_ms=1000,
 				)
 			)

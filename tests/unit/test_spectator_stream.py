@@ -22,6 +22,7 @@ from globalPlugins.accessibleLichess.accessible_lichess.lichess.streaming.lifecy
 
 START = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
 AFTER_E4 = "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1"
+AFTER_E4_E5 = "rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2"
 
 
 def event(fen=START, **values):
@@ -83,6 +84,66 @@ def test_terminal_description_without_fen_preserves_last_confirmed_position() ->
 	assert session.snapshot.fen == AFTER_E4
 	assert session.snapshot.status == "mate"
 	assert session.snapshot.revision == 2
+
+
+def test_description_turn_count_without_fen_does_not_advance_position_ply() -> None:
+	session = SpectatorSession("abcd1234")
+	assert session.apply_event(event(AFTER_E4, turns=1, lm="e2e4"))
+
+	assert session.apply_event({
+		"id": "abcd1234", "status": "started", "turns": 2,
+		"players": {"white": {"user": {"name": "Alice"}}},
+	})
+	metadata = session.snapshot
+	assert metadata.fen == AFTER_E4
+	assert metadata.turns == 1
+	assert metadata.white.name == "Alice"
+
+	assert session.apply_event({"fen": AFTER_E4_E5, "lm": "e7e5"})
+	assert session.snapshot.fen == AFTER_E4_E5
+	assert session.snapshot.turns == 2
+
+
+def test_clock_only_description_keeps_its_reported_ply_before_position_fen_arrives() -> None:
+	session = SpectatorSession("abcd1234")
+	assert session.apply_event(event(AFTER_E4, turns=1, wc=300, bc=300))
+
+	assert session.apply_event({"id": "abcd1234", "turns": 2, "wc": 300, "bc": 295})
+	assert session.snapshot.fen == AFTER_E4
+	assert session.snapshot.turns == 1
+	assert session.clock_reading is not None
+	assert session.clock_reading.black_ms == 295_000
+	assert session.clock_reading.history_ply == 2
+
+	assert session.apply_event({"fen": AFTER_E4_E5, "lm": "e7e5"})
+	assert session.snapshot.turns == 2
+	assert session.clock_reading.black_ms == 295_000
+	assert session.clock_reading.history_ply == 2
+
+
+def test_later_position_event_does_not_replace_newer_clock_metadata() -> None:
+	import chess
+
+	e4 = event(AFTER_E4, turns=1, wc=300, bc=300)
+	e5 = event(AFTER_E4_E5, turns=2, lm="e7e5", wc=300, bc=295)
+	nf3_board = chess.Board(AFTER_E4_E5)
+	nf3_board.push_uci("g1f3")
+
+	session = SpectatorSession("abcd1234")
+	assert session.apply_event(e4)
+	assert session.apply_event({"id": "abcd1234", "status": "started", "turns": 3, "wc": 291, "bc": 295})
+	assert session.clock_reading.history_ply == 3
+	assert session.clock_reading.white_ms == 291_000
+
+	assert session.apply_event(e5)
+	assert session.snapshot.turns == 2
+	assert session.clock_reading.history_ply == 3
+	assert session.clock_reading.white_ms == 291_000
+
+	assert session.apply_event({"fen": nf3_board.fen(), "lm": "g1f3"})
+	assert session.snapshot.turns == 3
+	assert session.clock_reading.history_ply == 3
+	assert session.clock_reading.white_ms == 291_000
 
 
 def test_synchronized_tracks_only_authoritative_positions_per_connection() -> None:

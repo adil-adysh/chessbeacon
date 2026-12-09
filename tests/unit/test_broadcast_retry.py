@@ -7,6 +7,8 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 _PKG_ROOT = Path(__file__).resolve().parents[2] / "addon" / "globalPlugins" / "accessibleLichess"
 _VENDOR_ROOT = _PKG_ROOT / "vendor"
 for _p in (str(_VENDOR_ROOT), str(_PKG_ROOT)):
@@ -767,34 +769,37 @@ def test_public_spectator_announces_and_sounds_latest_move_during_analysis(monke
 	nf6.push_uci("g8f6")
 	castle = BoardState(nf6.fen)
 	castle.push_uci("e1g1")
-	policy_position = BoardState(castle.fen)
-	policy_position.push_uci("d7d6")
 	first = SpectatorSnapshot(
 		"public01", e4.fen, start_fen, 1, "started", "e2e4", False,
 		SpectatorPlayer(name="White"), SpectatorPlayer(name="Black"), "standard", "blitz", False,
 		None, None, 1,
 	)
+	metadata = SpectatorSnapshot(
+		"public01", e4.fen, start_fen, 2, "started", "e2e4", False,
+		SpectatorPlayer(name="White"), SpectatorPlayer(name="Black"), "standard", "blitz", False,
+		None, None, 2,
+	)
 	latest = SpectatorSnapshot(
 		"public01", e5.fen, start_fen, 2, "started", "e7e5", False,
 		SpectatorPlayer(name="White"), SpectatorPlayer(name="Black"), "standard", "blitz", False,
-		None, None, 2,
+		None, None, 3,
 	)
 	intermediate = SpectatorSnapshot(
 		"public01", gap_position.fen, start_fen, 5, "started", "f1b5", False,
 		SpectatorPlayer(name="White"), SpectatorPlayer(name="Black"), "standard", "blitz", False,
-		None, None, 3,
+		None, None, 4,
 	)
 	catchup = SpectatorSnapshot(
 		"public01", latest_a6.fen, start_fen, 6, "started", "a7a6", False,
 		SpectatorPlayer(name="White"), SpectatorPlayer(name="Black"), "standard", "blitz", False,
-		None, None, 4,
+		None, None, 5,
 	)
 
 	class Stream:
 		terminal_reason = None
 
 		def __init__(self):
-			self.snapshots = [latest]
+			self.snapshots = [metadata, latest]
 
 		def get_snapshot(self, timeout=0):
 			return self.snapshots.pop(0) if self.snapshots else None
@@ -922,29 +927,162 @@ def test_public_spectator_announces_and_sounds_latest_move_during_analysis(monke
 	gap_end = SpectatorSnapshot(
 		"public01", ba4.fen, start_fen, 7, "started", "b5a4", False,
 		SpectatorPlayer(name="White"), SpectatorPlayer(name="Black"), "standard", "blitz", False,
-		None, None, 5,
+		None, None, 6,
 	)
 	latest_after_gap = SpectatorSnapshot(
 		"public01", castle.fen, start_fen, 9, "started", "e1g1", False,
 		SpectatorPlayer(name="White"), SpectatorPlayer(name="Black"), "standard", "blitz", False,
-		None, None, 6,
+		None, None, 7,
 	)
 	dlg.stream.snapshots.extend((gap_end, latest_after_gap))
 	spectator_dialogs.WatchGameDialog._poll_stream(dlg, None)
 	assert spoken == ["Black played e5.", "Black played a6."]
 	assert len(sink.events) == 2
 
-	analysis_allowed[0] = False
-	policy_update = SpectatorSnapshot(
-		"public01", policy_position.fen, start_fen, 10, "started", "d7d6", False,
+	coordinator.set_mode(InteractionMode.VIEW)
+	dlg._is_displaying_live_source = lambda: True
+	transient_d5 = BoardState(castle.fen)
+	transient_d5.push_uci("d7d5")
+	corrected_b5 = BoardState(castle.fen)
+	corrected_b5.push_uci("b7b5")
+	corrected_bxb5 = BoardState(corrected_b5.fen)
+	corrected_bxb5.push_uci("a4b5")
+	transient_snapshot = SpectatorSnapshot(
+		"public01", transient_d5.fen, start_fen, 10, "started", "d7d5", False,
 		SpectatorPlayer(name="White"), SpectatorPlayer(name="Black"), "standard", "blitz", False,
-		None, None, 7,
+		None, None, 8,
+	)
+	correction_snapshot = SpectatorSnapshot(
+		"public01", corrected_b5.fen, start_fen, 10, "started", "b7b5", False,
+		SpectatorPlayer(name="White"), SpectatorPlayer(name="Black"), "standard", "blitz", False,
+		None, None, 9,
+	)
+	after_correction = SpectatorSnapshot(
+		"public01", corrected_bxb5.fen, start_fen, 11, "started", "a4b5", False,
+		SpectatorPlayer(name="White"), SpectatorPlayer(name="Black"), "standard", "blitz", False,
+		None, None, 10,
+	)
+	dlg.stream.snapshots.extend((transient_snapshot, correction_snapshot, after_correction))
+	spectator_dialogs.WatchGameDialog._poll_stream(dlg, None)
+	assert len(sink.events) == 3
+	assert ":ply:11:a4b5:" in sink.events[-1][0].event_id
+	assert all(":ply:10:d7d5:" not in event.event_id for event, _volume in sink.events)
+
+	coordinator.set_mode(InteractionMode.ANALYZE)
+	analysis_allowed[0] = False
+	policy_position = BoardState(after_correction.fen)
+	policy_position.push_uci("d7d6")
+	policy_update = SpectatorSnapshot(
+		"public01", policy_position.fen, start_fen, 12, "started", "d7d6", False,
+		SpectatorPlayer(name="White"), SpectatorPlayer(name="Black"), "standard", "blitz", False,
+		None, None, 11,
 	)
 	dlg.stream.snapshots.append(policy_update)
 	spectator_dialogs.WatchGameDialog._poll_stream(dlg, None)
 	assert mode.mode is InteractionMode.VIEW
 	assert dlg._last_snapshot is policy_update
 	assert dlg._defer_live_render is False
+
+
+def test_public_spectator_keeps_last_position_across_metadata_and_resets_after_correction():
+	from accessible_lichess.chess_core.board import BoardState
+	from accessible_lichess.lichess.spectator_stream import SpectatorSession
+	from accessible_lichess.sessions.spectator import SpectatorCursor
+	from accessible_lichess.ui.spectator_dialogs import _public_spectator_move_updates
+
+	e4 = BoardState()
+	e4.push_uci("e2e4")
+	e5 = BoardState(e4.fen)
+	e5.push_uci("e7e5")
+
+	session = SpectatorSession("public01")
+	assert session.apply_event({
+		"id": "public01", "fen": e4.fen, "turns": 1, "lm": "e2e4", "status": "started",
+	})
+	joined = session.snapshot
+	assert joined is not None
+	assert session.apply_event({
+		"id": "public01", "turns": 2, "status": "started",
+		"players": {"white": {"user": {"name": "Alice"}}},
+	})
+	metadata = session.snapshot
+	assert metadata is not None and metadata.fen == joined.fen and metadata.turns == joined.turns
+	assert session.apply_event({"fen": e5.fen, "lm": "e7e5"})
+	arrived = session.snapshot
+	assert arrived is not None and arrived.fen == e5.fen and arrived.turns == 2
+
+	cursor = SpectatorCursor("public01")
+	assert cursor.update_live(joined)
+	accepted = cursor.update_live_batch((replace(metadata, turns=2), replace(arrived, revision=3)))
+	updates = _public_spectator_move_updates(joined, accepted)
+	assert [(move.san, ply) for move, ply, _before, _after in updates] == [("e5", 2)]
+	assert updates[0][2] == joined.fen
+	assert updates[0][3] == arrived.fen
+
+	base = BoardState()
+	base.push_uci("e2e4")
+	base.push_uci("d7d5")
+	exd5 = BoardState(base.fen)
+	exd5.push_uci("e4d5")
+	nc3 = BoardState(base.fen)
+	nc3.push_uci("b1c3")
+	nf6 = BoardState(nc3.fen)
+	nf6.push_uci("g8f6")
+
+	corrected_session = SpectatorSession("public02")
+	assert corrected_session.apply_event({
+		"id": "public02", "fen": base.fen, "turns": 2, "lm": "d7d5", "status": "started",
+	})
+	before_correction = corrected_session.snapshot
+	assert before_correction is not None
+	assert corrected_session.apply_event({"fen": exd5.fen, "lm": "e4d5"})
+	transient = corrected_session.snapshot
+	assert transient is not None
+	assert corrected_session.apply_event({"fen": nc3.fen, "lm": "b1c3"})
+	correction = corrected_session.snapshot
+	assert correction is not None
+	assert corrected_session.apply_event({"fen": nf6.fen, "lm": "g8f6"})
+	latest_after_correction = corrected_session.snapshot
+	assert latest_after_correction is not None
+
+	corrected_cursor = SpectatorCursor("public02")
+	assert corrected_cursor.update_live(before_correction)
+	accepted_corrections = corrected_cursor.update_live_batch((transient, correction, latest_after_correction))
+	corrected_updates = _public_spectator_move_updates(before_correction, accepted_corrections)
+	assert [(move.san, ply) for move, ply, _before, _after in corrected_updates] == [("Nf6", 4)]
+
+
+def test_public_spectator_uses_relative_offset_for_midgame_join_history():
+	from accessible_lichess.chess_core.board import BoardState
+	from accessible_lichess.lichess.spectator_stream import SpectatorSession
+	from accessible_lichess.sessions.spectator import SpectatorCursor
+	from accessible_lichess.ui.spectator_dialogs import _public_spectator_move_updates
+
+	e4 = BoardState()
+	e4.push_uci("e2e4")
+	e5 = BoardState(e4.fen)
+	e5.push_uci("e7e5")
+	nf3 = BoardState(e5.fen)
+	nf3.push_uci("g1f3")
+
+	session = SpectatorSession("public03")
+	assert session.apply_event({"id": "public03", "fen": e4.fen, "turns": 1, "status": "started"})
+	joined = session.snapshot
+	assert joined is not None
+	assert session.apply_event({"fen": e5.fen, "lm": "e7e5"})
+	assert session.apply_event({"fen": nf3.fen, "lm": "g1f3"})
+	latest = session.snapshot
+	assert latest is not None
+	assert latest.history_fens == (e4.fen, e5.fen, nf3.fen)
+	assert latest.history_moves == ("e7e5", "g1f3")
+
+	cursor = SpectatorCursor("public03")
+	assert cursor.update_live(joined)
+	accepted = cursor.update_live_batch((latest,))
+	updates = _public_spectator_move_updates(joined, accepted)
+	assert [(move.san, ply) for move, ply, _before, _after in updates] == [("e5", 2), ("Nf3", 3)]
+	assert updates[-1][2] == e5.fen
+	assert updates[-1][3] == nf3.fen
 
 
 def test_history_retry_is_scheduled_by_poll_timer_without_another_stream_event(monkeypatch):
@@ -1006,6 +1144,60 @@ def test_history_retry_is_scheduled_by_poll_timer_without_another_stream_event(m
 	assert len(threads) == 2
 	assert threads[1].args[0] == first_generation + 1
 	assert all(thread.started for thread in threads)
+
+
+@pytest.mark.parametrize("waiting_for_retry", [False, True])
+def test_closing_spectator_cancels_history_fetch_or_scheduled_retry(monkeypatch, waiting_for_retry):
+	from globalPlugins.accessibleLichess.accessible_lichess.sessions.spectator import SpectatorCursor
+
+	class FakeThread:
+		def __init__(self, **_kwargs):
+			pass
+
+		def start(self):
+			pass
+
+	monkeypatch.setattr(spectator_dialogs.threading, "Thread", FakeThread)
+	cursor = SpectatorCursor("close001")
+	generation = cursor.history_reconciliation.begin(0.0)
+	assert generation is not None
+	if waiting_for_retry:
+		assert cursor.history_reconciliation.fail(generation, now=0.0)
+
+	dlg = spectator_dialogs.WatchGameDialog.__new__(spectator_dialogs.WatchGameDialog)
+	dlg._closing = False
+	dlg.cursor = cursor
+	dlg.workspace_session = SimpleNamespace(close=lambda: None)
+	dlg.analysis_job_manager = SimpleNamespace(cancel_workspace=lambda _workspace: None)
+	dlg._analysis_job_workspace_id = "close001"
+	dlg.analysis_orchestrator = SimpleNamespace(close=lambda: None)
+	dlg._unsubscribe_policy_revision = lambda: None
+	dlg._unsubscribe_broadcast_session = lambda: None
+	dlg._speech_session_id = "close001"
+	dlg._speech = SimpleNamespace(
+		foreground_session=None,
+		invalidate_session=lambda _session: None,
+		set_foreground_session=lambda _session: None,
+	)
+	dlg._sound_feedback = None
+	dlg._timer = SimpleNamespace(Stop=lambda: None)
+	dlg._unsubscribe_cursor = lambda: None
+	dlg.position_source = None
+	dlg.engine_exploration = SimpleNamespace(close=lambda: None)
+	dlg._stop_branch_analysis = lambda: None
+	dlg.engine_controller = SimpleNamespace(release=lambda: None)
+	dlg._engine_service = SimpleNamespace(shutdown=lambda: None)
+	dlg.analysis_source = SimpleNamespace(close=lambda: None)
+	dlg.stream = None
+	dlg.IsModal = lambda: False
+	event = SimpleNamespace(Skip=lambda: None)
+
+	dlg._on_close(event)
+
+	assert dlg._closing is True
+	assert cursor.history_reconciliation.is_current(generation) is False
+	assert cursor.history_reconciliation.is_fetching(generation) is False
+	assert cursor.history_reconciliation.begin(10_000.0) is None
 
 
 def test_history_retry_without_stream_event_eventually_installs_export(monkeypatch):

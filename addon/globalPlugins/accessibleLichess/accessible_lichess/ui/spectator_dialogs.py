@@ -181,8 +181,14 @@ def _public_spectator_move_updates(
 	previous: SpectatorSnapshot, accepted: tuple[SpectatorSnapshot, ...]
 ) -> tuple[tuple[MoveRecord, int, str, str], ...]:
 	latest = accepted[-1]
-	if latest.history_moves[: len(previous.history_moves)] == previous.history_moves:
-		new_moves = latest.history_moves[len(previous.history_moves):]
+	history_start_ply = latest.turns - len(latest.history_moves)
+	history_offset = previous.turns - history_start_ply
+	history_is_complete = (
+		len(latest.history_fens) == len(latest.history_moves) + 1
+		and 0 <= history_offset < len(latest.history_fens)
+	)
+	if history_is_complete and BoardState(latest.history_fens[history_offset]).fen == BoardState(previous.fen).fen:
+		new_moves = latest.history_moves[history_offset:]
 		if new_moves:
 			board = BoardState(previous.fen)
 			try:
@@ -190,6 +196,9 @@ def _public_spectator_move_updates(
 				for index, uci in enumerate(new_moves, start=1):
 					fen_before = board.fen
 					updates.append((board.push_uci(uci), previous.turns + index, fen_before, board.fen))
+					if board.fen != BoardState(latest.history_fens[history_offset + index]).fen:
+						updates = []
+						break
 			except ValueError:
 				updates = []
 			if updates and board.fen == BoardState(latest.fen).fen:
@@ -198,6 +207,10 @@ def _public_spectator_move_updates(
 	updates = []
 	position = previous
 	for snapshot in accepted:
+		if BoardState(snapshot.fen).fen == BoardState(position.fen).fen:
+			# Metadata may report a newer turn count before its position event arrives.
+			# Keep the last actual board revision as the predecessor for move validation.
+			continue
 		if snapshot.turns == position.turns + 1 and snapshot.last_move:
 			board = BoardState(position.fen)
 			try:
@@ -206,6 +219,10 @@ def _public_spectator_move_updates(
 				record = None
 			if record is not None and board.fen == BoardState(snapshot.fen).fen:
 				updates.append((record, snapshot.turns, position.fen, board.fen))
+			else:
+				updates.clear()
+		else:
+			updates.clear()
 		position = snapshot
 	return tuple(updates)
 
