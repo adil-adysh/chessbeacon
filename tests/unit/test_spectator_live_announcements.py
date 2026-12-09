@@ -151,6 +151,45 @@ def test_historical_analysis_and_preview_suppress_all_unsolicited_speech() -> No
 			)
 
 
+def test_analyze_mode_announces_latest_live_move_when_not_following_live() -> None:
+	announcement = plan_spectator_live_announcement(
+		game_id="game1",
+		revision=11,
+		previous_turns=6,
+		previous_fen="reviewed-fen",
+		current_turns=7,
+		current_fen="latest-fen",
+		current_move_number=4,
+		following_live=False,
+		move_text="e5",
+		analysis_mode=True,
+	)
+
+	assert announcement is not None
+	assert announcement.text == "White played e5."
+	assert announcement.category is AnnouncementCategory.GAME_EVENT
+
+
+def test_analyze_mode_catchup_speaks_only_latest_confirmed_move() -> None:
+	announcement = plan_spectator_live_announcement(
+		game_id="game1",
+		revision=12,
+		previous_turns=4,
+		previous_fen="reviewed-fen",
+		current_turns=8,
+		current_fen="latest-fen",
+		current_move_number=5,
+		following_live=False,
+		reconnected=True,
+		move_text="Nf6",
+		analysis_mode=True,
+	)
+
+	assert announcement is not None
+	assert announcement.text == "Black played Nf6."
+	assert announcement.category is AnnouncementCategory.GAME_EVENT
+
+
 def test_initial_load_returns_none() -> None:
 	assert (
 		plan_spectator_live_announcement(

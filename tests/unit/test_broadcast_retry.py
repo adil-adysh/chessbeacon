@@ -512,9 +512,13 @@ def test_broadcast_viewer_replays_skipped_correction_before_later_normal_update(
 
 
 def test_broadcast_viewer_reconciles_skipped_correction_before_new_move_feedback():
-	from accessible_lichess.application.sound_events import FeedbackOrigin
+	from accessible_lichess.application.interaction_mode import InteractionMode
+	from accessible_lichess.application.sound_coordinator import SoundCoordinator
+	from accessible_lichess.application.sound_events import SoundCue
+	from accessible_lichess.application.sound_preferences import SoundPreferencesStore
 	from accessible_lichess.lichess.broadcasts import broadcast_game_snapshot, parse_broadcast_pgn
 	from accessible_lichess.lichess.spectator_stream import SpectatorSession
+	from accessible_lichess.presentation.sound_feedback_service import SoundFeedbackService
 	from accessible_lichess.sessions.broadcast_round import BroadcastRoundSession
 	from accessible_lichess.sessions.spectator import SpectatorCursor
 
@@ -550,7 +554,14 @@ def test_broadcast_viewer_reconciles_skipped_correction_before_new_move_feedback
 	latest = round_snapshot.games["game0001"]
 
 	announcements = []
-	sounds = []
+	class SoundSink:
+		def __init__(self):
+			self.events = []
+
+		def play(self, event, volume):
+			self.events.append((event, volume))
+
+	sound_sink = SoundSink()
 	dlg = spectator_dialogs.WatchGameDialog.__new__(spectator_dialogs.WatchGameDialog)
 	dlg._broadcast_mode = True
 	dlg._closing = False
@@ -559,23 +570,34 @@ def test_broadcast_viewer_reconciles_skipped_correction_before_new_move_feedback
 	dlg._broadcast_session = round_session
 	dlg._last_snapshot = None
 	dlg._speech_session_id = "broadcast-viewer"
+	dlg._analysis_mode_state = SimpleNamespace(mode=InteractionMode.ANALYZE)
+	dlg._analysis_branch = object()
 	dlg._spectator_history = None
 	dlg._pgn_text = ""
 	dlg._time_control = None
 	dlg.status_info = sys.modules["wx"].StaticText()
 	dlg._ensure_position_source = lambda: None
-	dlg._is_displaying_live_source = lambda: True
+	dlg._is_displaying_live_source = lambda: False
 	dlg._render_position = lambda: None
 	dlg._update_game_info = lambda _snapshot: None
 	dlg._update_history_controls = lambda: None
 	dlg._announce = lambda text, **_kwargs: announcements.append(text)
-	dlg._sound_feedback = SimpleNamespace(
-		moves=lambda _workspace, moves, **kwargs: sounds.append((moves, kwargs["origin"])),
-		cue=lambda *_args, **_kwargs: None,
+	dlg._sound_feedback = SoundFeedbackService(
+		SoundCoordinator(sound_sink),
+		SoundPreferencesStore({
+			"enabled": True,
+			"volume": 70,
+			"theme": "chessbeacon",
+			"customPackPath": "",
+			"playHistory": False,
+			"playHypothetical": True,
+			"playVariations": False,
+			"playResults": True,
+			"playLowTime": True,
+		}),
 	)
 	spectator_dialogs.WatchGameDialog.apply_broadcast_game(dlg, accepted_base)
 	announcements.clear()
-	sounds.clear()
 
 	spectator_dialogs.WatchGameDialog._apply_broadcast_round_snapshot(
 		dlg,
@@ -588,11 +610,264 @@ def test_broadcast_viewer_reconciles_skipped_correction_before_new_move_feedback
 	assert dlg._last_snapshot.fen == latest.fen
 	assert dlg.cursor.validated_history().moves == latest.uci_moves
 	assert len(announcements) == 1
-	assert "d5" in announcements[0]
-	assert len(sounds) == 1
-	assert tuple(move.uci for move in sounds[0][0]) == ("d7d5",)
-	assert sounds[0][1] is FeedbackOrigin.LIVE
+	assert announcements[0] == "Black played d5."
+	assert len(sound_sink.events) == 1
+	assert sound_sink.events[0][0].cue is SoundCue.MOVE
+	assert sound_sink.events[0][0].event_id == "game0001:ply:2:d7d5:move"
 	assert dlg.cursor.view.fen == broadcast_game_snapshot(latest).fen
+
+
+def test_live_spectator_arrival_advances_analysis_branch_and_preserves_previous_branch():
+	from accessible_lichess.application.analysis_modes import AnalysisModeCoordinator, ViewSnapshot
+	from accessible_lichess.application.interaction_mode import InteractionMode, InteractionModeState
+	from accessible_lichess.chess_core.board import BoardState
+	from accessible_lichess.lichess.spectator_stream import SpectatorPlayer, SpectatorSnapshot
+	from accessible_lichess.sessions.spectator import SpectatorCursor
+	from accessible_lichess.ui import spectator_dialogs
+
+	start_fen = BoardState().fen
+	after_e4 = BoardState()
+	after_e4.push_uci("e2e4")
+	cursor = SpectatorCursor("spectator-branch")
+	initial = SpectatorSnapshot(
+		"spectator-branch", start_fen, start_fen, 0, "started", None, None,
+		SpectatorPlayer(), SpectatorPlayer(), "standard", "blitz", False, None, None, 1,
+		history_fens=(start_fen,), history_moves=(),
+	)
+	assert cursor.update_live(initial)
+	mode = InteractionModeState()
+	displayed = []
+	coordinator = AnalysisModeCoordinator(
+		"broadcast-session",
+		mode,
+		get_source_position=lambda: (cursor.view.fen, cursor.view.position_id),
+		get_view_snapshot=lambda: ViewSnapshot(
+			"broadcast-session", cursor.view.position_id, cursor.view.fen, "e2", True
+		),
+		restore_view=lambda _snapshot: None,
+		show_branch=displayed.append,
+		can_analyze=lambda: True,
+		can_play=lambda: False,
+		announce_mode=lambda _mode: None,
+	)
+	coordinator.set_mode(InteractionMode.ANALYZE)
+	old_branch = coordinator.active_branch
+	assert old_branch is not None
+	old_branch.push_notation("d4")
+	next_position_id = f"spectator-branch:1:{after_e4.fen}"
+	next_branch = coordinator.branch_for("broadcast-session", next_position_id, after_e4.fen)
+	next_branch.push_notation("d5")
+
+	dlg = spectator_dialogs.WatchGameDialog.__new__(spectator_dialogs.WatchGameDialog)
+	dlg._closing = False
+	dlg.engine_results = sys.modules["wx"].ListBox()
+	dlg._variation_navigator = None
+	dlg._view_snapshot_override = None
+	dlg._analysis_branch = old_branch
+	dlg._analysis_mode_state = mode
+	dlg.analysis_modes = coordinator
+	dlg._before_workspace_branch_change = lambda: None
+	dlg.cursor = cursor
+	dlg._analysis_result = object()
+	dlg._pending_engine_action = object()
+	dlg._variation_from_branch = False
+	dlg._variation_root_fen = None
+	dlg._variation_root_position_id = None
+	dlg.engine_controller = SimpleNamespace(auto_analysis_enabled=False)
+	dlg.analysis_status = sys.modules["wx"].StaticText()
+	renders = []
+	dlg._render_position = lambda: renders.append(True)
+	cursor.subscribe_position_changes(
+		lambda: spectator_dialogs.WatchGameDialog._on_view_position_changed(dlg)
+	)
+	updated = SpectatorSnapshot(
+		"spectator-branch", after_e4.fen, start_fen, 1, "started", "e2e4", False,
+		SpectatorPlayer(), SpectatorPlayer(), "standard", "blitz", False, None, None, 2,
+		history_fens=(start_fen, after_e4.fen), history_moves=("e2e4",),
+	)
+	assert cursor.update_live(updated)
+
+	assert coordinator.active_branch is next_branch
+	assert dlg._analysis_branch is next_branch
+	assert cursor.view.following_live is True
+	assert next_branch.root_fen == after_e4.fen
+	assert next_branch.current_node.san == "d5"
+	assert coordinator.analysis_workspace.owns_branch(old_branch)
+	assert old_branch.current_node.san == "d4"
+	assert dlg._analysis_result is None
+	assert renders == [True]
+
+
+def test_public_spectator_announces_and_sounds_latest_move_during_analysis(monkeypatch):
+	from accessible_lichess.application.analysis_modes import AnalysisModeCoordinator, ViewSnapshot
+	from accessible_lichess.application.interaction_mode import InteractionMode, InteractionModeState
+	from accessible_lichess.application.sound_coordinator import SoundCoordinator
+	from accessible_lichess.application.sound_events import SoundCue
+	from accessible_lichess.application.sound_preferences import SoundPreferencesStore
+	from accessible_lichess.chess_core.board import BoardState
+	from accessible_lichess.lichess.spectator_stream import (
+		SpectatorConnectionState,
+		SpectatorPlayer,
+		SpectatorSnapshot,
+	)
+	from accessible_lichess.presentation.sound_feedback_service import SoundFeedbackService
+	from accessible_lichess.sessions.spectator import SpectatorCursor
+	from accessible_lichess.ui import spectator_dialogs
+
+	monkeypatch.setitem(sys.modules, "config", SimpleNamespace(conf={}))
+	start = BoardState()
+	start_fen = start.fen
+	e4 = BoardState(start_fen)
+	e4.push_uci("e2e4")
+	e5 = BoardState(e4.fen)
+	e5.push_uci("e7e5")
+	nf3 = BoardState(e5.fen)
+	nf3.push_uci("g1f3")
+	nc6 = BoardState(nf3.fen)
+	nc6.push_uci("b8c6")
+	first = SpectatorSnapshot(
+		"public01", e4.fen, start_fen, 1, "started", "e2e4", False,
+		SpectatorPlayer(name="White"), SpectatorPlayer(name="Black"), "standard", "blitz", False,
+		None, None, 1, history_fens=(start_fen, e4.fen), history_moves=("e2e4",),
+	)
+	latest = SpectatorSnapshot(
+		"public01", e5.fen, start_fen, 2, "started", "e7e5", False,
+		SpectatorPlayer(name="White"), SpectatorPlayer(name="Black"), "standard", "blitz", False,
+		None, None, 2, history_fens=(start_fen, e4.fen, e5.fen), history_moves=("e2e4", "e7e5"),
+	)
+	catchup = SpectatorSnapshot(
+		"public01", nc6.fen, start_fen, 4, "started", "b8c6", False,
+		SpectatorPlayer(name="White"), SpectatorPlayer(name="Black"), "standard", "blitz", False,
+		None, None, 3, history_fens=(start_fen, e4.fen, e5.fen, nf3.fen, nc6.fen),
+		history_moves=("e2e4", "e7e5", "g1f3", "b8c6"),
+	)
+
+	class Stream:
+		terminal_reason = None
+
+		def __init__(self):
+			self.snapshots = [latest]
+
+		def get_snapshot(self, timeout=0):
+			return self.snapshots.pop(0) if self.snapshots else None
+
+	class SoundSink:
+		def __init__(self):
+			self.events = []
+
+		def play(self, event, volume):
+			self.events.append((event, volume))
+
+	cursor = SpectatorCursor("public01")
+	assert cursor.update_live(first)
+	mode = InteractionModeState()
+	displayed_branches = []
+	coordinator = AnalysisModeCoordinator(
+		"public-session",
+		mode,
+		get_source_position=lambda: (cursor.view.fen, cursor.view.position_id),
+		get_view_snapshot=lambda: ViewSnapshot(
+			"public-session", cursor.view.position_id, cursor.view.fen, "e2", True
+		),
+		restore_view=lambda _snapshot: None,
+		show_branch=displayed_branches.append,
+		can_analyze=lambda: True,
+		can_play=lambda: False,
+		announce_mode=lambda _mode: None,
+	)
+	coordinator.set_mode(InteractionMode.ANALYZE)
+	old_branch = coordinator.active_branch
+	assert old_branch is not None
+	old_branch.push_notation("d5")
+	next_position_id = f"public01:2:{e5.fen}"
+	next_branch = coordinator.branch_for("public-session", next_position_id, e5.fen)
+	next_branch.push_notation("Nf3")
+	sink = SoundSink()
+	spoken = []
+	dlg = spectator_dialogs.WatchGameDialog.__new__(spectator_dialogs.WatchGameDialog)
+	dlg._closing = False
+	dlg._broadcast_mode = False
+	dlg.cursor = cursor
+	dlg.session = SimpleNamespace(
+		connection_state=SpectatorConnectionState.CONNECTED,
+		synchronized=True,
+		clock_reading=None,
+	)
+	dlg.stream = Stream()
+	dlg._last_connection = SpectatorConnectionState.CONNECTED
+	dlg._last_snapshot = first
+	dlg._last_clock_render_at = 0.0
+	dlg._time_control = None
+	dlg._spectator_history = None
+	dlg._pgn_text = ""
+	dlg._analysis_mode_state = mode
+	dlg._analysis_branch = old_branch
+	dlg.analysis_modes = coordinator
+	dlg._before_workspace_branch_change = lambda: None
+	dlg.engine_results = sys.modules["wx"].ListBox()
+	dlg._analysis_result = None
+	dlg._pending_engine_action = None
+	dlg._variation_navigator = None
+	dlg._view_snapshot_override = None
+	dlg._variation_from_branch = False
+	dlg._variation_root_fen = None
+	dlg._variation_root_position_id = None
+	dlg.engine_controller = SimpleNamespace(auto_analysis_enabled=False)
+	dlg.analysis_status = sys.modules["wx"].StaticText()
+	dlg._speech_session_id = "public-viewer"
+	dlg._sound_feedback = SoundFeedbackService(
+		SoundCoordinator(sink),
+		SoundPreferencesStore({
+			"enabled": True,
+			"volume": 70,
+			"theme": "chessbeacon",
+			"customPackPath": "",
+			"playHistory": False,
+			"playHypothetical": True,
+			"playVariations": False,
+			"playResults": True,
+			"playLowTime": True,
+		}),
+	)
+	dlg.connection_info = sys.modules["wx"].StaticText()
+	dlg.status_info = sys.modules["wx"].StaticText()
+	dlg._ensure_position_source = lambda: None
+	dlg._is_displaying_live_source = lambda: False
+	dlg._render_position = lambda: None
+	dlg._update_game_info = lambda _snapshot: None
+	dlg._update_history_controls = lambda: None
+	dlg._reconcile_export_history = lambda: False
+	dlg._request_history_reconciliation = lambda: None
+	dlg._display_last_move = lambda: None
+	dlg._announce = lambda text, **_kwargs: spoken.append(text)
+	cursor.subscribe_position_changes(
+		lambda: spectator_dialogs.WatchGameDialog._on_view_position_changed(dlg)
+	)
+
+	spectator_dialogs.WatchGameDialog._poll_stream(dlg, None)
+
+	assert cursor.view.fen == e5.fen
+	assert coordinator.active_branch is next_branch
+	assert dlg._analysis_branch is next_branch
+	assert next_branch.root_fen == e5.fen
+	assert coordinator.analysis_workspace.owns_branch(old_branch)
+	assert old_branch.current_node.san == "d5"
+	assert spoken == ["Black played e5."]
+	assert len(sink.events) == 1
+	assert sink.events[0][0].cue is SoundCue.MOVE
+	assert sink.events[0][0].event_id == "public01:ply:2:e7e5:move"
+
+	dlg.stream.snapshots.append(latest)
+	spectator_dialogs.WatchGameDialog._poll_stream(dlg, None)
+	assert spoken == ["Black played e5."]
+	assert len(sink.events) == 1
+
+	dlg.stream.snapshots.append(catchup)
+	spectator_dialogs.WatchGameDialog._poll_stream(dlg, None)
+	assert cursor.view.fen == nc6.fen
+	assert spoken == ["Black played e5.", "Black played Nc6."]
+	assert len(sink.events) == 2
+	assert sink.events[-1][0].event_id == "public01:ply:4:b8c6:move"
 
 
 def test_history_retry_is_scheduled_by_poll_timer_without_another_stream_event(monkeypatch):

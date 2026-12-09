@@ -26,6 +26,7 @@ def plan_spectator_live_announcement(
 	current_fen: str,
 	current_move_number: int,
 	following_live: bool,
+	analysis_mode: bool = False,
 	reconnected: bool = False,
 	move_text: str | None = None,
 	source_prefix: str = "spectator",
@@ -34,19 +35,21 @@ def plan_spectator_live_announcement(
 	"""Return at most one concise announcement for a live spectator/broadcast update.
 
 	- Initial loads (`previous_turns is None`) are handled by the caller.
-	- Historical review, analysis, and preview modes suppress all unsolicited move speech.
+	- Historical review and preview modes suppress all unsolicited move speech.
+	- Analyze mode announces the latest move even when it is reviewing a separate branch.
 	- Repeated or metadata-only updates (`ply_delta <= 0` or unchanged position) are suppressed.
 	- Single-ply updates on a synchronized stream announce the single move.
-	- Reconnects with new plies or multi-ply catch-up announce one concise latest confirmed position.
+	- View-mode reconnects and multi-ply catch-up announce one concise latest confirmed position.
+	  Analyze mode speaks only the latest confirmed move for those same batches.
 	"""
-	if previous_turns is None or not following_live:
+	if previous_turns is None or (not following_live and not analysis_mode):
 		return None
 
 	ply_delta = current_turns - previous_turns
 	if ply_delta <= 0 or current_fen == previous_fen:
 		return None
 
-	if reconnected or ply_delta > 1:
+	if (reconnected or ply_delta > 1) and not analysis_mode:
 		prefix = "Synchronized. " if reconnected else ""
 		return SpectatorLiveAnnouncement(
 			text=f"{prefix}Latest confirmed position: move {current_move_number}.",

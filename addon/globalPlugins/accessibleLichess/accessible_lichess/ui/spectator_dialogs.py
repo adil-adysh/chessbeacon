@@ -882,6 +882,9 @@ class WatchGameDialog(wx.Dialog):
 		snapshot = broadcast_game_snapshot(game)
 		previous = self._last_snapshot
 		was_displaying_live = previous is not None and self._is_displaying_live_source()
+		analysis_mode = getattr(
+			getattr(self, "_analysis_mode_state", None), "mode", InteractionMode.VIEW
+		) is InteractionMode.ANALYZE
 		try:
 			displayed_before = self.cursor.view.position_id
 		except RuntimeError:
@@ -913,9 +916,13 @@ class WatchGameDialog(wx.Dialog):
 				self._sound_feedback.moves(
 					self._speech_session_id,
 					records,
-					origin=FeedbackOrigin.LIVE,
+					origin=(
+						FeedbackOrigin.CATCH_UP
+						if analysis_mode and len(moves) > 1
+						else FeedbackOrigin.LIVE
+					),
 					confirmed=True,
-					pinned=not was_displaying_live,
+					pinned=not was_displaying_live and not analysis_mode,
 					move_ids=tuple(
 						f"{game.game_id}:ply:{previous.turns + i + 1}:{uci}"
 						for i, uci in enumerate(moves)
@@ -951,6 +958,7 @@ class WatchGameDialog(wx.Dialog):
 				current_fen=snapshot.fen,
 				current_move_number=snapshot.move_number,
 				following_live=was_displaying_live and self._is_displaying_live_source(),
+				analysis_mode=analysis_mode,
 				move_text=game.last_move_san or None,
 				source_prefix="broadcast",
 				starting_turn=game.starting_turn or "white",
@@ -1060,41 +1068,42 @@ class WatchGameDialog(wx.Dialog):
 				latest = accepted_batch[-1]
 				self._last_snapshot = latest
 		if batch:
-			if self._sound_feedback is not None and previous is not None:
-				new_moves = (
-					latest.history_moves[len(previous.history_moves):]
-					if latest.history_moves[: len(previous.history_moves)] == previous.history_moves
-					else ()
+			analysis_mode = getattr(
+				getattr(self, "_analysis_mode_state", None), "mode", InteractionMode.VIEW
+			) is InteractionMode.ANALYZE
+			new_moves = (
+				latest.history_moves[len(previous.history_moves):]
+				if previous is not None
+				and latest.history_moves[: len(previous.history_moves)] == previous.history_moves
+				else ()
+			)
+			records = ()
+			if previous is not None and new_moves:
+				board = BoardState(previous.fen)
+				records = tuple(board.push_uci(uci) for uci in new_moves)
+			elif previous is not None and latest.turns == previous.turns + 1 and latest.last_move:
+				board = BoardState(previous.fen)
+				try:
+					records = (board.push_uci(latest.last_move),)
+				except ValueError:
+					records = ()
+			if self._sound_feedback is not None and previous is not None and records:
+				move_ids = tuple(
+					f"{latest.game_id}:ply:{previous.turns + i + 1}:{uci}"
+					for i, uci in enumerate(new_moves)
+				) if new_moves else (f"{latest.game_id}:ply:{latest.turns}:{latest.last_move}",)
+				self._sound_feedback.moves(
+					self._speech_session_id,
+					records,
+					origin=(
+						FeedbackOrigin.CATCH_UP
+						if reconnected or (analysis_mode and len(records) > 1)
+						else FeedbackOrigin.LIVE
+					),
+					confirmed=True,
+					pinned=not was_displaying_live and not analysis_mode,
+					move_ids=move_ids,
 				)
-				if new_moves:
-					board = BoardState(previous.fen)
-					records = tuple(board.push_uci(uci) for uci in new_moves)
-					self._sound_feedback.moves(
-						self._speech_session_id,
-						records,
-						origin=FeedbackOrigin.CATCH_UP if reconnected else FeedbackOrigin.LIVE,
-						confirmed=True,
-						pinned=not was_displaying_live,
-						move_ids=tuple(
-							f"{latest.game_id}:ply:{previous.turns + i + 1}:{uci}"
-							for i, uci in enumerate(new_moves)
-						),
-					)
-				elif latest.turns == previous.turns + 1 and latest.last_move:
-					board = BoardState(previous.fen)
-					try:
-						record = board.push_uci(latest.last_move)
-					except ValueError:
-						pass
-					else:
-						self._sound_feedback.moves(
-							self._speech_session_id,
-							(record,),
-							origin=FeedbackOrigin.CATCH_UP if reconnected else FeedbackOrigin.LIVE,
-							confirmed=True,
-							pinned=not was_displaying_live,
-							move_ids=(f"{latest.game_id}:ply:{latest.turns}:{latest.last_move}",),
-						)
 			self._defer_live_render = True
 			if (
 				latest.history_fens
@@ -1126,7 +1135,10 @@ class WatchGameDialog(wx.Dialog):
 				)
 			else:
 				move = self._display_last_move()
-				move_text = describe_move(move) if move is not None else (latest.last_move or None)
+				if analysis_mode:
+					move_text = records[-1].san if records else None
+				else:
+					move_text = describe_move(move) if move is not None else (latest.last_move or None)
 				announcement = plan_spectator_live_announcement(
 					game_id=latest.game_id,
 					revision=latest.revision,
@@ -1136,6 +1148,7 @@ class WatchGameDialog(wx.Dialog):
 					current_fen=latest.fen,
 					current_move_number=latest.move_number,
 					following_live=was_displaying_live and self._is_displaying_live_source(),
+					analysis_mode=analysis_mode,
 					reconnected=reconnected,
 					move_text=move_text,
 					source_prefix="spectator",
@@ -1653,19 +1666,18 @@ class WatchGameDialog(wx.Dialog):
 	def _on_view_position_changed(self) -> None:
 		if self._closing or not hasattr(self, "engine_results"):
 			return
-		if (
-			getattr(self, "_variation_navigator", None) is not None
-			or getattr(self, "_view_snapshot_override", None) is not None
-			or (
-				getattr(self, "_analysis_branch", None) is not None
-				and getattr(getattr(self, "_analysis_mode_state", None), "mode", None)
-				is InteractionMode.ANALYZE
-			)
-		):
+		if getattr(self, "_variation_navigator", None) is not None or getattr(
+			self, "_view_snapshot_override", None
+		) is not None:
 			# The cursor notification describes the live source, which may advance while
-			# the user is inspecting a pinned variation, branch, or historical position.
-			# Workspace navigation and correction handlers own invalidation of those views.
+			# the user is inspecting a pinned variation or a restored historical position.
+			# Those explicit previews remain independent of automatic live following.
 			return
+		if self._analysis_mode_state.mode is InteractionMode.ANALYZE:
+			if not self.cursor.view.following_live:
+				return
+			self._before_workspace_branch_change()
+			self._analysis_branch = self.analysis_modes.activate_source_position()
 		if hasattr(self, "analysis_modes"):
 			self.analysis_modes.clear_exploration_lines()
 		self._analysis_result = None
