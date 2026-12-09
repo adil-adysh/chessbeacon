@@ -78,7 +78,7 @@
 - [x] Carry a durable per-game correction revision and corrected game snapshot through later ordinary updates.
 - [x] Atomically replace corrected positions, moves, and historical clock observations; re-anchor current broadcast clocks from corrected values or mark stale when unavailable.
 - [x] Suppress ordinary announcement and sound for a correction; a later ordinary update remains eligible for normal feedback.
-- [ ] Exercise unaffected engine anchors and old connection generations in the same viewer event-sequence integration test.
+- [x] Exercise an unrelated game's cached analysis branch and retired stream generation in one viewer sequence containing a correction and later ordinary moves; retain multi-correction and clock-gap coverage as follow-up risks.
 - [x] Run broadcast session and viewer correction regressions.
 
 ### Task 4: Online snapshot-consumption contract (P0)

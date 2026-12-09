@@ -623,6 +623,151 @@ def test_broadcast_viewer_reconciles_skipped_correction_before_new_move_feedback
 	assert dlg.cursor.view.fen == broadcast_game_snapshot(latest).fen
 
 
+def test_broadcast_viewer_preserves_other_game_analysis_anchor_across_correction_and_retry():
+	from accessible_lichess.application.analysis_modes import AnalysisModeCoordinator, ViewSnapshot
+	from accessible_lichess.application.interaction_mode import InteractionMode, InteractionModeState
+	from accessible_lichess.lichess.broadcasts import (
+		broadcast_game_snapshot,
+		parse_broadcast_pgn,
+	)
+	from accessible_lichess.lichess.spectator_stream import SpectatorSession
+	from accessible_lichess.sessions.broadcast_round import BroadcastRoundSession
+	from accessible_lichess.sessions.spectator import SpectatorCursor, spectator_history_from_broadcast
+	from accessible_lichess.ui import spectator_dialogs
+
+	def game(game_id: str, moves: str) -> object:
+		url = f"https://lichess.org/broadcast/event/round001/{game_id}"
+		return parse_broadcast_pgn(
+			f'[Event "Round"]\n[GameURL "{url}"]\n[White "A"]\n[Black "B"]\n[Result "*"]\n\n'
+			f"{moves} *\n"
+		)
+
+	class Service:
+		def start(self):
+			pass
+
+		def close(self, join_timeout=1.0):
+			pass
+
+		def drain_events(self, limit=256):
+			return ()
+
+	base_other = game("game0001", "1. e4")
+	correction_other = game("game0001", "1. d4")
+	continued_other = game("game0001", "1. d4 d5")
+	base_watched = game("game0002", "1. d4")
+	continued_watched = game("game0002", "1. d4 Nf6")
+	round_session = BroadcastRoundSession(lambda *_args: Service())
+	old_generation = round_session.open_round(object(), "round001", account_id="user1")
+	assert round_session.apply_confirmed_game(base_other) is not None
+	assert round_session.apply_confirmed_game(base_watched) is not None
+	correction = round_session.apply_confirmed_game(correction_other, allow_correction=True)
+	assert correction is not None
+	round_snapshot = round_session.apply_stream_events(
+		(SimpleNamespace(kind="game", game=continued_other),), generation=old_generation
+	)
+	round_snapshot = round_session.apply_stream_events(
+		(SimpleNamespace(kind="game", game=continued_watched),), generation=old_generation
+	)
+	latest_watched = round_snapshot.games["game0002"]
+
+	cursor = SpectatorCursor("game0002")
+	initial_snapshot = broadcast_game_snapshot(base_watched)
+	assert cursor.install_snapshot_with_history(
+		initial_snapshot, spectator_history_from_broadcast(base_watched)
+	)
+	mode = InteractionModeState()
+	coordinator = AnalysisModeCoordinator(
+		"broadcast-viewer",
+		mode,
+		get_source_position=lambda: (cursor.view.fen, cursor.view.position_id),
+		get_view_snapshot=lambda: ViewSnapshot(
+			"broadcast-viewer", cursor.view.position_id, cursor.view.fen, "e2", True
+		),
+		restore_view=lambda _snapshot: None,
+		show_branch=lambda _branch: None,
+		can_analyze=lambda: True,
+		can_play=lambda: False,
+		announce_mode=lambda _mode: None,
+	)
+	coordinator.set_mode(InteractionMode.ANALYZE)
+	anchored_branch = coordinator.active_branch
+	assert anchored_branch is not None
+	anchored_branch.push_notation("Nf6")
+	from dataclasses import replace
+	cached_result = SimpleNamespace(fen=anchored_branch.current_fen, variations=("candidate",))
+	anchored_branch._nodes[anchored_branch.current_node_id] = replace(
+		anchored_branch.current_node, evaluation=cached_result
+	)
+
+	dlg = spectator_dialogs.WatchGameDialog.__new__(spectator_dialogs.WatchGameDialog)
+	dlg._broadcast_mode = True
+	dlg._closing = False
+	dlg.session = SpectatorSession("game0002")
+	dlg.cursor = cursor
+	dlg._broadcast_session = round_session
+	dlg._last_snapshot = initial_snapshot
+	dlg._analysis_mode_state = mode
+	dlg.analysis_modes = coordinator
+	dlg._analysis_branch = anchored_branch
+	dlg._analysis_result = cached_result
+	dlg._speech_session_id = "broadcast-game0002"
+	dlg._sound_feedback = None
+	dlg._spectator_history = spectator_history_from_broadcast(base_watched)
+	dlg._pgn_text = base_watched.pgn
+	dlg._time_control = None
+	dlg.status_info = sys.modules["wx"].StaticText()
+	dlg._ensure_position_source = lambda: None
+	dlg._is_displaying_live_source = lambda: False
+	dlg._render_position = lambda: None
+	dlg._update_game_info = lambda _snapshot: None
+	dlg._update_history_controls = lambda: None
+	dlg._announce = lambda *_args, **_kwargs: None
+	dlg.engine_results = SimpleNamespace(Clear=lambda: None)
+	dlg._variation_navigator = None
+	dlg._view_snapshot_override = None
+	dlg._before_workspace_branch_change = lambda: None
+	dlg._analysis_move_origin = None
+	dlg._pending_engine_action = None
+	dlg._variation_from_branch = False
+	dlg._variation_root_fen = None
+	dlg._variation_root_position_id = None
+	dlg.engine_controller = SimpleNamespace(auto_analysis_enabled=False)
+	dlg.analysis_status = sys.modules["wx"].StaticText()
+	coordinator._show_branch_callback = lambda branch: setattr(dlg, "_analysis_branch", branch)
+	cursor.subscribe_position_changes(
+		lambda: spectator_dialogs.WatchGameDialog._on_view_position_changed(dlg)
+	)
+
+	correction_game = round_snapshot.correction_games["game0001"]
+	correction_revision = round_snapshot.correction_revisions["game0001"]
+	spectator_dialogs.WatchGameDialog._apply_broadcast_round_snapshot(
+		dlg, old_generation, latest_watched, correction_game, correction_revision
+	)
+
+	assert dlg._last_snapshot.fen == broadcast_game_snapshot(latest_watched).fen
+	assert dlg.cursor.view.fen == broadcast_game_snapshot(latest_watched).fen
+	assert coordinator.active_branch is not anchored_branch
+	assert coordinator.analysis_workspace.owns_branch(anchored_branch)
+	assert anchored_branch.current_node.evaluation is cached_result
+
+	assert round_session.mark_disconnected() is None
+	assert round_session.retry() is True
+	assert round_session.snapshot().generation == old_generation + 1
+	stale = game("game0002", "1. d4 d5")
+	before_stale = round_session.snapshot().games["game0002"]
+	round_session.apply_stream_events(
+		(SimpleNamespace(kind="game", game=stale),), generation=old_generation
+	)
+	assert round_session.snapshot().games["game0002"] == before_stale
+	active_branch = coordinator.active_branch
+	spectator_dialogs.WatchGameDialog._apply_broadcast_round_snapshot(
+		dlg, old_generation, before_stale, correction_game, correction_revision
+	)
+	assert coordinator.active_branch is active_branch
+	assert dlg._last_snapshot.fen == before_stale.fen
+
+
 def test_live_spectator_arrival_advances_analysis_branch_and_preserves_previous_branch():
 	from accessible_lichess.application.analysis_modes import AnalysisModeCoordinator, ViewSnapshot
 	from accessible_lichess.application.interaction_mode import InteractionMode, InteractionModeState
