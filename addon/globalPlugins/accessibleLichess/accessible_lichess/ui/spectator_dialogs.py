@@ -39,7 +39,7 @@ from ..application.workspace import (
 	WorkspaceSourceBinding,
 	display_kind_for,
 )
-from ..chess_core.board import BoardState
+from ..chess_core.board import BoardState, MoveRecord
 from ..controller.controller import ChessController
 from ..controller.keyboard import map_board_gesture
 from ..engine.branch import AnalysisBranch, AnalysisNode
@@ -157,6 +157,54 @@ def _announce_browser_status(
 		),
 		lambda message: _deliver_speech_message(message, AnnouncementPriority.NORMAL),
 	)
+
+
+def _move_sound_event_ids(
+	source: str, game_id: str, starting_ply: int, starting_fen: str, moves: tuple[MoveRecord, ...]
+) -> tuple[str, ...]:
+	board = BoardState(starting_fen)
+	event_ids = []
+	for index, move in enumerate(moves, start=1):
+		position_id = hashlib.sha256(board.fen.encode("utf-8")).hexdigest()[:16]
+		event_ids.append(
+			f"{source}:{game_id}:ply:{starting_ply + index}:{move.uci}:{position_id}"
+		)
+		board.push_uci(move.uci)
+	return tuple(event_ids)
+
+
+def _public_spectator_move_records(
+	previous: SpectatorSnapshot, accepted: tuple[SpectatorSnapshot, ...]
+) -> tuple[MoveRecord, ...]:
+	latest = accepted[-1]
+	if latest.history_moves[: len(previous.history_moves)] == previous.history_moves:
+		new_moves = latest.history_moves[len(previous.history_moves):]
+		if new_moves:
+			board = BoardState(previous.fen)
+			try:
+				records = tuple(board.push_uci(uci) for uci in new_moves)
+			except ValueError:
+				records = ()
+			if records and board.fen == BoardState(latest.fen).fen:
+				return records
+
+	board = BoardState(previous.fen)
+	records = []
+	position = previous
+	for snapshot in accepted:
+		if snapshot.turns == position.turns + 1 and snapshot.last_move:
+			try:
+				record = board.push_uci(snapshot.last_move)
+			except ValueError:
+				record = None
+			if record is not None and board.fen == BoardState(snapshot.fen).fen:
+				records.append(record)
+			else:
+				board = BoardState(snapshot.fen)
+		else:
+			board = BoardState(snapshot.fen)
+		position = snapshot
+	return tuple(records)
 
 
 def _restore_modal_focus(owner: wx.Window, initiating: wx.Window | None, fallback: wx.Window) -> None:
@@ -923,9 +971,8 @@ class WatchGameDialog(wx.Dialog):
 					),
 					confirmed=True,
 					pinned=not was_displaying_live and not analysis_mode,
-					move_ids=tuple(
-						f"{game.game_id}:ply:{previous.turns + i + 1}:{uci}"
-						for i, uci in enumerate(moves)
+					move_ids=_move_sound_event_ids(
+						"broadcast", game.game_id, previous.turns, previous.fen, records
 					),
 				)
 		if displayed_before != self.cursor.view.position_id:
@@ -1071,27 +1118,8 @@ class WatchGameDialog(wx.Dialog):
 			analysis_mode = getattr(
 				getattr(self, "_analysis_mode_state", None), "mode", InteractionMode.VIEW
 			) is InteractionMode.ANALYZE
-			new_moves = (
-				latest.history_moves[len(previous.history_moves):]
-				if previous is not None
-				and latest.history_moves[: len(previous.history_moves)] == previous.history_moves
-				else ()
-			)
-			records = ()
-			if previous is not None and new_moves:
-				board = BoardState(previous.fen)
-				records = tuple(board.push_uci(uci) for uci in new_moves)
-			elif previous is not None and latest.turns == previous.turns + 1 and latest.last_move:
-				board = BoardState(previous.fen)
-				try:
-					records = (board.push_uci(latest.last_move),)
-				except ValueError:
-					records = ()
+			records = _public_spectator_move_records(previous, accepted_batch) if previous is not None else ()
 			if self._sound_feedback is not None and previous is not None and records:
-				move_ids = tuple(
-					f"{latest.game_id}:ply:{previous.turns + i + 1}:{uci}"
-					for i, uci in enumerate(new_moves)
-				) if new_moves else (f"{latest.game_id}:ply:{latest.turns}:{latest.last_move}",)
 				self._sound_feedback.moves(
 					self._speech_session_id,
 					records,
@@ -1102,7 +1130,9 @@ class WatchGameDialog(wx.Dialog):
 					),
 					confirmed=True,
 					pinned=not was_displaying_live and not analysis_mode,
-					move_ids=move_ids,
+					move_ids=_move_sound_event_ids(
+						"spectator", latest.game_id, previous.turns, previous.fen, records
+					),
 				)
 			self._defer_live_render = True
 			if (
@@ -1571,6 +1601,7 @@ class WatchGameDialog(wx.Dialog):
 
 	def _show_analysis_branch(self, branch: AnalysisBranch) -> None:
 		self._analysis_branch = branch
+		self._analysis_move_origin = None
 		self._analysis_square = self._focused_square
 		self._variation_navigator = None
 		self._render_position()
@@ -1673,11 +1704,12 @@ class WatchGameDialog(wx.Dialog):
 			# the user is inspecting a pinned variation or a restored historical position.
 			# Those explicit previews remain independent of automatic live following.
 			return
-		if self._analysis_mode_state.mode is InteractionMode.ANALYZE:
+		analyzing_live = self._analysis_mode_state.mode is InteractionMode.ANALYZE
+		if analyzing_live:
 			if not self.cursor.view.following_live:
 				return
 			self._before_workspace_branch_change()
-			self._analysis_branch = self.analysis_modes.activate_source_position()
+			self._analysis_move_origin = None
 		if hasattr(self, "analysis_modes"):
 			self.analysis_modes.clear_exploration_lines()
 		self._analysis_result = None
@@ -1693,6 +1725,18 @@ class WatchGameDialog(wx.Dialog):
 			"Analyzing the new position" if self.engine_controller.auto_analysis_enabled
 			else "Position changed. Start analysis to inspect this position."
 		)
+		if analyzing_live:
+			try:
+				self._analysis_branch = self.analysis_modes.activate_source_position()
+			except PolicyError:
+				# Authorization may change before its queued UI callback runs. Reconcile
+				# to the newest read-only source position without aborting stream polling.
+				self._analysis_branch = None
+				self._view_snapshot_override = None
+				self.analysis_source.set_analysis_position(None, None)
+				if not getattr(self, "_defer_live_render", False):
+					self._render_position()
+			return
 		if not getattr(self, "_defer_live_render", False):
 			self._render_position()
 

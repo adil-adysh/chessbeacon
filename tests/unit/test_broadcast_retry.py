@@ -539,14 +539,16 @@ def test_broadcast_viewer_reconciles_skipped_correction_before_new_move_feedback
 		def drain_events(self, limit=256):
 			return ()
 
-	base = game("1. e4 e5")
+	base = game("1. e4")
+	played = game("1. e4 e5")
 	correction = game("1. d4")
-	continued = game("1. d4 d5")
+	continued = game("1. d4 e5")
 	round_session = BroadcastRoundSession(lambda *_args: Service())
 	round_session.open_round(object(), "round001", account_id="user1")
 	accepted_base = round_session.apply_confirmed_game(base)
+	accepted_played = round_session.apply_confirmed_game(played)
 	accepted_correction = round_session.apply_confirmed_game(correction, allow_correction=True)
-	assert accepted_base is not None and accepted_correction is not None
+	assert accepted_base is not None and accepted_played is not None and accepted_correction is not None
 	round_snapshot = round_session.apply_stream_events(
 		(SimpleNamespace(kind="game", game=continued),),
 		generation=1,
@@ -597,6 +599,7 @@ def test_broadcast_viewer_reconciles_skipped_correction_before_new_move_feedback
 		}),
 	)
 	spectator_dialogs.WatchGameDialog.apply_broadcast_game(dlg, accepted_base)
+	spectator_dialogs.WatchGameDialog.apply_broadcast_game(dlg, accepted_played)
 	announcements.clear()
 
 	spectator_dialogs.WatchGameDialog._apply_broadcast_round_snapshot(
@@ -610,10 +613,11 @@ def test_broadcast_viewer_reconciles_skipped_correction_before_new_move_feedback
 	assert dlg._last_snapshot.fen == latest.fen
 	assert dlg.cursor.validated_history().moves == latest.uci_moves
 	assert len(announcements) == 1
-	assert announcements[0] == "Black played d5."
-	assert len(sound_sink.events) == 1
-	assert sound_sink.events[0][0].cue is SoundCue.MOVE
-	assert sound_sink.events[0][0].event_id == "game0001:ply:2:d7d5:move"
+	assert announcements[0] == "Black played e5."
+	assert len(sound_sink.events) == 2
+	assert all(event.cue is SoundCue.MOVE for event, _volume in sound_sink.events)
+	assert sound_sink.events[0][0].event_id != sound_sink.events[1][0].event_id
+	assert "e7e5" in sound_sink.events[1][0].event_id
 	assert dlg.cursor.view.fen == broadcast_game_snapshot(latest).fen
 
 
@@ -657,16 +661,42 @@ def test_live_spectator_arrival_advances_analysis_branch_and_preserves_previous_
 	next_position_id = f"spectator-branch:1:{after_e4.fen}"
 	next_branch = coordinator.branch_for("broadcast-session", next_position_id, after_e4.fen)
 	next_branch.push_notation("d5")
+	from dataclasses import replace
+	cached_result = SimpleNamespace(fen=next_branch.current_fen, variations=("candidate",))
+	next_branch._nodes[next_branch.current_node_id] = replace(
+		next_branch.current_node, evaluation=cached_result
+	)
 
 	dlg = spectator_dialogs.WatchGameDialog.__new__(spectator_dialogs.WatchGameDialog)
 	dlg._closing = False
-	dlg.engine_results = sys.modules["wx"].ListBox()
+	class Results:
+		def __init__(self):
+			self.rows = []
+
+		def Clear(self):
+			self.rows.clear()
+
+		def Set(self, rows):
+			self.rows = list(rows)
+
+		def SetSelection(self, _index):
+			pass
+
+	dlg.engine_results = Results()
 	dlg._variation_navigator = None
 	dlg._view_snapshot_override = None
 	dlg._analysis_branch = old_branch
+	dlg._focused_square = "e2"
+	dlg._branch_analysis_auto = False
 	dlg._analysis_mode_state = mode
 	dlg.analysis_modes = coordinator
+	coordinator._show_branch_callback = lambda branch: spectator_dialogs.WatchGameDialog._show_analysis_branch(
+		dlg, branch
+	)
 	dlg._before_workspace_branch_change = lambda: None
+	dlg._analysis_move_origin = "e2"
+	dlg._can_analyze_mode = lambda: True
+	dlg._engine_presenter = SimpleNamespace(variation=lambda variation, _fen: variation)
 	dlg.cursor = cursor
 	dlg._analysis_result = object()
 	dlg._pending_engine_action = object()
@@ -694,7 +724,9 @@ def test_live_spectator_arrival_advances_analysis_branch_and_preserves_previous_
 	assert next_branch.current_node.san == "d5"
 	assert coordinator.analysis_workspace.owns_branch(old_branch)
 	assert old_branch.current_node.san == "d4"
-	assert dlg._analysis_result is None
+	assert dlg._analysis_result is cached_result
+	assert dlg.engine_results.rows == ["candidate"]
+	assert dlg._analysis_move_origin is None
 	assert renders == [True]
 
 
@@ -725,21 +757,27 @@ def test_public_spectator_announces_and_sounds_latest_move_during_analysis(monke
 	nf3.push_uci("g1f3")
 	nc6 = BoardState(nf3.fen)
 	nc6.push_uci("b8c6")
+	d4 = BoardState(nc6.fen)
+	d4.push_uci("d2d4")
 	first = SpectatorSnapshot(
 		"public01", e4.fen, start_fen, 1, "started", "e2e4", False,
 		SpectatorPlayer(name="White"), SpectatorPlayer(name="Black"), "standard", "blitz", False,
-		None, None, 1, history_fens=(start_fen, e4.fen), history_moves=("e2e4",),
+		None, None, 1,
 	)
 	latest = SpectatorSnapshot(
 		"public01", e5.fen, start_fen, 2, "started", "e7e5", False,
 		SpectatorPlayer(name="White"), SpectatorPlayer(name="Black"), "standard", "blitz", False,
-		None, None, 2, history_fens=(start_fen, e4.fen, e5.fen), history_moves=("e2e4", "e7e5"),
+		None, None, 2,
+	)
+	intermediate = SpectatorSnapshot(
+		"public01", nf3.fen, start_fen, 3, "started", "g1f3", False,
+		SpectatorPlayer(name="White"), SpectatorPlayer(name="Black"), "standard", "blitz", False,
+		None, None, 3,
 	)
 	catchup = SpectatorSnapshot(
 		"public01", nc6.fen, start_fen, 4, "started", "b8c6", False,
 		SpectatorPlayer(name="White"), SpectatorPlayer(name="Black"), "standard", "blitz", False,
-		None, None, 3, history_fens=(start_fen, e4.fen, e5.fen, nf3.fen, nc6.fen),
-		history_moves=("e2e4", "e7e5", "g1f3", "b8c6"),
+		None, None, 4,
 	)
 
 	class Stream:
@@ -761,6 +799,7 @@ def test_public_spectator_announces_and_sounds_latest_move_during_analysis(monke
 	cursor = SpectatorCursor("public01")
 	assert cursor.update_live(first)
 	mode = InteractionModeState()
+	analysis_allowed = [True]
 	displayed_branches = []
 	coordinator = AnalysisModeCoordinator(
 		"public-session",
@@ -771,7 +810,7 @@ def test_public_spectator_announces_and_sounds_latest_move_during_analysis(monke
 		),
 		restore_view=lambda _snapshot: None,
 		show_branch=displayed_branches.append,
-		can_analyze=lambda: True,
+		can_analyze=lambda: analysis_allowed[0],
 		can_play=lambda: False,
 		announce_mode=lambda _mode: None,
 	)
@@ -803,6 +842,7 @@ def test_public_spectator_announces_and_sounds_latest_move_during_analysis(monke
 	dlg._analysis_mode_state = mode
 	dlg._analysis_branch = old_branch
 	dlg.analysis_modes = coordinator
+	dlg.analysis_source = SimpleNamespace(set_analysis_position=lambda *_args: None)
 	dlg._before_workspace_branch_change = lambda: None
 	dlg.engine_results = sys.modules["wx"].ListBox()
 	dlg._analysis_result = None
@@ -855,19 +895,31 @@ def test_public_spectator_announces_and_sounds_latest_move_during_analysis(monke
 	assert spoken == ["Black played e5."]
 	assert len(sink.events) == 1
 	assert sink.events[0][0].cue is SoundCue.MOVE
-	assert sink.events[0][0].event_id == "public01:ply:2:e7e5:move"
+	assert ":ply:2:e7e5:" in sink.events[0][0].event_id
 
 	dlg.stream.snapshots.append(latest)
 	spectator_dialogs.WatchGameDialog._poll_stream(dlg, None)
 	assert spoken == ["Black played e5."]
 	assert len(sink.events) == 1
 
-	dlg.stream.snapshots.append(catchup)
+	dlg.stream.snapshots.extend((intermediate, catchup))
 	spectator_dialogs.WatchGameDialog._poll_stream(dlg, None)
 	assert cursor.view.fen == nc6.fen
 	assert spoken == ["Black played e5.", "Black played Nc6."]
 	assert len(sink.events) == 2
-	assert sink.events[-1][0].event_id == "public01:ply:4:b8c6:move"
+	assert ":ply:4:b8c6:" in sink.events[-1][0].event_id
+
+	analysis_allowed[0] = False
+	policy_update = SpectatorSnapshot(
+		"public01", d4.fen, start_fen, 5, "started", "d2d4", False,
+		SpectatorPlayer(name="White"), SpectatorPlayer(name="Black"), "standard", "blitz", False,
+		None, None, 5,
+	)
+	dlg.stream.snapshots.append(policy_update)
+	spectator_dialogs.WatchGameDialog._poll_stream(dlg, None)
+	assert mode.mode is InteractionMode.VIEW
+	assert dlg._last_snapshot is policy_update
+	assert dlg._defer_live_render is False
 
 
 def test_history_retry_is_scheduled_by_poll_timer_without_another_stream_event(monkeypatch):
