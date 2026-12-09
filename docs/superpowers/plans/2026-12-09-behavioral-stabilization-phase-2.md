@@ -100,7 +100,8 @@
 - [x] Drive retries from the dialog timer so an initial failure or reconciliation failure can retry without another stream event; keep export and PGN parsing on a worker.
 - [x] Verify a returned PGN against the current authoritative snapshot before applying and reject stale callbacks.
 - [x] Add production-adapter regressions for retry scheduling without another stream event, stale export rejection against the latest live FEN, and default Lichess 429 cooldown.
-- [ ] Verify a scheduled retry successfully installs history and cancellation while closing during fetch or while waiting to retry.
+- [x] Verify a failed initial export is retried and successful history is installed without an intervening stream event.
+- [ ] Verify cancellation while closing during fetch or while waiting to retry.
 
 ### Task 6: Remote clock display lifecycle (P1)
 
@@ -109,7 +110,7 @@
 - [x] Refresh spectator and broadcast clock labels on a presentation-only interval without rendering the board; use existing one-second online clock timer.
 - [x] Keep historical values paused and prevent real-game clock labels on branches and engine variations.
 - [x] Re-anchor broadcast estimates after authoritative correction, mark old observations stale when corrected clock data is missing, and stop at game completion/close.
-- [x] Add a fake-clock `_poll_stream` test for quiet-stream label refresh interval, focus, speech suppression and unchanged spectator cursor position/revision. The label projection itself is stubbed, so changing displayed clock values remain unverified.
+- [x] Add a fake-clock `_poll_stream` test for quiet-stream refresh interval, actual changing game-info labels, focus, speech suppression and unchanged spectator cursor position/revision.
 - [ ] Run synchronized and presentation clock tests with fake monotonic time.
 
 ### Task 7: Semantic operation parity, navigation feedback, and sound lifecycle (P2)
@@ -133,6 +134,6 @@
 - [x] Revisit prior CB-01â€“14 residuals and document the previous report's remaining engine, offline/PGN ownership, accessibility, and failure-isolation limits without claiming a full re-audit.
 - [x] Verify official current game-stream delay and broadcast-stream PGN semantics from the Lichess API spec; no authenticated or mutating API request was made.
 - [ ] Build a broader production-components headless integration harness; this phase adds deterministic source/session/UI-adapter regressions, not a general harness.
-- [x] Run full pytest, Ruff, architecture, Pyright, SCons and package validation after the final parity/retry/clock changes; record exact skips and manual NVDA limitations (1,502 passed, 3 skipped).
+- [x] Run full pytest, Ruff, architecture, Pyright, SCons and package validation after the final parity/retry/clock changes; record exact skips and manual NVDA limitations (1,503 passed, 3 skipped).
 - [x] Link the exact prior NVDA acceptance checklist and explicitly state actual installed runtime behavior was not exercised.
 - [x] Review `git diff --check`, commit the verified work to the authorized current `main` checkout, and report branch/commit; push only if separately requested.

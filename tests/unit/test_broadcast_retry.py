@@ -572,6 +572,96 @@ def test_history_retry_is_scheduled_by_poll_timer_without_another_stream_event(m
 	assert all(thread.started for thread in threads)
 
 
+def test_history_retry_without_stream_event_eventually_installs_export(monkeypatch):
+	from accessible_lichess.chess_core.board import BoardState
+	from accessible_lichess.lichess.spectator import SpectatorPlayer
+	from accessible_lichess.lichess.spectator_stream import (
+		SpectatorConnectionState,
+		SpectatorSnapshot,
+	)
+	from accessible_lichess.sessions.spectator import SpectatorCursor
+
+	now = [0.0]
+	threads = []
+	start = BoardState()
+	start_fen = start.fen
+	start.push_uci("e2e4")
+	current = SpectatorSnapshot(
+		game_id="retry004",
+		fen=start.fen,
+		initial_fen=start_fen,
+		turns=1,
+		status="started",
+		last_move="e2e4",
+		last_move_capture=False,
+		white=SpectatorPlayer(),
+		black=SpectatorPlayer(),
+		variant="standard",
+		speed="blitz",
+		rated=False,
+		white_centiseconds=None,
+		black_centiseconds=None,
+		revision=1,
+	)
+
+	class FakeThread:
+		def __init__(self, *, target, args, **_kwargs):
+			self.target = target
+			self.args = args
+			threads.append(self)
+
+		def start(self):
+			self.target(*self.args)
+
+	class EmptyStream:
+		terminal_reason = None
+
+		def get_snapshot(self, timeout=0):
+			return None
+
+	class Client:
+		calls = 0
+
+		def export_pgn(self, _game_id):
+			self.calls += 1
+			if self.calls == 1:
+				raise OSError("temporary export failure")
+			return '[Event "Retry"]\n\n1. e4 *\n'
+
+	monkeypatch.setattr(spectator_dialogs, "monotonic", lambda: now[0])
+	monkeypatch.setattr(spectator_dialogs.threading, "Thread", FakeThread)
+	monkeypatch.setattr(spectator_dialogs.wx, "CallAfter", lambda callback, *args: callback(*args))
+	cursor = SpectatorCursor("retry004")
+	assert cursor.update_live(current)
+	dlg = spectator_dialogs.WatchGameDialog.__new__(spectator_dialogs.WatchGameDialog)
+	dlg._closing = False
+	dlg._broadcast_mode = False
+	dlg.cursor = cursor
+	dlg._client = Client()
+	dlg.session = SimpleNamespace(game_id="retry004", connection_state=SpectatorConnectionState.CONNECTED, synchronized=True)
+	dlg.stream = EmptyStream()
+	dlg._last_connection = SpectatorConnectionState.CONNECTED
+	dlg._last_snapshot = current
+	dlg._last_clock_render_at = float("-inf")
+	dlg._update_game_info = lambda _snapshot: None
+	dlg.status_info = sys.modules["wx"].StaticText()
+	dlg.connection_info = sys.modules["wx"].StaticText()
+	dlg._render_position = lambda: None
+
+	dlg._poll_stream(None)
+	assert dlg._client.calls == 1
+	assert cursor.history_reconciliation.state.value == "waiting_for_retry"
+
+	now[0] = 1.0
+	dlg._poll_stream(None)
+
+	assert dlg._client.calls == 2
+	assert len(threads) == 2
+	assert cursor.history_reconciliation.state.value == "completed"
+	assert cursor.view.history_complete is True
+	assert cursor.view.history_available is True
+
+
 def test_spectator_export_is_validated_against_latest_live_position_before_install(monkeypatch):
 	from globalPlugins.accessibleLichess.accessible_lichess.chess_core.board import BoardState
 	from globalPlugins.accessibleLichess.accessible_lichess.lichess.spectator import SpectatorPlayer
@@ -650,6 +740,12 @@ def test_history_export_rate_limit_uses_lichess_default_cooldown(monkeypatch):
 
 
 def test_quiet_stream_clock_refresh_updates_only_the_label_projection(monkeypatch):
+	from accessible_lichess.application.clock_models import (
+		ClockFreshness,
+		ClockReading,
+		ClockSource,
+		ClockState,
+	)
 	from accessible_lichess.lichess.spectator import SpectatorPlayer
 	from accessible_lichess.lichess.spectator_stream import SpectatorConnectionState, SpectatorSnapshot
 	from accessible_lichess.sessions.spectator import SpectatorCursor
@@ -658,12 +754,24 @@ def test_quiet_stream_clock_refresh_updates_only_the_label_projection(monkeypatc
 	monkeypatch.setattr(spectator_dialogs, "monotonic", lambda: now[0])
 	fen = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
 	snapshot = SpectatorSnapshot(
-		"clock001", fen, fen, 0, "started", None,
-		SpectatorPlayer(), SpectatorPlayer(), "blitz", None, False, None, None, None, 4,
+		game_id="clock001",
+		fen=fen,
+		initial_fen=fen,
+		turns=0,
+		status="started",
+		last_move=None,
+		last_move_capture=None,
+		white=SpectatorPlayer(),
+		black=SpectatorPlayer(),
+		variant="standard",
+		speed="blitz",
+		rated=False,
+		white_centiseconds=None,
+		black_centiseconds=None,
+		revision=4,
 	)
 	cursor = SpectatorCursor("clock001")
 	assert cursor.update_live(snapshot)
-	updates = []
 	focus = object()
 
 	class EmptyStream:
@@ -672,12 +780,28 @@ def test_quiet_stream_clock_refresh_updates_only_the_label_projection(monkeypatc
 		def get_snapshot(self, timeout=0):
 			return None
 
+	class ClockSession:
+		def clock_reading(self, game_id):
+			return ClockReading(
+				game_id=game_id,
+				white_ms=60_000 - max(0, int(now[0] - 1.0)) * 1_000,
+				black_ms=90_000,
+				active_color="white",
+				state=ClockState.ESTIMATED,
+				freshness=ClockFreshness.ESTIMATED,
+				source=ClockSource.OFFICIAL_BROADCAST,
+				measurement_id=f"clock:{now[0]}",
+				received_at=now[0],
+				precision_ms=1_000,
+			)
+
 	dlg = spectator_dialogs.WatchGameDialog.__new__(spectator_dialogs.WatchGameDialog)
 	dlg._closing = False
 	dlg._broadcast_mode = True
 	dlg._broadcast_connection_status = "connected"
 	dlg.cursor = cursor
 	dlg.stream = EmptyStream()
+	dlg._broadcast_session = ClockSession()
 	dlg.session = SimpleNamespace(
 		connection_state=SpectatorConnectionState.CONNECTED,
 		synchronized=True,
@@ -685,21 +809,28 @@ def test_quiet_stream_clock_refresh_updates_only_the_label_projection(monkeypatc
 	dlg._last_connection = SpectatorConnectionState.CONNECTED
 	dlg._last_snapshot = snapshot
 	dlg._last_clock_render_at = 0.0
+	dlg._variation_navigator = None
+	dlg._analysis_branch = None
+	dlg._view_snapshot_override = None
 	dlg._connection_revision = 0
 	dlg._focused_square = focus
 	dlg._sound_feedback = None
+	dlg.game_info = sys.modules["wx"].StaticText()
 	dlg.connection_info = sys.modules["wx"].StaticText()
-	dlg._update_game_info = updates.append
 	dlg._announce = lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("clock ticks must not speak"))
 	dlg._render_position = lambda: (_ for _ in ()).throw(AssertionError("clock ticks must not render the board"))
 	position_before = cursor.view.position_id
 	revision_before = cursor.view.revision
 
+	labels = []
 	for tick in (0.5, 1.0, 1.5, 2.0):
 		now[0] = tick
 		dlg._poll_stream(None)
+		labels.append(dlg.game_info.GetLabel())
 
-	assert updates == [snapshot, snapshot]
+	assert labels[0] == ""
+	assert "White 1:00" in labels[1] and labels[1] == labels[2]
+	assert "White 0:59" in labels[3]
 	assert cursor.view.position_id == position_before
 	assert cursor.view.revision == revision_before
 	assert dlg._focused_square is focus
