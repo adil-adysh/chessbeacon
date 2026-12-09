@@ -153,7 +153,12 @@ from ..presentation.game_controls import project_offline_game_controls
 from ..presentation.history_controls import project_history_controls
 from ..presentation.inspection import describe_inspection
 from ..presentation.move_confirmation import confirmed_move_record, describe_confirmation
-from ..presentation.move_speech import Verbosity, describe_move, format_history_move
+from ..presentation.move_speech import (
+	Verbosity,
+	describe_move,
+	format_history_move,
+	format_navigation_move,
+)
 from ..presentation.online_controls import project_challenge_controls, project_online_game_controls
 from ..presentation.position_subject import last_move_of_display
 from ..presentation.sound_feedback_service import SoundFeedbackService
@@ -656,10 +661,10 @@ class ChessDialog(wx.Dialog):
 			self._render_all(focus_board=True)
 			if command.name == "previous_move" and index < len(moves):
 				move = moves[index]
-				self._announce(format_history_move(move))
+				self._announce(format_navigation_move(move, backward=True))
 			elif command.name == "next_move" and index > 0:
 				move = moves[index - 1]
-				self._announce(format_history_move(move))
+				self._announce(format_navigation_move(move, backward=False))
 			else:
 				self._announce("Starting position." if index == 0 else "Latest position in game history.")
 			if self._sound_feedback is not None:
@@ -695,7 +700,7 @@ class ChessDialog(wx.Dialog):
 					move_ids=(f"online-history-navigation:{uuid4().hex}",),
 				)
 			if move is not None and command.name in {"previous_move", "next_move"}:
-				self._announce(format_history_move(move))
+				self._announce(format_navigation_move(move, backward=command.name == "previous_move"))
 			elif command.name == "return_live":
 				self._announce("Returned to the latest confirmed online position.")
 			else:
@@ -4022,10 +4027,12 @@ class ChessDialog(wx.Dialog):
 				self._position_source.history_state.following_live
 			)
 			displayed_fen = (
-				self._position_source.current_position.fen
+				self._position_source.displayed_fen_for(snapshot)
 				if isinstance(self._position_source, OnlineGamePositionSource)
 				else None
 			)
+			if isinstance(self._position_source, OnlineGamePositionSource) and displayed_fen is None:
+				continue
 			if not self.controller.apply_online_snapshot(snapshot, displayed_fen=displayed_fen):
 				continue
 			if self._game_session is not None and not isinstance(self._position_source, OnlineGamePositionSource):
@@ -4865,6 +4872,8 @@ class ChessDialog(wx.Dialog):
 		self.analysis_orchestrator.close()
 		self._unsubscribe_policy_revision()
 		self._speech.invalidate_session(self._speech_session_id)
+		if self._sound_feedback is not None:
+			self._sound_feedback.cancel_workspace(self._speech_session_id)
 		if self._clock_timer.IsRunning():
 			self._clock_timer.Stop()
 		for unsubscribe in self._game_unsubscribe:

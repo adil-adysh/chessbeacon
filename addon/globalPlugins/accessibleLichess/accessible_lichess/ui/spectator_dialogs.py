@@ -54,7 +54,7 @@ from ..lichess.broadcasts import (
 	broadcast_game_snapshot,
 )
 from ..lichess.cache import LichessDataCache
-from ..lichess.client import LichessAPIError
+from ..lichess.client import LichessAPIError, LichessHTTPError, LichessRateLimitError
 from ..lichess.spectator import LichessSpectator
 from ..lichess.spectator_stream import (
 	SpectatorConnectionState,
@@ -62,6 +62,7 @@ from ..lichess.spectator_stream import (
 	SpectatorSnapshot,
 	SpectatorStreamService,
 )
+from ..lichess.streaming.rate_limit import rate_limit_cooldown
 from ..lichess.tournament_watch import LichessTournamentClient, TournamentDiscoveryService, TournamentGame
 from ..offline.persistence import write_pgn_atomically
 from ..policies.capabilities import Capability, GameContext, PolicyAction, PolicyError, PolicyReasonCode
@@ -90,8 +91,13 @@ from ..presentation.engine_feedback import (
 from ..presentation.game_clock import project_clock_reading
 from ..presentation.history_controls import project_history_controls
 from ..presentation.inspection import describe_inspection
-from ..presentation.move_speech import Verbosity, describe_move, format_history_move
-from ..presentation.position_subject import last_move_of_display
+from ..presentation.move_speech import (
+	Verbosity,
+	describe_move,
+	format_history_move,
+	format_navigation_move,
+)
+from ..presentation.position_subject import describe_position_without_move, last_move_of_display
 from ..presentation.sound_feedback_service import SoundFeedbackService
 from ..presentation.spectator_live import plan_spectator_live_announcement
 from ..presentation.speech import (
@@ -110,6 +116,7 @@ from ..sessions.spectator import (
 	SpectatorHistory,
 	parse_spectator_history,
 	serialize_spectator_history,
+	spectator_history_from_broadcast,
 )
 from ..ui.dialog_lifecycle import dismiss_dialog
 from ..ui.spectator_view_state import SpectatorBoardViewState, TournamentGameListState
@@ -540,8 +547,7 @@ class WatchGameDialog(wx.Dialog):
 		self._time_control: str | None = None
 		self._last_snapshot: SpectatorSnapshot | None = None
 		self._last_connection: SpectatorConnectionState | None = None
-		self._export_in_flight = False
-		self._last_export_request_at = float("-inf")
+		self._last_clock_render_at = float("-inf")
 
 		self._save_revision = 0
 		self._connection_revision = 0
@@ -773,9 +779,7 @@ class WatchGameDialog(wx.Dialog):
 			if broadcast_game is not None:
 				self.apply_broadcast_game(broadcast_game)
 		else:
-			self._export_in_flight = True
-			self._last_export_request_at = monotonic()
-			threading.Thread(target=self._load_export, name="ChessBeaconSpectatorExport", daemon=True).start()
+			self._request_history_reconciliation()
 		wx.CallAfter(self.square_buttons[self._focused_square].SetFocus)
 
 	def _on_broadcast_round_snapshot(self, snapshot: BroadcastRoundSnapshot) -> None:
@@ -786,40 +790,84 @@ class WatchGameDialog(wx.Dialog):
 			self._apply_broadcast_round_snapshot,
 			snapshot.generation,
 			game,
-			game.game_id in snapshot.authoritative_corrections,
+			snapshot.correction_games.get(game.game_id),
+			snapshot.correction_revisions.get(game.game_id),
 		)
 
 	def _apply_broadcast_round_snapshot(
-		self, generation: int, game: BroadcastGame, authoritative_correction: bool = False
+		self,
+		generation: int,
+		game: BroadcastGame,
+		correction_game: BroadcastGame | None = None,
+		correction_revision: int | None = None,
 	) -> None:
 		if self._closing or self._broadcast_session is None:
 			return
 		if generation != self._broadcast_session.snapshot().generation:
 			return
-		self.apply_broadcast_game(game, authoritative_correction=authoritative_correction)
+		previous = self._last_snapshot
+		if (
+			previous is not None
+			and correction_game is not None
+			and correction_revision is not None
+			and previous.revision < correction_revision
+		):
+			if correction_game.revision <= game.revision:
+				self.apply_broadcast_game(correction_game, authoritative_correction=True)
+			if game.revision > correction_game.revision:
+				self.apply_broadcast_game(game)
+			return
+		self.apply_broadcast_game(
+			game,
+			authoritative_correction=(
+				correction_revision is not None
+				and (previous is None or previous.revision < correction_revision)
+			),
+		)
 
-	def _load_export(self) -> None:
+	def _load_export(self, generation: int) -> None:
 		try:
 			pgn = self._client.export_pgn(self.session.game_id)
 			history = parse_spectator_history(pgn)
 		except (LichessAPIError, OSError, ValueError) as error:
-			wx.CallAfter(self._export_failed, str(error))
+			retry_after = (
+				rate_limit_cooldown(error.retry_after, floor=1.0)
+				if isinstance(error, LichessRateLimitError)
+				else None
+			)
+			terminal = (
+				isinstance(error, LichessHTTPError)
+				and error.status_code < 500
+				and error.status_code != 429
+			)
+			self.cursor.history_reconciliation.fail(
+				generation,
+				now=monotonic(),
+				retry_after_seconds=retry_after,
+				terminal=terminal,
+			)
+			wx.CallAfter(self._export_failed, str(error), generation)
 			return
-		wx.CallAfter(self._export_loaded, pgn, history)
+		wx.CallAfter(self._export_loaded, pgn, history, generation)
 
-	def _export_failed(self, _message: str) -> None:
-		self._export_in_flight = False
-		if not self._closing:
+	def _export_failed(self, _message: str, _generation: int) -> None:
+		if self._closing or not self.cursor.history_reconciliation.is_current(_generation):
+			return
+		if self.cursor.history_reconciliation.state.value == "terminally_unavailable":
 			self.status_info.SetLabel("Full PGN history is unavailable. Only confirmed positions can be reviewed.")
+		else:
+			self.status_info.SetLabel("Full PGN history could not be refreshed. A retry is scheduled.")
 
-	def _export_loaded(self, pgn: str, history: SpectatorHistory) -> None:
-		self._export_in_flight = False
-		if self._closing:
+	def _export_loaded(self, pgn: str, history: SpectatorHistory, generation: int) -> None:
+		if self._closing or not self.cursor.history_reconciliation.is_fetching(generation):
 			return
 		self._pgn_text = pgn
 		self._spectator_history = history
 		self._time_control = history.time_control
-		self._reconcile_export_history()
+		if self._reconcile_export_history():
+			self.cursor.history_reconciliation.complete(generation)
+		else:
+			self.cursor.history_reconciliation.fail(generation, now=monotonic())
 
 	def apply_broadcast_game(
 		self,
@@ -838,7 +886,7 @@ class WatchGameDialog(wx.Dialog):
 			displayed_before = self.cursor.view.position_id
 		except RuntimeError:
 			displayed_before = None
-		history = SpectatorHistory(game.fens, game.uci_moves, None)
+		history = spectator_history_from_broadcast(game)
 		installed = (
 			self.cursor.replace_snapshot_with_history(snapshot, history)
 			if authoritative_correction
@@ -893,7 +941,7 @@ class WatchGameDialog(wx.Dialog):
 				event_id=f"broadcast-game-loaded:{game.game_id}",
 				revision=game.revision,
 			)
-		else:
+		elif not authoritative_correction:
 			announcement = plan_spectator_live_announcement(
 				game_id=game.game_id,
 				revision=game.revision,
@@ -939,36 +987,46 @@ class WatchGameDialog(wx.Dialog):
 				self.retry_broadcast_button.Enable(enable_retry)
 				self.Layout()
 
-	def _reconcile_export_history(self) -> None:
+	def _reconcile_export_history(self) -> bool:
 		if self._spectator_history is None or self._last_snapshot is None:
-			return
+			return True
 		view = self.cursor.view
 		if view.history_complete:
-			return
+			return True
 		if view.history_available:
 			installed = self.cursor.replace_snapshot_with_history(self._last_snapshot, self._spectator_history)
 		else:
 			installed = self.cursor.load_history(self._spectator_history, expected_fen=self._last_snapshot.fen)
 		if not installed:
 			self.status_info.SetLabel("PGN does not contain the latest confirmed position. History remains unavailable.")
-			self._request_history_reconciliation()
-			return
+			return False
+		if not self.cursor.view.history_complete:
+			self.status_info.SetLabel("Validated PGN history ends before the latest confirmed position. A retry is scheduled.")
+			return False
 		self.status_info.SetLabel("Validated PGN history is available through the latest confirmed position.")
 		if not getattr(self, "_defer_live_render", False):
 			self._render_position()
+		return True
 
 	def _request_history_reconciliation(self) -> None:
 		if (
 			self._closing
 			or self._broadcast_mode
-			or self._export_in_flight
-			or not self.cursor.view.history_reconciliation_required
-			or monotonic() - self._last_export_request_at < 15.0
+			or (
+				self.cursor.position_available
+				and not self.cursor.view.history_reconciliation_required
+			)
 		):
 			return
-		self._export_in_flight = True
-		self._last_export_request_at = monotonic()
-		threading.Thread(target=self._load_export, name="ChessBeaconSpectatorHistoryResync", daemon=True).start()
+		generation = self.cursor.history_reconciliation.begin(monotonic())
+		if generation is None:
+			return
+		threading.Thread(
+			target=self._load_export,
+			args=(generation,),
+			name="ChessBeaconSpectatorHistoryResync",
+			daemon=True,
+		).start()
 
 	def _poll_stream(self, _event: wx.TimerEvent) -> None:
 		if self._closing:
@@ -1142,6 +1200,13 @@ class WatchGameDialog(wx.Dialog):
 			if connection is SpectatorConnectionState.CONNECTED:
 				status += " and synchronized" if self.session.synchronized else " and awaiting the first confirmed position"
 			self.connection_info.SetLabel(f"Spectator connection: {status}")
+		if self._last_snapshot is not None and monotonic() - self._last_clock_render_at >= 1.0:
+			self._last_clock_render_at = monotonic()
+			self._update_game_info(self._last_snapshot)
+		if not self._broadcast_mode and (
+			not self.cursor.position_available or self.cursor.view.history_reconciliation_required
+		):
+			self._request_history_reconciliation()
 
 	@staticmethod
 	def _player_label(player, color: str) -> str:
@@ -1308,12 +1373,14 @@ class WatchGameDialog(wx.Dialog):
 			move = self._display_last_move()
 			if move is not None:
 				view_text = format_history_move(move)
-			elif view.history_available:
-				view_text = "Starting position."
 			else:
-				view_text = (
-					f"Following latest available position, move {view.full_move_number}, {view.side_to_move} to move."
-			)
+				view_text = describe_position_without_move(
+					ply=view.ply,
+					side_to_move=view.side_to_move,
+					following_live=view.following_live,
+					history_available=view.history_available,
+					history_complete=view.history_complete,
+				)
 		snapshot = self._last_snapshot
 		if snapshot is not None:
 			self._update_game_info(snapshot)
@@ -1377,14 +1444,20 @@ class WatchGameDialog(wx.Dialog):
 			view = self.cursor.view
 		except RuntimeError:
 			return
-		last_index = view.latest_history_ply if view.latest_history_ply is not None else view.ply
-		state = HistoryState(
-			current_index=min(view.ply, last_index),
-			last_index=last_index,
-			following_live=view.following_live,
-			available=view.history_available,
-			live_available=True,
-			complete=view.history_complete,
+		state = (
+			self.position_source.history_state
+			if self.position_source is not None
+			else HistoryState(
+				current_index=view.ply,
+				last_index=view.latest_history_ply if view.latest_history_ply is not None else view.ply,
+				following_live=view.following_live,
+				available=view.history_available,
+				live_available=True,
+				complete=view.history_complete,
+				live_index=view.ply + view.plies_behind_live,
+				reconciliation_required=view.history_reconciliation_required,
+				displayed_detached=not view.following_live,
+			)
 		)
 		controls = project_history_controls(
 			state,
@@ -1519,7 +1592,35 @@ class WatchGameDialog(wx.Dialog):
 		return PolicyError(f"{capability.value} is not available for this source.")
 
 	def _clock_text(self, snapshot: SpectatorSnapshot) -> str:
-		reading = self._clock_reading(snapshot)
+		if (
+			self._variation_navigator is not None
+			or self._analysis_branch is not None
+			or self._view_snapshot_override is not None
+		):
+			return ""
+		try:
+			view = self.cursor.view
+		except RuntimeError:
+			view = None
+		if view is not None and not view.following_live:
+			entry = self.cursor.clock_at(view.ply)
+			if entry is None or entry.white_ms is None and entry.black_ms is None:
+				return f" | No clock recorded at ply {view.ply}"
+			reading = ClockReading(
+				game_id=snapshot.game_id,
+				white_ms=entry.white_ms,
+				black_ms=entry.black_ms,
+				active_color=None,
+				state=ClockState.PAUSED,
+				freshness=ClockFreshness.HISTORICAL,
+				source=ClockSource.OFFICIAL_BROADCAST if self._broadcast_mode else ClockSource.PUBLIC_SPECTATOR,
+				measurement_id=f"history:{snapshot.game_id}:{entry.ply}",
+				received_at=0,
+				precision_ms=10,
+				history_ply=entry.ply,
+			)
+		else:
+			reading = self._clock_reading(snapshot)
 		historical_move = (
 			reading.history_ply
 			if reading is not None and reading.freshness is ClockFreshness.HISTORICAL
@@ -1867,7 +1968,11 @@ class WatchGameDialog(wx.Dialog):
 				else "Returned to live position."
 			)
 		else:
-			self._announce_view()
+			self._announce_view(
+			navigation_backward=command.name == "previous_move"
+			if command.name in {"previous_move", "next_move"}
+			else None
+			)
 
 	def _start_branch_exploration(self, name: str, request: ExplorationRequest) -> bool:
 		try:
@@ -2366,11 +2471,16 @@ class WatchGameDialog(wx.Dialog):
 				move_ids=(f"manual-history:{uuid4().hex}",),
 			)
 
-	def _announce_view(self) -> None:
+	def _announce_view(self, *, navigation_backward: bool | None = None) -> None:
 		view = self.cursor.view
 		move = self._display_last_move()
 		if move is not None:
-			self._announce(format_history_move(move), kind=FeedbackKind.USER_QUERY)
+			text = (
+				format_navigation_move(move, backward=navigation_backward)
+				if navigation_backward is not None
+				else format_history_move(move)
+			)
+			self._announce(text, kind=FeedbackKind.USER_QUERY)
 		elif view.history_available:
 			self._announce("Starting position.", kind=FeedbackKind.USER_QUERY)
 		elif view.following_live:
@@ -2505,6 +2615,11 @@ class WatchGameDialog(wx.Dialog):
 				f"Reviewing move {view.full_move_number}, {view.side_to_move} to move, "
 				f"{view.plies_behind_live} {behind_unit} behind the latest confirmed position, move {latest_move}. "
 				"Use live to return."
+			)
+		if view.history_reconciliation_required and not self._variation_navigator and not self._analysis_branch:
+			position_text += (
+				f" Earlier move history is incomplete through ply {view.latest_history_ply}; "
+				f"the live position is ply {view.ply + view.plies_behind_live}."
 			)
 		self._announce(f"{position_text} {connection_text}", kind=FeedbackKind.USER_QUERY)
 
@@ -2819,6 +2934,7 @@ class WatchGameDialog(wx.Dialog):
 
 	def _on_close(self, event: wx.CloseEvent) -> None:
 		if not self._closing:
+			self.cursor.history_reconciliation.cancel()
 			self.workspace_session.close()
 			self.analysis_job_manager.cancel_workspace(self._analysis_job_workspace_id)
 			self._closing = True
@@ -2826,6 +2942,8 @@ class WatchGameDialog(wx.Dialog):
 			self._unsubscribe_policy_revision()
 			self._unsubscribe_broadcast_session()
 			self._speech.invalidate_session(self._speech_session_id)
+			if self._sound_feedback is not None:
+				self._sound_feedback.cancel_workspace(self._speech_session_id)
 			if self._speech.foreground_session == self._speech_session_id:
 				self._speech.set_foreground_session(None)
 			self._timer.Stop()

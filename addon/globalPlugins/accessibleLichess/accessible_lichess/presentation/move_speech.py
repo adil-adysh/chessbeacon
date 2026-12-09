@@ -198,6 +198,15 @@ def format_history_move(record: MoveRecord) -> str:
 	return f"Move {record.move_number}: {describe_move(record)}."
 
 
+def format_navigation_move(record: MoveRecord, *, backward: bool) -> str:
+	"""Describe a history step as either an applied move or the move being undone."""
+	if not isinstance(record, MoveRecord):
+		raise TypeError("A move record is required")
+	if backward:
+		return f"Back. {describe_move(record)} undone."
+	return f"Forward. {format_history_move(record)}"
+
+
 def move_notation(record: MoveRecord) -> str:
 	"""Standard numbered notation for interoperability output."""
 	if not isinstance(record, MoveRecord):

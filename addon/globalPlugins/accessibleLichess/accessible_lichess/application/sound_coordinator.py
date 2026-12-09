@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import threading
 from collections import OrderedDict
 from dataclasses import replace
 from typing import Protocol
@@ -12,6 +13,8 @@ class SoundSink(Protocol):
 
 	def play(self, event: SoundEvent, volume: float) -> None: ...
 
+	def cancel_workspace(self, workspace_id: str) -> None: ...
+
 
 class SoundCoordinator:
 	"""Deduplicate stable sound events before handing them to a playback adapter."""
@@ -22,19 +25,35 @@ class SoundCoordinator:
 		self._sink = sink
 		self._history_limit = history_limit
 		self._seen: OrderedDict[tuple[str, str], None] = OrderedDict()
+		self._cancelled_workspaces: set[str] = set()
+		self._lock = threading.RLock()
 
 	def emit(self, event: SoundEvent, preferences: SoundPreferences) -> bool:
 		"""Queue one cue once; muted events are not remembered so preview can retry later."""
 		if not preferences.enabled or preferences.volume == 0:
 			return False
-		key = (event.workspace_id, event.event_id)
-		if key in self._seen:
-			return False
-		self._seen[key] = None
-		while len(self._seen) > self._history_limit:
-			self._seen.popitem(last=False)
-		self._sink.play(
-			replace(event, theme=preferences.theme, custom_pack_path=preferences.custom_pack_path),
-			preferences.volume,
-		)
-		return True
+		with self._lock:
+			if event.workspace_id in self._cancelled_workspaces:
+				return False
+			key = (event.workspace_id, event.event_id)
+			if key in self._seen:
+				return False
+			self._seen[key] = None
+			while len(self._seen) > self._history_limit:
+				self._seen.popitem(last=False)
+			self._sink.play(
+				replace(event, theme=preferences.theme, custom_pack_path=preferences.custom_pack_path),
+				preferences.volume,
+			)
+			return True
+
+	def cancel_workspace(self, workspace_id: str) -> None:
+		"""Discard queued effects and reject later events from a closed workspace."""
+		with self._lock:
+			self._cancelled_workspaces.add(workspace_id)
+			for key in tuple(self._seen):
+				if key[0] == workspace_id:
+					del self._seen[key]
+			cancel = getattr(self._sink, "cancel_workspace", None)
+			if cancel is not None:
+				cancel(workspace_id)

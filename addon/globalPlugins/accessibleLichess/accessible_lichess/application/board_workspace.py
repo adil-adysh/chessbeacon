@@ -346,7 +346,7 @@ class BoardWorkspaceSession:
 			CommandKind.PREVIOUS_MOVE: history.can_previous,
 			CommandKind.NEXT_MOVE: history.can_next,
 			CommandKind.FIRST_POSITION: history.available and history.current_index > 0,
-			CommandKind.LATEST_POSITION: history.available and history.current_index < history.last_index,
+			CommandKind.LATEST_POSITION: history.can_latest_history,
 			CommandKind.RETURN_LIVE: history.can_return_to_live,
 		}[kind]
 		was_following_live = history.following_live

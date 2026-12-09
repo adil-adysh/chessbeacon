@@ -5,6 +5,7 @@ from globalPlugins.accessibleLichess.accessible_lichess.presentation.move_speech
 	describe_san,
 	describe_uci_moves,
 	format_history_move,
+	format_navigation_move,
 	move_notation,
 )
 
@@ -76,6 +77,13 @@ def test_history_move_uses_the_records_own_number_and_color() -> None:
 	board = BoardState("7k/8/8/8/8/5n2/8/K7 b - - 0 18")
 	record = board.push_uci("f3d4")
 	assert format_history_move(record) == "Move 18: Black knight from f3 to d4."
+
+
+def test_navigation_speech_distinguishes_an_applied_move_from_an_undone_move() -> None:
+	record = BoardState().push_uci("g1f3")
+
+	assert format_navigation_move(record, backward=False) == "Forward. Move 1: White knight from g1 to f3."
+	assert format_navigation_move(record, backward=True) == "Back. White knight from g1 to f3 undone."
 
 
 def test_notation_stays_standard_for_interoperability() -> None:

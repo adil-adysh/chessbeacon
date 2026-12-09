@@ -52,7 +52,8 @@ def test_broadcast_viewer_consumes_round_session_snapshots() -> None:
 	assert "def _on_broadcast_round_snapshot(" in source
 	assert "wx.CallAfter(" in source
 	assert "self._apply_broadcast_round_snapshot," in source
-	assert "game.game_id in snapshot.authoritative_corrections" in source
+	assert "snapshot.correction_games.get(game.game_id)" in source
+	assert "snapshot.correction_revisions.get(game.game_id)" in source
 	assert "self._watcher.apply_broadcast_game(" not in source
 
 

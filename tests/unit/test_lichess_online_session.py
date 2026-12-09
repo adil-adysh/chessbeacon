@@ -489,6 +489,40 @@ def test_online_source_is_the_only_history_cursor_while_controller_renders_its_p
 	source.close()
 
 
+def test_online_source_projects_a_queued_snapshot_with_its_own_history_revision() -> None:
+	controller = ChessController()
+	controller.begin_online_game("game-1")
+	session = OnlineGameSession(FakeAPI(), "me", controller)
+	session.apply_event(game_full())
+	source = OnlineGamePositionSource(session, game_id="game-1")
+	assert controller.apply_online_snapshot(session.snapshot, displayed_fen=source.current_position.fen)
+
+	session.apply_event({"type": "gameState", "moves": "e2e4", "wtime": 299000, "btime": 300000, "status": "started"})
+	first = session.snapshot
+	session.apply_event({"type": "gameState", "moves": "e2e4 e7e5", "wtime": 299000, "btime": 299000, "status": "started"})
+	latest = session.snapshot
+	assert source.current_position.fen == latest.fen
+	with pytest.raises(ValueError, match="not in the confirmed server history"):
+		controller.apply_online_snapshot(first, displayed_fen=source.current_position.fen)
+
+	display_for = getattr(source, "displayed_fen_for", None)
+	assert callable(display_for), "online source must project history against the consumed snapshot"
+	first_display = display_for(first)
+	assert first_display == first.fen
+	assert controller.apply_online_snapshot(first, displayed_fen=first_display) is True
+	assert controller.fen == first.fen
+	assert controller.apply_online_snapshot(latest, displayed_fen=display_for(latest)) is True
+	assert controller.fen == latest.fen
+
+	assert source.previous_position() is True
+	session.apply_event({"type": "gameState", "moves": "e2e4 e7e5 g1f3", "wtime": 298000, "btime": 299000, "status": "started"})
+	newer = session.snapshot
+	assert display_for(newer) == first.fen
+	assert controller.apply_online_snapshot(newer, displayed_fen=display_for(newer)) is True
+	assert controller.fen == first.fen
+	source.close()
+
+
 def test_online_authoritative_move_stack_preserves_capture_details() -> None:
 	controller = ChessController()
 	controller.begin_online_game("game-1")

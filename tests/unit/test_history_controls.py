@@ -92,3 +92,23 @@ def test_detached_display_enables_return_to_live_even_when_source_follows_live()
 	)
 
 	assert controls.live_enabled is True
+
+
+def test_partial_history_exposes_latest_validated_position_while_following_live() -> None:
+	controls = project_history_controls(
+		HistoryState(
+			current_index=35,
+			last_index=30,
+			following_live=True,
+			available=True,
+			live_available=True,
+			complete=False,
+			live_index=35,
+			reconciliation_required=True,
+		)
+	)
+
+	assert controls.previous_enabled is False
+	assert controls.next_enabled is False
+	assert controls.latest_enabled is True
+	assert controls.live_enabled is False

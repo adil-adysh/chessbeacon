@@ -42,6 +42,7 @@ class NVDAWaveSoundSink:
 		self._queue: queue.Queue[tuple[SoundEvent, float] | None] = queue.Queue(maxsize=queue_limit)
 		self._lock = threading.Lock()
 		self._closed = False
+		self._cancelled_workspaces: set[str] = set()
 		self._worker = threading.Thread(target=self._run, name="ChessBeaconSounds", daemon=True)
 		self._worker.start()
 
@@ -49,7 +50,7 @@ class NVDAWaveSoundSink:
 		if not 0.0 <= volume <= 1.0:
 			return
 		with self._lock:
-			if self._closed:
+			if self._closed or event.workspace_id in self._cancelled_workspaces:
 				return
 			try:
 				self._queue.put_nowait((event, volume))
@@ -80,6 +81,21 @@ class NVDAWaveSoundSink:
 				if evicted or not self._queue.full():
 					self._queue.put_nowait((event, volume))
 
+	def cancel_workspace(self, workspace_id: str) -> None:
+		"""Drop queued cues for a workspace and prevent late callbacks from requeueing them."""
+		with self._lock:
+			self._cancelled_workspaces.add(workspace_id)
+			retained: list[tuple[SoundEvent, float] | None] = []
+			while True:
+				try:
+					item = self._queue.get_nowait()
+				except queue.Empty:
+					break
+				if item is None or item[0].workspace_id != workspace_id:
+					retained.append(item)
+			for item in retained:
+				self._queue.put_nowait(item)
+
 	def close(self) -> None:
 		with self._lock:
 			if self._closed:
@@ -102,6 +118,9 @@ class NVDAWaveSoundSink:
 			if item is None:
 				return
 			event, volume = item
+			with self._lock:
+				if event.workspace_id in self._cancelled_workspaces:
+					continue
 			path = self._asset_path(event)
 			if path is None:
 				continue

@@ -43,28 +43,44 @@ class HistoryState:
 	available: bool = True
 	live_available: bool = False
 	complete: bool = True
+	first_index: int = 0
+	live_index: int | None = None
+	reconciliation_required: bool = False
+	displayed_detached: bool = False
 
 	def __post_init__(self) -> None:
-		if self.current_index < 0 or self.last_index < 0:
+		if self.current_index < 0 or self.last_index < 0 or self.first_index < 0:
 			raise ValueError("History indices must be nonnegative")
-		if self.current_index > self.last_index:
-			raise ValueError("Current history index cannot exceed the latest index")
+		if self.first_index > self.last_index:
+			raise ValueError("First history index cannot exceed the latest index")
+		if self.live_index is not None and self.live_index < self.last_index:
+			raise ValueError("Live position cannot precede the validated history boundary")
+		if self.current_index > self.last_index and not (
+			self.following_live and self.live_index == self.current_index
+		):
+			raise ValueError("Displayed position exceeds validated history without following live")
 
 	@property
 	def can_previous(self) -> bool:
 		return (
 			self.available
-			and self.current_index > 0
 			and not (self.following_live and not self.complete)
+			and (
+				self.current_index > self.first_index
+			)
 		)
 
 	@property
 	def can_first(self) -> bool:
-		return self.available and self.current_index > 0
+		return self.available and self.current_index > self.first_index
 
 	@property
 	def can_next(self) -> bool:
 		return self.available and self.current_index < self.last_index
+
+	@property
+	def can_latest_history(self) -> bool:
+		return self.available and self.current_index != self.last_index
 
 	@property
 	def can_return_to_live(self) -> bool:
@@ -484,6 +500,19 @@ class OnlineGamePositionSource:
 				and self._snapshot.status == "started"
 			)
 
+	def displayed_fen_for(self, snapshot: OnlineGameSnapshot) -> str | None:
+		"""Project the cursor onto one immutable snapshot instead of reading newer source state."""
+		if snapshot.game_id != self._game_id:
+			return None
+		with self._lock:
+			if self._closed:
+				return None
+			viewed_ply = self._viewed_ply
+		if viewed_ply is None:
+			return snapshot.fen
+		fens = self._history_fens(snapshot)
+		return fens[viewed_ply] if viewed_ply < len(fens) else None
+
 	@property
 	def move_writable(self) -> bool:
 		with self._lock:
@@ -530,7 +559,12 @@ class OnlineGamePositionSource:
 			latest = len(self._fens) - 1
 			current = latest if self._viewed_ply is None else self._viewed_ply
 			return HistoryState(
-				current, latest, following_live=self._viewed_ply is None, live_available=True
+				current,
+				latest,
+				following_live=self._viewed_ply is None,
+				live_available=True,
+				live_index=latest,
+				displayed_detached=self._viewed_ply is not None,
 			)
 
 	def move_at(self, ply: int):
@@ -581,7 +615,11 @@ class OnlineGamePositionSource:
 			state = self._history_state_locked()
 			if not state.can_previous:
 				return False
-			self._viewed_ply = state.current_index - 1
+			self._viewed_ply = (
+				state.last_index
+				if state.following_live and state.live_index is not None and state.live_index > state.last_index
+				else state.current_index - 1
+			)
 		self._publish_position()
 		return True
 
@@ -630,7 +668,14 @@ class OnlineGamePositionSource:
 	def _history_state_locked(self) -> HistoryState:
 		latest = len(self._fens) - 1
 		current = latest if self._viewed_ply is None else self._viewed_ply
-		return HistoryState(current, latest, following_live=self._viewed_ply is None, live_available=True)
+		return HistoryState(
+			current,
+			latest,
+			following_live=self._viewed_ply is None,
+			live_available=True,
+			live_index=latest,
+			displayed_detached=self._viewed_ply is not None,
+		)
 
 	@staticmethod
 	def _history_fens(snapshot: OnlineGameSnapshot) -> tuple[str, ...]:
@@ -728,14 +773,18 @@ class SpectatorPositionSource:
 	@property
 	def history_state(self) -> HistoryState:
 		view = self._cursor.view
-		last = view.ply + view.plies_behind_live if view.history_available else view.ply
+		last = view.latest_history_ply if view.latest_history_ply is not None else view.ply
+		live = view.ply + view.plies_behind_live
 		return HistoryState(
-			min(view.ply, last),
+			view.ply,
 			last,
 			following_live=view.following_live,
 			available=view.history_available,
 			live_available=True,
 			complete=view.history_complete,
+			live_index=live,
+			reconciliation_required=view.history_reconciliation_required,
+			displayed_detached=not view.following_live,
 		)
 
 	def subscribe_position_changes(self, listener: PositionListener) -> Unsubscribe:

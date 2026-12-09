@@ -102,6 +102,34 @@ def test_important_result_replaces_queued_move_when_sound_queue_is_full(tmp_path
 		sink.close()
 
 
+def test_closed_workspace_discards_queued_and_late_sound_events(tmp_path) -> None:
+	generate(tmp_path / "bundled")
+	started = threading.Event()
+	release = threading.Event()
+
+	class BlockingPlayer(FakePlayer):
+		def idle(self):
+			started.set()
+			release.wait(1.0)
+
+	sink = NVDAWaveSoundSink(
+		tmp_path / "bundled",
+		tmp_path / "custom",
+		player_factory=lambda *args: BlockingPlayer(*args),
+		queue_limit=2,
+	)
+	try:
+		sink.play(SoundEvent("active", "workspace-a", SoundCue.MOVE), 0.5)
+		assert started.wait(1.0)
+		sink.play(SoundEvent("queued", "workspace-b", SoundCue.MOVE), 0.5)
+		sink.cancel_workspace("workspace-b")
+		sink.play(SoundEvent("late", "workspace-b", SoundCue.MOVE), 0.5)
+		assert sink._queue.empty()
+	finally:
+		release.set()
+		sink.close()
+
+
 def test_pcm_volume_scaling_keeps_silence_and_clips_valid_samples() -> None:
 	samples = struct.pack("<hhh", -10000, 0, 20000)
 

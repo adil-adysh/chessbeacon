@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import threading
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from time import monotonic
 from types import MappingProxyType
@@ -51,6 +51,8 @@ class BroadcastRoundSnapshot:
 	state: BroadcastRoundConnectionState
 	retry_available: bool
 	authoritative_corrections: frozenset[str] = frozenset()
+	correction_revisions: Mapping[str, int] = field(default_factory=dict)
+	correction_games: Mapping[str, BroadcastGame] = field(default_factory=dict)
 
 
 class BroadcastRoundSession:
@@ -91,6 +93,7 @@ class BroadcastRoundSession:
 		self._resync_timer: ScheduledCall | None = None
 		self._last_resync_at: float | None = None
 		self._correction_revisions: dict[str, int] = {}
+		self._correction_games: dict[str, BroadcastGame] = {}
 
 	def snapshot(self) -> BroadcastRoundSnapshot:
 		with self._lock:
@@ -104,6 +107,8 @@ class BroadcastRoundSession:
 				frozenset(
 					game_id for game_id in self._correction_revisions if game_id in self._games
 				),
+				MappingProxyType(dict(self._correction_revisions)),
+				MappingProxyType(dict(self._correction_games)),
 			)
 
 	def clock_reading(self, game_id: str):
@@ -145,6 +150,7 @@ class BroadcastRoundSession:
 			self._games.clear()
 			self._clocks.clear()
 			self._reset_corrections_locked()
+			self._clear_correction_lineage_locked()
 			self._state = BroadcastRoundConnectionState.CONNECTING
 			self._retry_available = False
 			generation = self._generation
@@ -206,6 +212,7 @@ class BroadcastRoundSession:
 			self._games.clear()
 			self._clocks.clear()
 			self._reset_corrections_locked()
+			self._clear_correction_lineage_locked()
 			for game in games:
 				game_id = getattr(game, "game_id", None)
 				if not isinstance(game_id, str) or not game_id:
@@ -235,6 +242,7 @@ class BroadcastRoundSession:
 			self._games.clear()
 			self._clocks.clear()
 			self._reset_corrections_locked()
+			self._clear_correction_lineage_locked()
 			self._state = BroadcastRoundConnectionState.INACTIVE
 			self._retry_available = False
 			snapshot = self._publish_locked()
@@ -261,8 +269,7 @@ class BroadcastRoundSession:
 			self._games[game_id] = accepted
 			if allow_correction and previous is not None:
 				self._correction_revisions[game_id] = accepted.revision
-			else:
-				self._correction_revisions.pop(game_id, None)
+				self._correction_games[game_id] = accepted
 			self._update_clock_locked(accepted, previous, None)
 			self._state = BroadcastRoundConnectionState.CONNECTED
 			self._retry_available = False
@@ -288,7 +295,6 @@ class BroadcastRoundSession:
 					self._revision += 1
 					accepted = replace(game, revision=self._revision)
 					self._games[game_id] = accepted
-					self._correction_revisions.pop(game_id, None)
 					self._update_clock_locked(accepted, previous, event)
 					self._state = BroadcastRoundConnectionState.CONNECTED
 					self._retry_available = False
@@ -343,6 +349,7 @@ class BroadcastRoundSession:
 			self._account_id = None
 			self._generation += 1
 			self._reset_corrections_locked()
+			self._clear_correction_lineage_locked()
 			self._state = BroadcastRoundConnectionState.CLOSED
 			self._mark_clocks_closed_locked()
 			self._retry_available = False
@@ -350,6 +357,43 @@ class BroadcastRoundSession:
 		if service is not None:
 			service.close(join_timeout=0)
 		self._notify(snapshot)
+
+	def _reconcile_clock_locked(self, game: BroadcastGame) -> None:
+		"""Re-anchor the broadcast estimate to a corrected authoritative history."""
+		game_id = game.game_id
+		clock = self._clocks.get(game_id)
+		white_cs, black_cs = game.white_clock_centiseconds, game.black_clock_centiseconds
+		if game.result not in (None, "*"):
+			if clock is not None:
+				clock.finish()
+			return
+		if white_cs is None or black_cs is None:
+			if clock is not None:
+				clock.mark_stale()
+			return
+		if clock is None:
+			clock = self._clocks[game_id] = SynchronizedClock(monotonic=self._clock)
+		turn = game.fen.split()[1:2]
+		active_color = "white" if turn == ["w"] else "black" if turn == ["b"] else None
+		if active_color is None:
+			clock.mark_stale()
+			return
+		clock.synchronize(
+			ClockMeasurement(
+				game_id=game_id,
+				white_ms=white_cs * 10,
+				black_ms=black_cs * 10,
+				active_color=active_color,
+				revision=self._revision,
+				measurement_id=f"{game_id}:correction:{self._revision}:{len(game.uci_moves)}",
+				received_at=self._clock(),
+				running=True,
+				source=ClockSource.OFFICIAL_BROADCAST,
+				freshness=ClockFreshness.ESTIMATED,
+				history_ply=len(game.uci_moves),
+				precision_ms=10,
+			)
+		)
 
 	def _update_clock_locked(self, game: object, previous: object | None, event: object | None) -> None:
 		game_id = getattr(game, "game_id", None)
@@ -498,8 +542,11 @@ class BroadcastRoundSession:
 					if current is not None and classify_broadcast_update(current, confirmed) != "ambiguous":
 						continue
 					self._revision += 1
-					self._games[game_id] = replace(confirmed, revision=self._revision)
+					accepted = replace(confirmed, revision=self._revision)
+					self._games[game_id] = accepted
 					self._correction_revisions[game_id] = self._revision
+					self._correction_games[game_id] = accepted
+					self._reconcile_clock_locked(accepted)
 			self._arm_resync_locked()
 			snapshot = self._publish_locked()
 		self._notify(snapshot)
@@ -518,6 +565,10 @@ class BroadcastRoundSession:
 		self._inflight_corrections.clear()
 		self._resync_in_flight = False
 		self._last_resync_at = None
+
+	def _clear_correction_lineage_locked(self) -> None:
+		self._correction_revisions.clear()
+		self._correction_games.clear()
 
 	def _start_service(self, client: object, round_id: str, generation: int) -> None:
 		service = self._service_factory(client, round_id)
@@ -561,6 +612,8 @@ class BroadcastRoundSession:
 				for game_id in self._correction_revisions
 				if game_id in self._games
 			),
+			MappingProxyType(dict(self._correction_revisions)),
+			MappingProxyType(dict(self._correction_games)),
 		)
 
 	def _notify(self, snapshot: BroadcastRoundSnapshot) -> None:

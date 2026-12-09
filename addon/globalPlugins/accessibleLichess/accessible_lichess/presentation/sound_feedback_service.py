@@ -48,3 +48,6 @@ class SoundFeedbackService:
 		if cue is SoundCue.LOW_TIME and not preferences.play_low_time:
 			return False
 		return self._coordinator.emit(SoundEvent(event_id, workspace_id, cue), preferences)
+
+	def cancel_workspace(self, workspace_id: str) -> None:
+		self._coordinator.cancel_workspace(workspace_id)

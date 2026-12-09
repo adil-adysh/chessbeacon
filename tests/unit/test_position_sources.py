@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import chess
 import pytest
 from globalPlugins.accessibleLichess.accessible_lichess.application.interaction_mode import (
 	InteractionMode,
@@ -38,6 +39,7 @@ from globalPlugins.accessibleLichess.accessible_lichess.sessions.offline import 
 from globalPlugins.accessibleLichess.accessible_lichess.sessions.spectator import (
 	SpectatorAnalysisPositionSource,
 	SpectatorCursor,
+	SpectatorHistory,
 )
 
 START = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
@@ -506,6 +508,49 @@ def test_spectator_source_can_use_workspace_identity_for_workspace_snapshot_cons
 
 	assert source.source_identity.source_id == "workspace-1"
 	assert source.current_position.source_id == source.source_identity
+	source.close()
+
+
+def test_spectator_history_projection_uses_validated_bound_when_live_is_ahead() -> None:
+	board = chess.Board()
+	moves = []
+	fens = [board.fen()]
+	for uci in ("g1f3", "g8f6", "f3g1", "f6g8") * 7 + (
+		"e2e4", "e7e5", "g1f3", "g8f6", "f3g1",
+	):
+		move = board.parse_uci(uci)
+		board.push(move)
+		moves.append(uci)
+		fens.append(board.fen())
+
+	cursor = SpectatorCursor("abcd1234")
+	partial_history = SpectatorHistory(tuple(fens[:31]), tuple(moves[:30]), None)
+	assert cursor.load_history(partial_history, expected_fen=fens[30]) is True
+	live_board = board.copy()
+	for uci in ("f6g8", "b1c3", "b8c6", "c3b1", "c6b8"):
+		live_board.push_uci(uci)
+	cursor.update_live(spectator_snapshot(live_board.fen(), 35, 8, last_move="c6b8"))
+	source = SpectatorPositionSource(cursor)
+
+	state = source.history_state
+	assert state.current_index == 35
+	assert state.last_index == 30
+	assert state.complete is False
+	assert state.can_previous is False
+	assert state.can_next is False
+	assert state.can_first is True
+	assert state.can_return_to_live is False
+	assert state.can_latest_history is True
+	assert source.latest_position() is True
+	assert source.current_position.fen == fens[30]
+	assert source.history_state.current_index == 30
+	assert source.history_state.can_next is False
+	assert source.previous_position() is True
+	assert source.current_position.fen == fens[29]
+	assert source.next_position() is True
+	assert source.current_position.fen == fens[30]
+	assert source.return_to_live() is True
+	assert source.current_position.fen == live_board.fen()
 	source.close()
 
 

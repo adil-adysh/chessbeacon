@@ -307,6 +307,75 @@ def test_correction_result_from_retired_round_is_ignored() -> None:
 	assert session.snapshot().games == {}
 
 
+def test_correction_metadata_survives_following_ordinary_game_update() -> None:
+	services: list[FakeService] = []
+	session = BroadcastRoundSession(lambda client, round_id: _new_service(services, client, round_id))
+	session.open_round(object(), "round001")
+	session.apply_confirmed_game(make_game("game0001", ("e2e4",)))
+	corrected = session.apply_confirmed_game(
+		make_game("game0001", ("d2d4",)), allow_correction=True
+	)
+	assert corrected is not None
+
+	session.apply_stream_events(
+		(SimpleNamespace(kind="game", game=make_game("game0001", ("d2d4", "d7d5"))),),
+		generation=1,
+	)
+
+	snapshot = session.snapshot()
+	assert snapshot.authoritative_corrections == frozenset({"game0001"})
+	assert snapshot.correction_revisions["game0001"] == corrected.revision
+	assert snapshot.correction_games["game0001"].uci_moves == ("d2d4",)
+	assert snapshot.games["game0001"].uci_moves == ("d2d4", "d7d5")
+
+
+def test_authoritative_broadcast_correction_reanchors_clock_to_corrected_side_and_values() -> None:
+	from globalPlugins.accessibleLichess.accessible_lichess.lichess.broadcasts import parse_broadcast_pgn
+
+	now = [10.0]
+	services: list[FakeService] = []
+	executor = FakeExecutor()
+	scheduler = FakeScheduler()
+	corrected = parse_broadcast_pgn(
+		'[Event "Round"]\n[GameURL "https://lichess.org/broadcast/event/round001/game0001"]\n'
+		'[White "A"]\n[Black "B"]\n[Result "*"]\n\n'
+		'1. d4 {[%clk 0:04:50]} d5 {[%clk 0:04:51]} *\n'
+	)
+	session = BroadcastRoundSession(
+		lambda client, round_id: _new_service(services, client, round_id),
+		pgn_loader=lambda *_args: (corrected,),
+		executor=executor,
+		scheduler=scheduler,
+		clock=lambda: now[0],
+	)
+	session.open_round(object(), "round001", account_id="user1")
+	base = parse_broadcast_pgn(
+		'[Event "Round"]\n[GameURL "https://lichess.org/broadcast/event/round001/game0001"]\n'
+		'[White "A"]\n[Black "B"]\n[Result "*"]\n\n'
+		'1. e4 {[%clk 0:04:59]} e5 {[%clk 0:04:58]} *\n'
+	)
+	continued = parse_broadcast_pgn(
+		'[Event "Round"]\n[GameURL "https://lichess.org/broadcast/event/round001/game0001"]\n'
+		'[White "A"]\n[Black "B"]\n[Result "*"]\n\n'
+		'1. e4 {[%clk 0:04:59]} e5 {[%clk 0:04:58]} '
+		'2. Nf3 {[%clk 0:04:57]} *\n'
+	)
+	session.apply_confirmed_game(base)
+	session.apply_stream_events((SimpleNamespace(kind="game", game=continued),), generation=1)
+	assert session.clock_reading("game0001").active_color == "black"
+
+	candidate = replace(corrected, revision=10)
+	session.apply_stream_events((SimpleNamespace(kind="game", game=candidate),), generation=1)
+	scheduler.fire()
+	executor.run_next()
+	now[0] += 2
+	reading = session.clock_reading("game0001")
+
+	assert reading.active_color == "white"
+	assert reading.white_ms == 288_000
+	assert reading.black_ms == 291_000
+
+
 def test_delayed_correction_cannot_overwrite_a_newer_confirmed_continuation() -> None:
 	services: list[FakeService] = []
 	executor = FakeExecutor()

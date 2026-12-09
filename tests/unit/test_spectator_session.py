@@ -45,6 +45,40 @@ def test_cursor_rejects_stale_live_snapshot_without_rolling_back_position_or_rev
 	assert cursor.view.revision == 5
 
 
+def test_first_live_snapshot_without_export_marks_history_reconciliation_required() -> None:
+	cursor = SpectatorCursor("abcd1234")
+
+	assert cursor.update_live(_snapshot(AFTER_E5, 2, revision=1)) is True
+
+	assert cursor.view.history_available is False
+	assert cursor.view.history_reconciliation_required is True
+
+
+def test_history_reconciliation_retries_are_generation_fenced_and_honor_retry_after() -> None:
+	from globalPlugins.accessibleLichess.accessible_lichess.sessions import spectator
+
+	reconciliation_type = getattr(spectator, "HistoryReconciliation", None)
+	assert reconciliation_type is not None, "spectator session must own a retry state machine"
+	reconciliation = reconciliation_type(max_attempts=4, maximum_delay_seconds=60)
+	first = reconciliation.begin(0.0)
+	assert first == 1
+	assert reconciliation.fail(first, now=0.0) is True
+	assert reconciliation.begin(0.99) is None
+
+	second = reconciliation.begin(1.0)
+	assert second == 2
+	assert reconciliation.is_current(first) is False
+	assert reconciliation.is_current(second) is True
+	assert reconciliation.fail(second, now=1.0, retry_after_seconds=30) is True
+	assert reconciliation.begin(30.99) is None
+	third = reconciliation.begin(31.0)
+	assert third == 3
+	assert reconciliation.fail(first, now=31.0) is False
+
+	reconciliation.cancel()
+	assert reconciliation.begin(100.0) is None
+
+
 def test_live_snapshot_batch_rejects_stale_entries_and_notifies_once_for_final_position() -> None:
 	cursor = SpectatorCursor("abcd1234")
 	cursor.load_pgn(PGN, expected_fen=AFTER_E4)
@@ -497,6 +531,106 @@ def test_history_extension_is_not_reported_as_an_authoritative_correction() -> N
 	assert cursor.replace_snapshot_with_history(_snapshot(after_nf3, 3, revision=2), extended)
 
 	assert corrections == []
+
+
+def test_stream_history_extension_adds_explicit_unavailable_clock_entry() -> None:
+	history = parse_spectator_history(
+		'[Event "Clock history"]\n\n'
+		'1. e4 {[%clk 0:09:58]} e5 {[%clk 0:09:57]} *\n'
+	)
+	cursor = SpectatorCursor("abcd1234")
+	assert cursor.install_snapshot_with_history(_snapshot(history.fens[-1], 2), history)
+
+	from globalPlugins.accessibleLichess.accessible_lichess.chess_core.board import BoardState
+
+	board = BoardState(history.fens[-1])
+	board.push_uci("g1f3")
+	assert cursor.update_live(_snapshot(board.fen, 3, revision=2, last_move="g1f3")) is True
+
+	entry = cursor.clock_at(3)
+	assert entry is not None
+	assert entry.ply == 3
+	assert entry.white_ms is None
+	assert entry.black_ms is None
+
+
+def test_authoritative_history_replacement_replaces_clock_entries_by_ply() -> None:
+	from globalPlugins.accessibleLichess.accessible_lichess.sessions.spectator import SpectatorHistory
+
+	old = parse_spectator_history(
+		'[Event "Old line"]\n\n1. e4 {[%clk 0:09:58]} e5 {[%clk 0:09:57]} *\n'
+	)
+	corrected = parse_spectator_history(
+		'[Event "Corrected line"]\n\n1. d4 {[%clk 0:09:59] [%emt 0:00:01]} '
+		'd5 {[%clk 0:09:58]} *\n'
+	)
+	cursor = SpectatorCursor("abcd1234")
+	assert cursor.install_snapshot_with_history(_snapshot(old.fens[-1], 2), old)
+	assert cursor.clock_at(1) is not None
+	assert cursor.clock_at(1).white_ms == 598_000
+
+	assert cursor.replace_snapshot_with_history(
+		_snapshot(corrected.fens[-1], 2, revision=2), corrected
+	)
+	assert cursor.view.fen == corrected.fens[-1]
+	assert cursor.clock_at(1) is not None
+	assert cursor.clock_at(1).white_ms == 599_000
+	assert cursor.clock_at(1).move_elapsed_ms == 1_000
+	assert cursor.clock_at(2) is not None
+	assert cursor.clock_at(2).black_ms == 598_000
+
+	without_clocks = SpectatorHistory(corrected.fens, corrected.moves, corrected.time_control)
+	assert cursor.replace_snapshot_with_history(
+		_snapshot(corrected.fens[-1], 2, revision=3), without_clocks
+	)
+	assert cursor.clock_at(1) is not None
+	assert cursor.clock_at(1).white_ms is None
+
+
+def test_official_broadcast_history_projection_preserves_parsed_clock_annotations() -> None:
+	from globalPlugins.accessibleLichess.accessible_lichess.lichess.broadcasts import parse_broadcast_pgn
+	from globalPlugins.accessibleLichess.accessible_lichess.sessions.spectator import (
+		spectator_history_from_broadcast,
+	)
+
+	game = parse_broadcast_pgn(
+		'[Event "Round 1"]\n'
+		'[GameURL "https://lichess.org/broadcast/event/round001/game0001"]\n'
+		'[White "A"]\n[Black "B"]\n[TimeControl "300+2"]\n[Result "*"]\n\n'
+		'1. e4 {[%clk 0:04:58.25] [%emt 0:00:01.75]} '
+		'e5 {[%clk 0:04:57]} *\n'
+	)
+	history = spectator_history_from_broadcast(game)
+
+	assert history.fens == game.fens
+	assert history.moves == game.uci_moves
+	assert history.clock_history == game.clock_history
+	assert history.clock_history[1].white_ms == 298_250
+	assert history.clock_history[1].move_elapsed_ms == 1_750
+	assert history.clock_history[2].black_ms == 297_000
+	reloaded = parse_spectator_history(serialize_spectator_history(history, game.pgn))
+	assert reloaded.clock_history == history.clock_history
+
+
+def test_incomplete_live_position_description_does_not_claim_starting_position() -> None:
+	from globalPlugins.accessibleLichess.accessible_lichess.presentation.position_subject import (
+		describe_position_without_move,
+	)
+
+	assert describe_position_without_move(
+		ply=35,
+		side_to_move="black",
+		following_live=True,
+		history_available=True,
+		history_complete=False,
+	) == "Latest confirmed position. Black to move. Earlier move history is incomplete."
+	assert describe_position_without_move(
+		ply=0,
+		side_to_move="white",
+		following_live=False,
+		history_available=True,
+		history_complete=True,
+	) == "Starting position. White to move."
 
 
 def _snapshot(fen: str, turns: int, revision: int = 1, last_move: str | None = None):

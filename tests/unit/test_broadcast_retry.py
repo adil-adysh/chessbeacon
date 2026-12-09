@@ -485,6 +485,118 @@ def test_live_source_advance_preserves_selected_engine_variation():
 	assert renders == []
 
 
+def test_broadcast_viewer_replays_skipped_correction_before_later_normal_update():
+	dlg = spectator_dialogs.WatchGameDialog.__new__(spectator_dialogs.WatchGameDialog)
+	from globalPlugins.accessibleLichess.accessible_lichess.application.broadcast_models import BroadcastGame
+
+	def game(revision: int, moves: tuple[str, ...]) -> BroadcastGame:
+		return BroadcastGame(
+			"game0001", "White", "Black", "fen", ("start",), moves, None, "*", "", revision=revision
+		)
+
+	before = game(1, ("e2e4",))
+	corrected = game(2, ("d2d4",))
+	latest = game(3, ("d2d4", "d7d5"))
+	dlg._closing = False
+	dlg._last_snapshot = before
+	dlg._broadcast_session = SimpleNamespace(snapshot=lambda: SimpleNamespace(generation=7))
+	applications = []
+	dlg.apply_broadcast_game = lambda current, **kwargs: applications.append((current, kwargs))
+
+	dlg._apply_broadcast_round_snapshot(7, latest, corrected, corrected.revision)
+
+	assert applications == [
+		(corrected, {"authoritative_correction": True}),
+		(latest, {}),
+	]
+
+
+def test_authoritative_broadcast_correction_does_not_announce_as_a_live_move():
+	from globalPlugins.accessibleLichess.accessible_lichess.lichess.broadcasts import (
+		broadcast_game_snapshot,
+		parse_broadcast_pgn,
+	)
+	from globalPlugins.accessibleLichess.accessible_lichess.sessions.spectator import (
+		SpectatorCursor,
+		spectator_history_from_broadcast,
+	)
+
+	def game(move_text: str, revision: int):
+		parsed = parse_broadcast_pgn(
+			'[Event "Round"]\n[GameURL "https://lichess.org/broadcast/event/round001/game0001"]\n'
+			'[White "A"]\n[Black "B"]\n[Result "*"]\n\n'
+			f"{move_text} *\n",
+		)
+		return replace(parsed, revision=revision)
+
+	before = game("1. e4 e5", 1)
+	corrected = game("1. d4 d5", 2)
+	before_snapshot = broadcast_game_snapshot(before)
+	dlg = spectator_dialogs.WatchGameDialog.__new__(spectator_dialogs.WatchGameDialog)
+	dlg._broadcast_mode = True
+	dlg._closing = False
+	dlg.session = SimpleNamespace(
+		game_id=before.game_id,
+		mark_connected=lambda: None,
+		mark_synchronized=lambda: None,
+	)
+	dlg._broadcast_session = None
+	dlg._last_snapshot = before_snapshot
+	dlg._time_control = None
+	dlg._speech_session_id = "viewer-test"
+	dlg.cursor = SpectatorCursor(before.game_id)
+	assert dlg.cursor.install_snapshot_with_history(before_snapshot, spectator_history_from_broadcast(before))
+	dlg._is_displaying_live_source = lambda: True
+	dlg._ensure_position_source = lambda: None
+	dlg.position_source = object()
+	dlg._render_position = lambda: None
+	dlg._update_game_info = lambda _snapshot: None
+	dlg._update_history_controls = lambda: None
+	dlg.status_info = sys.modules["wx"].StaticText()
+	def unexpected_feedback(*_args, **_kwargs):
+		raise AssertionError("authoritative correction must not produce live-move feedback")
+
+	dlg._announce = unexpected_feedback
+	dlg._sound_feedback = SimpleNamespace(moves=unexpected_feedback, cue=unexpected_feedback)
+	dlg.apply_broadcast_game(corrected, authoritative_correction=True)
+
+	assert dlg.cursor.view.fen == corrected.fen
+
+
+def test_watch_game_clock_label_uses_recorded_history_and_suppresses_variation_clock():
+	from accessible_lichess.lichess.spectator import SpectatorPlayer
+	from accessible_lichess.lichess.spectator_stream import SpectatorSnapshot
+	from accessible_lichess.sessions.spectator import SpectatorCursor, parse_spectator_history
+
+	history = parse_spectator_history(
+		'[Event "Clocked game"]\n\n'
+		'1. e4 {[%clk 0:04:58]} e5 {[%clk 0:04:57]} *\n'
+	)
+	cursor = SpectatorCursor("abcd1234")
+	assert cursor.load_history(history, expected_fen=history.fens[-1])
+	cursor.update_live(
+		SpectatorSnapshot(
+			"abcd1234", history.fens[-1], history.fens[0], 2, "started", "e7e5",
+			SpectatorPlayer(), SpectatorPlayer(), "standard", None, False, None, None, None, 1,
+		)
+	)
+	assert cursor.previous_move()
+	dlg = spectator_dialogs.WatchGameDialog.__new__(spectator_dialogs.WatchGameDialog)
+	dlg.cursor = cursor
+	dlg._broadcast_mode = False
+	dlg._variation_navigator = None
+	dlg._analysis_branch = None
+	dlg._view_snapshot_override = None
+	dlg.session = SimpleNamespace(clock_reading=None)
+
+	historical = dlg._clock_text(SimpleNamespace(game_id="abcd1234"))
+	assert "Historical clocks at move 1" in historical
+	assert "White 4:58" in historical
+
+	dlg._variation_navigator = object()
+	assert dlg._clock_text(SimpleNamespace(game_id="abcd1234")) == ""
+
+
 def test_spectator_sync_command_reports_following_or_review_distance():
 	dlg = spectator_dialogs.WatchGameDialog.__new__(spectator_dialogs.WatchGameDialog)
 	dlg._last_snapshot = SimpleNamespace(fen="rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 41")
@@ -505,6 +617,7 @@ def test_spectator_sync_command_reports_following_or_review_distance():
 			full_move_number=41,
 			side_to_move="white",
 			plies_behind_live=0,
+			history_reconciliation_required=False,
 		),
 	)
 	dlg._announce_live_position_status()
@@ -516,6 +629,7 @@ def test_spectator_sync_command_reports_following_or_review_distance():
 		full_move_number=40,
 		side_to_move="black",
 		plies_behind_live=1,
+		history_reconciliation_required=False,
 	)
 	dlg._announce_live_position_status()
 	assert "Reviewing move 40, black to move, 1 ply behind" in spoken[-1]
@@ -1011,6 +1125,7 @@ def test_watch_dialog_batches_midgame_stream_burst_into_single_announcement() ->
 	dlg.position_source = object()
 	dlg._last_snapshot = None
 	dlg._last_connection = None
+	dlg._last_clock_render_at = float("inf")
 	dlg._connection_revision = 0
 	dlg._spectator_history = None
 	dlg._time_control = None
@@ -1018,7 +1133,7 @@ def test_watch_dialog_batches_midgame_stream_burst_into_single_announcement() ->
 	dlg._variation_navigator = None
 	dlg._view_snapshot_override = None
 	dlg._ensure_position_source = lambda: None
-	dlg._reconcile_export_history = lambda: None
+	dlg._reconcile_export_history = lambda: True
 	renders = []
 	dlg._render_position = lambda: renders.append(True)
 	spoken = []

@@ -31,7 +31,7 @@ def project_history_controls(
 		first_enabled=state.can_first,
 		previous_enabled=state.can_previous,
 		next_enabled=state.can_next,
-		latest_enabled=state.can_next,
+		latest_enabled=state.can_latest_history,
 		live_enabled=(
 			state.can_return_to_live or (displayed_position_detached and position_available)
 		),

@@ -60,3 +60,12 @@ def test_event_history_is_bounded_and_invalid_capacity_is_rejected() -> None:
 	assert len(sink.events) == 4
 	with pytest.raises(ValueError):
 		SoundCoordinator(sink, history_limit=0)
+
+
+def test_closed_workspace_rejects_late_sound_callbacks() -> None:
+	sink = Sink()
+	coordinator = SoundCoordinator(sink)
+	coordinator.cancel_workspace("workspace-1")
+
+	assert coordinator.emit(event("late"), SoundPreferences()) is False
+	assert sink.events == []

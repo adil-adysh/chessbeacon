@@ -93,7 +93,7 @@ def test_spectator_workspace_position_changed_focuses_only_on_return_live_from_s
 			_focused_button_coordinate=lambda: focused_square,
 			_render_position=lambda *, focus_board=False: calls.append(("render", focus_board)),
 			_announce=lambda msg: calls.append(("announce", msg)),
-			_announce_view=lambda: calls.append(("announce_view",)),
+			_announce_view=lambda **kwargs: calls.append(("announce_view", kwargs)),
 			_sound_feedback=None,
 		)
 		return fake, calls
@@ -118,4 +118,4 @@ def test_spectator_workspace_position_changed_focuses_only_on_return_live_from_s
 		fake_nav, BoardCommand("previous_move"), None, False
 	)
 	assert ("render", False) in calls
-	assert ("announce_view",) in calls
+	assert ("announce_view", {"navigation_backward": True}) in calls

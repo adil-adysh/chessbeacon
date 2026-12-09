@@ -4,10 +4,12 @@ import io
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
+from enum import StrEnum
 
 import chess
 import chess.pgn
 
+from ..application.broadcast_models import BroadcastGame
 from ..application.clock_models import ClockHistoryEntry
 from ..chess_core.board import BoardState, MoveRecord
 from ..chess_core.pgn import PGNReview
@@ -38,6 +40,120 @@ class SpectatorHistory:
 	moves: tuple[str, ...]
 	time_control: str | None
 	clock_history: tuple[ClockHistoryEntry, ...] = ()
+
+
+class HistoryReconciliationState(StrEnum):
+	REQUIRED = "required"
+	FETCHING = "fetching"
+	WAITING_FOR_RETRY = "waiting_for_retry"
+	COMPLETED = "completed"
+	TERMINAL_UNAVAILABLE = "terminally_unavailable"
+	CANCELLED = "cancelled"
+
+
+class HistoryReconciliation:
+	"""Session-owned retry policy and generation fence for spectator history export."""
+
+	def __init__(self, *, max_attempts: int = 6, maximum_delay_seconds: float = 300.0):
+		if max_attempts < 1 or maximum_delay_seconds <= 0:
+			raise ValueError("History reconciliation retry limits must be positive")
+		self._lock = threading.RLock()
+		self._max_attempts = max_attempts
+		self._maximum_delay_seconds = maximum_delay_seconds
+		self._state = HistoryReconciliationState.REQUIRED
+		self._generation = 0
+		self._attempts = 0
+		self._retry_at = 0.0
+
+	@property
+	def state(self) -> HistoryReconciliationState:
+		with self._lock:
+			return self._state
+
+	@property
+	def retry_at(self) -> float:
+		with self._lock:
+			return self._retry_at
+
+	def is_fetching(self, generation: int) -> bool:
+		with self._lock:
+			return generation == self._generation and self._state is HistoryReconciliationState.FETCHING
+
+	def is_current(self, generation: int) -> bool:
+		with self._lock:
+			return generation == self._generation and self._state is not HistoryReconciliationState.CANCELLED
+
+	def begin(self, now: float) -> int | None:
+		with self._lock:
+			if self._state is HistoryReconciliationState.WAITING_FOR_RETRY:
+				if now < self._retry_at:
+					return None
+				self._state = HistoryReconciliationState.REQUIRED
+			if self._state is not HistoryReconciliationState.REQUIRED:
+				return None
+			if self._attempts >= self._max_attempts:
+				self._state = HistoryReconciliationState.TERMINAL_UNAVAILABLE
+				return None
+			self._attempts += 1
+			self._generation += 1
+			self._state = HistoryReconciliationState.FETCHING
+			return self._generation
+
+	def fail(
+		self,
+		generation: int,
+		*,
+		now: float,
+		retry_after_seconds: float | None = None,
+		terminal: bool = False,
+	) -> bool:
+		with self._lock:
+			if generation != self._generation or self._state is not HistoryReconciliationState.FETCHING:
+				return False
+			if terminal or self._attempts >= self._max_attempts:
+				self._state = HistoryReconciliationState.TERMINAL_UNAVAILABLE
+				return True
+			backoff = min(2 ** (self._attempts - 1), self._maximum_delay_seconds)
+			rate_limit = max(0.0, retry_after_seconds or 0.0)
+			delay = min(max(backoff, rate_limit), self._maximum_delay_seconds)
+			self._retry_at = now + delay
+			self._state = HistoryReconciliationState.WAITING_FOR_RETRY
+			return True
+
+	def complete(self, generation: int) -> bool:
+		with self._lock:
+			if generation != self._generation or self._state is not HistoryReconciliationState.FETCHING:
+				return False
+			self._state = HistoryReconciliationState.COMPLETED
+			self._attempts = 0
+			self._retry_at = 0.0
+			return True
+
+	def require(self) -> None:
+		with self._lock:
+			if self._state in {
+				HistoryReconciliationState.CANCELLED,
+				HistoryReconciliationState.TERMINAL_UNAVAILABLE,
+			}:
+				return
+			if self._state is HistoryReconciliationState.COMPLETED:
+				self._attempts = 0
+				self._state = HistoryReconciliationState.REQUIRED
+				self._retry_at = 0.0
+
+	def resolve(self) -> None:
+		with self._lock:
+			if self._state is HistoryReconciliationState.CANCELLED:
+				return
+			self._generation += 1
+			self._state = HistoryReconciliationState.COMPLETED
+			self._attempts = 0
+			self._retry_at = 0.0
+
+	def cancel(self) -> None:
+		with self._lock:
+			self._generation += 1
+			self._state = HistoryReconciliationState.CANCELLED
 
 
 @dataclass(frozen=True)
@@ -124,6 +240,20 @@ def serialize_spectator_history(history: SpectatorHistory, template_pgn: str | N
 	return game.accept(chess.pgn.StringExporter(headers=True, variations=False, comments=True))
 
 
+def spectator_history_from_broadcast(game: BroadcastGame) -> SpectatorHistory:
+	"""Reuse the broadcast parser's validated positions, moves, and per-ply clocks."""
+	if len(game.fens) != len(game.uci_moves) + 1:
+		raise ValueError("Broadcast history positions do not align with its moves")
+	if game.clock_history and (
+		len(game.clock_history) != len(game.fens)
+		or any(entry.ply != ply for ply, entry in enumerate(game.clock_history))
+	):
+		raise ValueError("Broadcast clock observations do not align with history plies")
+	return SpectatorHistory(
+		tuple(game.fens), tuple(game.uci_moves), None, tuple(game.clock_history)
+	)
+
+
 class SpectatorCursor:
 	"""Independent review cursor over export history and the latest live snapshot."""
 
@@ -138,6 +268,7 @@ class SpectatorCursor:
 		self._clock_history: tuple[ClockHistoryEntry, ...] = ()
 		self._history_available = False
 		self._history_reconciliation_required = False
+		self.history_reconciliation = HistoryReconciliation()
 		self._viewed_ply: int | None = None
 		self._listeners: list[Callable[[], None]] = []
 		self._source_listeners: list[Callable[[], None]] = []
@@ -260,16 +391,18 @@ class SpectatorCursor:
 			with self._lock:
 				if self._snapshot is not None:
 					self._history_reconciliation_required = True
+			self._sync_history_reconciliation()
 			return False
 		with self._lock:
 			before = self._current_position_id_locked()
 			self._fens = list(history.fens[: confirmed_ply + 1])
 			self._moves = list(history.moves[:confirmed_ply])
-			self._clock_history = history.clock_history[: confirmed_ply + 1]
+			self._clock_history = self._clock_entries_through(history, confirmed_ply)
 			self._history_available = True
 			self._history_reconciliation_required = confirmed_ply != self._snapshot.turns if self._snapshot else False
 			after = self._current_position_id_locked()
 		listeners = tuple(self._listeners) if before != after else ()
+		self._sync_history_reconciliation()
 		self._notify(listeners)
 		return True
 
@@ -298,6 +431,7 @@ class SpectatorCursor:
 			with self._lock:
 				if self._snapshot is not None and snapshot.revision >= self._snapshot.revision:
 					self._history_reconciliation_required = True
+			self._sync_history_reconciliation()
 			return False
 		with self._lock:
 			previous = self._snapshot
@@ -311,13 +445,14 @@ class SpectatorCursor:
 			before = self._current_position_id_locked()
 			self._fens = list(history.fens[: confirmed_ply + 1])
 			self._moves = list(history.moves[:confirmed_ply])
-			self._clock_history = history.clock_history[: confirmed_ply + 1]
+			self._clock_history = self._clock_entries_through(history, confirmed_ply)
 			self._history_available = True
 			self._history_reconciliation_required = confirmed_ply != snapshot.turns
 			self._snapshot = snapshot
 			after = self._current_position_id_locked()
 			listeners = tuple(self._listeners) if before != after else ()
 			source_listeners = tuple(self._source_listeners)
+		self._sync_history_reconciliation()
 		self._notify(listeners)
 		self._notify(source_listeners)
 		return True
@@ -333,6 +468,7 @@ class SpectatorCursor:
 			return False
 		new_fens = list(history.fens[: confirmed_ply + 1])
 		new_moves = list(history.moves[:confirmed_ply])
+		new_clock_history = self._clock_entries_through(history, confirmed_ply)
 		with self._lock:
 			previous = self._snapshot
 			if previous is not None and snapshot.revision < previous.revision:
@@ -384,6 +520,7 @@ class SpectatorCursor:
 					self._viewed_ply = len(new_fens) - 1
 			self._fens = new_fens
 			self._moves = new_moves
+			self._clock_history = new_clock_history
 			self._history_available = True
 			self._history_reconciliation_required = confirmed_ply != snapshot.turns
 			self._snapshot = snapshot
@@ -391,12 +528,18 @@ class SpectatorCursor:
 			listeners = tuple(self._listeners) if before != after else ()
 			source_listeners = tuple(self._source_listeners)
 			correction_listeners = tuple(self._correction_listeners) if correction is not None else ()
+		self._sync_history_reconciliation()
 		self._notify(listeners)
 		self._notify(source_listeners)
 		if correction is not None:
 			for listener in correction_listeners:
 				listener(correction)
 		return True
+
+	@staticmethod
+	def _clock_entries_through(history: SpectatorHistory, ply: int) -> tuple[ClockHistoryEntry, ...]:
+		by_ply = {entry.ply: entry for entry in history.clock_history if entry.ply <= ply}
+		return tuple(by_ply.get(index, ClockHistoryEntry(index, None, None)) for index in range(ply + 1))
 
 	def update_live(self, snapshot: SpectatorSnapshot) -> bool:
 		return bool(self.update_live_batch((snapshot,)))
@@ -429,13 +572,29 @@ class SpectatorCursor:
 					else:
 						self._history_reconciliation_required = False
 				self._snapshot = snapshot
+				if self._history_available:
+					self._history_reconciliation_required = not (
+						self._snapshot.turns == len(self._fens) - 1
+						and BoardState(self._fens[-1]).fen == BoardState(self._snapshot.fen).fen
+					)
+				else:
+					self._history_reconciliation_required = True
 				accepted.append(snapshot)
 			after = self._current_position_id_locked()
 			listeners = tuple(self._listeners) if accepted and before != after else ()
 			source_listeners = tuple(self._source_listeners) if accepted else ()
+		self._sync_history_reconciliation()
 		self._notify(listeners)
 		self._notify(source_listeners)
 		return tuple(accepted)
+
+	def _sync_history_reconciliation(self) -> None:
+		with self._lock:
+			required = self._history_reconciliation_required
+		if required:
+			self.history_reconciliation.require()
+		else:
+			self.history_reconciliation.resolve()
 
 	def previous_move(self) -> bool:
 		with self._lock:
@@ -526,6 +685,10 @@ class SpectatorCursor:
 			return False
 		self._moves.append(current.last_move)
 		self._fens.append(board.fen())
+		self._clock_history = (
+			*self._clock_history,
+			ClockHistoryEntry(len(self._fens) - 1, None, None),
+		)
 		return True
 
 	def _current_fen_locked(self) -> str | None:

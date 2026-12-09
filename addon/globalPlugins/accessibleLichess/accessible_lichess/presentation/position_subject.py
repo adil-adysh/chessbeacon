@@ -26,3 +26,23 @@ def last_move_of_display(
 	if DisplayKind(kind) is DisplayKind.SOURCE:
 		return board.last_move or cursor_move
 	return board.last_move
+
+
+def describe_position_without_move(
+	*,
+	ply: int,
+	side_to_move: str,
+	following_live: bool,
+	history_available: bool,
+	history_complete: bool,
+) -> str:
+	"""Describe a real position whose preceding move is unavailable in the selected history."""
+	if ply < 0 or side_to_move not in {"white", "black"}:
+		raise ValueError("Position ply or side to move is invalid")
+	if ply == 0:
+		return f"Starting position. {side_to_move.capitalize()} to move."
+	if following_live and not history_complete:
+		return f"Latest confirmed position. {side_to_move.capitalize()} to move. Earlier move history is incomplete."
+	if history_available:
+		return f"Position at ply {ply}. {side_to_move.capitalize()} to move. The preceding move is unavailable."
+	return f"Latest confirmed position at ply {ply}. {side_to_move.capitalize()} to move. Earlier move history is unavailable."
