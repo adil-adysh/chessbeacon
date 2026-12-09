@@ -1346,6 +1346,98 @@ def test_online_poll_drains_confirmed_move_before_terminal_backlog(monkeypatch):
 	source.close()
 
 
+def test_online_poll_reconnects_without_losing_pinned_source_position(monkeypatch):
+	from accessible_lichess.application.position_sources import OnlineGamePositionSource
+	from accessible_lichess.controller.controller import ChessController
+	from accessible_lichess.lichess.models import OnlineSessionState
+	from accessible_lichess.lichess.online_session import OnlineGameSession
+	monkeypatch.setitem(sys.modules, "config", SimpleNamespace(conf={}))
+	from accessible_lichess.ui import workspace_dialog
+
+	class API:
+		def post(self, _path):
+			return b""
+
+	class QueueStream:
+		terminal_reason = None
+
+		def __init__(self):
+			self.snapshots = []
+
+		def get_snapshot(self, timeout=0):
+			return self.snapshots.pop(0) if self.snapshots else None
+
+	controller = ChessController()
+	controller.begin_online_game("game-3")
+	session = OnlineGameSession(API(), "me", controller, monotonic=lambda: 100.0)
+	session.apply_event({
+		"type": "gameFull",
+		"id": "game-3",
+		"rated": True,
+		"variant": {"key": "standard"},
+		"clock": {"initial": 300, "increment": 2},
+		"white": {"id": "me", "name": "Local"},
+		"black": {"id": "opponent", "name": "Other"},
+		"state": {"moves": "", "wtime": 300000, "btime": 300000, "status": "started"},
+	})
+	initial = session.snapshot
+	assert initial is not None and controller.apply_online_snapshot(initial)
+	session.apply_event({"type": "gameState", "moves": "e2e4", "wtime": 299000, "btime": 300000, "status": "started"})
+	before_reconnect = session.snapshot
+	assert before_reconnect is not None and controller.apply_online_snapshot(before_reconnect)
+	source = OnlineGamePositionSource(session, game_id="game-3")
+	assert source.previous_position()
+	stream = QueueStream()
+	announcements = []
+	apply_calls = []
+	original_apply = controller.apply_online_snapshot
+	def capture_apply(snapshot, *, displayed_fen=None):
+		apply_calls.append((snapshot.revision, displayed_fen))
+		return original_apply(snapshot, displayed_fen=displayed_fen)
+	controller.apply_online_snapshot = capture_apply
+	dlg = workspace_dialog.ChessDialog.__new__(workspace_dialog.ChessDialog)
+	dlg._online_closed = False
+	dlg._account_events = None
+	dlg._game_session = session
+	dlg._game_stream = stream
+	dlg._position_source = source
+	dlg.controller = controller
+	dlg.online_clock = sys.modules["wx"].StaticText()
+	dlg._format_online_clock = lambda: "clock"
+	dlg._clock_warnings = SimpleNamespace(warning=lambda *_args: None)
+	dlg._last_game_connection = OnlineSessionState.PLAYING
+	dlg._last_account_connection = None
+	dlg._last_online_snapshot = before_reconnect
+	dlg._last_online_update_state = workspace_dialog.ChessDialog._online_game_update_state(before_reconnect)
+	dlg._online_event_revision = 0
+	dlg._sound_feedback = None
+	dlg._announce = lambda *_args, **_kwargs: None
+	dlg._announce_connection = lambda announcement: announcements.append(announcement)
+	dlg._announce_pending_move = lambda *_args, **_kwargs: None
+	dlg._announce_online_moves = lambda *_args, **_kwargs: None
+	dlg._render_all = lambda: None
+	dlg._update_online_game_controls = lambda: None
+
+	session.mark_reconnecting()
+	workspace_dialog.ChessDialog._poll_online(dlg, None)
+	assert session.state is OnlineSessionState.RECONNECTING
+	assert apply_calls == []
+	assert source.current_position.fen == initial.fen
+
+	session.apply_event({"type": "gameState", "moves": "e2e4 e7e5", "wtime": 299000, "btime": 299000, "status": "started"})
+	reconnected = session.snapshot
+	assert reconnected is not None and session.state is OnlineSessionState.PLAYING
+	stream.snapshots.append(reconnected)
+	workspace_dialog.ChessDialog._poll_online(dlg, None)
+
+	assert apply_calls == [(reconnected.revision, initial.fen)]
+	assert controller.fen == initial.fen
+	assert source.current_position.fen == initial.fen
+	assert source.history_state.live_index == len(reconnected.moves)
+	assert len(announcements) == 2
+	source.close()
+
+
 def test_authoritative_broadcast_correction_does_not_announce_as_a_live_move():
 	from globalPlugins.accessibleLichess.accessible_lichess.lichess.broadcasts import (
 		broadcast_game_snapshot,
