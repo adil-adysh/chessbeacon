@@ -124,8 +124,9 @@
 - [ ] Verify branch navigation and engine-line feedback from real workspace results, focus restoration, sound preferences across source adapters, and installed NVDA speech behavior.
 - [x] Add workspace cancellation to queued sound events and reject late callbacks after workspace close.
 - [x] Re-read sound preferences when queued playback begins; an integration regression verifies queued cues are dropped after mute.
-- [ ] Verify queued theme/volume changes and determine whether active NVDA audio can be interrupted safely; active playback is not currently interrupted.
-- [x] Test queued sound removal, late-event rejection, queue saturation and result priority with fake players; close-during-active playback and playback failures remain unverified.
+- [x] Verify queued theme/volume changes at playback start; fake-player coverage confirms the newest custom pack and volume are applied.
+- [x] Stop active playback on workspace cancellation and sink shutdown through NVDA's `WavePlayer.stop()` API; fake-player tests cover cancellation and worker termination.
+- [x] Test queued sound removal, late-event rejection, queue saturation, result priority and active-playback shutdown with fake players; playback-failure handling remains unverified.
 - [x] Run the full pytest suite, which includes command, workspace, feedback, and audio regressions.
 
 ### Task 8: Remaining audit, report, and package verification
@@ -135,6 +136,6 @@
 - [x] Revisit prior CB-01â€“14 residuals and document the previous report's remaining engine, offline/PGN ownership, accessibility, and failure-isolation limits without claiming a full re-audit.
 - [x] Verify official current game-stream delay and broadcast-stream PGN semantics from the Lichess API spec; no authenticated or mutating API request was made.
 - [ ] Build a broader production-components headless integration harness; this phase adds deterministic source/session/UI-adapter regressions, not a general harness.
-- [x] Run full pytest, Ruff, architecture, Pyright, SCons and package validation after the final spectator metadata/correction, partial-history offset, clock ordering, and close-cancellation changes; record exact skips and manual NVDA limitations (1,523 passed, 3 skipped).
+- [x] Run full pytest, Ruff, architecture, Pyright, SCons and package validation after the final spectator and sound lifecycle changes; record exact skips and manual NVDA limitations (1,527 passed, 3 skipped).
 - [x] Link the prior NVDA acceptance checklist and record the limited installed runtime smoke check (main-menu gesture only; no game board or updated archive).
 - [x] Review `git diff --check`, commit the verified work to the authorized current `main` checkout, and report branch/commit; push only if separately requested.

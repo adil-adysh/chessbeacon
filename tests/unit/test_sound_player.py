@@ -9,6 +9,7 @@ from globalPlugins.accessibleLichess.accessible_lichess.application.sound_events
 	SoundEvent,
 	SoundPreferences,
 )
+from globalPlugins.accessibleLichess.accessible_lichess.ui.sound_assets import SoundAssetResolver
 from globalPlugins.accessibleLichess.accessible_lichess.ui.sound_player import NVDAWaveSoundSink, _scale_pcm16
 
 from scripts.generate_chess_sounds import generate
@@ -19,6 +20,7 @@ class FakePlayer:
 		self.format = (channels, sample_rate, bits)
 		self.data = b""
 		self.closed = False
+		self.stopped = False
 
 	def feed(self, data):
 		self.data = data
@@ -28,6 +30,9 @@ class FakePlayer:
 
 	def close(self):
 		self.closed = True
+
+	def stop(self):
+		self.stopped = True
 
 
 def test_generated_sound_pack_contains_valid_deterministic_wav_cues(tmp_path) -> None:
@@ -49,10 +54,16 @@ def test_wave_sink_plays_on_worker_scales_volume_and_closes(tmp_path) -> None:
 	assets = tmp_path / "bundled"
 	generate(assets)
 	started = threading.Event()
+	fed = threading.Event()
 	players = []
 
+	class TrackingPlayer(FakePlayer):
+		def feed(self, data):
+			super().feed(data)
+			fed.set()
+
 	def create_player(*args):
-		player = FakePlayer(*args)
+		player = TrackingPlayer(*args)
 		players.append(player)
 		started.set()
 		return player
@@ -60,6 +71,7 @@ def test_wave_sink_plays_on_worker_scales_volume_and_closes(tmp_path) -> None:
 	sink = NVDAWaveSoundSink(assets, tmp_path / "custom", player_factory=create_player)
 	sink.play(SoundEvent("move-1", "workspace-1", SoundCue.MOVE), 0.5)
 	assert started.wait(1.0)
+	assert fed.wait(1.0)
 	sink.close()
 
 	assert players[0].format == (1, 22050, 16)
@@ -134,6 +146,65 @@ def test_closed_workspace_discards_queued_and_late_sound_events(tmp_path) -> Non
 		sink.close()
 
 
+def test_closing_workspace_stops_its_active_sound(tmp_path) -> None:
+	generate(tmp_path / "bundled")
+	started = threading.Event()
+	release = threading.Event()
+	players = []
+
+	class BlockingPlayer(FakePlayer):
+		def idle(self):
+			started.set()
+			release.wait(2.0)
+
+	def create_player(*args):
+		player = BlockingPlayer(*args)
+		players.append(player)
+		return player
+
+	sink = NVDAWaveSoundSink(tmp_path / "bundled", tmp_path / "custom", player_factory=create_player)
+	try:
+		sink.play(SoundEvent("active", "workspace-a", SoundCue.MOVE), 0.5)
+		assert started.wait(1.0)
+		sink.cancel_workspace("workspace-a")
+		assert players[0].stopped is True
+	finally:
+		release.set()
+		sink.close()
+
+
+def test_sound_sink_shutdown_stops_active_playback_and_joins_worker(tmp_path) -> None:
+	generate(tmp_path / "bundled")
+	started = threading.Event()
+	release = threading.Event()
+	players = []
+
+	class BlockingPlayer(FakePlayer):
+		def idle(self):
+			started.set()
+			release.wait(2.0)
+
+		def stop(self):
+			super().stop()
+			release.set()
+
+	def create_player(*args):
+		player = BlockingPlayer(*args)
+		players.append(player)
+		return player
+
+	sink = NVDAWaveSoundSink(tmp_path / "bundled", tmp_path / "custom", player_factory=create_player)
+	sink.play(SoundEvent("active", "workspace-a", SoundCue.MOVE), 0.5)
+	try:
+		assert started.wait(1.0)
+	finally:
+		sink.close()
+
+	assert players[0].stopped is True
+	assert players[0].closed is True
+	assert not sink._worker.is_alive()
+
+
 def test_queued_sound_uses_current_preferences_when_playback_begins(tmp_path) -> None:
 	generate(tmp_path / "bundled")
 	started = threading.Event()
@@ -163,6 +234,55 @@ def test_queued_sound_uses_current_preferences_when_playback_begins(tmp_path) ->
 		sink.close()
 
 	assert len(players) == 1
+
+
+def test_queued_sound_uses_current_theme_and_volume_when_playback_begins(tmp_path) -> None:
+	bundled = tmp_path / "bundled"
+	custom = tmp_path / "custom-pack"
+	generate(bundled)
+	generate(custom)
+	started = threading.Event()
+	release = threading.Event()
+	queued_played = threading.Event()
+	players = []
+	preferences = [SoundPreferences(volume=1.0)]
+
+	class BlockingPlayer(FakePlayer):
+		def idle(self):
+			if len(players) == 1:
+				started.set()
+				release.wait(1.0)
+
+		def feed(self, data):
+			super().feed(data)
+			if len(players) == 2:
+				queued_played.set()
+
+	sink = NVDAWaveSoundSink(
+		bundled,
+		tmp_path / "named-packs",
+		player_factory=lambda *args: players.append(BlockingPlayer(*args)) or players[-1],
+		preferences_provider=lambda: preferences[0],
+		queue_limit=2,
+	)
+	try:
+		sink.play(SoundEvent("active", "workspace-1", SoundCue.MOVE), 1.0)
+		assert started.wait(1.0)
+		sink.play(SoundEvent("queued", "workspace-1", SoundCue.CAPTURE), 1.0)
+		preferences[0] = SoundPreferences(volume=0.25, theme="custom", custom_pack_path=str(custom))
+	finally:
+		release.set()
+		try:
+			assert queued_played.wait(1.0)
+		finally:
+			sink.close()
+
+	custom_capture = SoundAssetResolver().resolve(custom, SoundCue.CAPTURE)
+	assert custom_capture is not None
+	with wave.open(str(custom_capture), "rb") as wav:
+		custom_pcm = wav.readframes(wav.getframerate() * 3 // 2)
+	assert len(players) == 2
+	assert players[1].data == _scale_pcm16(custom_pcm, 0.25)
 
 
 def test_pcm_volume_scaling_keeps_silence_and_clips_valid_samples() -> None:

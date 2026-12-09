@@ -17,6 +17,8 @@ class WavePlayerLike:
 
 	def idle(self) -> None: ...
 
+	def stop(self) -> None: ...
+
 	def close(self) -> None: ...
 
 
@@ -46,6 +48,7 @@ class NVDAWaveSoundSink:
 		self._lock = threading.Lock()
 		self._closed = False
 		self._cancelled_workspaces: set[str] = set()
+		self._active_player: tuple[str, WavePlayerLike] | None = None
 		self._worker = threading.Thread(target=self._run, name="ChessBeaconSounds", daemon=True)
 		self._worker.start()
 
@@ -85,7 +88,7 @@ class NVDAWaveSoundSink:
 					self._queue.put_nowait((event, volume))
 
 	def cancel_workspace(self, workspace_id: str) -> None:
-		"""Drop queued cues for a workspace and prevent late callbacks from requeueing them."""
+		"""Stop active playback, drop queued cues and reject late workspace events."""
 		with self._lock:
 			self._cancelled_workspaces.add(workspace_id)
 			retained: list[tuple[SoundEvent, float] | None] = []
@@ -98,6 +101,8 @@ class NVDAWaveSoundSink:
 					retained.append(item)
 			for item in retained:
 				self._queue.put_nowait(item)
+			if self._active_player is not None and self._active_player[0] == workspace_id:
+				self._stop_player(self._active_player[1])
 
 	def close(self) -> None:
 		with self._lock:
@@ -113,6 +118,8 @@ class NVDAWaveSoundSink:
 						self._queue.get_nowait()
 					except queue.Empty:
 						continue
+			if self._active_player is not None:
+				self._stop_player(self._active_player[1])
 		self._worker.join(timeout=2.0)
 
 	def _run(self) -> None:
@@ -147,16 +154,33 @@ class NVDAWaveSoundSink:
 						continue
 					pcm = _scale_pcm16(wav.readframes(wav.getframerate() * 3 // 2), volume)
 					player = self._player_factory(wav.getnchannels(), wav.getframerate(), 16)
+				with self._lock:
+					if self._closed or event.workspace_id in self._cancelled_workspaces:
+						continue
+					self._active_player = (event.workspace_id, player)
 				player.feed(pcm)
+				with self._lock:
+					if self._closed or event.workspace_id in self._cancelled_workspaces:
+						self._stop_player(player)
 				player.idle()
 			except (OSError, RuntimeError, ValueError):
 				pass
 			finally:
 				if player is not None:
+					with self._lock:
+						if self._active_player is not None and self._active_player[1] is player:
+							self._active_player = None
 					try:
 						player.close()
 					except (OSError, RuntimeError, ValueError):
 						pass
+
+	@staticmethod
+	def _stop_player(player: WavePlayerLike) -> None:
+		try:
+			player.stop()
+		except (OSError, RuntimeError, ValueError):
+			pass
 
 	def _asset_path(self, event: SoundEvent) -> Path | None:
 		if event.theme == "chessbeacon":
