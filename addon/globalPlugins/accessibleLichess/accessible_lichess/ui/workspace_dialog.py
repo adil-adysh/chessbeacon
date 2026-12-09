@@ -140,7 +140,7 @@ from ..presentation.engine_feedback import (
 	format_variation,
 	variation_by_rank,
 )
-from ..presentation.game_clock import format_clock_seconds
+from ..presentation.game_clock import project_clock_reading
 from ..presentation.game_controls import project_offline_game_controls
 from ..presentation.history_controls import project_history_controls
 from ..presentation.inspection import describe_inspection
@@ -1549,6 +1549,9 @@ class ChessDialog(wx.Dialog):
 		if name == "move":
 			return self._execute_source_move(command)
 		if name == "announce_clock":
+			self._announce_clock()
+			return True
+		if name == "announce_live_clock":
 			self._read_online_clock()
 			return True
 		if name == "announce_last_move":
@@ -1582,6 +1585,24 @@ class ChessDialog(wx.Dialog):
 			self._announce("Use live in the Watch Game workspace to return to the latest spectator position.")
 			return False
 		return False
+
+	def _announce_clock(self) -> None:
+		if self.controller.mode is AppMode.ONLINE_GAME and not self.controller.is_live_online_position:
+			self._announce(
+				"Clock history is unavailable for this reviewed online position. Use clock live for current clocks."
+			)
+			return
+		if self._game_session is not None:
+			self._read_online_clock()
+			return
+		snapshot = self.session.snapshot
+		if snapshot.clock is None:
+			self._announce("Clock information is unavailable.", kind=FeedbackKind.USER_QUERY)
+			return
+		self._announce(
+			f"White {snapshot.clock.white_seconds:.0f} seconds. Black {snapshot.clock.black_seconds:.0f} seconds.",
+			kind=FeedbackKind.USER_QUERY,
+		)
 
 	def _execute_source_move(self, command: BoardCommand) -> bool | CommandResult:
 		if self._variation_navigator is not None:
@@ -3822,6 +3843,7 @@ class ChessDialog(wx.Dialog):
 		self._current_game_id = game_id
 		self._last_online_snapshot = None
 		self._game_session = OnlineGameSession(self._online_api, self._online_account.id, self.controller)
+		self._clock_warnings.reset()
 		self._game_stream = OnlineGameStreamService(self._online_api, self._game_session, game_id)
 		self._game_stream.start()
 		self.online_game_status.SetLabel(f"Connected to Lichess game {game_id}.")
@@ -3870,10 +3892,33 @@ class ChessDialog(wx.Dialog):
 					)
 				)
 			self._last_account_connection = account_state
-		if self._game_session is not None and self._game_session.state is OnlineSessionState.PLAYING:
+		if self._game_session is not None:
+			reading = self._game_session.clock.current_reading()
 			clock_label = self._format_online_clock()
 			if self.online_clock.GetLabel() != clock_label:
 				self.online_clock.SetLabel(clock_label)
+			active_ms = (
+				reading.white_ms if reading and reading.active_color == "white"
+				else reading.black_ms if reading else None
+			)
+			if (
+				reading is not None
+				and reading.freshness.value == "fresh"
+				and reading.state.value == "running"
+				and reading.active_color == self._game_session.snapshot.player_color
+			):
+				seconds = active_ms / 1000 if active_ms is not None else None
+				if seconds is not None:
+					warning = self._clock_warnings.warning(reading.active_color, seconds)
+					if warning:
+						self._announce(warning)
+						if self._sound_feedback is not None:
+							threshold = next((limit for limit in (10, 30, 60) if seconds <= limit), 60)
+							self._sound_feedback.cue(
+								self._game_session.snapshot.game_id,
+								SoundCue.LOW_TIME,
+								event_id=f"low-time:{reading.active_color}:{threshold}",
+							)
 		if self._game_session is not None:
 			game_state = self._game_session.state
 			if game_state is not self._last_game_connection:
@@ -4042,16 +4087,14 @@ class ChessDialog(wx.Dialog):
 	def _format_online_clock(self) -> str:
 		if self._game_session is None:
 			return "Clock: unavailable"
-		white, black = self._game_session.clock.remaining_white, self._game_session.clock.remaining_black
-		white_text = format_clock_seconds(white)
-		black_text = format_clock_seconds(black)
-		if white_text is None or black_text is None:
-			return "Clock: waiting for server"
-		return f"White {white_text}, Black {black_text}"
+		return project_clock_reading(self._game_session.clock.current_reading()).display_text
 
 	def _read_online_clock(self) -> None:
+		if self._game_session is None:
+			self._announce("Clock information is unavailable.", kind=FeedbackKind.USER_QUERY)
+			return
 		self._announce(
-			self._format_online_clock(),
+			project_clock_reading(self._game_session.clock.current_reading()).spoken_text,
 			kind=FeedbackKind.USER_QUERY,
 		)
 

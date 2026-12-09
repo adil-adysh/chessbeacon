@@ -6,13 +6,18 @@ import threading
 from collections import deque
 from dataclasses import dataclass, replace
 from enum import Enum
+from hashlib import sha256
+from time import monotonic
 from typing import Any
 
+from ..application.clock_models import ClockFreshness, ClockMeasurement, ClockSource
+from ..application.synchronized_clock import SynchronizedClock
 from .client import LichessRateLimitError
 from .spectator import (
 	LichessSpectator,
 	SpectatorDescription,
 	SpectatorPlayer,
+	SpectatorPositionUpdate,
 	parse_game_id,
 	parse_spectator_event,
 )
@@ -73,8 +78,10 @@ class SpectatorSnapshot:
 class SpectatorSession:
 	"""Thread-safe owner of authoritative public spectator snapshots."""
 
-	def __init__(self, game_id: str):
+	def __init__(self, game_id: str, *, monotonic=monotonic):
 		self.game_id = parse_game_id(game_id)
+		self._monotonic = monotonic
+		self._clock = SynchronizedClock(monotonic=monotonic)
 		self._lock = threading.RLock()
 		self._snapshot: SpectatorSnapshot | None = None
 		self._description: SpectatorDescription | None = None
@@ -90,6 +97,11 @@ class SpectatorSession:
 	def snapshot(self) -> SpectatorSnapshot | None:
 		with self._lock:
 			return self._snapshot
+
+	@property
+	def clock_reading(self):
+		"""Current estimate for the live delayed spectator stream, if measured."""
+		return self._clock.reading()
 
 	@property
 	def connection_state(self) -> SpectatorConnectionState:
@@ -133,6 +145,7 @@ class SpectatorSession:
 		self._set_connection(SpectatorConnectionState.CLOSED)
 
 	def apply_event(self, data: dict[str, Any]) -> bool:
+		received_at = self._monotonic()
 		parsed = parse_spectator_event(data)
 		fingerprint = json.dumps(data, sort_keys=True, separators=(",", ":"), default=str)
 		with self._lock:
@@ -187,6 +200,7 @@ class SpectatorSession:
 							revision=previous.revision + 1,
 						)
 						self._snapshot = snapshot
+						self._update_clock(parsed, snapshot, fingerprint, received_at)
 					self._remember_fingerprint(fingerprint)
 					return True
 				desc_turns = (
@@ -220,8 +234,16 @@ class SpectatorSession:
 					variant=parsed.variant or (previous.variant if previous else "standard"),
 					speed=parsed.speed or (previous.speed if previous else None),
 					rated=parsed.rated if parsed.rated is not None else (previous.rated if previous else None),
-					white_centiseconds=previous.white_centiseconds if previous else None,
-					black_centiseconds=previous.black_centiseconds if previous else None,
+					white_centiseconds=(
+						parsed.white_centiseconds
+						if parsed.white_centiseconds is not None
+						else previous.white_centiseconds if previous else None
+					),
+					black_centiseconds=(
+						parsed.black_centiseconds
+						if parsed.black_centiseconds is not None
+						else previous.black_centiseconds if previous else None
+					),
 					revision=(previous.revision + 1) if previous else 1,
 					winner=parsed.winner if parsed.winner is not None else (previous.winner if previous else None),
 					history_fens=tuple(self._history_fens) if self._history_contiguous else (),
@@ -262,6 +284,7 @@ class SpectatorSession:
 					)
 					self._snapshot = snapshot
 					self._synchronized = True
+					self._update_clock(parsed, snapshot, fingerprint, received_at)
 					self._remember_fingerprint(fingerprint)
 					return True
 				if incoming_turns < previous.turns:
@@ -297,8 +320,49 @@ class SpectatorSession:
 				)
 			self._snapshot = snapshot
 			self._synchronized = True
+			self._update_clock(parsed, snapshot, fingerprint, received_at)
 			self._remember_fingerprint(fingerprint)
 			return True
+
+	def _update_clock(
+		self,
+		parsed: SpectatorDescription | SpectatorPositionUpdate,
+		snapshot: SpectatorSnapshot,
+		fingerprint: str,
+		received_at: float,
+	) -> None:
+		white_centiseconds = getattr(parsed, "white_centiseconds", None)
+		black_centiseconds = getattr(parsed, "black_centiseconds", None)
+		previous = self._clock.measurement
+		if white_centiseconds is not None or black_centiseconds is not None:
+			white_ms = (
+				white_centiseconds * 10
+				if white_centiseconds is not None
+				else previous.white_ms if previous is not None else None
+			)
+			black_ms = (
+				black_centiseconds * 10
+				if black_centiseconds is not None
+				else previous.black_ms if previous is not None else None
+			)
+			self._clock.synchronize(
+				ClockMeasurement(
+					game_id=snapshot.game_id,
+					white_ms=white_ms,
+					black_ms=black_ms,
+					active_color=None,
+					revision=snapshot.revision,
+					measurement_id=sha256(fingerprint.encode("utf-8")).hexdigest(),
+					received_at=received_at,
+					running=True if snapshot.status == "started" else None,
+					source=ClockSource.PUBLIC_SPECTATOR,
+					freshness=ClockFreshness.ESTIMATED,
+					history_ply=snapshot.turns,
+					precision_ms=1000,
+				)
+			)
+		if snapshot.status not in (None, "started", "created"):
+			self._clock.finish()
 
 	def _init_history_from_fen(self, fen: str, last_move: str | None) -> None:
 		if last_move is not None:
@@ -352,6 +416,14 @@ class SpectatorSession:
 			self._connection_state = state
 			if state is not SpectatorConnectionState.CONNECTED:
 				self._synchronized = False
+				if state is SpectatorConnectionState.ENDED:
+					self._clock.finish()
+				elif state is SpectatorConnectionState.CLOSED:
+					self._clock.close()
+				elif state is SpectatorConnectionState.RECONNECTING:
+					self._clock.mark_reconnecting()
+				else:
+					self._clock.mark_disconnected()
 
 
 class SpectatorStreamService:

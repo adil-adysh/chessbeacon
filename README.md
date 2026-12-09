@@ -24,6 +24,8 @@ Opening a local game selects Play automatically. PGN and eligible spectator posi
 
 Live spectator and broadcast boards follow confirmed positions automatically while preserving a pinned historical review or analysis variation. Clock and metadata updates refresh their own controls without invalidating the engine target or rebuilding the board. The Settings page includes shared chess sound controls and a preview; the bundled original synthesized pack works offline. Optional user packs can be selected from a local folder. See [live board synchronization](docs/live_board_synchronization.md) and [board sound architecture](docs/board_sound_architecture.md).
 
+Online clocks use server measurements and a local monotonic countdown where the source identifies the running side. Public spectator clocks are rounded and paired with an intentionally delayed board, so ChessBeacon labels them estimated and does not infer the active side from that delayed FEN. Official broadcast estimates start only after a confirmed move provides a clock baseline and next side. Read `T` for the current or reviewed historical clock, use `clock live` to read the live value while reviewing, `live` to return to the latest received position, and `sync` to check whether the board is following it. See [clock synchronization](docs/clock_synchronization.md).
+
 ## Development
 
 Requires Python 3.11 or newer for development. `python-chess` 1.11.2 is bundled with its license because NVDA does not install Python package dependencies when an add-on is installed. The library itself supports Python 3.8 and newer.

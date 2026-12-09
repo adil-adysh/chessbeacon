@@ -74,6 +74,7 @@ class CommandKind(StrEnum):
 	INSPECT_PIECES = "inspect_pieces", CommandCategory.INSPECTION
 	INSPECT_WEAKPIECES = "inspect_weakpieces", CommandCategory.INSPECTION
 	ANNOUNCE_CLOCK = "announce_clock", CommandCategory.GAME_INFORMATION
+	ANNOUNCE_LIVE_CLOCK = "announce_live_clock", CommandCategory.GAME_INFORMATION
 	ANNOUNCE_LAST_MOVE = "announce_last_move", CommandCategory.GAME_INFORMATION
 	ANNOUNCE_OPPONENT = "announce_opponent", CommandCategory.GAME_INFORMATION
 	ANNOUNCE_POSITION_STATUS = "announce_position_status", CommandCategory.GAME_INFORMATION
@@ -209,6 +210,8 @@ def parse_board_command(text: str) -> BoardCommand:
 			return BoardCommand(CommandKind.SCAN, value)
 	if name == "help" and len(parts) <= 2:
 		return BoardCommand(CommandKind.HELP, parts[1].lower() if len(parts) == 2 else None)
+	if name == "clock" and len(parts) == 2 and parts[1].lower() == "live":
+		return BoardCommand(CommandKind.ANNOUNCE_LIVE_CLOCK)
 	if (name in {"c", "clock"} and (len(parts) == 1 or len(parts) == 2 and parts[1].lower() == "clock")):
 		return BoardCommand(CommandKind.ANNOUNCE_CLOCK)
 	if (name in {"l", "last"} and (len(parts) == 1 or len(parts) == 2 and parts[1].lower() == "last")):
@@ -243,7 +246,7 @@ def parse_board_command(text: str) -> BoardCommand:
 		return BoardCommand(CommandKind.MOVE, parts[0])
 	raise ValueError(
 		"Use b <square>, p <piece>, s <rank or file>, a SAN/UCI move, "
-		"c/clock, l/last, o, status/sync, eval, best [1-128], prev, next, live/return live, stop, "
+		"c/clock, clock live, l/last, o, status/sync, eval, best [1-128], prev, next, live/return live, stop, "
 		"view, analyze, play, line <ranks>(<plies>), lines <count>(<plies>), "
 		"nextline <ranks>(<plies>), selectline [rank], readline, returnline, insertline, branch, parent, root, back, undo, redo, or help"
 	)

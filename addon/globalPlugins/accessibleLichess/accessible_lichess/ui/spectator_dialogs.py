@@ -16,6 +16,7 @@ from ..application.analysis_jobs import (
 from ..application.analysis_modes import AnalysisModeCoordinator, ViewSnapshot
 from ..application.analysis_orchestrator import AnalysisOrchestrator, AnalysisResultDisposition
 from ..application.board_workspace import BoardWorkspaceSession
+from ..application.clock_models import ClockFreshness, ClockReading, ClockSource, ClockState
 from ..application.commands import BoardCommand, CommandCategory, CommandKind, CommandResult
 from ..application.engine_line_viewer import EngineLineViewer, PreviewCursor
 from ..application.exploration_dsl import ExplorationRequest
@@ -85,7 +86,7 @@ from ..presentation.engine_feedback import (
 	describe_feedback_error,
 	variation_by_rank,
 )
-from ..presentation.game_clock import format_clock_centiseconds
+from ..presentation.game_clock import project_clock_reading
 from ..presentation.history_controls import project_history_controls
 from ..presentation.inspection import describe_inspection
 from ..presentation.move_speech import Verbosity, describe_move, format_history_move
@@ -1475,13 +1476,18 @@ class WatchGameDialog(wx.Dialog):
 			return error
 		return PolicyError(f"{capability.value} is not available for this source.")
 
-	@staticmethod
-	def _clock_text(snapshot: SpectatorSnapshot) -> str:
-		white = format_clock_centiseconds(snapshot.white_centiseconds)
-		black = format_clock_centiseconds(snapshot.black_centiseconds)
-		if white is None or black is None:
-			return ""
-		return f" | White {white} | Black {black}"
+	def _clock_text(self, snapshot: SpectatorSnapshot) -> str:
+		reading = self._clock_reading(snapshot)
+		projection = project_clock_reading(reading)
+		return "" if projection.display_text == "Clock unavailable" else f" | {projection.display_text}"
+
+	def _clock_reading(self, snapshot: SpectatorSnapshot | None = None):
+		current = snapshot or self._last_snapshot
+		if current is None:
+			return None
+		if self._broadcast_mode and self._broadcast_session is not None:
+			return self._broadcast_session.clock_reading(current.game_id)
+		return self.session.clock_reading
 
 	@property
 	def _branch_analysis_search_id(self) -> str | None:
@@ -1657,6 +1663,8 @@ class WatchGameDialog(wx.Dialog):
 			self._announce(f"FEN: {self._display_board.fen}")
 		elif action.name == "announce_clock":
 			self._announce_clock()
+		elif action.name == "announce_live_clock":
+			self._announce_clock(live=True)
 		elif (command := action.workspace_command) is not None:
 			self._run_workspace_command(command)
 		elif action.name == "cycle_piece":
@@ -1684,6 +1692,12 @@ class WatchGameDialog(wx.Dialog):
 			return True
 		if command.kind is CommandKind.ANNOUNCE_POSITION_STATUS:
 			self._announce_live_position_status()
+			return True
+		if command.kind is CommandKind.ANNOUNCE_CLOCK:
+			self._announce_clock()
+			return True
+		if command.kind is CommandKind.ANNOUNCE_LIVE_CLOCK:
+			self._announce_clock(live=True)
 			return True
 		if (
 			command.category is not None
@@ -1757,6 +1771,12 @@ class WatchGameDialog(wx.Dialog):
 			return self._latest_position()
 		if name == "return_live":
 			return self._return_live()
+		if name == "announce_clock":
+			self._announce_clock()
+			return True
+		if name == "announce_live_clock":
+			self._announce_clock(live=True)
+			return True
 		if name == "analysis_eval":
 			return self._announce_evaluation()
 		if name == "analysis_best":
@@ -2347,18 +2367,42 @@ class WatchGameDialog(wx.Dialog):
 		self._focus_square(self._focused_square)
 		self._announce("Board flipped. White at bottom." if self._white_at_bottom else "Board flipped. Black at bottom.")
 
-	def _announce_clock(self) -> None:
+	def _announce_clock(self, *, live: bool = False) -> None:
 		snapshot = self._last_snapshot
 		if snapshot is None:
 			self._announce("Clock information is unavailable for this position.", kind=FeedbackKind.USER_QUERY)
 			return
-		white = format_clock_centiseconds(snapshot.white_centiseconds)
-		black = format_clock_centiseconds(snapshot.black_centiseconds)
-		if white is None or black is None:
+		view = self.cursor.view
+		if not view.following_live and not live:
+			entry = self.cursor.clock_at(view.ply)
+			if entry is None or entry.white_ms is None and entry.black_ms is None:
+				self._announce(
+					f"No clock was recorded at ply {view.ply}. Use clock live for the current reading.",
+					kind=FeedbackKind.USER_QUERY,
+				)
+				return
+			reading = ClockReading(
+				game_id=snapshot.game_id,
+				white_ms=entry.white_ms,
+				black_ms=entry.black_ms,
+				active_color=None,
+				state=ClockState.PAUSED,
+				freshness=ClockFreshness.HISTORICAL,
+				source=ClockSource.OFFICIAL_BROADCAST if self._broadcast_mode else ClockSource.PUBLIC_SPECTATOR,
+				measurement_id=f"history:{snapshot.game_id}:{entry.ply}",
+				received_at=0,
+				precision_ms=10,
+				history_ply=entry.ply,
+			)
+			historical_move = entry.ply
+		else:
+			reading = self._clock_reading(snapshot)
+			historical_move = None
+		if reading is None or reading.white_ms is None and reading.black_ms is None:
 			self._announce("Clock information is unavailable for this position.", kind=FeedbackKind.USER_QUERY)
 			return
 		self._announce(
-			f"White {white}. Black {black}.",
+			project_clock_reading(reading, historical_move=historical_move).spoken_text,
 			kind=FeedbackKind.USER_QUERY,
 		)
 
@@ -2400,9 +2444,10 @@ class WatchGameDialog(wx.Dialog):
 				f"{view.side_to_move} to move."
 			)
 		else:
+			behind_unit = "ply" if view.plies_behind_live == 1 else "plies"
 			position_text = (
 				f"Reviewing move {view.full_move_number}, {view.side_to_move} to move, "
-				f"{view.plies_behind_live} plies behind the latest confirmed position, move {latest_move}. "
+				f"{view.plies_behind_live} {behind_unit} behind the latest confirmed position, move {latest_move}. "
 				"Use live to return."
 			)
 		self._announce(f"{position_text} {connection_text}", kind=FeedbackKind.USER_QUERY)

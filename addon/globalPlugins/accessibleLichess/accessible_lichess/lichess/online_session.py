@@ -11,6 +11,8 @@ from urllib.parse import quote
 
 import chess
 
+from ..application.clock_models import ClockMeasurement, ClockSource
+from ..application.synchronized_clock import SynchronizedClock
 from ..policies.capabilities import Capability, GameContext, PolicyAction
 from ..policies.service import PolicyRequest, PolicyService
 from .client import LichessConnectionError, LichessHTTPError, LichessTimeoutError
@@ -126,7 +128,9 @@ class OnlineClock:
 	def __init__(self, monotonic_clock=monotonic):
 		self._clock = monotonic_clock
 		self._reading: ClockReading | None = None
-		self._lock = threading.Lock()
+		self._synchronized = SynchronizedClock(monotonic=monotonic_clock)
+		self._revision = 0
+		self._lock = threading.RLock()
 
 	def update(
 		self,
@@ -136,16 +140,38 @@ class OnlineClock:
 		turn: str,
 		*,
 		running: bool = True,
+		received_at: float | None = None,
 	) -> None:
-		if min(white_ms, black_ms) < 0 or increment_seconds < 0 or turn not in {"white", "black"}:
+		if (
+			min(white_ms, black_ms) < 0
+			or increment_seconds < 0
+			or turn not in {"white", "black"}
+			or not math.isfinite(increment_seconds)
+		):
 			raise ValueError("invalid server clock values")
 		with self._lock:
+			self._revision += 1
+			measurement_id = f"{white_ms}:{black_ms}:{turn}:{int(running)}"
+			measurement = ClockMeasurement(
+				game_id="online-game",
+				white_ms=white_ms,
+				black_ms=black_ms,
+				active_color=turn,
+				revision=self._revision,
+				measurement_id=measurement_id,
+				received_at=received_at,
+				running=running,
+				source=ClockSource.ONLINE_BOARD,
+				precision_ms=1,
+			)
+			if not self._synchronized.synchronize(measurement):
+				return
 			self._reading = ClockReading(
 				white_ms / 1000.0,
 				black_ms / 1000.0,
 				increment_seconds,
 				turn,
-				self._clock(),
+				self._clock() if received_at is None else received_at,
 				running=running,
 			)
 
@@ -156,24 +182,35 @@ class OnlineClock:
 
 	@property
 	def remaining_white(self) -> float | None:
-		return self._remaining("white")
+		reading = self._synchronized.reading()
+		return reading.white_ms / 1000.0 if reading is not None and reading.white_ms is not None else None
 
 	@property
 	def remaining_black(self) -> float | None:
-		return self._remaining("black")
+		reading = self._synchronized.reading()
+		return reading.black_ms / 1000.0 if reading is not None and reading.black_ms is not None else None
 
-	def _remaining(self, color: str) -> float | None:
+	def current_reading(self):
+		"""Return the current synchronized pair while preserving ``reading`` compatibility."""
+		return self._synchronized.reading()
+
+	def mark_reconnecting(self) -> None:
+		self._synchronized.mark_reconnecting()
+
+	def mark_error(self) -> None:
+		self._synchronized.mark_disconnected()
+
+	def finish(self) -> None:
+		self._synchronized.finish()
+
+	def close(self) -> None:
+		self._synchronized.close()
+
+	def reset(self) -> None:
 		with self._lock:
-			reading = self._reading
-		if reading is None:
-			return None
-		base = reading.white_seconds if color == "white" else reading.black_seconds
-		elapsed = (
-			max(0.0, self._clock() - reading.received_at)
-			if reading.running and color == reading.turn
-			else 0.0
-		)
-		return max(0.0, base - elapsed)
+			self._reading = None
+			self._revision = 0
+			self._synchronized.reset()
 
 
 class OnlineGameSession:
@@ -261,22 +298,26 @@ class OnlineGameSession:
 		with self._lock:
 			if self._state not in {OnlineSessionState.COMPLETED, OnlineSessionState.CLOSED}:
 				self._state = OnlineSessionState.RECONNECTING
+				self._clock.mark_reconnecting()
 
 	def mark_error(self) -> None:
 		with self._lock:
 			if self._state not in {OnlineSessionState.COMPLETED, OnlineSessionState.CLOSED}:
 				self._state = OnlineSessionState.ERROR
+				self._clock.mark_error()
 
 	def close(self) -> None:
 		with self._lock:
 			if self._pending is not None and self._pending.state is MoveSubmissionState.SUBMITTING:
 				self._replace_pending_state(self._pending, MoveSubmissionState.PENDING_CONFIRMATION)
 			self._state = OnlineSessionState.CLOSED
+			self._clock.close()
 			self._snapshot_listeners.clear()
 
 	def apply_event(self, event: dict[str, Any]) -> bool:
 		if not isinstance(event, dict):
 			raise ValueError("game stream event must be an object")
+		received_at = self._monotonic()
 		type_value = event.get("type")
 		with self._lock:
 			if self._state is OnlineSessionState.CLOSED:
@@ -288,9 +329,9 @@ class OnlineGameSession:
 			):
 				return False
 			if type_value == "gameFull":
-				changed = self._apply_full(event)
+				changed = self._apply_full(event, received_at=received_at)
 			elif type_value == "gameState":
-				changed = self._apply_state(event)
+				changed = self._apply_state(event, received_at=received_at)
 			else:
 				return False
 			snapshot = self._snapshot if changed else None
@@ -433,7 +474,7 @@ class OnlineGameSession:
 			self._pending = updated
 		return updated
 
-	def _apply_full(self, event: dict[str, Any]) -> bool:
+	def _apply_full(self, event: dict[str, Any], *, received_at: float) -> bool:
 		game_id = event.get("id")
 		variant = event.get("variant")
 		if not isinstance(game_id, str) or not game_id or not isinstance(variant, dict):
@@ -524,10 +565,12 @@ class OnlineGameSession:
 		self._initial_fen = initial_fen_value
 		self._increment_seconds = increment_seconds
 		self._fresh_full_pending = False
-		self._commit_state(*updated, increment_seconds=self._increment_seconds)
+		if self._snapshot is not None and self._snapshot.game_id != game_id:
+			self._clock.reset()
+		self._commit_state(*updated, increment_seconds=self._increment_seconds, received_at=received_at)
 		return True
 
-	def _apply_state(self, event: dict[str, Any]) -> bool:
+	def _apply_state(self, event: dict[str, Any], *, received_at: float) -> bool:
 		if self._snapshot is None or self._initial_fen is None and self._board is None:
 			raise ValueError("gameState received before gameFull")
 		if self._board is None:
@@ -541,7 +584,7 @@ class OnlineGameSession:
 		)
 		if updated is None:
 			return False
-		self._commit_state(*updated, increment_seconds=self._increment_seconds)
+		self._commit_state(*updated, increment_seconds=self._increment_seconds, received_at=received_at)
 		return True
 
 	@staticmethod
@@ -604,6 +647,7 @@ class OnlineGameSession:
 		clock_values: tuple[int, int] | None,
 		*,
 		increment_seconds: float,
+		received_at: float,
 	) -> None:
 		self._board = board
 		self._snapshot = snapshot
@@ -615,7 +659,10 @@ class OnlineGameSession:
 				increment_seconds,
 				snapshot.turn,
 				running=clock_running,
+				received_at=received_at,
 			)
+		elif snapshot.status != "started":
+			self._clock.finish()
 		if self._pending and self._pending.state in {
 			MoveSubmissionState.SUBMITTING,
 			MoveSubmissionState.PENDING_CONFIRMATION,

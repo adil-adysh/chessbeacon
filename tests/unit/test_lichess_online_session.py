@@ -113,6 +113,48 @@ def test_server_game_events_rebuild_authoritative_position_and_confirm_pending_m
 	assert session.state is OnlineSessionState.PLAYING
 
 
+def test_terminal_event_without_clock_values_freezes_last_online_reading() -> None:
+	clock = [100.0]
+	session = OnlineGameSession(FakeAPI(), "me", monotonic=lambda: clock[0])
+	session.apply_event(game_full())
+	clock[0] += 5
+	before_finish = session.clock.current_reading()
+	session.apply_event({"type": "gameState", "moves": "", "status": "aborted"})
+	frozen = session.clock.current_reading()
+	clock[0] += 60
+
+	assert frozen is not None
+	assert frozen.state.value == "completed"
+	assert session.clock.current_reading().white_ms == frozen.white_ms
+	assert session.snapshot.status == "aborted"
+	assert before_finish.white_ms < 300_000
+
+
+def test_online_clock_becomes_stale_on_reconnect_and_fresh_on_new_measurement() -> None:
+	clock = [100.0]
+	session = OnlineGameSession(FakeAPI(), "me", monotonic=lambda: clock[0])
+	session.apply_event(game_full())
+	session.mark_reconnecting()
+	assert session.clock.current_reading().freshness.value == "stale"
+
+	clock[0] += 2
+	session.apply_event({"type": "gameState", "moves": "", "wtime": 298000, "btime": 300000, "status": "started"})
+	reading = session.clock.current_reading()
+	assert reading.freshness.value == "fresh"
+	assert reading.white_ms == 298_000
+
+
+def test_identical_online_clock_event_does_not_restart_local_countdown() -> None:
+	clock = [100.0]
+	session = OnlineGameSession(FakeAPI(), "me", monotonic=lambda: clock[0])
+	session.apply_event(game_full())
+	clock[0] += 4
+	session.apply_event({"type": "gameState", "moves": "", "wtime": 300000, "btime": 300000, "status": "started"})
+	clock[0] += 2
+
+	assert session.clock.current_reading().white_ms == 294_000
+
+
 def test_online_game_state_applies_only_new_moves_to_the_cached_board(monkeypatch) -> None:
 	session = OnlineGameSession(FakeAPI(), "me", ChessController())
 	session.apply_event(game_full())

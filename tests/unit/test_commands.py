@@ -24,6 +24,7 @@ from globalPlugins.accessibleLichess.accessible_lichess.controller import comman
 		("next line", CommandKind.ANALYSIS_NEXT_LINE, CommandCategory.ANALYSIS),
 		("value e4", CommandKind.INSPECT_VALUE, CommandCategory.INSPECTION),
 		("clock", CommandKind.ANNOUNCE_CLOCK, CommandCategory.GAME_INFORMATION),
+		("clock live", CommandKind.ANNOUNCE_LIVE_CLOCK, CommandCategory.GAME_INFORMATION),
 		("sync", CommandKind.ANNOUNCE_POSITION_STATUS, CommandCategory.GAME_INFORMATION),
 		("analyze", CommandKind.MODE_ANALYZE, CommandCategory.WORKSPACE),
 	],

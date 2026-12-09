@@ -2,6 +2,11 @@ from __future__ import annotations
 
 import threading
 
+from globalPlugins.accessibleLichess.accessible_lichess.application.clock_models import (
+	ClockFreshness,
+	ClockSource,
+	ClockState,
+)
 from globalPlugins.accessibleLichess.accessible_lichess.lichess.client import (
 	LichessHTTPError,
 	LichessRateLimitError,
@@ -92,6 +97,49 @@ def test_synchronized_tracks_only_authoritative_positions_per_connection() -> No
 
 	session.apply_event(event())
 	assert session.synchronized is True
+
+
+def test_public_spectator_clock_is_estimated_and_does_not_use_delayed_fen_turn() -> None:
+	monotonic = [50.0]
+	session = SpectatorSession("abcd1234", monotonic=lambda: monotonic[0])
+	session.apply_event(event(AFTER_E4, turns=1, wc=270, bc=299))
+	monotonic[0] += 10
+
+	reading = session.clock_reading
+	assert reading is not None
+	assert reading.source is ClockSource.PUBLIC_SPECTATOR
+	assert reading.freshness is ClockFreshness.ESTIMATED
+	assert reading.state is ClockState.ESTIMATED
+	assert reading.active_color is None
+	assert reading.white_ms == 270_000
+	assert reading.black_ms == 299_000
+
+
+def test_public_spectator_retained_clock_is_not_rebased_by_event_without_clock_fields() -> None:
+	monotonic = [50.0]
+	session = SpectatorSession("abcd1234", monotonic=lambda: monotonic[0])
+	session.apply_event(event(START, wc=270, bc=299))
+	first_id = session.clock_reading.measurement_id
+	monotonic[0] += 5
+	session.apply_event({"fen": AFTER_E4, "lm": "e2e4"})
+
+	assert session.clock_reading.measurement_id == first_id
+	assert session.clock_reading.white_ms == 270_000
+
+
+def test_public_spectator_connection_loss_marks_reading_stale_and_end_freezes_it() -> None:
+	monotonic = [50.0]
+	session = SpectatorSession("abcd1234", monotonic=lambda: monotonic[0])
+	session.apply_event(event(START, wc=270, bc=299))
+	session.mark_reconnecting()
+	assert session.clock_reading.freshness is ClockFreshness.STALE
+	monotonic[0] += 5
+	session.mark_ended()
+	frozen = session.clock_reading.white_ms
+	monotonic[0] += 30
+
+	assert session.clock_reading.state is ClockState.COMPLETED
+	assert session.clock_reading.white_ms == frozen
 
 	session.mark_reconnecting()
 	assert session.synchronized is False

@@ -18,6 +18,7 @@ PGN = '''[Event "Championship"]
 
 1. e4 e5 *
 '''
+COMPLETED_PGN = PGN.replace('[Result "*"]', '[Result "1-0"]').replace("1. e4 e5 *", "1. e4 e5 1-0")
 
 
 def stream_module():
@@ -63,7 +64,7 @@ def _wait(service):
 def test_broadcast_stream_emits_initial_games_and_monotonic_deduplicated_updates() -> None:
 	module = stream_module()
 	stream = FakeTextStream(
-		(PGN + "\n" + PGN + "\n" + PGN.replace("1. e4 e5", "1. d4 d5") + "\n").splitlines()
+		(COMPLETED_PGN + "\n" + COMPLETED_PGN + "\n" + COMPLETED_PGN.replace("1. e4 e5", "1. d4 d5") + "\n").splitlines()
 	)
 	client = FakeClient(stream)
 	service = module.BroadcastRoundStreamService(client, "round001")
@@ -125,7 +126,7 @@ def test_broadcast_stream_recovers_from_transient_errors_and_preserves_revisions
 
 	first_stream = FailingReadStream((PGN + "\n").splitlines())
 	second_stream = FakeTextStream(
-		(PGN + "\n" + PGN.replace("1. e4 e5", "1. d4 d5") + "\n").splitlines()
+		(PGN + "\n" + COMPLETED_PGN.replace("1. e4 e5", "1. d4 d5") + "\n").splitlines()
 	)
 	outcomes = [
 		client_mod.LichessHTTPError(503),
@@ -168,6 +169,46 @@ def test_broadcast_stream_recovers_from_transient_errors_and_preserves_revisions
 	games = [e.game for e in events if e.game is not None]
 	assert [g.revision for g in games] == [1, 2]
 	assert games[1].uci_moves == ("d2d4", "d7d5")
+
+
+def test_broadcast_stream_reconnects_after_clean_eof_and_applies_new_moves() -> None:
+	module = stream_module()
+	updated_live = PGN.replace("1. e4 e5 *", "1. e4 e5 2. Nf3 *")
+	updated_final = updated_live.replace('[Result "*"]', '[Result "1-0"]').replace(
+		"2. Nf3 *", "2. Nf3 1-0",
+	)
+	streams = [
+		FakeTextStream(PGN.splitlines()),
+		FakeTextStream(updated_live.splitlines()),
+		FakeTextStream(updated_final.splitlines()),
+	]
+
+	class ReconnectingClient:
+		def __init__(self):
+			self.calls = 0
+
+		def open_text_stream(self, path, *, accept, read_timeout=None):
+			stream = streams[self.calls]
+			self.calls += 1
+			return stream
+
+	client = ReconnectingClient()
+	service = module.BroadcastRoundStreamService(
+		client, "round001", retry_delay_seconds=0.0, max_retry_delay_seconds=0.0,
+	)
+	service.start()
+	_wait(service)
+	events = service.drain_events()
+	service.close()
+
+	games = [event.game for event in events if event.game is not None]
+	assert client.calls == 3
+	assert [event.kind for event in events] == [
+		"game", "reconnecting", "reconnected", "game", "reconnecting", "reconnected", "game", "complete",
+	]
+	assert [game.revision for game in games] == [1, 2, 3]
+	assert games[1].uci_moves == ("e2e4", "e7e5", "g1f3")
+	assert games[2].uci_moves == games[1].uci_moves
 
 
 def test_broadcast_stream_stops_cleanly_when_cancelled_during_retry_backoff() -> None:
@@ -381,7 +422,7 @@ def test_broadcast_stream_rate_limit_cooldown_handles_missing_malformed_and_non_
 	assert delay == 60.0
 
 
-def test_broadcast_stream_emits_reconnected_when_reconnect_returns_only_duplicate_games() -> None:
+def test_broadcast_stream_emits_reconnected_when_reconnect_returns_final_game() -> None:
 	module = stream_module()
 
 	class DropAfterFirstGameStream(FakeTextStream):
@@ -397,7 +438,7 @@ def test_broadcast_stream_emits_reconnected_when_reconnect_returns_only_duplicat
 			self.calls += 1
 			if self.calls == 1:
 				return DropAfterFirstGameStream(())
-			return FakeTextStream(PGN.splitlines())
+			return FakeTextStream(COMPLETED_PGN.splitlines())
 
 	client = ReconnectDuplicateClient()
 	service = module.BroadcastRoundStreamService(
@@ -413,7 +454,7 @@ def test_broadcast_stream_emits_reconnected_when_reconnect_returns_only_duplicat
 	service.close()
 
 	assert client.calls == 2
-	assert [e.kind for e in events] == ["game", "reconnecting", "reconnected", "complete"]
+	assert [e.kind for e in events] == ["game", "reconnecting", "reconnected", "game", "complete"]
 	assert events[0].game is not None
 	assert events[0].game.revision == 1
 
@@ -425,7 +466,7 @@ def test_broadcast_stream_passes_longer_read_timeout():
 	class RecordingClient:
 		def open_text_stream(self, path, *, accept, read_timeout=None):
 			seen_timeouts.append((path, accept, read_timeout))
-			return FakeTextStream([PGN])
+			return FakeTextStream([COMPLETED_PGN])
 
 	service = module.BroadcastRoundStreamService(RecordingClient(), "round001")
 	service.start()
@@ -445,13 +486,12 @@ def test_broadcast_stream_passes_longer_read_timeout():
 
 def test_broadcast_stream_handles_quiet_heartbeat_then_valid_move():
 	module = stream_module()
-	updated_pgn = PGN.replace("1. e4 e5 *", "1. e4 e5 2. Nf3 *")
 	lines = [
 		*PGN.splitlines(),
 		"",
 		"   ",
 		"",
-		*updated_pgn.splitlines(),
+		*COMPLETED_PGN.replace("1. e4 e5", "1. e4 e5 2. Nf3").replace("1. e4 e5 2. Nf3 *", "1. e4 e5 2. Nf3 1-0").splitlines(),
 	]
 
 	class HeartbeatClient:

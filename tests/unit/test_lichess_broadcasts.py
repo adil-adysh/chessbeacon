@@ -139,6 +139,8 @@ def test_broadcast_history_keeps_custom_start_turn_player_metadata_and_clocks() 
 	assert game.black_federation == "USA"
 	assert game.board_number == 12
 	assert game.black_clock_centiseconds == 29825
+	assert game.clock_history[-1].ply == 1
+	assert game.clock_history[-1].black_ms == 298250
 
 
 def test_parse_broadcast_pgn_rejects_missing_game_id_and_illegal_moves() -> None:
@@ -331,6 +333,7 @@ def test_authenticated_tournament_and_round_detail_endpoints_parse_summaries() -
 				"id": "game0001",
 				"name": "Player A - Player B",
 				"fen": "invalid but summary-only",
+				"thinkTime": 2112,
 				"players": [
 					{"name": "Player A", "title": "GM", "rating": 2700, "fideId": 123, "fed": "USA", "clock": 12000},
 					{"name": "Player B", "rating": 2600, "clock": 11000},
@@ -356,6 +359,7 @@ def test_authenticated_tournament_and_round_detail_endpoints_parse_summaries() -
 	assert round_details.games[0].white.name == "Player A"
 	assert round_details.games[0].white.fide_id == 123
 	assert round_details.games[0].white_clock_centiseconds == 12000
+	assert round_details.games[0].think_time_raw == 2112
 	assert not hasattr(round_details.games[0], "fen")
 	assert calls == [
 		("/api/broadcast/tour0001", "Bearer secret"),

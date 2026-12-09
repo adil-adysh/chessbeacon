@@ -1259,7 +1259,7 @@ class OfficialBroadcastsDialog(wx.Dialog):
 				return
 			if event.kind == "game" and event.game is not None:
 				continue
-			elif event.kind == "reconnected":
+			elif event.kind in {"connected", "reconnected"}:
 				self._set_round_connection_status(
 					"Connected.",
 					retry_available=False,

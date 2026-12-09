@@ -155,6 +155,8 @@
   - Increase `BROADCAST_STREAM_READ_TIMEOUT_SECONDS` (e.g. `300.0`), track stream connection state so upcoming rounds report connected/waiting cleanly, pass `force_refresh=True` in `_schedule_broadcast_resync`, and flush buffered headers safely on a new `[Event `.
 - **Associated tests:** `tests/unit/test_broadcast_stream.py`, `tests/unit/test_broadcast_retry.py`, `tests/unit/test_lichess_broadcasts.py`.
 
+- **Recovery follow-up (2026-12-08):** transient errors and clean EOF during an unfinished round now reconnect automatically with capped exponential backoff; HTTP 429 honors the 60-second minimum cooldown. The reconnect regression test replays existing PGN, applies a later move without losing revision order, then accepts the terminal PGN. Authentication, permission, not-found, and malformed-PGN failures remain terminal.
+
 ---
 
 ## 4. Authenticated Account Event Stream (`GET /api/stream/event`) and Board API (`OnlineGameSession`)
@@ -199,3 +201,11 @@
 | Broadcast correction resync | Needs fresh round PGN | Cached for 120s | Yes |
 | `/api/stream/event` EOF | Clean EOF after ~1.6s when idle | `Backoff.FIXED` 1s + immediate speech/refresh | Yes |
 | Board API clocks & AI | `clock.increment` in ms; clocks stop at game end | `increment` as s; clocks tick forever | Yes |
+
+## Clock measurement freshness and running side
+
+`online_session.py` captures a local monotonic receipt timestamp as soon as a validated event is applied, before any delayed wx presentation. Online `gameState` clock values are accepted together and rebase only when clock identity or turn changes; repeated/replayed values do not restart the countdown. Terminal events freeze clocks even if they omit clock fields. Reconnect marks the retained reading stale until distinct clock data arrives.
+
+The public stream's rounded `wc`/`bc` fields are not a safe active-side signal for a delayed board: upstream `ApiMoveStream.scala` constructs the delayed position and clock values at different points, while its JSON update contains no current running color. The local reading therefore remains estimated/retained with a one-second precision and no side decrement. This is a deliberate accuracy limit; it does not bypass the three-ply delay.
+
+Official broadcast PGN changes carry move clock annotations but no documented heartbeat or running flag. `BroadcastRoundSession` estimates a running side only after a newly confirmed move and a valid post-move position; it uses round-detail clocks only as retained/waiting values. Raw `thinkTime` is preserved as an unclassified field and is not used for elapsed-time math. Historical `%clk` values remain fixed at their recorded ply. The bounded, read-only two-sample probe is `python scripts/lichess_probes/probe_clock_synchronization.py --round-id <roundId> --interval 10`; see [the clock behavior record](clock_synchronization.md#empirical-lichess-behavior).

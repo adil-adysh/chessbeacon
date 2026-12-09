@@ -1,8 +1,13 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from types import SimpleNamespace
 
+from globalPlugins.accessibleLichess.accessible_lichess.application.clock_models import (
+	ClockFreshness,
+	ClockSource,
+	ClockState,
+)
 from globalPlugins.accessibleLichess.accessible_lichess.lichess.broadcasts import BroadcastGame
 from globalPlugins.accessibleLichess.accessible_lichess.sessions.broadcast_round import (
 	BroadcastRoundConnectionState,
@@ -113,6 +118,77 @@ def test_deactivate_clears_round_state_and_allows_a_new_round() -> None:
 	session.open_round(object(), "round002")
 	assert session.snapshot().round_id == "round002"
 	assert session.snapshot().generation == 3
+
+
+def test_broadcast_clock_ticks_after_new_move_but_initial_snapshot_is_not_assumed_running() -> None:
+	now = [10.0]
+	services: list[FakeService] = []
+	session = BroadcastRoundSession(
+		lambda client, round_id: _new_service(services, client, round_id),
+		clock=lambda: now[0],
+	)
+	session.open_round(object(), "round001")
+	initial = make_game("game0001", ("e2e4",))
+	initial = replace(
+		initial, white_clock_centiseconds=100_000, black_clock_centiseconds=50_000,
+	)
+	session.apply_stream_events((SimpleNamespace(kind="game", game=initial),), generation=1)
+
+	reading = session.clock_reading("game0001")
+	assert reading.source is ClockSource.OFFICIAL_BROADCAST
+	assert reading.state is ClockState.WAITING
+	assert reading.freshness is ClockFreshness.RETAINED
+
+	now[0] += 5
+	continued = __import__("dataclasses").replace(
+		initial,
+		uci_moves=("e2e4", "e7e5"),
+		white_clock_centiseconds=99_000,
+		black_clock_centiseconds=48_000,
+		revision=2,
+	)
+	session.apply_stream_events((SimpleNamespace(kind="game", game=continued),), generation=1)
+	now[0] += 5
+
+	reading = session.clock_reading("game0001")
+	assert reading.state is ClockState.ESTIMATED
+	assert reading.freshness is ClockFreshness.ESTIMATED
+	assert reading.active_color == "black"
+	assert reading.white_ms == 990_000
+	assert reading.black_ms == 475_000
+
+
+def test_other_broadcast_game_update_does_not_reset_selected_clock() -> None:
+	now = [10.0]
+	services: list[FakeService] = []
+	session = BroadcastRoundSession(
+		lambda client, round_id: _new_service(services, client, round_id),
+		clock=lambda: now[0],
+	)
+	session.open_round(object(), "round001")
+	game_a = replace(
+		make_game("game0001", ("e2e4",)),
+		white_clock_centiseconds=100_000,
+		black_clock_centiseconds=50_000,
+	)
+	session.apply_stream_events((SimpleNamespace(kind="game", game=game_a),), generation=1)
+	active_a = replace(
+		game_a,
+		uci_moves=("e2e4", "e7e5"),
+		white_clock_centiseconds=99_000,
+		black_clock_centiseconds=48_000,
+	)
+	session.apply_stream_events((SimpleNamespace(kind="game", game=active_a),), generation=1)
+	now[0] += 2
+	game_b = replace(
+		make_game("game0002"),
+		white_clock_centiseconds=30_000,
+		black_clock_centiseconds=30_000,
+	)
+	session.apply_stream_events((SimpleNamespace(kind="game", game=game_b),), generation=1)
+
+	assert session.clock_reading("game0001").black_ms == 478_000
+	assert session.clock_reading("game0002").state is ClockState.WAITING
 
 
 def _new_service(services: list[FakeService], client: object, round_id: str) -> FakeService:

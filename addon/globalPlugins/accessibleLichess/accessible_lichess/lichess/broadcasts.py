@@ -25,6 +25,7 @@ from ..application.broadcast_models import (
 	classify_broadcast_update,  # noqa: F401 - compatibility re-export
 	parse_broadcast_url,  # noqa: F401 - compatibility re-export
 )
+from ..application.clock_models import ClockHistoryEntry
 from .cache import LichessDataCache
 from .client import AuthenticatedLichessClient, LichessClient
 from .spectator import SpectatorPlayer
@@ -160,6 +161,12 @@ def _parse_broadcast_game_summary(data: Any) -> BroadcastGameSummary:
 		status,
 		white_clock_centiseconds=_clock_centiseconds(white_clock=players_data[0].get("clock") if players_data and isinstance(players_data[0], dict) else None),
 		black_clock_centiseconds=_clock_centiseconds(white_clock=players_data[1].get("clock") if len(players_data) > 1 and isinstance(players_data[1], dict) else None),
+		think_time_raw=(
+			data.get("thinkTime")
+			if isinstance(data.get("thinkTime"), (int, float, str))
+			and not isinstance(data.get("thinkTime"), bool)
+			else None
+		),
 	)
 
 
@@ -211,6 +218,7 @@ def parse_broadcast_pgn(text: str) -> BroadcastGame:
 		last_move = None
 		white_clock = None
 		black_clock = None
+		clock_history = [ClockHistoryEntry(0, None, None)]
 		for node in game.mainline():
 			move = node.move
 			moving_color = board.turn
@@ -225,6 +233,15 @@ def parse_broadcast_pgn(text: str) -> BroadcastGame:
 					white_clock = clock_centiseconds
 				else:
 					black_clock = clock_centiseconds
+			elapsed = node.emt()
+			clock_history.append(
+				ClockHistoryEntry(
+					len(moves),
+					white_clock * 10 if white_clock is not None else None,
+					black_clock * 10 if black_clock is not None else None,
+					round(elapsed * 1000) if elapsed is not None else None,
+				)
+			)
 		fen = board.fen()
 	except (ValueError, AssertionError) as error:
 		raise ValueError("Lichess broadcast PGN contains an invalid position") from error
@@ -255,6 +272,7 @@ def parse_broadcast_pgn(text: str) -> BroadcastGame:
 		black_federation=_optional_text(game.headers.get("BlackFederation") or game.headers.get("BlackCountry")),
 		white_clock_centiseconds=white_clock,
 		black_clock_centiseconds=black_clock,
+		clock_history=tuple(clock_history),
 		board_number=(
 			_optional_positive_int(game.headers.get("Board"))
 			or _board_number_from_round_header(game.headers.get("Round"))

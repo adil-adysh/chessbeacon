@@ -98,8 +98,8 @@ COMMAND_HELP: tuple[CommandHelpEntry, ...] = (
 	CommandHelpEntry(
 		topic="game",
 		label="Game information",
-		summary="Read clocks, the last move, opponent information, or live position status.",
-		examples=("c", "clock", "l", "last", "o", "status", "sync"),
+		summary="Read current or live clocks, the last move, opponent information, or live position status.",
+		examples=("c", "clock", "clock live", "l", "last", "o", "status", "sync"),
 		aliases=("c", "clock", "l", "last", "o", "status", "sync"),
 	),
 	CommandHelpEntry(
@@ -170,6 +170,8 @@ COMMAND_HELP_TOPIC: dict[CommandKind, str] = {
 	CommandKind.INSPECT_PIECES: "inspection",
 	CommandKind.INSPECT_WEAKPIECES: "inspection",
 	CommandKind.ANNOUNCE_CLOCK: "game",
+	CommandKind.ANNOUNCE_LIVE_CLOCK: "game",
+	CommandKind.ANNOUNCE_LIVE_CLOCK: "game",
 	CommandKind.ANNOUNCE_LAST_MOVE: "game",
 	CommandKind.ANNOUNCE_OPPONENT: "game",
 	CommandKind.ANNOUNCE_POSITION_STATUS: "game",

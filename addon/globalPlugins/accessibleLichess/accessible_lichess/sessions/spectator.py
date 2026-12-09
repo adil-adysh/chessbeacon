@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+import io
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from hashlib import sha256
 
 import chess
+import chess.pgn
 
+from ..application.clock_models import ClockHistoryEntry
 from ..chess_core.board import BoardState, MoveRecord
 from ..chess_core.pgn import PGNReview
 from ..lichess.spectator_stream import SpectatorSnapshot
@@ -32,6 +35,7 @@ class SpectatorHistory:
 	fens: tuple[str, ...]
 	moves: tuple[str, ...]
 	time_control: str | None
+	clock_history: tuple[ClockHistoryEntry, ...] = ()
 
 
 def parse_spectator_history(text: str) -> SpectatorHistory:
@@ -42,7 +46,30 @@ def parse_spectator_history(text: str) -> SpectatorHistory:
 		review.seek(ply)
 		fens.append(review.fen)
 	moves = tuple(record.uci for record in review.move_history)
-	return SpectatorHistory(tuple(fens), moves, review.headers.get("TimeControl"))
+	game = chess.pgn.read_game(io.StringIO(text))
+	clock_history = [ClockHistoryEntry(0, None, None)]
+	white_ms = black_ms = None
+	if game is not None:
+		for ply, node in enumerate(game.mainline(), 1):
+			seconds = node.clock()
+			if seconds is not None:
+				milliseconds = max(0, round(seconds * 1000))
+				if node.parent.board().turn:
+					white_ms = milliseconds
+				else:
+					black_ms = milliseconds
+			elapsed = node.emt()
+			clock_history.append(
+				ClockHistoryEntry(
+					ply,
+					white_ms,
+					black_ms,
+					round(elapsed * 1000) if elapsed is not None else None,
+				)
+			)
+	return SpectatorHistory(
+		tuple(fens), moves, review.headers.get("TimeControl"), tuple(clock_history)
+	)
 
 
 class SpectatorCursor:
@@ -56,6 +83,7 @@ class SpectatorCursor:
 		self._snapshot: SpectatorSnapshot | None = None
 		self._fens: list[str] = []
 		self._moves: list[str] = []
+		self._clock_history: tuple[ClockHistoryEntry, ...] = ()
 		self._history_available = False
 		self._viewed_ply: int | None = None
 		self._listeners: list[Callable[[], None]] = []
@@ -174,11 +202,18 @@ class SpectatorCursor:
 			before = self._current_position_id_locked()
 			self._fens = list(history.fens[: confirmed_ply + 1])
 			self._moves = list(history.moves[:confirmed_ply])
+			self._clock_history = history.clock_history[: confirmed_ply + 1]
 			self._history_available = True
 			after = self._current_position_id_locked()
 		listeners = tuple(self._listeners) if before != after else ()
 		self._notify(listeners)
 		return True
+
+	def clock_at(self, ply: int) -> ClockHistoryEntry | None:
+		with self._lock:
+			if not self._history_available or not 0 <= ply < len(self._clock_history):
+				return None
+			return self._clock_history[ply]
 
 	def install_snapshot_with_history(self, snapshot: SpectatorSnapshot, history: SpectatorHistory) -> bool:
 		if snapshot.game_id != self.game_id:
@@ -200,6 +235,7 @@ class SpectatorCursor:
 			before = self._current_position_id_locked()
 			self._fens = list(history.fens[: confirmed_ply + 1])
 			self._moves = list(history.moves[:confirmed_ply])
+			self._clock_history = history.clock_history[: confirmed_ply + 1]
 			self._history_available = True
 			self._snapshot = snapshot
 			after = self._current_position_id_locked()

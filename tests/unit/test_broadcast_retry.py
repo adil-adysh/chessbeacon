@@ -18,6 +18,7 @@ from accessible_lichess.application.broadcast_browser import (
 	BroadcastBrowserController,
 	DiscoverySource,
 )
+from accessible_lichess.application.commands import parse_board_command
 from accessible_lichess.application.operations import OperationCoordinator
 from accessible_lichess.engine.models import AnalysisStatus
 from accessible_lichess.lichess.broadcasts import BroadcastGame, BroadcastRound
@@ -514,12 +515,26 @@ def test_spectator_sync_command_reports_following_or_review_distance():
 		following_live=False,
 		full_move_number=40,
 		side_to_move="black",
-		plies_behind_live=3,
+		plies_behind_live=1,
 	)
 	dlg._announce_live_position_status()
-	assert "Reviewing move 40, black to move, 3 plies behind" in spoken[-1]
+	assert "Reviewing move 40, black to move, 1 ply behind" in spoken[-1]
 	assert "latest confirmed position, move 41" in spoken[-1]
 	assert "Use live to return" in spoken[-1]
+
+	dlg.cursor.view.plies_behind_live = 3
+	dlg._announce_live_position_status()
+	assert "Reviewing move 40, black to move, 3 plies behind" in spoken[-1]
+
+
+def test_watch_game_clock_commands_reach_clock_announcer():
+	dlg = spectator_dialogs.WatchGameDialog.__new__(spectator_dialogs.WatchGameDialog)
+	announced = []
+	dlg._announce_clock = lambda *, live=False: announced.append(live)
+
+	assert dlg._execute_command(parse_board_command("clock")) is True
+	assert dlg._execute_command(parse_board_command("clock live")) is True
+	assert announced == [False, True]
 
 
 def test_watch_dialog_retry_button_lifecycle():

@@ -290,3 +290,18 @@ Installed artifact was rebuilt from local `main`, invoked through PowerShell, an
 | Fair play | Verify read-only spectator and account-wide engine policy | Automated policy tests passed; live account transition not run. |
 | Account transitions | Switch accounts, reconnect, test authorization expiry | Partial: existing account connected as `adish2026`; account switching and authorization expiry were not tested. |
 | Shutdown with pending request | Close during pending work; verify no orphaned resources | Restart after install passed; pending-request shutdown was not exercised. |
+
+## Remote clock synchronization acceptance — 2026-12-08 implementation
+
+The shared clock implementation adds a read-only two-sample broadcast probe and deterministic fake-monotonic tests. Installed acceptance below is for the built package; do not start a real game or submit moves. Use an existing public broadcast or spectator game and record Speech Viewer output separately from audible NVDA output.
+
+| Scenario | Action | Expected result | Observed result | Pass |
+| --- | --- | --- | --- | --- |
+| Broadcast countdown | Open an ongoing official broadcast; read `T`, wait 10 seconds, read `T` again | Estimated running side decreases; the other side stays fixed | Pending installed package test | |
+| Clock without board redraw | Start/inspect engine analysis, then wait for clock refresh | Board cursor, engine line/result, focus and variation stay unchanged | Headless semantic tests pass; installed test pending | |
+| Historical clock | Load PGN with `%clk`, review a recorded ply, press `T`, then type `clock live` | Historical time is fixed and labeled; live time is separately identified | Parser tests pass; installed test pending | |
+| Return and sync | Review history, use `live`, then `sync` | Board returns to latest received position; status says following/connected as applicable | Existing command tests pass; installed test pending | |
+| Public spectator limitation | Press `T` on Watch Live | Rounded, delayed reading is identified as estimated; no exact running-side claim | Pending installed package test | |
+| Connection loss | Interrupt and restore the public stream under controlled conditions | Last reading is marked stale; replayed duplicate does not reset baseline | Headless lifecycle tests pass; installed test pending | |
+| Clock query/focus | Press `T`, then `clock live` from command input | Useful speech; focus stays on originating board square or field; no repeated tick speech | Pending installed package test | |
+| Low-time alert | Use a test environment with the user's fresh clock below 60/30/10 seconds | Each configured own-clock threshold alerts once; spectator estimates do not generate alerts | Tracker unit tests pass; installed test pending | |

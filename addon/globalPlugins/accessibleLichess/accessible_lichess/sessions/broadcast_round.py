@@ -11,6 +11,8 @@ from types import MappingProxyType
 from typing import Protocol
 
 from ..application.broadcast_models import BroadcastGame, classify_broadcast_update
+from ..application.clock_models import ClockFreshness, ClockMeasurement, ClockSource
+from ..application.synchronized_clock import SynchronizedClock
 
 
 class RoundStreamService(Protocol):
@@ -77,6 +79,7 @@ class BroadcastRoundSession:
 		self._generation = 0
 		self._revision = 0
 		self._games: dict[str, object] = {}
+		self._clocks: dict[str, SynchronizedClock] = {}
 		self._state = BroadcastRoundConnectionState.INACTIVE
 		self._retry_available = False
 		self._listeners: list[Callable[[BroadcastRoundSnapshot], None]] = []
@@ -97,6 +100,12 @@ class BroadcastRoundSession:
 				self._state,
 				self._retry_available,
 			)
+
+	def clock_reading(self, game_id: str):
+		"""Read one game's current clock estimate without owning per-game timers."""
+		with self._lock:
+			clock = self._clocks.get(game_id)
+		return clock.reading() if clock is not None else None
 
 	@property
 	def active_service(self) -> RoundStreamService | None:
@@ -129,6 +138,7 @@ class BroadcastRoundSession:
 			self._generation += 1
 			self._revision = 0
 			self._games.clear()
+			self._clocks.clear()
 			self._reset_corrections_locked()
 			self._state = BroadcastRoundConnectionState.CONNECTING
 			self._retry_available = False
@@ -189,6 +199,7 @@ class BroadcastRoundSession:
 			self._generation += 1
 			self._revision = 0
 			self._games.clear()
+			self._clocks.clear()
 			self._reset_corrections_locked()
 			for game in games:
 				game_id = getattr(game, "game_id", None)
@@ -217,6 +228,7 @@ class BroadcastRoundSession:
 			self._generation += 1
 			self._revision = 0
 			self._games.clear()
+			self._clocks.clear()
 			self._reset_corrections_locked()
 			self._state = BroadcastRoundConnectionState.INACTIVE
 			self._retry_available = False
@@ -242,6 +254,7 @@ class BroadcastRoundSession:
 			self._revision += 1
 			accepted = replace(game, revision=self._revision)
 			self._games[game_id] = accepted
+			self._update_clock_locked(accepted, previous, None)
 			self._state = BroadcastRoundConnectionState.CONNECTED
 			self._retry_available = False
 			snapshot = self._publish_locked()
@@ -264,20 +277,24 @@ class BroadcastRoundSession:
 						self._record_correction_locked(game)
 						continue
 					self._revision += 1
-					self._games[game_id] = replace(game, revision=self._revision)
+					accepted = replace(game, revision=self._revision)
+					self._games[game_id] = accepted
+					self._update_clock_locked(accepted, previous, event)
 					self._state = BroadcastRoundConnectionState.CONNECTED
 					self._retry_available = False
-				elif kind == "reconnected":
+				elif kind in {"connected", "reconnected"}:
 					self._state = BroadcastRoundConnectionState.CONNECTED
 					self._retry_available = False
 				elif kind == "reconnecting":
 					self._state = BroadcastRoundConnectionState.RECONNECTING
+					self._mark_clocks_stale_locked(reconnecting=True)
 				elif kind == "complete":
 					self._state = BroadcastRoundConnectionState.COMPLETED
 					self._retry_available = True
 				elif kind == "error":
 					self._state = BroadcastRoundConnectionState.DISCONNECTED
 					self._retry_available = True
+					self._mark_clocks_stale_locked()
 			snapshot = self._publish_locked()
 			if self._pending_corrections:
 				self._arm_resync_locked()
@@ -290,6 +307,7 @@ class BroadcastRoundSession:
 				return
 			self._state = BroadcastRoundConnectionState.DISCONNECTED
 			self._retry_available = True
+			self._mark_clocks_stale_locked()
 			snapshot = self._publish_locked()
 		self._notify(snapshot)
 
@@ -316,11 +334,82 @@ class BroadcastRoundSession:
 			self._generation += 1
 			self._reset_corrections_locked()
 			self._state = BroadcastRoundConnectionState.CLOSED
+			self._mark_clocks_closed_locked()
 			self._retry_available = False
 			snapshot = self._publish_locked()
 		if service is not None:
 			service.close(join_timeout=0)
 		self._notify(snapshot)
+
+	def _update_clock_locked(self, game: object, previous: object | None, event: object | None) -> None:
+		game_id = getattr(game, "game_id", None)
+		if not isinstance(game_id, str):
+			return
+		clock = self._clocks.get(game_id)
+		if getattr(game, "result", None) not in (None, "*"):
+			if clock is not None:
+				clock.finish()
+			return
+		white_centiseconds = getattr(game, "white_clock_centiseconds", None)
+		black_centiseconds = getattr(game, "black_clock_centiseconds", None)
+		moves = tuple(getattr(game, "uci_moves", ()))
+		previous_moves = tuple(getattr(previous, "uci_moves", ())) if previous is not None else ()
+		new_move = (
+			previous is not None
+			and len(moves) > len(previous_moves)
+			and moves[: len(previous_moves)] == previous_moves
+		)
+		if white_centiseconds is None and black_centiseconds is None:
+			if clock is not None and new_move:
+				clock.mark_stale()
+			return
+		if clock is None:
+			clock = self._clocks[game_id] = SynchronizedClock(monotonic=self._clock)
+		prior = clock.measurement
+		white_ms = white_centiseconds * 10 if white_centiseconds is not None else (
+			prior.white_ms if prior is not None else None
+		)
+		black_ms = black_centiseconds * 10 if black_centiseconds is not None else (
+			prior.black_ms if prior is not None else None
+		)
+		fen_parts = getattr(game, "fen", "").split()
+		turn = fen_parts[1] if len(fen_parts) > 1 else None
+		active_color = (
+			("white" if turn == "w" else "black")
+			if new_move and turn in {"w", "b"}
+			else prior.active_color if prior is not None and prior.running is True else None
+		)
+		received_at = getattr(event, "received_at", None) if event is not None else None
+		if not isinstance(received_at, (int, float)) or isinstance(received_at, bool):
+			received_at = self._clock()
+		measurement_id = f"{game_id}:{len(moves)}:{white_ms}:{black_ms}"
+		clock.synchronize(
+			ClockMeasurement(
+				game_id=game_id,
+				white_ms=white_ms,
+				black_ms=black_ms,
+				active_color=active_color,
+				revision=getattr(game, "revision", self._revision),
+				measurement_id=measurement_id,
+				received_at=float(received_at),
+				running=True if active_color is not None and (new_move or prior is not None and prior.running is True) else None,
+				source=ClockSource.OFFICIAL_BROADCAST,
+				freshness=ClockFreshness.ESTIMATED if active_color is not None else ClockFreshness.RETAINED,
+				history_ply=len(moves),
+				precision_ms=10,
+			)
+		)
+
+	def _mark_clocks_stale_locked(self, *, reconnecting: bool = False) -> None:
+		for clock in self._clocks.values():
+			if reconnecting:
+				clock.mark_reconnecting()
+			else:
+				clock.mark_disconnected()
+
+	def _mark_clocks_closed_locked(self) -> None:
+		for clock in self._clocks.values():
+			clock.close()
 
 	def _record_correction_locked(self, game: BroadcastGame) -> None:
 		self._correction_serial += 1

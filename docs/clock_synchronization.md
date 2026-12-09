@@ -1,0 +1,46 @@
+# Server-synchronized clock behavior
+
+ChessBeacon keeps local/offline clocks authoritative in `offline.clock.GameClock`. Remote clocks use the framework-independent `application.SynchronizedClock`; sessions own their measurements and lifecycle, while the existing wx timer reads snapshots for display. Clock reads do not change chess positions, source revisions, focus, history cursors, or engine analysis targets. A displayed zero is only a clamped estimate; only an authoritative server result finishes a remote game.
+
+## Measurement contracts
+
+`ClockMeasurement` stores both colors in integer milliseconds, game and source identity, measurement revision/identity, monotonic receipt time, optional server timestamp, active color, running state, history ply, source precision and freshness. Missing values remain `None`. `SynchronizedClock` takes one monotonic sample for both colors, derives elapsed time from the stored baseline rather than subtracting on timer ticks, rejects stale revisions and duplicate measurement identities, and accepts real server corrections even when a correction increases a clock.
+
+| Source | Wire unit | Internal precision | Running-side policy |
+| --- | --- | --- | --- |
+| Authenticated Board API | `wtime` / `btime`: milliseconds; `winc` / `binc`: milliseconds | 1 ms | Use the validated authoritative turn only while the server reports the game started. Increment is not applied locally. |
+| Public spectator and Arena stream | `wc` / `bc`: rounded seconds | 1,000 ms | Keep the last reading and mark it estimated/delayed. The delayed FEN does not identify the live running side. |
+| Official broadcast round details | `players[*].clock`: centiseconds | 10 ms | Waiting/retained until move history establishes the post-move side to move. |
+| Official broadcast PGN | `%clk`: seconds, parsed as a duration; `%emt`: elapsed-move seconds when present | Rounded to integer milliseconds | Estimate the next side only after a newly confirmed move with usable clock history. Stream receipt is monotonic; the source does not expose a clock-running flag. |
+| Historical PGN | `%clk` and optional `%emt` per move | Fixed integer milliseconds | Never decremented. `T` reads the reviewed ply; `clock live` reads the live source independently. |
+
+`thinkTime` is retained as raw metadata only. Current evidence does not establish its unit or whether it measures player time, relay delay, or another interval, so ChessBeacon never uses it to select a running side or subtract time.
+
+## Lifecycle and presentation
+
+Fresh Board API events rebase a countdown. Repeated event values do not restart it. Reconnect and transport failure mark the last observation stale; a new, distinct server measurement restores a new baseline. Terminal events freeze the last values even when no clock is included. Reaching zero does not generate a result. Broadcast round clocks are kept per game; incomplete or unchanged game PGNs do not fabricate a move or a new clock measurement. Missing source values remain unavailable rather than becoming zero.
+
+The official broadcast round reader reconnects automatically after transient transport errors and unexpected EOF while a game is unfinished. Retries use capped exponential backoff and continue until the round is closed, the user changes rounds, or Lichess returns a terminal authentication, permission, not-found or protocol error. HTTP 429 responses honor `Retry-After` with at least the Lichess cooldown. Reconnected PGNs are deduplicated by game identity and content while newer moves keep advancing monotonically.
+
+`presentation.game_clock.project_clock_reading` is the shared display and speech formatter. It names synchronized, estimated, stale, retained, historical and unavailable values. The online timer updates only the clock label and can emit the existing once-per-threshold low-time warning for the user's own fresh, running online clock. Spectator timer refreshes the clock text without rebuilding squares or moving focus. They do not announce a value every second. Existing offline timer and warnings remain locally authoritative.
+
+On Watch Live and Official Broadcast boards:
+
+- `T` or `clock` reports the current viewed historical clock when that ply has a `%clk` entry; otherwise it says no historical value was recorded.
+- `clock live` explicitly reads the most recent live source reading even while reviewing history.
+- `live` / `return live` moves the board to the newest received position.
+- `sync` / `status` reports whether the board follows the latest received position and whether the source is connected/synchronized.
+
+Clock labels are refreshed independently from board rendering. Reading clocks does not submit a network request.
+
+## Empirical Lichess behavior
+
+The current [`ApiMoveStream.scala`](https://github.com/lichess-org/lila/blob/master/modules/round/src/main/ApiMoveStream.scala) source sets the public delay to three plies for eligible clocked, playable games. Initial delayed positions are paired with reconstructed clock history; live move events use the game's current clock values before the stream's delay window emits them. The JSON contains FEN, last move, and rounded-second `wc` / `bc`, but no active-color or clock-running field. Clock and board can therefore refer to different moments. ChessBeacon does not attempt to defeat that delay or claim an exact public-spectator countdown.
+
+The official Lichess API documents a streaming round-PGN endpoint, and Lichess broadcast help says it provides faster updates than polling the round PGN. Those updates remain move/annotation updates, not a documented continuous clock feed. A configured broadcast delay also means relay arrival is not the tournament's exact move time ([API reference](https://lichess-org.github.io/api/), [broadcast help](https://lichess.org/broadcast/help)).
+
+On 2026-12-08, the opt-in read-only probe `python scripts/lichess_probes/probe_clock_synchronization.py --round-id vRbnvNEi --interval 10` made exactly two public round-detail requests 10.21 seconds apart. In the selected ongoing game, the FEN, last move and raw `clock` values remained unchanged (`531200`, `580600`), while raw `thinkTime` changed from `63` to `73`. This confirms that `thinkTime` can change independently of both clock fields; it does not establish a unit or timing meaning. The probe is opt-in, performs two requests only, and emits raw fields without inferring a running side.
+
+## Verification boundaries
+
+Deterministic tests cover baseline math, delayed timer reads, turn changes, corrections, duplicate/replayed events, source replacement, lifecycle freezing, unit normalization, PGN clock history, historical fixed readings, and presentation labels. Full package and installed-NVDA acceptance remains necessary for actual speech, focus and native timer behavior. See [the accessibility checklist](nvda_accessibility_test_checklist.md) for the recorded run.

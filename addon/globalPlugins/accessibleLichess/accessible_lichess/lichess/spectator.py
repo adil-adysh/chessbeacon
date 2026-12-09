@@ -52,6 +52,8 @@ class SpectatorDescription:
 	speed: str | None
 	rated: bool | None
 	winner: str | None = None
+	white_centiseconds: int | None = None
+	black_centiseconds: int | None = None
 
 	@property
 	def time_control(self) -> str | None:
@@ -178,6 +180,8 @@ def parse_spectator_event(data: Mapping[str, object]) -> SpectatorDescription | 
 		speed=speed,
 		rated=rated,
 		winner=winner,
+		white_centiseconds=white_centiseconds,
+		black_centiseconds=black_centiseconds,
 	)
 
 

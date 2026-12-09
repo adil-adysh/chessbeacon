@@ -4,6 +4,7 @@ import queue
 import threading
 from dataclasses import dataclass, replace
 from hashlib import sha256
+from time import monotonic
 from urllib.parse import quote
 
 from .broadcasts import _BROADCAST_ID, BroadcastGame, iter_broadcast_pgn_games
@@ -19,6 +20,7 @@ class BroadcastStreamEvent:
 	kind: str
 	game: BroadcastGame | None = None
 	message: str | None = None
+	received_at: float | None = None
 
 
 class BroadcastRoundStreamService:
@@ -30,7 +32,7 @@ class BroadcastRoundStreamService:
 		round_id: str,
 		*,
 		queue_capacity: int = 2048,
-		max_reconnect_attempts: int = 3,
+		max_reconnect_attempts: int | None = None,
 		retry_delay_seconds: float = 1.0,
 		max_retry_delay_seconds: float = 8.0,
 		read_timeout_seconds: float = BROADCAST_STREAM_READ_TIMEOUT_SECONDS,
@@ -39,7 +41,7 @@ class BroadcastRoundStreamService:
 			raise ValueError("Lichess broadcast round id is invalid")
 		if queue_capacity <= 0:
 			raise ValueError("queue_capacity must be greater than zero")
-		if max_reconnect_attempts < 0:
+		if max_reconnect_attempts is not None and max_reconnect_attempts < 0:
 			raise ValueError("max_reconnect_attempts cannot be negative")
 		if retry_delay_seconds < 0:
 			raise ValueError("retry_delay_seconds cannot be negative")
@@ -122,7 +124,7 @@ class BroadcastRoundStreamService:
 			base_delay=self._retry_delay_seconds,
 			max_delay=self._max_retry_delay_seconds,
 			backoff=Backoff.EXPONENTIAL,
-			rate_limit_floor=1.0,
+			rate_limit_floor=60.0,
 		)
 
 		def open_stream():
@@ -142,25 +144,29 @@ class BroadcastRoundStreamService:
 					self._stream = None
 
 		def consume(stream) -> bool:
-			reconnected_emitted = False
+			games: dict[str, str] = {}
 			for game in iter_broadcast_pgn_games(stream.iter_lines()):
 				if self._cancel.is_set():
 					return True
-				if self._reconnected_pending and not reconnected_emitted:
-					reconnected_emitted = True
-					if not self._publish(
-						BroadcastStreamEvent("reconnected", message="Reconnected to broadcast stream.")
-					):
-						return True
 				if not self._publish_game(game):
 					return True
-			if not self._cancel.is_set():
+				games[game.game_id] = game.result
+			if not self._cancel.is_set() and games and all(result != "*" for result in games.values()):
 				self._publish(BroadcastStreamEvent("complete"))
-			return True
+				return True
+			# Lichess can close a round response without marking it complete.
+			# Reconnect on EOF while games are unfinished or the stream was empty.
+			return False
 
 		def on_opened() -> None:
 			with self._lock:
 				self._connected = True
+				reconnected = self._reconnected_pending
+				self._reconnected_pending = False
+			if reconnected:
+				self._publish(
+					BroadcastStreamEvent("reconnected", message="Reconnected to broadcast stream.")
+				)
 
 		def on_retrying(attempt: int, _delay: float, _failure) -> None:
 			with self._lock:
@@ -170,8 +176,12 @@ class BroadcastRoundStreamService:
 				BroadcastStreamEvent(
 					"reconnecting",
 					message=(
-						f"Reconnecting to broadcast stream "
-						f"(attempt {attempt} of {self._max_reconnect_attempts})..."
+						f"Reconnecting to broadcast stream (attempt {attempt})..."
+						if self._max_reconnect_attempts is None
+						else (
+							f"Reconnecting to broadcast stream "
+							f"(attempt {attempt} of {self._max_reconnect_attempts})..."
+						)
 					),
 				)
 			)
@@ -204,7 +214,13 @@ class BroadcastRoundStreamService:
 		self._fingerprints[game.game_id] = fingerprint
 		revision = self._revisions.get(game.game_id, 0) + 1
 		self._revisions[game.game_id] = revision
-		return self._publish(BroadcastStreamEvent("game", game=replace(game, revision=revision)))
+		return self._publish(
+			BroadcastStreamEvent(
+				"game",
+				game=replace(game, revision=revision),
+				received_at=monotonic(),
+			)
+		)
 
 	def _publish(self, event: BroadcastStreamEvent) -> bool:
 		try:

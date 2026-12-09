@@ -161,7 +161,10 @@ def test_broadcast_stream_survives_non_finite_retry_after(no_rate_limit_wait) ->
 			self.calls += 1
 			if self.calls == 1:
 				raise LichessRateLimitError("Infinity")
-			return TextStream(BROADCAST_PGN)
+			completed_pgn = BROADCAST_PGN.replace('[Result "*"]', '[Result "1-0"]').replace(
+				"1. e4 e5 *", "1. e4 e5 1-0"
+			)
+			return TextStream(completed_pgn)
 
 	client = Client()
 	service = BroadcastRoundStreamService(

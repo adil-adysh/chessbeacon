@@ -78,6 +78,31 @@ def test_cursor_last_move_record_tracks_the_displayed_ply() -> None:
 	assert cursor.last_move_record.san == "e4"
 
 	cursor.first_position()
+
+
+def test_spectator_history_retains_fixed_clock_annotations_by_ply() -> None:
+	from globalPlugins.accessibleLichess.accessible_lichess.sessions.spectator import (
+		SpectatorCursor,
+		parse_spectator_history,
+	)
+
+	history = parse_spectator_history(
+		'[Event "Clock history"]\n[White "A"]\n[Black "B"]\n\n'
+		'1. e4 {[%clk 0:09:58.50] [%emt 0:00:01.50]} '
+		'e5 {[%clk 0:09:57]} *\n'
+	)
+	cursor = SpectatorCursor("abcd1234")
+	assert cursor.load_history(history, expected_fen=AFTER_E5) is True
+
+	white_clock = cursor.clock_at(1)
+	assert white_clock is not None
+	assert white_clock.white_ms == 598_500
+	assert white_clock.black_ms is None
+	assert white_clock.move_elapsed_ms == 1_500
+	black_clock = cursor.clock_at(2)
+	assert black_clock is not None
+	assert black_clock.white_ms == 598_500
+	assert black_clock.black_ms == 597_000
 	assert cursor.last_move_record is None
 
 

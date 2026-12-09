@@ -7,6 +7,8 @@ from dataclasses import dataclass
 from enum import Enum
 from urllib.parse import urlsplit
 
+from .clock_models import ClockHistoryEntry
+
 
 class BroadcastEventStatus(str, Enum):
 	LIVE = "live"
@@ -169,6 +171,7 @@ class BroadcastGameSummary:
 	board_number: int | None = None
 	white_clock_centiseconds: int | None = None
 	black_clock_centiseconds: int | None = None
+	think_time_raw: int | float | str | None = None
 	metadata_completeness: MetadataCompleteness = MetadataCompleteness.PREVIEW
 
 
@@ -205,6 +208,7 @@ class BroadcastGame:
 	black_clock_centiseconds: int | None = None
 	board_number: int | None = None
 	updated_at: int | None = None
+	clock_history: tuple[ClockHistoryEntry, ...] = ()
 
 	@property
 	def status(self) -> BroadcastGameStatus:
