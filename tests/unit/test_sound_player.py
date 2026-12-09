@@ -205,6 +205,38 @@ def test_sound_sink_shutdown_stops_active_playback_and_joins_worker(tmp_path) ->
 	assert not sink._worker.is_alive()
 
 
+def test_playback_failure_closes_player_and_does_not_block_later_cues(tmp_path) -> None:
+	generate(tmp_path / "bundled")
+	second_cue_finished = threading.Event()
+	players = []
+
+	class FailingPlayer(FakePlayer):
+		def feed(self, data):
+			raise OSError("audio device unavailable")
+
+	class TrackingPlayer(FakePlayer):
+		def idle(self):
+			second_cue_finished.set()
+
+	def create_player(*args):
+		player_type = FailingPlayer if not players else TrackingPlayer
+		player = player_type(*args)
+		players.append(player)
+		return player
+
+	sink = NVDAWaveSoundSink(tmp_path / "bundled", tmp_path / "custom", player_factory=create_player)
+	try:
+		sink.play(SoundEvent("failure", "workspace-a", SoundCue.MOVE), 0.5)
+		sink.play(SoundEvent("later", "workspace-a", SoundCue.CAPTURE), 0.5)
+		assert second_cue_finished.wait(1.0)
+	finally:
+		sink.close()
+
+	assert players[0].closed is True
+	assert players[1].data
+	assert players[1].closed is True
+
+
 def test_queued_sound_uses_current_preferences_when_playback_begins(tmp_path) -> None:
 	generate(tmp_path / "bundled")
 	started = threading.Event()
