@@ -31,6 +31,30 @@ class FeedbackOrigin(str, Enum):
 	ALERT = "alert"
 
 
+def online_result_cue(status: str, winner: str | None, player_color: str) -> SoundCue:
+	"""Map a terminal online result to the player's outcome without calling aborts draws."""
+	if player_color not in {"white", "black"}:
+		raise ValueError("Player color must be white or black")
+	if status in {"aborted", "noStart"}:
+		return SoundCue.GAME_COMPLETED
+	if winner in {"white", "black"}:
+		return SoundCue.VICTORY if winner == player_color else SoundCue.DEFEAT
+	if status in {"draw", "stalemate", "timeout", "outoftime", "variantEnd"}:
+		return SoundCue.DRAW
+	return SoundCue.GAME_COMPLETED
+
+
+def offline_result_cue(result: str, winner: str | None, human_color: str | None) -> SoundCue:
+	"""Map a local result to the human player's outcome when one is identified."""
+	if result == "1/2-1/2":
+		return SoundCue.DRAW
+	if winner not in {"white", "black"}:
+		return SoundCue.GAME_COMPLETED
+	if human_color in {"white", "black"}:
+		return SoundCue.VICTORY if winner == human_color else SoundCue.DEFEAT
+	return SoundCue.GAME_COMPLETED
+
+
 @dataclass(frozen=True)
 class SoundPreferences:
 	enabled: bool = True

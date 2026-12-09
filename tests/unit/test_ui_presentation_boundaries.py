@@ -50,8 +50,18 @@ def test_broadcast_viewer_consumes_round_session_snapshots() -> None:
 
 	assert "broadcast_session.subscribe(" in source
 	assert "def _on_broadcast_round_snapshot(" in source
-	assert "wx.CallAfter(self._apply_broadcast_round_snapshot" in source
+	assert "wx.CallAfter(" in source
+	assert "self._apply_broadcast_round_snapshot," in source
+	assert "game.game_id in snapshot.authoritative_corrections" in source
 	assert "self._watcher.apply_broadcast_game(" not in source
+
+
+def test_online_workspace_uses_the_semantic_game_update_classifier() -> None:
+	source = (UI / "workspace_dialog.py").read_text(encoding="utf-8")
+
+	assert "from ..application.game_updates import" in source
+	assert "classify_game_update(self._last_online_update_state, update_state)" in source
+	assert "if previous is not None and update.confirmed_moves:" in source
 
 
 def test_accessible_list_adapter_remains_testable_without_wx_or_nvda() -> None:

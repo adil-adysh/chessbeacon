@@ -4,7 +4,6 @@ import io
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
-from hashlib import sha256
 
 import chess
 import chess.pgn
@@ -28,6 +27,9 @@ class SpectatorView:
 	history_available: bool
 	position_id: str
 	revision: int = 0
+	latest_history_ply: int | None = None
+	history_complete: bool = False
+	history_reconciliation_required: bool = False
 
 
 @dataclass(frozen=True)
@@ -36,6 +38,25 @@ class SpectatorHistory:
 	moves: tuple[str, ...]
 	time_control: str | None
 	clock_history: tuple[ClockHistoryEntry, ...] = ()
+
+
+@dataclass(frozen=True)
+class HistoryCorrection:
+	"""An authoritative replacement boundary, with move plies numbered from one."""
+
+	last_unchanged_ply: int | None
+	first_changed_ply: int
+	removed_moves: tuple[str, ...]
+	replacement_moves: tuple[str, ...]
+	initial_position_changed: bool = False
+
+	def __post_init__(self) -> None:
+		if self.first_changed_ply < 0:
+			raise ValueError("The first changed ply must be nonnegative")
+		if self.last_unchanged_ply is not None and self.last_unchanged_ply < 0:
+			raise ValueError("The last unchanged ply must be nonnegative or absent")
+		object.__setattr__(self, "removed_moves", tuple(self.removed_moves))
+		object.__setattr__(self, "replacement_moves", tuple(self.replacement_moves))
 
 
 def parse_spectator_history(text: str) -> SpectatorHistory:
@@ -72,6 +93,37 @@ def parse_spectator_history(text: str) -> SpectatorHistory:
 	)
 
 
+def serialize_spectator_history(history: SpectatorHistory, template_pgn: str | None = None) -> str:
+	"""Serialize validated cursor history, retaining matching headers and move comments."""
+	template = chess.pgn.read_game(io.StringIO(template_pgn or ""))
+	game = chess.pgn.Game()
+	if template is not None:
+		for key, value in template.headers.items():
+			if key not in {"FEN", "SetUp"}:
+				game.headers[key] = value
+	if history.time_control:
+		game.headers["TimeControl"] = history.time_control
+	if not history.fens:
+		return str(game)
+	board = chess.Board(history.fens[0])
+	if board.fen() != chess.Board().fen():
+		game.setup(board)
+	old_nodes = iter(template.mainline()) if template is not None else iter(())
+	old_node = next(old_nodes, None)
+	node = game
+	for uci in history.moves:
+		move = board.parse_uci(uci)
+		node = node.add_variation(move)
+		if old_node is not None and old_node.move == move:
+			node.comment = old_node.comment
+			node.nags.update(old_node.nags)
+			old_node = next(old_nodes, None)
+		else:
+			old_node = None
+		board.push(move)
+	return game.accept(chess.pgn.StringExporter(headers=True, variations=False, comments=True))
+
+
 class SpectatorCursor:
 	"""Independent review cursor over export history and the latest live snapshot."""
 
@@ -85,11 +137,12 @@ class SpectatorCursor:
 		self._moves: list[str] = []
 		self._clock_history: tuple[ClockHistoryEntry, ...] = ()
 		self._history_available = False
+		self._history_reconciliation_required = False
 		self._viewed_ply: int | None = None
 		self._listeners: list[Callable[[], None]] = []
 		self._source_listeners: list[Callable[[], None]] = []
 		self._navigation_listeners: list[Callable[[], None]] = []
-		self._correction_listeners: list[Callable[[int], None]] = []
+		self._correction_listeners: list[Callable[[HistoryCorrection], None]] = []
 
 	@property
 	def view(self) -> SpectatorView:
@@ -98,12 +151,10 @@ class SpectatorCursor:
 				raise RuntimeError("No spectator position is available")
 			live = self._snapshot
 			following_live = self._viewed_ply is None
-			ply = live.turns if following_live else self._viewed_ply
+			ply = live.turns if self._viewed_ply is None else self._viewed_ply
 			fen = live.fen if following_live or not self._history_available else self._fens[ply]
 			board = chess.Board(fen)
-			history_prefix = " ".join(self._moves[:ply]) if self._history_available else ""
-			history_id = sha256(history_prefix.encode("ascii")).hexdigest()[:16]
-			position_id = f"{self.game_id}:{ply}:{history_id}:{fen}"
+			position_id = f"{self.game_id}:{ply}:{fen}"
 			return SpectatorView(
 				fen=fen,
 				ply=ply,
@@ -114,6 +165,13 @@ class SpectatorCursor:
 				history_available=self._history_available,
 				position_id=position_id,
 				revision=live.revision,
+				latest_history_ply=len(self._fens) - 1 if self._history_available else None,
+				history_complete=(
+					self._history_available
+					and len(self._fens) == live.turns + 1
+					and self._fens[-1] == live.fen
+				),
+				history_reconciliation_required=self._history_reconciliation_required,
 			)
 
 	@property
@@ -174,8 +232,10 @@ class SpectatorCursor:
 			self._navigation_listeners.append(listener)
 		return lambda: self._remove_listener(self._navigation_listeners, listener)
 
-	def subscribe_history_corrections(self, listener: Callable[[int], None]) -> Callable[[], None]:
-		"""Subscribe to authoritative corrections and their first changed ply."""
+	def subscribe_history_corrections(
+		self, listener: Callable[[HistoryCorrection], None]
+	) -> Callable[[], None]:
+		"""Subscribe to validated authoritative history replacements."""
 		with self._lock:
 			self._correction_listeners.append(listener)
 		return lambda: self._remove_listener(self._correction_listeners, listener)
@@ -197,6 +257,9 @@ class SpectatorCursor:
 			confirmed_fen = BoardState(expected_fen).fen
 			confirmed_ply = max(index for index, fen in enumerate(history.fens) if fen == confirmed_fen)
 		except ValueError:
+			with self._lock:
+				if self._snapshot is not None:
+					self._history_reconciliation_required = True
 			return False
 		with self._lock:
 			before = self._current_position_id_locked()
@@ -204,6 +267,7 @@ class SpectatorCursor:
 			self._moves = list(history.moves[:confirmed_ply])
 			self._clock_history = history.clock_history[: confirmed_ply + 1]
 			self._history_available = True
+			self._history_reconciliation_required = confirmed_ply != self._snapshot.turns if self._snapshot else False
 			after = self._current_position_id_locked()
 		listeners = tuple(self._listeners) if before != after else ()
 		self._notify(listeners)
@@ -215,6 +279,15 @@ class SpectatorCursor:
 				return None
 			return self._clock_history[ply]
 
+	def validated_history(self) -> SpectatorHistory | None:
+		"""Return a snapshot of currently validated positions and moves, if any."""
+		with self._lock:
+			if not self._history_available:
+				return None
+			return SpectatorHistory(
+				tuple(self._fens), tuple(self._moves), None, self._clock_history
+			)
+
 	def install_snapshot_with_history(self, snapshot: SpectatorSnapshot, history: SpectatorHistory) -> bool:
 		if snapshot.game_id != self.game_id:
 			raise ValueError("Spectator snapshot belongs to a different game")
@@ -222,6 +295,9 @@ class SpectatorCursor:
 		try:
 			confirmed_ply = max(index for index, fen in enumerate(history.fens) if fen == confirmed_fen)
 		except ValueError:
+			with self._lock:
+				if self._snapshot is not None and snapshot.revision >= self._snapshot.revision:
+					self._history_reconciliation_required = True
 			return False
 		with self._lock:
 			previous = self._snapshot
@@ -237,6 +313,7 @@ class SpectatorCursor:
 			self._moves = list(history.moves[:confirmed_ply])
 			self._clock_history = history.clock_history[: confirmed_ply + 1]
 			self._history_available = True
+			self._history_reconciliation_required = confirmed_ply != snapshot.turns
 			self._snapshot = snapshot
 			after = self._current_position_id_locked()
 			listeners = tuple(self._listeners) if before != after else ()
@@ -261,15 +338,38 @@ class SpectatorCursor:
 			if previous is not None and snapshot.revision < previous.revision:
 				return False
 			before = self._current_position_id_locked()
+			had_history = self._history_available
 			old_moves = self._moves
+			old_fens = self._fens
+			initial_position_changed = bool(old_fens) and old_fens[0] != new_fens[0]
 			shared_prefix = 0
 			while (
-				shared_prefix < len(old_moves)
+				not initial_position_changed
+				and shared_prefix < len(old_moves)
 				and shared_prefix < len(new_moves)
 				and old_moves[shared_prefix] == new_moves[shared_prefix]
-				and self._fens[shared_prefix + 1] == new_fens[shared_prefix + 1]
+				and old_fens[shared_prefix + 1] == new_fens[shared_prefix + 1]
 			):
 				shared_prefix += 1
+			extension = (
+				had_history
+				and not initial_position_changed
+				and len(new_moves) > len(old_moves)
+				and new_moves[: len(old_moves)] == old_moves
+				and new_fens[: len(old_fens)] == old_fens
+			)
+			correction = None
+			if had_history and (
+				initial_position_changed
+				or ((old_moves != new_moves or old_fens != new_fens) and not extension)
+			):
+				correction = HistoryCorrection(
+					last_unchanged_ply=None if initial_position_changed else shared_prefix,
+					first_changed_ply=0 if initial_position_changed else shared_prefix + 1,
+					removed_moves=tuple(old_moves[shared_prefix:]),
+					replacement_moves=tuple(new_moves[shared_prefix:]),
+					initial_position_changed=initial_position_changed,
+				)
 			if self._viewed_ply is not None:
 				if self._viewed_ply > shared_prefix:
 					if (
@@ -285,19 +385,17 @@ class SpectatorCursor:
 			self._fens = new_fens
 			self._moves = new_moves
 			self._history_available = True
+			self._history_reconciliation_required = confirmed_ply != snapshot.turns
 			self._snapshot = snapshot
 			after = self._current_position_id_locked()
 			listeners = tuple(self._listeners) if before != after else ()
 			source_listeners = tuple(self._source_listeners)
-			correction_listeners = (
-				tuple(self._correction_listeners)
-				if previous is not None and old_moves != new_moves
-				else ()
-			)
+			correction_listeners = tuple(self._correction_listeners) if correction is not None else ()
 		self._notify(listeners)
 		self._notify(source_listeners)
-		for listener in correction_listeners:
-			listener(shared_prefix)
+		if correction is not None:
+			for listener in correction_listeners:
+				listener(correction)
 		return True
 
 	def update_live(self, snapshot: SpectatorSnapshot) -> bool:
@@ -321,7 +419,15 @@ class SpectatorCursor:
 				):
 					continue
 				if previous is not None and self._history_available:
-					self._extend_history_locked(previous, snapshot)
+					if (
+						snapshot.turns == previous.turns
+						and BoardState(snapshot.fen).fen == BoardState(previous.fen).fen
+					):
+						pass
+					elif not self._extend_history_locked(previous, snapshot):
+						self._history_reconciliation_required = True
+					else:
+						self._history_reconciliation_required = False
 				self._snapshot = snapshot
 				accepted.append(snapshot)
 			after = self._current_position_id_locked()
@@ -408,18 +514,19 @@ class SpectatorCursor:
 		self._notify(navigation_listeners)
 		return True
 
-	def _extend_history_locked(self, previous: SpectatorSnapshot, current: SpectatorSnapshot) -> None:
+	def _extend_history_locked(self, previous: SpectatorSnapshot, current: SpectatorSnapshot) -> bool:
 		if not current.last_move or not self._fens or self._fens[-1] != previous.fen:
-			return
+			return False
 		board = chess.Board(previous.fen)
 		try:
 			board.push_uci(current.last_move)
 		except (ValueError, chess.IllegalMoveError):
-			return
+			return False
 		if board.fen() != BoardState(current.fen).fen:
-			return
+			return False
 		self._moves.append(current.last_move)
 		self._fens.append(board.fen())
+		return True
 
 	def _current_fen_locked(self) -> str | None:
 		if self._snapshot is None:
@@ -433,9 +540,7 @@ class SpectatorCursor:
 			return None
 		ply = self._snapshot.turns if self._viewed_ply is None else self._viewed_ply
 		fen = self._current_fen_locked()
-		history_prefix = " ".join(self._moves[:ply]) if self._history_available else ""
-		history_id = sha256(history_prefix.encode("ascii")).hexdigest()[:16]
-		return f"{self.game_id}:{ply}:{history_id}:{fen}"
+		return f"{self.game_id}:{ply}:{fen}"
 
 	@staticmethod
 	def _notify(listeners: tuple[Callable[[], None], ...]) -> None:
@@ -541,11 +646,11 @@ class SpectatorAnalysisPositionSource:
 			listeners = tuple(self._listeners)
 		self._notify(listeners)
 
-	def _on_history_correction(self, first_changed_ply: int) -> None:
+	def _on_history_correction(self, correction: HistoryCorrection) -> None:
 		with self._lock:
 			if self._analysis_fen is None or self._analysis_anchor_ply is None:
 				return
-			if self._analysis_anchor_ply < first_changed_ply:
+			if self._analysis_anchor_ply < correction.first_changed_ply:
 				return
 			self._analysis_fen = None
 			self._analysis_position_id = None

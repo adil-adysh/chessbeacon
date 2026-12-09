@@ -10,6 +10,8 @@ from globalPlugins.accessibleLichess.accessible_lichess.policies.capabilities im
 from globalPlugins.accessibleLichess.accessible_lichess.sessions.spectator import (
 	SpectatorAnalysisPositionSource,
 	SpectatorCursor,
+	parse_spectator_history,
+	serialize_spectator_history,
 )
 
 START = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
@@ -221,6 +223,7 @@ def test_missing_or_mismatched_pgn_does_not_create_guessed_history() -> None:
 	assert cursor.previous_move() is False
 	assert cursor.load_pgn(PGN, expected_fen="rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR b KQkq - 0 1") is False
 	assert cursor.view.history_available is False
+	assert cursor.view.history_reconciliation_required is True
 	assert cursor.view.fen == AFTER_E5
 
 
@@ -234,6 +237,66 @@ def test_history_is_limited_to_the_latest_server_confirmed_position() -> None:
 	assert cursor.next_move() is True
 	assert cursor.view.fen == AFTER_E4
 	assert cursor.next_move() is False
+
+
+def test_missing_stream_move_marks_history_incomplete_and_authoritative_history_recovers_it() -> None:
+	from globalPlugins.accessibleLichess.accessible_lichess.sessions.spectator import SpectatorHistory
+
+	cursor = SpectatorCursor("abcd1234")
+	assert cursor.load_pgn(PGN, expected_fen=AFTER_E4) is True
+	cursor.update_live(_snapshot(AFTER_E4, 1, revision=1))
+	after_nf3 = "rnbqkbnr/pppp1ppp/8/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R b KQkq - 1 2"
+	cursor.update_live(_snapshot(after_nf3, 3, revision=2, last_move="g1f3"))
+
+	assert cursor.view.history_available is True
+	assert cursor.view.history_complete is False
+	assert cursor.view.history_reconciliation_required is True
+	assert cursor.view.latest_history_ply == 1
+
+	history = SpectatorHistory(
+		(START, AFTER_E4, AFTER_E5, after_nf3),
+		("e2e4", "e7e5", "g1f3"),
+		None,
+	)
+	assert cursor.replace_snapshot_with_history(
+		_snapshot(after_nf3, 3, revision=3, last_move="g1f3"), history
+	) is True
+	assert cursor.view.history_complete is True
+	assert cursor.view.history_reconciliation_required is False
+	assert cursor.view.latest_history_ply == 3
+	assert cursor.previous_move() is True
+	assert cursor.view.fen == AFTER_E5
+
+
+def test_spectator_metadata_update_does_not_mark_complete_history_as_incomplete() -> None:
+	cursor = SpectatorCursor("abcd1234")
+	cursor.load_pgn(PGN, expected_fen=AFTER_E5)
+	cursor.update_live(_snapshot(AFTER_E5, 2, revision=1))
+	assert cursor.view.history_complete is True
+
+	cursor.update_live(_snapshot(AFTER_E5, 2, revision=2))
+
+	assert cursor.view.history_complete is True
+	assert cursor.view.history_reconciliation_required is False
+
+
+def test_saved_pgn_uses_current_validated_history_and_retains_matching_metadata() -> None:
+	cursor = SpectatorCursor("abcd1234")
+	cursor.load_pgn(PGN, expected_fen=AFTER_E5)
+	after_nf3 = "rnbqkbnr/pppp1ppp/8/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R b KQkq - 1 2"
+	history = cursor.validated_history()
+	assert history is not None
+	from globalPlugins.accessibleLichess.accessible_lichess.sessions.spectator import SpectatorHistory
+
+	updated_history = SpectatorHistory(
+		history.fens + (after_nf3,), history.moves + ("g1f3",), history.time_control
+	)
+	pgn = serialize_spectator_history(updated_history, PGN)
+	parsed = parse_spectator_history(pgn)
+
+	assert parsed.moves == ("e2e4", "e7e5", "g1f3")
+	assert parsed.fens[-1] == after_nf3
+	assert '[White "Alice"]' in pgn
 
 
 def test_from_position_spectator_games_use_their_standard_chess_fen() -> None:
@@ -369,11 +432,78 @@ def test_replace_snapshot_with_history_clamps_removed_ply_and_preserves_analysis
 	source.close()
 
 
-def _snapshot(fen: str, turns: int, revision: int = 1):
+def test_correction_after_analysis_anchor_preserves_the_unaffected_anchor() -> None:
+	from globalPlugins.accessibleLichess.accessible_lichess.sessions.spectator import SpectatorHistory
+
+	after_nf3 = "rnbqkbnr/pppp1ppp/8/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R b KQkq - 1 2"
+	after_nc6 = "r1bqkbnr/pppp1ppp/2n5/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 2 3"
+	history = SpectatorHistory(
+		(START, AFTER_E4, AFTER_E5, after_nf3),
+		("e2e4", "e7e5", "g1f3"),
+		None,
+	)
+	cursor = SpectatorCursor("abcd1234")
+	assert cursor.install_snapshot_with_history(_snapshot(after_nf3, 3, revision=1), history)
+	assert cursor.previous_move() is True  # Analysis anchor is the position after ply 2.
+	source = SpectatorAnalysisPositionSource(cursor, ChessController())
+	source.set_analysis_position(AFTER_E5, "analysis-at-ply-2")
+
+	corrected = SpectatorHistory(
+		(START, AFTER_E4, AFTER_E5, after_nc6),
+		("e2e4", "e7e5", "b8c6"),
+		None,
+	)
+	assert cursor.replace_snapshot_with_history(_snapshot(after_nc6, 3, revision=2), corrected)
+
+	assert source.engine_position_snapshot() == (AFTER_E5, "analysis-at-ply-2")
+	source.close()
+
+
+def test_correction_at_analysis_anchor_invalidates_the_affected_anchor() -> None:
+	from globalPlugins.accessibleLichess.accessible_lichess.sessions.spectator import SpectatorHistory
+
+	after_d4 = "rnbqkbnr/pppppppp/8/8/3P4/8/PPP1PPPP/RNBQKBNR b KQkq - 0 1"
+	old_history = SpectatorHistory((START, AFTER_E4, AFTER_E5), ("e2e4", "e7e5"), None)
+	cursor = SpectatorCursor("abcd1234")
+	assert cursor.install_snapshot_with_history(_snapshot(AFTER_E5, 2, revision=1), old_history)
+	source = SpectatorAnalysisPositionSource(cursor, ChessController())
+	source.set_analysis_position(AFTER_E4, "analysis-at-ply-1")
+
+	corrected = SpectatorHistory((START, after_d4), ("d2d4",), None)
+	assert cursor.replace_snapshot_with_history(_snapshot(after_d4, 1, revision=2), corrected)
+
+	assert source.engine_position_snapshot() == (after_d4, cursor.position_id)
+	source.close()
+
+
+def test_history_extension_is_not_reported_as_an_authoritative_correction() -> None:
+	from globalPlugins.accessibleLichess.accessible_lichess.chess_core.board import BoardState
+	from globalPlugins.accessibleLichess.accessible_lichess.sessions.spectator import SpectatorHistory
+
+	history = SpectatorHistory((START, AFTER_E4, AFTER_E5), ("e2e4", "e7e5"), None)
+	cursor = SpectatorCursor("abcd1234")
+	assert cursor.install_snapshot_with_history(_snapshot(AFTER_E5, 2, revision=1), history)
+	corrections = []
+	cursor.subscribe_history_corrections(corrections.append)
+	board = BoardState(AFTER_E5)
+	board.push_uci("g1f3")
+	after_nf3 = board.fen
+	extended = SpectatorHistory(
+		(START, AFTER_E4, AFTER_E5, after_nf3),
+		("e2e4", "e7e5", "g1f3"),
+		None,
+	)
+
+	assert cursor.replace_snapshot_with_history(_snapshot(after_nf3, 3, revision=2), extended)
+
+	assert corrections == []
+
+
+def _snapshot(fen: str, turns: int, revision: int = 1, last_move: str | None = None):
 	from globalPlugins.accessibleLichess.accessible_lichess.lichess.spectator import SpectatorPlayer
 	from globalPlugins.accessibleLichess.accessible_lichess.lichess.spectator_stream import SpectatorSnapshot
 
 	return SpectatorSnapshot(
-		"abcd1234", fen, START, turns, "started", None, SpectatorPlayer(), SpectatorPlayer(), "standard", None,
+		"abcd1234", fen, START, turns, "started", last_move, SpectatorPlayer(), SpectatorPlayer(), "standard", None,
 		False, None, None, None, revision,
 	)

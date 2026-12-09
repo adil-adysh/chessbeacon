@@ -280,6 +280,7 @@ def test_multiple_ambiguous_game_updates_share_one_round_pgn_export() -> None:
 	assert loads == ["round001"]
 	assert session.snapshot().games["game0001"].uci_moves == ("d2d4",)
 	assert session.snapshot().games["game0002"].uci_moves == ("c2c4",)
+	assert session.snapshot().authoritative_corrections == frozenset({"game0001", "game0002"}), session._correction_revisions
 
 
 def test_correction_result_from_retired_round_is_ignored() -> None:

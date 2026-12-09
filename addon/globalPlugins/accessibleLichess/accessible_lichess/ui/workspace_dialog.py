@@ -24,6 +24,7 @@ from ..application.diagnostics import DiagnosticSink
 from ..application.engine_line_viewer import EngineLineViewer, PreviewCursor
 from ..application.exploration_dsl import ExplorationRequest
 from ..application.exploration_origin import resolve_exploration_origin
+from ..application.game_updates import GameUpdateKind, GameUpdateState, classify_game_update
 from ..application.interaction_mode import (
 	InteractionMode,
 	historical_position_blocks_real_move,
@@ -36,7 +37,12 @@ from ..application.position_sources import (
 	OnlineGamePositionSource,
 	PGNReviewPositionSource,
 )
-from ..application.sound_events import FeedbackOrigin, SoundCue
+from ..application.sound_events import (
+	FeedbackOrigin,
+	SoundCue,
+	offline_result_cue,
+	online_result_cue,
+)
 from ..application.sound_preferences import SoundPreferencesStore
 from ..application.workspace import (
 	DisplayPosition,
@@ -118,9 +124,11 @@ from ..presentation.announcements import (
 	format_clock_announcement,
 	format_game_status,
 	format_move_announcement,
+	format_online_move_catch_up,
 	format_online_result,
 	format_pgn_boundary,
 	format_square,
+	plan_opponent_move_announcements,
 	square_accessible_name,
 	summary_announcement,
 )
@@ -308,6 +316,7 @@ class ChessDialog(wx.Dialog):
 		self._current_game_id: str | None = None
 		self._challenge_streams = []
 		self._last_online_snapshot: OnlineGameSnapshot | None = None
+		self._last_online_update_state: GameUpdateState | None = None
 		self._last_account_connection: AccountConnectionState | None = None
 		self._last_game_connection: OnlineSessionState | None = None
 		self._online_event_revision = 0
@@ -653,21 +662,39 @@ class ChessDialog(wx.Dialog):
 				self._announce(format_history_move(move))
 			else:
 				self._announce("Starting position." if index == 0 else "Latest position in game history.")
+			if self._sound_feedback is not None:
+				feedback_move = (
+					moves[index]
+					if command.name == "previous_move" and index < len(moves)
+					else moves[index - 1]
+					if command.name == "next_move" and index > 0
+					else None
+				)
+				if feedback_move is not None:
+					self._sound_feedback.moves(
+						self._speech_session_id,
+						(feedback_move,),
+						origin=FeedbackOrigin.HISTORY,
+						move_ids=(f"pgn-history-navigation:{uuid4().hex}",),
+					)
 		elif isinstance(self._position_source, OnlineGamePositionSource):
-			move = None
-			if command.name == "previous_move":
-				move = self.controller.previous_move()
-			elif command.name == "next_move":
-				move = self.controller.next_move()
-			elif command.name == "first_position":
-				while self.controller.previous_move() is not None:
-					pass
-			elif command.name in {"latest_position", "return_live"}:
-				while self.controller.next_move() is not None:
-					pass
+			self.controller.set_online_position(position.fen)
+			index = self._position_source.history_state.current_index
+			move = self._position_source.move_at(index)
 			self._reset_ray_cycle()
 			self._render_all(focus_board=True)
-			if move is not None:
+			if (
+				self._sound_feedback is not None
+				and move is not None
+				and command.name in {"previous_move", "next_move"}
+			):
+				self._sound_feedback.moves(
+					self._speech_session_id,
+					(move,),
+					origin=FeedbackOrigin.HISTORY,
+					move_ids=(f"online-history-navigation:{uuid4().hex}",),
+				)
+			if move is not None and command.name in {"previous_move", "next_move"}:
 				self._announce(format_history_move(move))
 			elif command.name == "return_live":
 				self._announce("Returned to the latest confirmed online position.")
@@ -767,7 +794,7 @@ class ChessDialog(wx.Dialog):
 			return (
 				self._position_source is not None
 				and self._position_source.play_ready
-				and self.controller.is_live_online_position
+				and self._online_source_follows_live()
 				and snapshot is not None
 				and snapshot.status == "started"
 			)
@@ -777,6 +804,12 @@ class ChessDialog(wx.Dialog):
 				and self.session.snapshot.status.value in {"active", "paused", "engineError"}
 			)
 		return False
+
+	def _online_source_follows_live(self) -> bool:
+		return (
+			isinstance(self._position_source, OnlineGamePositionSource)
+			and self._position_source.history_state.following_live
+		)
 
 	@property
 	def _display_board(self):
@@ -1098,7 +1131,7 @@ class ChessDialog(wx.Dialog):
 			self._activate_analysis_square()
 			return
 		is_historical = (
-			self.controller.mode is AppMode.ONLINE_GAME and not self.controller.is_live_online_position
+			self.controller.mode is AppMode.ONLINE_GAME and not self._online_source_follows_live()
 		)
 		if historical_position_blocks_real_move(self.controller.interaction_mode, is_historical):
 			self._announce("Historical online positions are read only. Return to the live position to move.")
@@ -1564,7 +1597,7 @@ class ChessDialog(wx.Dialog):
 			if self.controller.mode is AppMode.ONLINE_GAME:
 				message = (
 					"Following the latest server-confirmed online game position."
-					if self.controller.is_live_online_position
+					if self._online_source_follows_live()
 					else "Reviewing a historical online game position. Return to the live position before moving."
 				)
 			else:
@@ -1587,7 +1620,7 @@ class ChessDialog(wx.Dialog):
 		return False
 
 	def _announce_clock(self) -> None:
-		if self.controller.mode is AppMode.ONLINE_GAME and not self.controller.is_live_online_position:
+		if self.controller.mode is AppMode.ONLINE_GAME and not self._online_source_follows_live():
 			self._announce(
 				"Clock history is unavailable for this reviewed online position. Use clock live for current clocks."
 			)
@@ -1609,7 +1642,7 @@ class ChessDialog(wx.Dialog):
 			self._announce("Engine variations are read only.")
 			return False
 		is_historical = (
-			self.controller.mode is AppMode.ONLINE_GAME and not self.controller.is_live_online_position
+			self.controller.mode is AppMode.ONLINE_GAME and not self._online_source_follows_live()
 		)
 		if historical_position_blocks_real_move(self.controller.interaction_mode, is_historical):
 			self._announce("Historical online positions are read only. Return to the live position to move.")
@@ -2284,9 +2317,26 @@ class ChessDialog(wx.Dialog):
 		if snapshot.result != self._last_announced_result and snapshot.result is not None:
 			self._dirty = True
 			if self._sound_feedback is not None:
+				human_color = next(
+					(
+						player.color
+						for player in (snapshot.white, snapshot.black)
+						if player.kind is PlayerKind.HUMAN
+						and any(
+							other.kind is PlayerKind.ENGINE
+							for other in (snapshot.white, snapshot.black)
+							if other.color != player.color
+						)
+					),
+					None,
+				)
 				self._sound_feedback.cue(
 					snapshot.session_id,
-					SoundCue.DRAW if snapshot.result.winner is None else SoundCue.GAME_COMPLETED,
+					offline_result_cue(
+						snapshot.result.result,
+						snapshot.result.winner,
+						human_color,
+					),
 					event_id=f"result:{snapshot.session_id}:{snapshot.result.result}",
 				)
 			self._announce(format_game_status(
@@ -2749,6 +2799,11 @@ class ChessDialog(wx.Dialog):
 		self._review_pgn()
 
 	def _navigate_pgn(self, *, forward: bool) -> bool:
+		if isinstance(self._position_source, OnlineGamePositionSource):
+			result = self.workspace_session.dispatch(
+				BoardCommand("next_move" if forward else "previous_move")
+			)
+			return result.accepted
 		if self._variation_navigator is not None:
 			self._announce("Leave engine variation mode before navigating the game.")
 			return False
@@ -3516,7 +3571,7 @@ class ChessDialog(wx.Dialog):
 		self._start_online_worker(keep_alive, "ChessBeaconChallengeKeepAlive")
 
 	def _submit_online_move(self, uci: str) -> bool:
-		if not self.controller.is_live_online_position:
+		if not self._online_source_follows_live():
 			self._announce("Moves cannot be submitted from a historical online position.")
 			return False
 		session = self._game_session
@@ -3842,6 +3897,7 @@ class ChessDialog(wx.Dialog):
 			self._active_game_guard_saved = False
 		self._current_game_id = game_id
 		self._last_online_snapshot = None
+		self._last_online_update_state = None
 		self._game_session = OnlineGameSession(self._online_api, self._online_account.id, self.controller)
 		self._clock_warnings.reset()
 		self._game_stream = OnlineGameStreamService(self._online_api, self._game_session, game_id)
@@ -3962,7 +4018,15 @@ class ChessDialog(wx.Dialog):
 			if snapshot is None:
 				break
 			previous = self._last_online_snapshot
-			if not self.controller.apply_online_snapshot(snapshot):
+			was_following_live = not isinstance(self._position_source, OnlineGamePositionSource) or (
+				self._position_source.history_state.following_live
+			)
+			displayed_fen = (
+				self._position_source.current_position.fen
+				if isinstance(self._position_source, OnlineGamePositionSource)
+				else None
+			)
+			if not self.controller.apply_online_snapshot(snapshot, displayed_fen=displayed_fen):
 				continue
 			if self._game_session is not None and not isinstance(self._position_source, OnlineGamePositionSource):
 				online_source = OnlineGamePositionSource(
@@ -3971,16 +4035,26 @@ class ChessDialog(wx.Dialog):
 					interaction_mode=lambda: self.controller.interaction_mode,
 				)
 				self._bind_position_source(online_source, online_source)
+			update_state = self._online_game_update_state(snapshot)
+			update = classify_game_update(self._last_online_update_state, update_state)
+			self._last_online_update_state = update_state
 			self._last_online_snapshot = snapshot
-			position_changed = previous is None or (
-				snapshot.fen != previous.fen or snapshot.moves != previous.moves
+			position_changed = previous is None or bool(
+				update.kinds
+				& {
+					GameUpdateKind.NEW_CONFIRMED_MOVE,
+					GameUpdateKind.MULTIPLE_CONFIRMED_MOVES,
+					GameUpdateKind.AUTHORITATIVE_HISTORY_CORRECTION,
+					GameUpdateKind.SOURCE_REPLACED,
+				}
 			)
 			if position_changed:
 				self._render_all()
 			self._update_online_game_controls()
 			self.online_clock.SetLabel(self._format_online_clock())
-			if previous is not None and snapshot.moves != previous.moves:
-				self._announce_online_moves(previous, snapshot)
+			if previous is not None and update.confirmed_moves:
+				if was_following_live:
+					self._announce_online_moves(previous, snapshot)
 				if (
 					self._sound_feedback is not None
 					and
@@ -3995,6 +4069,7 @@ class ChessDialog(wx.Dialog):
 						snapshot.game_id,
 						records,
 						origin=FeedbackOrigin.CATCH_UP if len(new_uci) > 1 else FeedbackOrigin.LIVE,
+						pinned=not was_following_live,
 						move_ids=tuple(
 							f"{snapshot.game_id}:ply:{len(previous.moves) + index + 1}:{uci}"
 							for index, uci in enumerate(new_uci)
@@ -4013,14 +4088,9 @@ class ChessDialog(wx.Dialog):
 				)
 			if snapshot.status != "started":
 				if self._sound_feedback is not None:
-					if snapshot.winner is None:
-						result_cue = SoundCue.DRAW
-					else:
-						result_cue = (
-							SoundCue.VICTORY
-							if snapshot.winner == snapshot.player_color
-							else SoundCue.DEFEAT
-						)
+					result_cue = online_result_cue(
+						snapshot.status, snapshot.winner, snapshot.player_color
+					)
 					self._sound_feedback.cue(
 						snapshot.game_id,
 						result_cue,
@@ -4068,21 +4138,53 @@ class ChessDialog(wx.Dialog):
 
 	def _announce_online_moves(self, previous: OnlineGameSnapshot, current: OnlineGameSnapshot) -> None:
 		try:
-			board = chess.Board(previous.fen)
-			for uci in current.moves[len(previous.moves):]:
-				move = chess.Move.from_uci(uci)
-				actor = "white" if board.turn else "black"
-				san = board.san(move)
-				board.push(move)
-				if actor != current.player_color:
-					detail = " Checkmate." if board.is_checkmate() else " Check." if board.is_check() else ""
+			moves = plan_opponent_move_announcements(
+				game_id=current.game_id,
+				previous_fen=previous.fen,
+				previous_moves=previous.moves,
+				current_moves=current.moves,
+				player_color=current.player_color,
+			)
+			for move in moves:
+				if len(moves) > 1:
+					self._announce(
+						format_online_move_catch_up(len(moves)),
+						event_id=(
+							f"online-catch-up:{current.game_id}:"
+							f"ply:{len(previous.moves) + 1}-{len(current.moves)}"
+						),
+						revision=current.revision,
+					)
+					break
 				self._announce(
-					f"Opponent moved {san}.{detail}",
-					event_id=f"opponent-move:{current.game_id}:{uci}",
+					f"Opponent moved: {move.text}.",
+					event_id=move.event_id,
 					revision=current.revision,
 				)
 		except ValueError:
 			self._announce("The server position changed. The board is synchronized.")
+
+	@staticmethod
+	def _online_game_update_state(snapshot: OnlineGameSnapshot) -> GameUpdateState:
+		"""Normalize a server snapshot for the shared semantic transition classifier."""
+		clocks = tuple(
+			None if value is None else round(value * 1000)
+			for value in (snapshot.white_seconds, snapshot.black_seconds)
+		)
+		position = PositionRef(
+			SourceIdentity(f"lichess:online:{snapshot.game_id}"),
+			f"online:{snapshot.game_id}:live:{len(snapshot.moves)}:{snapshot.fen}",
+			snapshot.fen,
+			snapshot.revision,
+		)
+		return GameUpdateState(
+			position,
+			snapshot.revision,
+			snapshot.moves,
+			clocks=clocks,
+			metadata=(snapshot.player_color, snapshot.opponent, snapshot.variant, str(snapshot.rated)),
+			result=None if snapshot.status == "started" else f"{snapshot.status}:{snapshot.winner}",
+		)
 
 	def _format_online_clock(self) -> str:
 		if self._game_session is None:

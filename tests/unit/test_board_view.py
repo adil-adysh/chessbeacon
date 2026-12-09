@@ -94,6 +94,7 @@ def test_spectator_workspace_position_changed_focuses_only_on_return_live_from_s
 			_render_position=lambda *, focus_board=False: calls.append(("render", focus_board)),
 			_announce=lambda msg: calls.append(("announce", msg)),
 			_announce_view=lambda: calls.append(("announce_view",)),
+			_sound_feedback=None,
 		)
 		return fake, calls
 

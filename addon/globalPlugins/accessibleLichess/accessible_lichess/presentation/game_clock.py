@@ -81,7 +81,7 @@ def project_clock_reading(reading: ClockReading | None, *, historical_move: int 
 		spoken += ". The clock is stopped."
 	elif reading.state is ClockState.COMPLETED:
 		spoken += ". The game is complete and both clocks are stopped."
-	if reading.source.value == "publicSpectator" and reading.freshness is not ClockFreshness.HISTORICAL:
+	if reading.source.value == "publicSpectator":
 		display += " (delayed public stream)"
 		spoken += ". The public spectator stream is delayed; these are not exact live clocks."
 	return ClockProjection(display, spoken)

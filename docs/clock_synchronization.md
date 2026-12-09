@@ -9,7 +9,7 @@ ChessBeacon keeps local/offline clocks authoritative in `offline.clock.GameClock
 | Source | Wire unit | Internal precision | Running-side policy |
 | --- | --- | --- | --- |
 | Authenticated Board API | `wtime` / `btime`: milliseconds; `winc` / `binc`: milliseconds | 1 ms | Use the validated authoritative turn only while the server reports the game started. Increment is not applied locally. |
-| Public spectator and Arena stream | `wc` / `bc`: rounded seconds | 1,000 ms | Keep the last reading and mark it estimated/delayed. The delayed FEN does not identify the live running side. |
+| Public spectator and Arena stream | `wc` / `bc`: rounded seconds | 1,000 ms | Keep the last reading as a fixed historical/delayed value. Do not decrement it or infer a live running side from the delayed FEN. |
 | Official broadcast round details | `players[*].clock`: centiseconds | 10 ms | Waiting/retained until move history establishes the post-move side to move. |
 | Official broadcast PGN | `%clk`: seconds, parsed as a duration; `%emt`: elapsed-move seconds when present | Rounded to integer milliseconds | Estimate the next side only after a newly confirmed move with usable clock history. Stream receipt is monotonic; the source does not expose a clock-running flag. |
 | Historical PGN | `%clk` and optional `%emt` per move | Fixed integer milliseconds | Never decremented. `T` reads the reviewed ply; `clock live` reads the live source independently. |

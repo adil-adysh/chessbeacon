@@ -99,7 +99,7 @@ def test_synchronized_tracks_only_authoritative_positions_per_connection() -> No
 	assert session.synchronized is True
 
 
-def test_public_spectator_clock_is_estimated_and_does_not_use_delayed_fen_turn() -> None:
+def test_public_spectator_clock_is_historical_and_does_not_use_delayed_fen_turn() -> None:
 	monotonic = [50.0]
 	session = SpectatorSession("abcd1234", monotonic=lambda: monotonic[0])
 	session.apply_event(event(AFTER_E4, turns=1, wc=270, bc=299))
@@ -108,8 +108,9 @@ def test_public_spectator_clock_is_estimated_and_does_not_use_delayed_fen_turn()
 	reading = session.clock_reading
 	assert reading is not None
 	assert reading.source is ClockSource.PUBLIC_SPECTATOR
-	assert reading.freshness is ClockFreshness.ESTIMATED
-	assert reading.state is ClockState.ESTIMATED
+	assert reading.freshness is ClockFreshness.HISTORICAL
+	assert reading.state is ClockState.PAUSED
+	assert reading.history_ply == 1
 	assert reading.active_color is None
 	assert reading.white_ms == 270_000
 	assert reading.black_ms == 299_000

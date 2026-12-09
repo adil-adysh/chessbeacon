@@ -5,12 +5,12 @@ import uuid
 from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass
-from hashlib import sha256
 from threading import RLock
 from typing import Protocol, runtime_checkable
 
 import chess
 
+from ..chess_core.board import BoardState
 from ..chess_core.pgn import PGNReview
 from ..lichess.models import MoveSubmissionState, OnlineGameSnapshot, OnlineSessionState
 from ..lichess.online_session import OnlineGameSession
@@ -42,6 +42,7 @@ class HistoryState:
 	following_live: bool = False
 	available: bool = True
 	live_available: bool = False
+	complete: bool = True
 
 	def __post_init__(self) -> None:
 		if self.current_index < 0 or self.last_index < 0:
@@ -51,6 +52,14 @@ class HistoryState:
 
 	@property
 	def can_previous(self) -> bool:
+		return (
+			self.available
+			and self.current_index > 0
+			and not (self.following_live and not self.complete)
+		)
+
+	@property
+	def can_first(self) -> bool:
 		return self.available and self.current_index > 0
 
 	@property
@@ -508,12 +517,10 @@ class OnlineGamePositionSource:
 		with self._lock:
 			index = len(self._fens) - 1 if self._viewed_ply is None else self._viewed_ply
 			fen = self._fens[index]
-			history_prefix = " ".join(self._snapshot.moves[:index])
-			history_id = sha256(history_prefix.encode("ascii")).hexdigest()[:16]
 			cursor_id = (
-				f"online:{self._game_id}:live:{index}:{history_id}:{fen}"
+				f"online:{self._game_id}:live:{index}:{fen}"
 				if self._viewed_ply is None
-				else f"online:{self._game_id}:ply:{index}:{history_id}:{fen}"
+				else f"online:{self._game_id}:ply:{index}:{fen}"
 			)
 			return PositionRef(self._identity, cursor_id, fen, self._snapshot.revision)
 
@@ -525,6 +532,19 @@ class OnlineGamePositionSource:
 			return HistoryState(
 				current, latest, following_live=self._viewed_ply is None, live_available=True
 			)
+
+	def move_at(self, ply: int):
+		"""Return the validated move that produced a confirmed online ply."""
+		with self._lock:
+			if not 0 < ply <= len(self._snapshot.moves):
+				return None
+			initial_fen = self._snapshot.initial_fen
+			moves = self._snapshot.moves[:ply]
+		board = BoardState(initial_fen) if initial_fen else BoardState()
+		record = None
+		for uci in moves:
+			record = board.push_uci(uci)
+		return record
 
 	def subscribe_position_changes(self, listener: PositionListener) -> Unsubscribe:
 		return self._listeners.subscribe(listener)
@@ -538,13 +558,22 @@ class OnlineGamePositionSource:
 				"Real moves can be submitted only in Play mode.",
 				PolicyReasonCode.INTERACTION_MODE_RESTRICTED,
 			)
-		if expected_position.source_id != self._identity or expected_position != self.current_position:
-			raise ValueError("Move position reference is stale")
 		with self._lock:
+			current_position = self.current_position
+			if (
+				expected_position.source_id != self._identity
+				or not expected_position.same_analysis_target(current_position)
+			):
+				raise ValueError("Move position reference is stale")
 			if self._viewed_ply is not None:
 				raise ValueError("Moves can be submitted only from the live position")
-			revision = self._snapshot.revision
-		pending = self._session.submit_move(uci, expected_revision=revision)
+			expected_fen = self._snapshot.fen
+			expected_moves = self._snapshot.moves
+		pending = self._session.submit_move(
+			uci,
+			expected_fen=expected_fen,
+			expected_moves=expected_moves,
+		)
 		return pending.request_id
 
 	def previous_position(self) -> bool:
@@ -701,11 +730,12 @@ class SpectatorPositionSource:
 		view = self._cursor.view
 		last = view.ply + view.plies_behind_live if view.history_available else view.ply
 		return HistoryState(
-			view.ply,
+			min(view.ply, last),
 			last,
 			following_live=view.following_live,
 			available=view.history_available,
 			live_available=True,
+			complete=view.history_complete,
 		)
 
 	def subscribe_position_changes(self, listener: PositionListener) -> Unsubscribe:

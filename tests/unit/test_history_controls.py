@@ -64,3 +64,31 @@ def test_return_to_live_is_available_only_when_not_following_live() -> None:
 
 	assert following.live_enabled is False
 	assert reviewing.live_enabled is True
+
+
+def test_incomplete_live_tail_allows_review_of_validated_history_without_crossing_gap() -> None:
+	controls = project_history_controls(
+		HistoryState(
+			current_index=3,
+			last_index=3,
+			following_live=True,
+			available=True,
+			live_available=True,
+			complete=False,
+		)
+	)
+
+	assert controls.first_enabled is True
+	assert controls.previous_enabled is False
+	assert controls.next_enabled is False
+	assert controls.latest_enabled is False
+
+
+def test_detached_display_enables_return_to_live_even_when_source_follows_live() -> None:
+	controls = project_history_controls(
+		HistoryState(current_index=4, last_index=4, following_live=True, live_available=True),
+		displayed_position_detached=True,
+		position_available=True,
+	)
+
+	assert controls.live_enabled is True

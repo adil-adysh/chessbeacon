@@ -18,14 +18,21 @@ class HistoryControls:
 	live_enabled: bool
 
 
-def project_history_controls(state: HistoryState | None) -> HistoryControls:
+def project_history_controls(
+	state: HistoryState | None,
+	*,
+	displayed_position_detached: bool = False,
+	position_available: bool = False,
+) -> HistoryControls:
 	"""Derive history button availability; ``None`` disables controls without a navigator."""
 	if state is None:
 		return HistoryControls(False, False, False, False, False)
 	return HistoryControls(
-		first_enabled=state.can_previous,
+		first_enabled=state.can_first,
 		previous_enabled=state.can_previous,
 		next_enabled=state.can_next,
 		latest_enabled=state.can_next,
-		live_enabled=state.can_return_to_live,
+		live_enabled=(
+			state.can_return_to_live or (displayed_position_detached and position_available)
+		),
 	)

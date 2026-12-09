@@ -350,13 +350,15 @@ class SpectatorSession:
 					game_id=snapshot.game_id,
 					white_ms=white_ms,
 					black_ms=black_ms,
+					# The public API delays ongoing games by three moves; do not present
+					# the delayed side-to-move as the current clock owner.
 					active_color=None,
 					revision=snapshot.revision,
 					measurement_id=sha256(fingerprint.encode("utf-8")).hexdigest(),
 					received_at=received_at,
-					running=True if snapshot.status == "started" else None,
+				running=False,
 					source=ClockSource.PUBLIC_SPECTATOR,
-					freshness=ClockFreshness.ESTIMATED,
+				freshness=ClockFreshness.HISTORICAL,
 					history_ply=snapshot.turns,
 					precision_ms=1000,
 				)

@@ -390,6 +390,24 @@ def test_online_clock_update_refreshes_revision_without_position_notification() 
 	source.close()
 
 
+def test_online_move_submission_accepts_clock_revision_change_at_same_position() -> None:
+	session = OnlineGameSession(FakeAPI(), "me")
+	session.apply_event(game_full())
+	source = OnlineGamePositionSource(
+		session,
+		game_id="game-1",
+		interaction_mode=lambda: InteractionMode.PLAY,
+	)
+	initial = source.current_position
+	session.apply_event({"type": "gameState", "moves": "", "wtime": 299000, "btime": 300000, "status": "started"})
+
+	request_id = source.submit_move("e2e4", initial)
+
+	assert request_id == session.pending_move.request_id
+	assert session.pending_move.uci == "e2e4"
+	source.close()
+
+
 def test_online_adapter_rejects_real_moves_outside_play_mode() -> None:
 	session = OnlineGameSession(FakeAPI(), "me")
 	session.apply_event(game_full())
@@ -488,4 +506,19 @@ def test_spectator_source_can_use_workspace_identity_for_workspace_snapshot_cons
 
 	assert source.source_identity.source_id == "workspace-1"
 	assert source.current_position.source_id == source.source_identity
+	source.close()
+
+
+def test_spectator_history_arrival_does_not_change_engine_target_for_same_fen() -> None:
+	cursor = SpectatorCursor("abcd1234")
+	cursor.update_live(spectator_snapshot(AFTER_E5, 2, 7))
+	source = SpectatorPositionSource(cursor)
+	changes = []
+	source.subscribe_position_changes(changes.append)
+	before = source.current_position
+
+	assert cursor.load_pgn(PGN, expected_fen=AFTER_E5) is True
+
+	assert source.current_position.same_analysis_target(before)
+	assert changes == []
 	source.close()

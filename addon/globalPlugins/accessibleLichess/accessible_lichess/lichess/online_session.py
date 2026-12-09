@@ -344,12 +344,23 @@ class OnlineGameSession:
 					log.exception("Online snapshot listener failed")
 		return changed
 
-	def submit_move(self, uci: str, *, expected_revision: int | None = None) -> PendingMove:
+	def submit_move(
+		self,
+		uci: str,
+		*,
+		expected_revision: int | None = None,
+		expected_fen: str | None = None,
+		expected_moves: tuple[str, ...] | None = None,
+	) -> PendingMove:
 		with self._lock:
 			if self._snapshot is None or self._board is None or self._state is not OnlineSessionState.PLAYING:
 				raise ValueError("No active online game")
 			if expected_revision is not None and expected_revision != self._snapshot.revision:
 				raise ValueError("Online position changed before this move was submitted")
+			if expected_fen is not None and expected_fen != self._snapshot.fen:
+				raise ValueError("Online position changed before this move was submitted")
+			if expected_moves is not None and expected_moves != self._snapshot.moves:
+				raise ValueError("Online move history changed before this move was submitted")
 			self._policy_service.require(
 				PolicyRequest(
 					action=PolicyAction.REAL_MOVE_SUBMISSION,

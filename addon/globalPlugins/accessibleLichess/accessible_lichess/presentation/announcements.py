@@ -15,14 +15,59 @@ __all__ = [
 	"format_history_move",
 	"format_move",
 	"format_move_announcement",
+	"format_online_move_catch_up",
 	"format_online_result",
 	"format_pgn_boundary",
 	"format_position",
 	"format_square",
+	"plan_opponent_move_announcements",
 	"position_announcement",
 	"square_accessible_name",
 	"summary_announcement",
 ]
+
+
+@dataclass(frozen=True)
+class OnlineMoveAnnouncement:
+	"""One validated opponent move and its stable occurrence identity."""
+
+	text: str
+	event_id: str
+
+
+def plan_opponent_move_announcements(
+	*,
+	game_id: str,
+	previous_fen: str,
+	previous_moves: tuple[str, ...],
+	current_moves: tuple[str, ...],
+	player_color: str,
+) -> tuple[OnlineMoveAnnouncement, ...]:
+	"""Describe appended opponent moves from a validated history segment."""
+	if not game_id or player_color not in ("white", "black"):
+		raise ValueError("Online move announcements require a game and player color")
+	if current_moves[: len(previous_moves)] != previous_moves:
+		return ()
+	board = BoardState(previous_fen)
+	planned: list[OnlineMoveAnnouncement] = []
+	for offset, uci in enumerate(current_moves[len(previous_moves) :], start=1):
+		record = board.push_uci(uci)
+		ply = len(previous_moves) + offset
+		if record.color != player_color:
+			planned.append(
+				OnlineMoveAnnouncement(
+					text=describe_move(record),
+					event_id=f"online-move:{game_id}:ply:{ply}:{uci}",
+				)
+			)
+	return tuple(planned)
+
+
+def format_online_move_catch_up(opponent_move_count: int) -> str:
+	"""Summarize a reconnect batch without replaying every missed move."""
+	if opponent_move_count < 2:
+		raise ValueError("A catch-up summary requires at least two opponent moves")
+	return f"Your opponent made {opponent_move_count} moves while the game was catching up."
 
 
 @dataclass(frozen=True)

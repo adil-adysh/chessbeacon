@@ -65,3 +65,13 @@ def test_clock_projection_distinguishes_estimated_stale_and_historical_readings(
 	clock.reset()
 	clock.synchronize(historical)
 	assert "Historical clocks at move 18" in project_clock_reading(clock.reading(), historical_move=18).display_text
+	public_historical = ClockMeasurement(
+		game_id="game-2", white_ms=270_000, black_ms=299_000, active_color=None,
+		revision=1, measurement_id="public-history-1", received_at=10, running=False,
+		source=ClockSource.PUBLIC_SPECTATOR, freshness=ClockFreshness.HISTORICAL, history_ply=1,
+	)
+	clock.reset()
+	clock.synchronize(public_historical)
+	projection = project_clock_reading(clock.reading(), historical_move=1)
+	assert "Historical clocks at move 1" in projection.display_text
+	assert "delayed public stream" in projection.display_text

@@ -7,7 +7,7 @@ import wave
 from collections.abc import Callable
 from pathlib import Path
 
-from ..application.sound_events import SoundEvent
+from ..application.sound_events import SoundCue, SoundEvent
 from .sound_assets import SoundAssetResolver
 
 
@@ -54,7 +54,31 @@ class NVDAWaveSoundSink:
 			try:
 				self._queue.put_nowait((event, volume))
 			except queue.Full:
-				return
+				important = {
+					SoundCue.GAME_START,
+					SoundCue.GAME_COMPLETED,
+					SoundCue.VICTORY,
+					SoundCue.DEFEAT,
+					SoundCue.DRAW,
+					SoundCue.LOW_TIME,
+				}
+				if event.cue not in important:
+					return
+				queued: list[tuple[SoundEvent, float] | None] = []
+				evicted = False
+				while True:
+					try:
+						item = self._queue.get_nowait()
+					except queue.Empty:
+						break
+					if not evicted and item is not None and item[0].cue not in important:
+						evicted = True
+						continue
+					queued.append(item)
+				for item in queued:
+					self._queue.put_nowait(item)
+				if evicted or not self._queue.full():
+					self._queue.put_nowait((event, volume))
 
 	def close(self) -> None:
 		with self._lock:

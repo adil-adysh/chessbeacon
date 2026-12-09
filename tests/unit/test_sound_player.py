@@ -72,6 +72,36 @@ def test_missing_or_invalid_custom_asset_is_a_safe_noop(tmp_path) -> None:
 	assert created == []
 
 
+def test_important_result_replaces_queued_move_when_sound_queue_is_full(tmp_path) -> None:
+	generate(tmp_path / "bundled")
+	started = threading.Event()
+	release = threading.Event()
+
+	class BlockingPlayer(FakePlayer):
+		def idle(self):
+			started.set()
+			release.wait(1.0)
+
+	sink = NVDAWaveSoundSink(
+		tmp_path / "bundled",
+		tmp_path / "custom",
+		player_factory=lambda *args: BlockingPlayer(*args),
+		queue_limit=1,
+	)
+	try:
+		sink.play(SoundEvent("in-flight", "workspace-1", SoundCue.MOVE), 0.5)
+		assert started.wait(1.0)
+		sink.play(SoundEvent("queued-move", "workspace-1", SoundCue.MOVE), 0.5)
+		sink.play(SoundEvent("result", "workspace-1", SoundCue.VICTORY), 0.5)
+
+		queued = sink._queue.get_nowait()
+		assert queued is not None
+		assert queued[0].cue is SoundCue.VICTORY
+	finally:
+		release.set()
+		sink.close()
+
+
 def test_pcm_volume_scaling_keeps_silence_and_clips_valid_samples() -> None:
 	samples = struct.pack("<hhh", -10000, 0, 20000)
 

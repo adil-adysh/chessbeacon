@@ -4,6 +4,9 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
+from globalPlugins.accessibleLichess.accessible_lichess.application.position_sources import (
+	OnlineGamePositionSource,
+)
 from globalPlugins.accessibleLichess.accessible_lichess.chess_core import board as chess_board
 from globalPlugins.accessibleLichess.accessible_lichess.chess_core.board import (
 	BoardState,
@@ -451,24 +454,39 @@ def test_invalid_reconnect_full_state_preserves_the_previous_authoritative_game(
 	assert session.clock.reading == previous_clock
 
 
-def test_online_history_cursor_stays_separate_while_live_snapshot_advances() -> None:
+def test_online_source_is_the_only_history_cursor_while_controller_renders_its_position() -> None:
 	controller = ChessController()
 	controller.begin_online_game("game-1")
 	session = OnlineGameSession(FakeAPI(), "me", controller)
 	session.apply_event(game_full())
-	controller.apply_online_snapshot(session.snapshot)
+	source = OnlineGamePositionSource(session, game_id="game-1")
+	controller.apply_online_snapshot(session.snapshot, displayed_fen=source.current_position.fen)
 	session.apply_event({"type": "gameState", "moves": "e2e4", "wtime": 299000, "btime": 300000, "status": "started"})
-	controller.apply_online_snapshot(session.snapshot)
-	assert controller.previous_move().uci == "e2e4"
-	assert controller.is_live_online_position is False
+	controller.apply_online_snapshot(session.snapshot, displayed_fen=source.current_position.fen)
+	assert source.previous_position() is True
+	controller.set_online_position(source.current_position.fen)
 	historical_fen = controller.fen
+	assert source.history_state.following_live is False
+	assert source.history_state.current_index == 0
+	assert source.move_at(1).san == "e4"
+	assert controller.previous_move() is None
+
 	session.apply_event({"type": "gameState", "moves": "e2e4 e7e5", "wtime": 299000, "btime": 299000, "status": "started"})
-	controller.apply_online_snapshot(session.snapshot)
+	controller.apply_online_snapshot(session.snapshot, displayed_fen=source.current_position.fen)
 	assert controller.fen == historical_fen
-	assert controller.next_move().uci == "e2e4"
-	assert controller.next_move().uci == "e7e5"
-	assert controller.is_live_online_position is True
+	assert source.next_position() is True
+	controller.set_online_position(source.current_position.fen)
+	assert source.history_state.following_live is False
+	assert source.history_state.current_index == 1
+	assert source.next_position() is True
+	controller.set_online_position(source.current_position.fen)
+	assert source.history_state.following_live is False
+	assert source.history_state.current_index == 2
+	assert source.return_to_live() is True
+	controller.set_online_position(source.current_position.fen)
+	assert source.history_state.following_live is True
 	assert controller.fen == session.snapshot.fen
+	source.close()
 
 
 def test_online_authoritative_move_stack_preserves_capture_details() -> None:

@@ -4,6 +4,8 @@ from globalPlugins.accessibleLichess.accessible_lichess.application.sound_events
 	FeedbackOrigin,
 	SoundCue,
 	SoundPreferences,
+	offline_result_cue,
+	online_result_cue,
 )
 from globalPlugins.accessibleLichess.accessible_lichess.chess_core.board import BoardState
 from globalPlugins.accessibleLichess.accessible_lichess.presentation.sound_feedback import (
@@ -14,6 +16,23 @@ from globalPlugins.accessibleLichess.accessible_lichess.presentation.sound_feedb
 
 def move(fen: str, uci: str):
 	return BoardState(fen).push_uci(uci)
+
+
+def test_online_result_sounds_distinguish_abort_draw_and_player_outcome() -> None:
+	assert online_result_cue("aborted", None, "white") is SoundCue.GAME_COMPLETED
+	assert online_result_cue("noStart", None, "black") is SoundCue.GAME_COMPLETED
+	assert online_result_cue("draw", None, "white") is SoundCue.DRAW
+	assert online_result_cue("mate", "white", "white") is SoundCue.VICTORY
+	assert online_result_cue("resign", "black", "white") is SoundCue.DEFEAT
+	assert online_result_cue("unknownFinish", None, "white") is SoundCue.GAME_COMPLETED
+
+
+def test_offline_result_sounds_distinguish_human_outcome_from_spectator_role() -> None:
+	assert offline_result_cue("1-0", "white", "white") is SoundCue.VICTORY
+	assert offline_result_cue("0-1", "black", "white") is SoundCue.DEFEAT
+	assert offline_result_cue("1/2-1/2", None, "white") is SoundCue.DRAW
+	assert offline_result_cue("1-0", "white", None) is SoundCue.GAME_COMPLETED
+	assert offline_result_cue("unfinished", None, "white") is SoundCue.GAME_COMPLETED
 
 
 def test_semantic_move_facts_select_capture_castling_promotion_check_and_move_cues() -> None:
@@ -60,6 +79,11 @@ def test_unconfirmed_online_and_pinned_live_moves_are_silent() -> None:
 	assert plan_move_sounds(
 		(confirmed_move,),
 		MoveFeedbackContext(FeedbackOrigin.LIVE, pinned=True),
+		SoundPreferences(),
+	) == ()
+	assert plan_move_sounds(
+		(confirmed_move,),
+		MoveFeedbackContext(FeedbackOrigin.CATCH_UP, pinned=True),
 		SoundPreferences(),
 	) == ()
 

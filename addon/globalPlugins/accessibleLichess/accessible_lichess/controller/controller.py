@@ -62,10 +62,8 @@ class ChessController:
 		self._online_game_id: str | None = None
 		self._online_revision = -1
 		self._online_history_game_id: str | None = None
-		self._online_history: list[BoardState] = []
 		self._online_moves: tuple[str, ...] = ()
 		self._online_initial_fen: str | None = None
-		self._online_history_cursor: int | None = None
 
 	@property
 	@_controller_locked
@@ -206,10 +204,8 @@ class ChessController:
 			raise ValueError("game_id must not be empty")
 		self._policy_service.register_active_competitive_game(game_id)
 		if self._online_history_game_id != game_id:
-			self._online_history = []
 			self._online_moves = ()
 			self._online_initial_fen = None
-			self._online_history_cursor = None
 		self._online_history_game_id = game_id
 		self._online_game_id = game_id
 		self._online_revision = -1
@@ -246,13 +242,8 @@ class ChessController:
 
 	@property
 	@_controller_locked
-	def is_live_online_position(self) -> bool:
-		return self._online_game_id is not None and self._online_history_cursor is None
-
-	@property
-	@_controller_locked
 	def has_online_history(self) -> bool:
-		return bool(self._online_history)
+		return bool(self._online_moves)
 
 	@_controller_locked
 	def reconcile_active_competitive_games(self, game_ids) -> tuple[str, ...]:
@@ -284,67 +275,55 @@ class ChessController:
 	def set_online_position(self, fen: str) -> None:
 		if self._online_game_id is None or self._mode is not AppMode.ONLINE_GAME:
 			raise ValueError("Online position updates require an active online game")
-		self._board = BoardState(fen)
+		self._board = self._online_board_for_fen(fen)
 		self._move_origin = None
 		self._notify_position_changed()
 
 	@_controller_locked
-	def apply_online_snapshot(self, snapshot) -> bool:
+	def apply_online_snapshot(self, snapshot, *, displayed_fen: str | None = None) -> bool:
 		"""Apply a server snapshot on the controller's owning (UI) thread."""
 		if self._online_game_id != snapshot.game_id or self._mode is not AppMode.ONLINE_GAME:
 			return False
 		if snapshot.revision <= self._online_revision:
 			return False
 		initial_fen = snapshot.initial_fen
-		if (
-			snapshot.moves == self._online_moves
-			and initial_fen == self._online_initial_fen
-			and self._online_history
-			and self._online_history[-1].fen == snapshot.fen
-		):
+		previous_fen = self._board.fen
+		if snapshot.moves == self._online_moves and initial_fen == self._online_initial_fen:
 			self._online_revision = snapshot.revision
+			target_fen = displayed_fen or snapshot.fen
+			if previous_fen != target_fen:
+				self._board = self._online_board_for_fen(target_fen)
+				self._move_origin = None
+				self._notify_position_changed()
 			return True
 		try:
 			board = chess.Board(initial_fen) if initial_fen else chess.Board()
-			history = [BoardState(board)]
 			for uci in snapshot.moves:
 				board.push_uci(uci)
-				history.append(BoardState(board))
 		except (ValueError, chess.InvalidMoveError, chess.IllegalMoveError) as error:
 			raise ValueError("Online snapshot contains an invalid server move history") from error
 		if board.fen() != snapshot.fen:
 			raise ValueError("Online snapshot FEN does not match its server move history")
-		previous_index = (
-			len(self._online_history) - 1
-			if self._online_history_cursor is None
-			else self._online_history_cursor
-		)
-		previous_prefix = self._online_moves[:previous_index]
-		previous_fen = self._board.fen
-		self._online_history = history
+		target_fen = displayed_fen or snapshot.fen
 		self._online_moves = tuple(snapshot.moves)
 		self._online_initial_fen = initial_fen
 		self._online_history_game_id = snapshot.game_id
-		if self._online_history_cursor is not None:
-			self._online_history_cursor = min(self._online_history_cursor, len(history) - 1)
-			self._board = history[self._online_history_cursor]
-		else:
-			self._board = history[-1]
-		displayed_index = (
-			len(history) - 1
-			if self._online_history_cursor is None
-			else self._online_history_cursor
-		)
-		displayed_changed = (
-			previous_index != displayed_index
-			or previous_fen != self._board.fen
-			or previous_prefix != self._online_moves[:displayed_index]
-		)
+		self._board = self._online_board_for_fen(target_fen)
 		self._online_revision = snapshot.revision
-		if displayed_changed:
+		if previous_fen != self._board.fen:
 			self._move_origin = None
 			self._notify_position_changed()
 		return True
+
+	def _online_board_for_fen(self, fen: str) -> BoardState:
+		board = chess.Board(self._online_initial_fen) if self._online_initial_fen else chess.Board()
+		if board.fen() == fen:
+			return BoardState(board)
+		for uci in self._online_moves:
+			board.push_uci(uci)
+			if board.fen() == fen:
+				return BoardState(board)
+		raise ValueError("Displayed online position is not in the confirmed server history")
 
 	@_controller_locked
 	def finish_online_game(self, game_id: str, server_status: str) -> None:
@@ -618,28 +597,8 @@ class ChessController:
 		return move
 
 	def _navigate_online_history(self, delta: int) -> MoveRecord | None:
-		if not self._online_history:
-			return None
-		current = (
-			len(self._online_history) - 1
-			if self._online_history_cursor is None
-			else self._online_history_cursor
-		)
-		target = min(len(self._online_history) - 1, max(0, current + delta))
-		if target == current:
-			return None
-		if delta < 0:
-			move = self._online_history[current].last_move
-			self._online_history_cursor = target
-		else:
-			move = self._online_history[target].last_move
-			self._online_history_cursor = None if target == len(self._online_history) - 1 else target
-		self._board = self._online_history[target]
-		if move is not None:
-			self._selected_square = move.from_square if delta < 0 else move.to_square
-		self._move_origin = None
-		self._notify_position_changed()
-		return move
+		"""Online navigation belongs to OnlineGamePositionSource, never the controller."""
+		return None
 
 	@_controller_locked
 	def get_move_history(self) -> list[MoveRecord]:

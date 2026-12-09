@@ -24,7 +24,9 @@ def plan_move_sounds(
 	"""Plan semantic cues for validated moves without speaking or playing audio."""
 	if not moves or not preferences.enabled:
 		return ()
-	if context.origin is FeedbackOrigin.LIVE and (not context.confirmed or context.pinned):
+	if context.origin in {FeedbackOrigin.LIVE, FeedbackOrigin.CATCH_UP} and (
+		not context.confirmed or context.pinned
+	):
 		return ()
 	if context.origin in {FeedbackOrigin.LIVE, FeedbackOrigin.ENGINE_MOVE, FeedbackOrigin.CATCH_UP}:
 		allowed = True

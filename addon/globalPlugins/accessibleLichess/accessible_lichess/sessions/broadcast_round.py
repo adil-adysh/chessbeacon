@@ -50,6 +50,7 @@ class BroadcastRoundSnapshot:
 	revision: int
 	state: BroadcastRoundConnectionState
 	retry_available: bool
+	authoritative_corrections: frozenset[str] = frozenset()
 
 
 class BroadcastRoundSession:
@@ -89,6 +90,7 @@ class BroadcastRoundSession:
 		self._resync_in_flight = False
 		self._resync_timer: ScheduledCall | None = None
 		self._last_resync_at: float | None = None
+		self._correction_revisions: dict[str, int] = {}
 
 	def snapshot(self) -> BroadcastRoundSnapshot:
 		with self._lock:
@@ -99,6 +101,9 @@ class BroadcastRoundSession:
 				self._revision,
 				self._state,
 				self._retry_available,
+				frozenset(
+					game_id for game_id in self._correction_revisions if game_id in self._games
+				),
 			)
 
 	def clock_reading(self, game_id: str):
@@ -254,6 +259,10 @@ class BroadcastRoundSession:
 			self._revision += 1
 			accepted = replace(game, revision=self._revision)
 			self._games[game_id] = accepted
+			if allow_correction and previous is not None:
+				self._correction_revisions[game_id] = accepted.revision
+			else:
+				self._correction_revisions.pop(game_id, None)
 			self._update_clock_locked(accepted, previous, None)
 			self._state = BroadcastRoundConnectionState.CONNECTED
 			self._retry_available = False
@@ -279,6 +288,7 @@ class BroadcastRoundSession:
 					self._revision += 1
 					accepted = replace(game, revision=self._revision)
 					self._games[game_id] = accepted
+					self._correction_revisions.pop(game_id, None)
 					self._update_clock_locked(accepted, previous, event)
 					self._state = BroadcastRoundConnectionState.CONNECTED
 					self._retry_available = False
@@ -489,6 +499,7 @@ class BroadcastRoundSession:
 						continue
 					self._revision += 1
 					self._games[game_id] = replace(confirmed, revision=self._revision)
+					self._correction_revisions[game_id] = self._revision
 			self._arm_resync_locked()
 			snapshot = self._publish_locked()
 		self._notify(snapshot)
@@ -545,6 +556,11 @@ class BroadcastRoundSession:
 			self._revision,
 			self._state,
 			self._retry_available,
+			frozenset(
+				game_id
+				for game_id in self._correction_revisions
+				if game_id in self._games
+			),
 		)
 
 	def _notify(self, snapshot: BroadcastRoundSnapshot) -> None:
