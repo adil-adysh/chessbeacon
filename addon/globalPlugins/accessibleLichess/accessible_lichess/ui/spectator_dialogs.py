@@ -159,52 +159,55 @@ def _announce_browser_status(
 	)
 
 
+def _move_sound_event_id(
+	source: str, game_id: str, ply: int, starting_fen: str, move: MoveRecord
+) -> str:
+	position_id = hashlib.sha256(BoardState(starting_fen).fen.encode("utf-8")).hexdigest()[:16]
+	return f"{source}:{game_id}:ply:{ply}:{move.uci}:{position_id}"
+
+
 def _move_sound_event_ids(
 	source: str, game_id: str, starting_ply: int, starting_fen: str, moves: tuple[MoveRecord, ...]
 ) -> tuple[str, ...]:
 	board = BoardState(starting_fen)
 	event_ids = []
 	for index, move in enumerate(moves, start=1):
-		position_id = hashlib.sha256(board.fen.encode("utf-8")).hexdigest()[:16]
-		event_ids.append(
-			f"{source}:{game_id}:ply:{starting_ply + index}:{move.uci}:{position_id}"
-		)
+		event_ids.append(_move_sound_event_id(source, game_id, starting_ply + index, board.fen, move))
 		board.push_uci(move.uci)
 	return tuple(event_ids)
 
 
-def _public_spectator_move_records(
+def _public_spectator_move_updates(
 	previous: SpectatorSnapshot, accepted: tuple[SpectatorSnapshot, ...]
-) -> tuple[MoveRecord, ...]:
+) -> tuple[tuple[MoveRecord, int, str, str], ...]:
 	latest = accepted[-1]
 	if latest.history_moves[: len(previous.history_moves)] == previous.history_moves:
 		new_moves = latest.history_moves[len(previous.history_moves):]
 		if new_moves:
 			board = BoardState(previous.fen)
 			try:
-				records = tuple(board.push_uci(uci) for uci in new_moves)
+				updates = []
+				for index, uci in enumerate(new_moves, start=1):
+					fen_before = board.fen
+					updates.append((board.push_uci(uci), previous.turns + index, fen_before, board.fen))
 			except ValueError:
-				records = ()
-			if records and board.fen == BoardState(latest.fen).fen:
-				return records
+				updates = []
+			if updates and board.fen == BoardState(latest.fen).fen:
+				return tuple(updates)
 
-	board = BoardState(previous.fen)
-	records = []
+	updates = []
 	position = previous
 	for snapshot in accepted:
 		if snapshot.turns == position.turns + 1 and snapshot.last_move:
+			board = BoardState(position.fen)
 			try:
 				record = board.push_uci(snapshot.last_move)
 			except ValueError:
 				record = None
 			if record is not None and board.fen == BoardState(snapshot.fen).fen:
-				records.append(record)
-			else:
-				board = BoardState(snapshot.fen)
-		else:
-			board = BoardState(snapshot.fen)
+				updates.append((record, snapshot.turns, position.fen, board.fen))
 		position = snapshot
-	return tuple(records)
+	return tuple(updates)
 
 
 def _restore_modal_focus(owner: wx.Window, initiating: wx.Window | None, fallback: wx.Window) -> None:
@@ -1118,7 +1121,14 @@ class WatchGameDialog(wx.Dialog):
 			analysis_mode = getattr(
 				getattr(self, "_analysis_mode_state", None), "mode", InteractionMode.VIEW
 			) is InteractionMode.ANALYZE
-			records = _public_spectator_move_records(previous, accepted_batch) if previous is not None else ()
+			updates = _public_spectator_move_updates(previous, accepted_batch) if previous is not None else ()
+			if (
+				not updates
+				or updates[-1][1] != latest.turns
+				or updates[-1][3] != BoardState(latest.fen).fen
+			):
+				updates = ()
+			records = tuple(update[0] for update in updates)
 			if self._sound_feedback is not None and previous is not None and records:
 				self._sound_feedback.moves(
 					self._speech_session_id,
@@ -1130,8 +1140,9 @@ class WatchGameDialog(wx.Dialog):
 					),
 					confirmed=True,
 					pinned=not was_displaying_live and not analysis_mode,
-					move_ids=_move_sound_event_ids(
-						"spectator", latest.game_id, previous.turns, previous.fen, records
+					move_ids=tuple(
+						_move_sound_event_id("spectator", latest.game_id, ply, fen_before, move)
+						for move, ply, fen_before, _fen_after in updates
 					),
 				)
 			self._defer_live_render = True
@@ -1166,7 +1177,7 @@ class WatchGameDialog(wx.Dialog):
 			else:
 				move = self._display_last_move()
 				if analysis_mode:
-					move_text = records[-1].san if records else None
+					move_text = records[-1].san if records and updates[-1][1] == latest.turns else None
 				else:
 					move_text = describe_move(move) if move is not None else (latest.last_move or None)
 				announcement = plan_spectator_live_announcement(

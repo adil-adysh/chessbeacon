@@ -757,8 +757,18 @@ def test_public_spectator_announces_and_sounds_latest_move_during_analysis(monke
 	nf3.push_uci("g1f3")
 	nc6 = BoardState(nf3.fen)
 	nc6.push_uci("b8c6")
-	d4 = BoardState(nc6.fen)
-	d4.push_uci("d2d4")
+	gap_position = BoardState(nc6.fen)
+	gap_position.push_uci("f1b5")
+	latest_a6 = BoardState(gap_position.fen)
+	latest_a6.push_uci("a7a6")
+	ba4 = BoardState(latest_a6.fen)
+	ba4.push_uci("b5a4")
+	nf6 = BoardState(ba4.fen)
+	nf6.push_uci("g8f6")
+	castle = BoardState(nf6.fen)
+	castle.push_uci("e1g1")
+	policy_position = BoardState(castle.fen)
+	policy_position.push_uci("d7d6")
 	first = SpectatorSnapshot(
 		"public01", e4.fen, start_fen, 1, "started", "e2e4", False,
 		SpectatorPlayer(name="White"), SpectatorPlayer(name="Black"), "standard", "blitz", False,
@@ -770,12 +780,12 @@ def test_public_spectator_announces_and_sounds_latest_move_during_analysis(monke
 		None, None, 2,
 	)
 	intermediate = SpectatorSnapshot(
-		"public01", nf3.fen, start_fen, 3, "started", "g1f3", False,
+		"public01", gap_position.fen, start_fen, 5, "started", "f1b5", False,
 		SpectatorPlayer(name="White"), SpectatorPlayer(name="Black"), "standard", "blitz", False,
 		None, None, 3,
 	)
 	catchup = SpectatorSnapshot(
-		"public01", nc6.fen, start_fen, 4, "started", "b8c6", False,
+		"public01", latest_a6.fen, start_fen, 6, "started", "a7a6", False,
 		SpectatorPlayer(name="White"), SpectatorPlayer(name="Black"), "standard", "blitz", False,
 		None, None, 4,
 	)
@@ -904,16 +914,31 @@ def test_public_spectator_announces_and_sounds_latest_move_during_analysis(monke
 
 	dlg.stream.snapshots.extend((intermediate, catchup))
 	spectator_dialogs.WatchGameDialog._poll_stream(dlg, None)
-	assert cursor.view.fen == nc6.fen
-	assert spoken == ["Black played e5.", "Black played Nc6."]
+	assert cursor.view.fen == latest_a6.fen
+	assert spoken == ["Black played e5.", "Black played a6."]
 	assert len(sink.events) == 2
-	assert ":ply:4:b8c6:" in sink.events[-1][0].event_id
+	assert ":ply:6:a7a6:" in sink.events[-1][0].event_id
+
+	gap_end = SpectatorSnapshot(
+		"public01", ba4.fen, start_fen, 7, "started", "b5a4", False,
+		SpectatorPlayer(name="White"), SpectatorPlayer(name="Black"), "standard", "blitz", False,
+		None, None, 5,
+	)
+	latest_after_gap = SpectatorSnapshot(
+		"public01", castle.fen, start_fen, 9, "started", "e1g1", False,
+		SpectatorPlayer(name="White"), SpectatorPlayer(name="Black"), "standard", "blitz", False,
+		None, None, 6,
+	)
+	dlg.stream.snapshots.extend((gap_end, latest_after_gap))
+	spectator_dialogs.WatchGameDialog._poll_stream(dlg, None)
+	assert spoken == ["Black played e5.", "Black played a6."]
+	assert len(sink.events) == 2
 
 	analysis_allowed[0] = False
 	policy_update = SpectatorSnapshot(
-		"public01", d4.fen, start_fen, 5, "started", "d2d4", False,
+		"public01", policy_position.fen, start_fen, 10, "started", "d7d6", False,
 		SpectatorPlayer(name="White"), SpectatorPlayer(name="Black"), "standard", "blitz", False,
-		None, None, 5,
+		None, None, 7,
 	)
 	dlg.stream.snapshots.append(policy_update)
 	spectator_dialogs.WatchGameDialog._poll_stream(dlg, None)
