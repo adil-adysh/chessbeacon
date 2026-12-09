@@ -79,11 +79,11 @@
 - Compose the actual `OnlineGameSession`, `OnlineGamePositionSource`, `BoardWorkspaceSession`, and current workspace polling adapter.
 - Feed deterministic server snapshots and reconnect events through their existing public APIs.
 
-- [ ] **Step 1: Write a failing sequence** covering queued revisions, pinned history, reconnect, pending move confirmation/rejection, source replacement and terminal backlog.
-- [ ] **Step 2: Assert** each displayed board/history pair comes from one snapshot; pinned cursors wait for a revision containing their ply; rejected moves preserve authoritative state; closed workspaces reject late events.
-- [ ] **Step 3: Run** the new test and existing online-session/source/controller tests to identify the exact failing boundary.
-- [ ] **Step 4: Fix** only reproduced defects using a test-first correction.
-- [ ] **Step 5: Commit** the online integration sequence.
+- [x] **Step 1: Write a failing sequence** covering queued revisions, pinned history, reconnect, pending move confirmation/rejection, source replacement and terminal backlog.
+- [x] **Step 2: Assert** each displayed board/history pair comes from one snapshot; pinned cursors wait for a revision containing their ply; rejected moves preserve authoritative state; closed workspaces reject late events.
+- [x] **Step 3: Run** the new test and existing online-session/source/controller tests to identify the exact failing boundary.
+- [x] **Step 4: Fix** no production defect was reproduced.
+- [x] **Step 5: Commit** the online integration sequence.
 
 ### Task 4: Offline and PGN operation-sequence parity
 
