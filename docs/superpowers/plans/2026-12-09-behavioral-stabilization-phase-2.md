@@ -44,6 +44,7 @@
 | CB-24 | Missing regression coverage / behavioral inconsistency | Navigation feedback paths are adapter-specific; test move entered/undone wording, color, resulting position, sound, and focus across source types. |
 | CB-25 | Confirmed lifecycle gap | Sound events include workspace identity, but coordinator/sink offer no per-workspace invalidation and queued events read preferences captured at enqueue time. |
 | CB-26 | Confirmed implementation defect candidate | Spectator render path uses absence of a last-move record as a starting-position signal; reproduce with a non-initial confirmed FEN and incomplete history. |
+| CB-33 | Confirmed terminal clock defect | `BroadcastRoundSession._update_clock_locked` finished completed games before applying final clock values and history ply included with the authoritative result. Reproduced with a final broadcast move carrying `%clk` annotations. |
 | CB-01â€“14 | Mostly already corrected; CB-10/12 partial | Revalidate previous report residuals and regression evidence; do not reopen fixed items absent a new failure. |
 
 ## Prioritized Tasks
@@ -135,7 +136,7 @@
 
 - [x] Revisit prior CB-01â€“14 residuals and document the previous report's remaining engine, offline/PGN ownership, accessibility, and failure-isolation limits without claiming a full re-audit.
 - [x] Verify official current game-stream delay and broadcast-stream PGN semantics from the Lichess API spec; no authenticated or mutating API request was made.
-- [ ] Build a broader production-components headless integration harness; this phase adds deterministic source/session/UI-adapter regressions, not a general harness.
-- [x] Run full pytest, Ruff, architecture, Pyright, `git diff --check`, SCons and package validation with the final sound regressions (1,528 passed, 3 skipped; SCons/package passed after the production lifecycle change).
+- [x] Build a test-only production-components headless harness for source/session/workspace/analysis/feedback event sequences; retain wx polling and NVDA focus/speech validation as separate adapter/runtime checks.
+- [x] Run full pytest, Ruff, architecture, Pyright, `git diff --check`, SCons and package validation with the final integration regressions (1,534 passed, 3 skipped; package validation passed).
 - [x] Link the prior NVDA acceptance checklist and record the limited installed runtime smoke check (main-menu gesture only; no game board or updated archive).
 - [x] Review `git diff --check`, commit the verified work to the authorized current `main` checkout, and report branch/commit; push only if separately requested.

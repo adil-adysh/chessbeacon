@@ -26,7 +26,7 @@ from globalPlugins.accessibleLichess.accessible_lichess.sessions.spectator impor
 	spectator_history_from_broadcast,
 )
 
-from tests.support.headless_workspace import HeadlessWorkspaceHarness
+from tests.support.headless_workspace import HeadlessWorkspaceHarness, ManualMonotonic
 
 
 class _StreamService:
@@ -65,7 +65,10 @@ def test_broadcast_correction_and_delayed_workspace_consumer_stays_coherent() ->
 		result="1-0",
 	)
 
-	round_session = BroadcastRoundSession(lambda *_args: _StreamService())
+	round_session = BroadcastRoundSession(
+		lambda *_args: _StreamService(),
+		clock=ManualMonotonic(),
+	)
 	generation = round_session.open_round(object(), "round001", account_id="spectator")
 	accepted_initial = round_session.apply_confirmed_game(initial)
 	assert accepted_initial is not None

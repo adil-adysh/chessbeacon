@@ -106,9 +106,9 @@
 - Modify: `docs/superpowers/plans/2026-12-09-behavioral-stabilization-phase-2.md`
 - Modify: `docs/behavioral_stabilization_phase_2_report.md`
 
-- [ ] Run `python -m pytest -q` and record exact passes/skips.
-- [ ] Run `python -m ruff check addon/globalPlugins/accessibleLichess tests scripts`.
-- [ ] Run `python scripts/check_architecture.py` and application Pyright.
-- [ ] Run `scons` and `python scripts/validate_addon_package.py` if production files changed.
-- [ ] Record event-sequence scope, any remaining source/adapter gaps, package evidence and manual NVDA limitations; do not infer runtime acceptance from headless tests.
-- [ ] Review `git diff --check`, commit verified work to the authorized current `main` checkout, and do not push unless separately requested.
+- [x] Run `python -m pytest -q` and record exact passes/skips (1,534 passed, 3 skipped).
+- [x] Run `python -m ruff check addon/globalPlugins/accessibleLichess tests scripts` (all checks passed).
+- [x] Run `python scripts/check_architecture.py` and application Pyright (boundaries passed; 0 errors/warnings/informations).
+- [x] Run `scons` and `python scripts/validate_addon_package.py` after the production clock correction (both passed).
+- [x] Record event-sequence scope, remaining source/adapter gaps, package evidence and manual NVDA limitations in the Phase 2 report; no runtime acceptance is inferred from headless tests.
+- [x] Review `git diff --check` and commit verified work to the authorized current `main` checkout; do not push unless separately requested.
