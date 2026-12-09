@@ -67,6 +67,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		self._sound_sink = NVDAWaveSoundSink(
 			Path(__file__).parent / "sounds" / "chessbeacon",
 			Path(__file__).parent / "sounds" / "packs",
+			preferences_provider=self._sound_preferences.current,
 		)
 		self._sound_feedback = SoundFeedbackService(SoundCoordinator(self._sound_sink), self._sound_preferences)
 		self._diagnostics = LoggingDiagnosticSink()

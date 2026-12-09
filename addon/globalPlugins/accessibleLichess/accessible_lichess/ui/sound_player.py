@@ -5,9 +5,10 @@ import struct
 import threading
 import wave
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 
-from ..application.sound_events import SoundCue, SoundEvent
+from ..application.sound_events import SoundCue, SoundEvent, SoundPreferences
 from .sound_assets import SoundAssetResolver
 
 
@@ -31,6 +32,7 @@ class NVDAWaveSoundSink:
 		custom_pack_root: Path,
 		*,
 		player_factory: WavePlayerFactory | None = None,
+		preferences_provider: Callable[[], SoundPreferences] | None = None,
 		queue_limit: int = 8,
 	):
 		if queue_limit < 1:
@@ -38,6 +40,7 @@ class NVDAWaveSoundSink:
 		self._bundled_root = Path(bundled_root)
 		self._custom_pack_root = Path(custom_pack_root)
 		self._player_factory = player_factory or _nvda_player_factory
+		self._preferences_provider = preferences_provider
 		self._asset_resolver = SoundAssetResolver()
 		self._queue: queue.Queue[tuple[SoundEvent, float] | None] = queue.Queue(maxsize=queue_limit)
 		self._lock = threading.Lock()
@@ -121,6 +124,19 @@ class NVDAWaveSoundSink:
 			with self._lock:
 				if event.workspace_id in self._cancelled_workspaces:
 					continue
+			if self._preferences_provider is not None:
+				try:
+					preferences = self._preferences_provider()
+				except (KeyError, TypeError, ValueError):
+					continue
+				if not preferences.enabled or preferences.volume == 0:
+					continue
+				event = replace(
+					event,
+					theme=preferences.theme,
+					custom_pack_path=preferences.custom_pack_path,
+				)
+				volume = preferences.volume
 			path = self._asset_path(event)
 			if path is None:
 				continue

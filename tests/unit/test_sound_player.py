@@ -4,7 +4,11 @@ import struct
 import threading
 import wave
 
-from globalPlugins.accessibleLichess.accessible_lichess.application.sound_events import SoundCue, SoundEvent
+from globalPlugins.accessibleLichess.accessible_lichess.application.sound_events import (
+	SoundCue,
+	SoundEvent,
+	SoundPreferences,
+)
 from globalPlugins.accessibleLichess.accessible_lichess.ui.sound_player import NVDAWaveSoundSink, _scale_pcm16
 
 from scripts.generate_chess_sounds import generate
@@ -128,6 +132,37 @@ def test_closed_workspace_discards_queued_and_late_sound_events(tmp_path) -> Non
 	finally:
 		release.set()
 		sink.close()
+
+
+def test_queued_sound_uses_current_preferences_when_playback_begins(tmp_path) -> None:
+	generate(tmp_path / "bundled")
+	started = threading.Event()
+	release = threading.Event()
+	players = []
+	preferences = [SoundPreferences(volume=1.0)]
+
+	class BlockingPlayer(FakePlayer):
+		def idle(self):
+			started.set()
+			release.wait(1.0)
+
+	sink = NVDAWaveSoundSink(
+		tmp_path / "bundled",
+		tmp_path / "custom",
+		player_factory=lambda *args: players.append(BlockingPlayer(*args)) or players[-1],
+		preferences_provider=lambda: preferences[0],
+		queue_limit=2,
+	)
+	try:
+		sink.play(SoundEvent("active", "workspace-1", SoundCue.MOVE), 1.0)
+		assert started.wait(1.0)
+		sink.play(SoundEvent("queued", "workspace-1", SoundCue.CAPTURE), 1.0)
+		preferences[0] = SoundPreferences(enabled=False, volume=0.0)
+	finally:
+		release.set()
+		sink.close()
+
+	assert len(players) == 1
 
 
 def test_pcm_volume_scaling_keeps_silence_and_clips_valid_samples() -> None:

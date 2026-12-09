@@ -123,7 +123,8 @@
 - [x] Verify typed/shortcut/native engine-line wording and variation sound origin at the workspace and spectator dialog presenter boundaries using deterministic command outcomes.
 - [ ] Verify branch navigation and engine-line feedback from real workspace results, focus restoration, sound preferences across source adapters, and installed NVDA speech behavior.
 - [x] Add workspace cancellation to queued sound events and reject late callbacks after workspace close.
-- [ ] Re-read preference changes at playback and safely interrupt active NVDA audio if supported; current sound events retain preference snapshot and active playback is not interrupted.
+- [x] Re-read sound preferences when queued playback begins; an integration regression verifies queued cues are dropped after mute.
+- [ ] Verify queued theme/volume changes and determine whether active NVDA audio can be interrupted safely; active playback is not currently interrupted.
 - [x] Test queued sound removal, late-event rejection, queue saturation and result priority with fake players; close-during-active playback and playback failures remain unverified.
 - [ ] Run all command, workspace, feedback, and audio tests.
 
@@ -134,6 +135,6 @@
 - [x] Revisit prior CB-01â€“14 residuals and document the previous report's remaining engine, offline/PGN ownership, accessibility, and failure-isolation limits without claiming a full re-audit.
 - [x] Verify official current game-stream delay and broadcast-stream PGN semantics from the Lichess API spec; no authenticated or mutating API request was made.
 - [ ] Build a broader production-components headless integration harness; this phase adds deterministic source/session/UI-adapter regressions, not a general harness.
-- [x] Run full pytest, Ruff, architecture, Pyright, SCons and package validation after the final parity/retry/clock changes; record exact skips and manual NVDA limitations (1,503 passed, 3 skipped).
+- [x] Run full pytest, Ruff, architecture, Pyright, SCons and package validation after the final parity/retry/clock/sound changes; record exact skips and manual NVDA limitations (1,504 passed, 3 skipped).
 - [x] Link the exact prior NVDA acceptance checklist and explicitly state actual installed runtime behavior was not exercised.
 - [x] Review `git diff --check`, commit the verified work to the authorized current `main` checkout, and report branch/commit; push only if separately requested.
