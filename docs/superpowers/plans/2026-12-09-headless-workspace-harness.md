@@ -94,11 +94,11 @@
 **Interfaces:**
 - Uses the same Task 1 command and event recorders, with source-specific production sessions and navigation ports.
 
-- [ ] **Step 1: Write failing parameterized tests** for previous/next, first/latest, board inspection, last-move feedback and close across offline and PGN sources.
-- [ ] **Step 2: Exercise** typed commands and matching board keyboard gestures through the production parser/mapping, then compare semantic result, source/display position and feedback; ensure PGN remains read-only.
-- [ ] **Step 3: Run** the sequence tests and existing offline/PGN/session/controller tests.
-- [ ] **Step 4: Fix** only reproduced discrepancies at the shared application boundary, retaining source-specific policy.
-- [ ] **Step 5: Commit** the local-source sequence and parity tests.
+- [x] **Step 1: Write failing parameterized tests** for source and branch previous/next, PGN first/latest, board inspection, last-move presentation and close across offline and PGN sources.
+- [x] **Step 2: Exercise** typed parser commands, semantic workspace commands and matching board keyboard gestures; compare source/display state and feedback. PGN stays read-only, while offline analysis preserves its live source position.
+- [x] **Step 3: Run** the sequence tests and existing offline/PGN/session/controller tests (159 passed, 1 skipped).
+- [x] **Step 4: Fix** no production discrepancy was reproduced.
+- [x] **Step 5: Commit** the local-source sequence and parity tests.
 
 ### Task 5: Evidence, report and final validation
 
