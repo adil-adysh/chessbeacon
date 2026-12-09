@@ -114,6 +114,8 @@ def test_parse_broadcast_pgn_extracts_game_identity_position_and_move_history() 
 	snapshot = module.broadcast_game_snapshot(game)
 	assert snapshot.turns == 3
 	assert snapshot.fen == game.fen
+	assert snapshot.history_fens == game.fens
+	assert snapshot.history_moves == game.uci_moves
 	assert snapshot.white.name == "Player One"
 	assert snapshot.last_move == "g1f3"
 

@@ -309,6 +309,8 @@ def broadcast_game_snapshot(game: BroadcastGame) -> SpectatorSnapshot:
 		white_centiseconds=game.white_clock_centiseconds,
 		black_centiseconds=game.black_clock_centiseconds,
 		revision=game.revision,
+		history_fens=game.fens,
+		history_moves=game.uci_moves,
 	)
 
 

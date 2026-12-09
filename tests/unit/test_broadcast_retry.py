@@ -511,6 +511,90 @@ def test_broadcast_viewer_replays_skipped_correction_before_later_normal_update(
 	]
 
 
+def test_broadcast_viewer_reconciles_skipped_correction_before_new_move_feedback():
+	from accessible_lichess.application.sound_events import FeedbackOrigin
+	from accessible_lichess.lichess.broadcasts import broadcast_game_snapshot, parse_broadcast_pgn
+	from accessible_lichess.lichess.spectator_stream import SpectatorSession
+	from accessible_lichess.sessions.broadcast_round import BroadcastRoundSession
+	from accessible_lichess.sessions.spectator import SpectatorCursor
+
+	url = "https://lichess.org/broadcast/event/round001/game0001"
+	def game(moves: str) -> object:
+		return parse_broadcast_pgn(
+			f'[Event "Round"]\n[GameURL "{url}"]\n[White "A"]\n[Black "B"]\n[Result "*"]\n\n'
+			f"{moves} *\n"
+		)
+
+	class Service:
+		def start(self):
+			pass
+
+		def close(self, join_timeout=1.0):
+			pass
+
+		def drain_events(self, limit=256):
+			return ()
+
+	base = game("1. e4 e5")
+	correction = game("1. d4")
+	continued = game("1. d4 d5")
+	round_session = BroadcastRoundSession(lambda *_args: Service())
+	round_session.open_round(object(), "round001", account_id="user1")
+	accepted_base = round_session.apply_confirmed_game(base)
+	accepted_correction = round_session.apply_confirmed_game(correction, allow_correction=True)
+	assert accepted_base is not None and accepted_correction is not None
+	round_snapshot = round_session.apply_stream_events(
+		(SimpleNamespace(kind="game", game=continued),),
+		generation=1,
+	)
+	latest = round_snapshot.games["game0001"]
+
+	announcements = []
+	sounds = []
+	dlg = spectator_dialogs.WatchGameDialog.__new__(spectator_dialogs.WatchGameDialog)
+	dlg._broadcast_mode = True
+	dlg._closing = False
+	dlg.session = SpectatorSession("game0001")
+	dlg.cursor = SpectatorCursor("game0001")
+	dlg._broadcast_session = round_session
+	dlg._last_snapshot = None
+	dlg._speech_session_id = "broadcast-viewer"
+	dlg._spectator_history = None
+	dlg._pgn_text = ""
+	dlg._time_control = None
+	dlg.status_info = sys.modules["wx"].StaticText()
+	dlg._ensure_position_source = lambda: None
+	dlg._is_displaying_live_source = lambda: True
+	dlg._render_position = lambda: None
+	dlg._update_game_info = lambda _snapshot: None
+	dlg._update_history_controls = lambda: None
+	dlg._announce = lambda text, **_kwargs: announcements.append(text)
+	dlg._sound_feedback = SimpleNamespace(
+		moves=lambda _workspace, moves, **kwargs: sounds.append((moves, kwargs["origin"])),
+		cue=lambda *_args, **_kwargs: None,
+	)
+	spectator_dialogs.WatchGameDialog.apply_broadcast_game(dlg, accepted_base)
+	announcements.clear()
+	sounds.clear()
+
+	spectator_dialogs.WatchGameDialog._apply_broadcast_round_snapshot(
+		dlg,
+		round_snapshot.generation,
+		latest,
+		round_snapshot.correction_games["game0001"],
+		round_snapshot.correction_revisions["game0001"],
+	)
+
+	assert dlg._last_snapshot.fen == latest.fen
+	assert dlg.cursor.validated_history().moves == latest.uci_moves
+	assert len(announcements) == 1
+	assert "d5" in announcements[0]
+	assert len(sounds) == 1
+	assert tuple(move.uci for move in sounds[0][0]) == ("d7d5",)
+	assert sounds[0][1] is FeedbackOrigin.LIVE
+	assert dlg.cursor.view.fen == broadcast_game_snapshot(latest).fen
+
+
 def test_history_retry_is_scheduled_by_poll_timer_without_another_stream_event(monkeypatch):
 	from globalPlugins.accessibleLichess.accessible_lichess.lichess.spectator_stream import (
 		SpectatorConnectionState,
@@ -984,6 +1068,282 @@ def test_typed_last_move_command_matches_spectator_keyboard_query():
 
 	assert accepted is True
 	assert spoken == ["last move"]
+
+
+def test_online_poll_applies_queued_revisions_against_pinned_source_projection(monkeypatch):
+	from accessible_lichess.application.position_sources import OnlineGamePositionSource
+	from accessible_lichess.controller.controller import ChessController
+	from accessible_lichess.lichess.models import MoveSubmissionState
+	from accessible_lichess.lichess.online_session import OnlineGameSession
+	monkeypatch.setitem(sys.modules, "config", SimpleNamespace(conf={}))
+	from accessible_lichess.ui import workspace_dialog
+
+	class API:
+		def post(self, _path):
+			return b""
+
+	class QueueStream:
+		terminal_reason = None
+
+		def __init__(self, snapshots):
+			self.snapshots = list(snapshots)
+
+		def get_snapshot(self, timeout=0):
+			return self.snapshots.pop(0) if self.snapshots else None
+
+	controller = ChessController()
+	controller.begin_online_game("game-1")
+	session = OnlineGameSession(API(), "me", controller, monotonic=lambda: 100.0)
+	session.apply_event({
+		"type": "gameFull",
+		"id": "game-1",
+		"rated": True,
+		"variant": {"key": "standard"},
+		"clock": {"initial": 300, "increment": 2},
+		"white": {"id": "me", "name": "Local"},
+		"black": {"id": "opponent", "name": "Other"},
+		"state": {"moves": "", "wtime": 300000, "btime": 300000, "status": "started"},
+	})
+	initial = session.snapshot
+	assert initial is not None
+	assert controller.apply_online_snapshot(initial)
+	session.submit_move("e2e4")
+	session.apply_event({"type": "gameState", "moves": "e2e4", "wtime": 299000, "btime": 300000, "status": "started"})
+	first = session.snapshot
+	session.apply_event({"type": "gameState", "moves": "e2e4 e7e5", "wtime": 299000, "btime": 299000, "status": "started"})
+	latest = session.snapshot
+	source = OnlineGamePositionSource(session, game_id="game-1")
+	assert source.previous_position()
+	assert source.previous_position()
+	assert source.history_state.current_index == 0
+
+	applied = []
+	pending_announcements = []
+	original_apply = controller.apply_online_snapshot
+	def capture_apply(snapshot, *, displayed_fen=None):
+		applied.append((snapshot.revision, displayed_fen))
+		return original_apply(snapshot, displayed_fen=displayed_fen)
+	controller.apply_online_snapshot = capture_apply
+	dlg = workspace_dialog.ChessDialog.__new__(workspace_dialog.ChessDialog)
+	dlg._online_closed = False
+	dlg._account_events = None
+	dlg._game_session = session
+	dlg._game_stream = QueueStream((first, latest))
+	dlg._position_source = source
+	dlg.controller = controller
+	dlg.online_clock = sys.modules["wx"].StaticText()
+	dlg._format_online_clock = lambda: "clock"
+	dlg._clock_warnings = SimpleNamespace(warning=lambda *_args: None)
+	dlg._last_game_connection = session.state
+	dlg._last_account_connection = None
+	dlg._last_online_snapshot = initial
+	dlg._last_online_update_state = workspace_dialog.ChessDialog._online_game_update_state(initial)
+	dlg._online_event_revision = 0
+	dlg._sound_feedback = None
+	dlg._announce = lambda *_args, **_kwargs: None
+	dlg._announce_connection = lambda *_args, **_kwargs: None
+	dlg._announce_pending_move = lambda item: pending_announcements.append(item.state)
+	dlg._announce_online_moves = lambda *_args, **_kwargs: None
+	dlg._render_all = lambda: None
+	dlg._update_online_game_controls = lambda: None
+
+	workspace_dialog.ChessDialog._poll_online(dlg, None)
+
+	assert applied == [(first.revision, initial.fen), (latest.revision, initial.fen)]
+	assert controller.fen == initial.fen
+	assert source.current_position.fen == initial.fen
+	assert source.history_state.live_index == len(latest.moves)
+	assert source.history_state.current_index == 0
+	assert source.move_writable is False
+	assert session.pending_move.state is MoveSubmissionState.CONFIRMED
+	assert pending_announcements == [MoveSubmissionState.CONFIRMED]
+	source.close()
+
+
+def test_online_poll_discards_queued_snapshot_after_source_replacement(monkeypatch):
+	from accessible_lichess.application.position_sources import OnlineGamePositionSource
+	from accessible_lichess.controller.controller import ChessController
+	from accessible_lichess.lichess.online_session import OnlineGameSession
+	monkeypatch.setitem(sys.modules, "config", SimpleNamespace(conf={}))
+	from accessible_lichess.ui import workspace_dialog
+
+	class API:
+		def post(self, _path):
+			return b""
+
+	class QueueStream:
+		terminal_reason = None
+
+		def __init__(self, snapshots):
+			self.snapshots = list(snapshots)
+
+		def get_snapshot(self, timeout=0):
+			return self.snapshots.pop(0) if self.snapshots else None
+
+	def start_game(controller, game_id):
+		controller.begin_online_game(game_id)
+		session = OnlineGameSession(API(), "me", controller, monotonic=lambda: 100.0)
+		session.apply_event({
+			"type": "gameFull",
+			"id": game_id,
+			"rated": True,
+			"variant": {"key": "standard"},
+			"clock": {"initial": 300, "increment": 2},
+			"white": {"id": "me", "name": "Local"},
+			"black": {"id": "opponent", "name": "Other"},
+			"state": {"moves": "", "wtime": 300000, "btime": 300000, "status": "started"},
+		})
+		return session
+
+	controller = ChessController()
+	session = start_game(controller, "game-1")
+	initial = session.snapshot
+	assert initial is not None and controller.apply_online_snapshot(initial)
+	session.apply_event({"type": "gameState", "moves": "e2e4", "wtime": 299000, "btime": 300000, "status": "started"})
+	first = session.snapshot
+	controller2 = ChessController()
+	other_session = start_game(controller2, "game-2")
+	other_source = OnlineGamePositionSource(other_session, game_id="game-2")
+	assert first is not None
+
+	apply_calls = []
+	dlg = workspace_dialog.ChessDialog.__new__(workspace_dialog.ChessDialog)
+	dlg._online_closed = False
+	dlg._account_events = None
+	dlg._game_session = session
+	dlg._game_stream = QueueStream((first,))
+	dlg._position_source = other_source
+	dlg.controller = controller
+	dlg.online_clock = sys.modules["wx"].StaticText()
+	dlg._format_online_clock = lambda: "clock"
+	dlg._clock_warnings = SimpleNamespace(warning=lambda *_args: None)
+	dlg._last_game_connection = session.state
+	dlg._last_account_connection = None
+	dlg._last_online_snapshot = initial
+	dlg._last_online_update_state = workspace_dialog.ChessDialog._online_game_update_state(initial)
+	dlg._online_event_revision = 0
+	dlg._sound_feedback = None
+	dlg._announce = lambda *_args, **_kwargs: None
+	dlg._announce_connection = lambda *_args, **_kwargs: None
+	dlg._announce_pending_move = lambda *_args, **_kwargs: None
+	dlg._render_all = lambda: None
+	dlg._update_online_game_controls = lambda: None
+	original_apply = controller.apply_online_snapshot
+	controller.apply_online_snapshot = lambda snapshot, **kwargs: apply_calls.append(snapshot) or original_apply(
+		snapshot, **kwargs
+	)
+
+	workspace_dialog.ChessDialog._poll_online(dlg, None)
+
+	assert apply_calls == []
+	assert controller.fen == initial.fen
+	assert dlg._last_online_snapshot is initial
+	assert other_source.current_position.fen == other_session.snapshot.fen
+	other_source.close()
+
+
+def test_online_poll_drains_confirmed_move_before_terminal_backlog(monkeypatch):
+	from accessible_lichess.application.position_sources import OnlineGamePositionSource
+	from accessible_lichess.controller.controller import ChessController
+	from accessible_lichess.lichess.online_session import OnlineGameSession
+	monkeypatch.setitem(sys.modules, "config", SimpleNamespace(conf={}))
+	from accessible_lichess.ui import workspace_dialog
+
+	class API:
+		def post(self, _path):
+			return b""
+
+	class QueueStream:
+		terminal_reason = None
+
+		def __init__(self, snapshots):
+			self.snapshots = list(snapshots)
+			self.closed = False
+
+		def get_snapshot(self, timeout=0):
+			return self.snapshots.pop(0) if self.snapshots else None
+
+		def close(self):
+			self.closed = True
+
+	class InlineThread:
+		def __init__(self, *, target, **_kwargs):
+			self.target = target
+
+		def start(self):
+			self.target()
+
+	controller = ChessController()
+	controller.begin_online_game("game-2")
+	session = OnlineGameSession(API(), "me", controller, monotonic=lambda: 100.0)
+	session.apply_event({
+		"type": "gameFull",
+		"id": "game-2",
+		"rated": True,
+		"variant": {"key": "standard"},
+		"clock": {"initial": 300, "increment": 2},
+		"white": {"id": "me", "name": "Local"},
+		"black": {"id": "opponent", "name": "Other"},
+		"state": {"moves": "", "wtime": 300000, "btime": 300000, "status": "started"},
+	})
+	initial = session.snapshot
+	assert initial is not None and controller.apply_online_snapshot(initial)
+	session.apply_event({"type": "gameState", "moves": "e2e4", "wtime": 299000, "btime": 300000, "status": "started"})
+	move = session.snapshot
+	session.apply_event({
+		"type": "gameState",
+		"moves": "e2e4",
+		"wtime": 299000,
+		"btime": 300000,
+		"status": "mate",
+		"winner": "white",
+	})
+	terminal = session.snapshot
+	source = OnlineGamePositionSource(session, game_id="game-2")
+	stream = QueueStream((move, terminal))
+	applied = []
+	original_apply = controller.apply_online_snapshot
+	def capture_apply(snapshot, *, displayed_fen=None):
+		applied.append(snapshot.revision)
+		return original_apply(snapshot, displayed_fen=displayed_fen)
+	controller.apply_online_snapshot = capture_apply
+	dlg = workspace_dialog.ChessDialog.__new__(workspace_dialog.ChessDialog)
+	dlg._online_closed = False
+	dlg._account_events = None
+	dlg._game_session = session
+	dlg._game_stream = stream
+	dlg._position_source = source
+	dlg.controller = controller
+	dlg.online_clock = sys.modules["wx"].StaticText()
+	dlg.online_game_status = sys.modules["wx"].StaticText()
+	dlg._format_online_clock = lambda: "clock"
+	dlg._clock_warnings = SimpleNamespace(warning=lambda *_args: None)
+	dlg._last_game_connection = session.state
+	dlg._last_account_connection = None
+	dlg._last_online_snapshot = initial
+	dlg._last_online_update_state = workspace_dialog.ChessDialog._online_game_update_state(initial)
+	dlg._online_event_revision = 0
+	dlg._current_game_id = "game-2"
+	dlg._sound_feedback = None
+	announcements = []
+	dlg._announce = lambda text, **_kwargs: announcements.append(text)
+	dlg._announce_connection = lambda *_args, **_kwargs: None
+	dlg._announce_pending_move = lambda *_args, **_kwargs: None
+	dlg._announce_online_moves = lambda *_args, **_kwargs: None
+	dlg._render_all = lambda: None
+	dlg._update_online_game_controls = lambda: None
+	dlg._persist_active_game_marker = lambda: None
+	dlg.workspace_session = SimpleNamespace(dispatch=lambda _command: None)
+	monkeypatch.setattr(workspace_dialog.threading, "Thread", InlineThread)
+	workspace_dialog.ChessDialog._poll_online(dlg, None)
+
+	assert applied == [move.revision, terminal.revision]
+	assert controller.fen == terminal.fen
+	assert controller.active_competitive_game_ids == frozenset()
+	assert dlg._game_stream is None
+	assert stream.closed is True
+	assert dlg.online_game_status.GetLabel() == announcements[-1]
+	source.close()
 
 
 def test_authoritative_broadcast_correction_does_not_announce_as_a_live_move():

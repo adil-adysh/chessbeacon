@@ -86,11 +86,11 @@
 **Files:** `lichess/online_session.py`, online stream queue, `application/position_sources.py`, `ui/workspace_dialog.py`, headless production integration tests.
 
 - [x] Reproduce a queued older online snapshot after the source has advanced; verify the previous source-FEN lookup raises because it does not belong to the queued history.
-- [ ] Exercise pinned history, source replacement, terminal backlog, correction/reconnection, and pending move confirmation.
+- [x] Exercise pinned history while queued revisions arrive, source replacement, terminal backlog, and pending move confirmation through the UI polling adapter; reconnection remains open.
 - [x] Add a snapshot-bound cursor projection for queued revisions and skip snapshots that do not yet contain a pinned ply.
 - [x] Assert a queued snapshot projects its own confirmed FEN/history and that a pinned cursor waits for a revision containing its selected ply.
-- [ ] Exercise terminal backlog, reconnection, pending confirmation and source replacement through the UI polling adapter.
-- [ ] Run online session/source/controller/workspace integration tests.
+- [x] Exercise terminal backlog, pending confirmation and source replacement through the UI polling adapter; reconnect remains open.
+- [x] Run online session/source/controller/workspace integration tests (focused UI polling regressions passed; full suite passed).
 
 ### Task 5: Durable spectator history reconciliation (P1)
 
@@ -111,7 +111,7 @@
 - [x] Keep historical values paused and prevent real-game clock labels on branches and engine variations.
 - [x] Re-anchor broadcast estimates after authoritative correction, mark old observations stale when corrected clock data is missing, and stop at game completion/close.
 - [x] Add a fake-clock `_poll_stream` test for quiet-stream refresh interval, actual changing game-info labels, focus, speech suppression and unchanged spectator cursor position/revision.
-- [ ] Run synchronized and presentation clock tests with fake monotonic time.
+- [x] Run synchronized and presentation clock tests with fake monotonic time, including shortened correction, missing clock and terminal correction cases.
 
 ### Task 7: Semantic operation parity, navigation feedback, and sound lifecycle (P2)
 
@@ -135,6 +135,6 @@
 - [x] Revisit prior CB-01â€“14 residuals and document the previous report's remaining engine, offline/PGN ownership, accessibility, and failure-isolation limits without claiming a full re-audit.
 - [x] Verify official current game-stream delay and broadcast-stream PGN semantics from the Lichess API spec; no authenticated or mutating API request was made.
 - [ ] Build a broader production-components headless integration harness; this phase adds deterministic source/session/UI-adapter regressions, not a general harness.
-- [x] Run full pytest, Ruff, architecture, Pyright, SCons and package validation after the final parity/retry/clock/sound changes; record exact skips and manual NVDA limitations (1,505 passed, 3 skipped).
+- [x] Run full pytest, Ruff, architecture, Pyright, SCons and package validation after the final parity/retry/clock/sound changes; record exact skips and manual NVDA limitations (1,511 passed, 3 skipped).
 - [x] Link the exact prior NVDA acceptance checklist and explicitly state actual installed runtime behavior was not exercised.
 - [x] Review `git diff --check`, commit the verified work to the authorized current `main` checkout, and report branch/commit; push only if separately requested.
