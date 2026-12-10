@@ -15,6 +15,7 @@ import pytest
 from globalPlugins.accessibleLichess.accessible_lichess.application.runtime import ApplicationRuntime
 from globalPlugins.accessibleLichess.accessible_lichess.lichess.async_streams import (
 	AsyncAccountEventService,
+	AsyncBroadcastRoundStreamService,
 	AsyncOnlineGameStreamService,
 )
 from globalPlugins.accessibleLichess.accessible_lichess.lichess.client import (
@@ -217,3 +218,131 @@ def test_game_stream_rejects_a_different_game_id(runtime):
 	assert service.terminal_reason is StreamTerminalReason.PROTOCOL
 	assert session.errors == 1
 	service.close()
+
+
+BROADCAST_PGN = (
+    '[Event "Championship"]\n'
+    '[Site "https://lichess.org/broadcast/championship/round-1/round001/game0001"]\n'
+    '[White "Player One"]\n'
+    '[Black "Player Two"]\n'
+    '[Result "*"]\n'
+    "\n"
+    "1. e4 e5 *\n"
+)
+BROADCAST_COMPLETE = BROADCAST_PGN.replace('[Result "*"]', '[Result "1-0"]').replace(
+    "1. e4 e5 *", "1. e4 e5 1-0"
+)
+BROADCAST_UPDATED = BROADCAST_PGN.replace("1. e4 e5 *", "1. e4 e5 2. Nf3 *")
+
+
+class FakePgnClient:
+    """Yields the scripted PGN batches in order; the stream ends after each batch."""
+
+    def __init__(self, batches, *, block_after_last=True):
+        self.batches = [list(batch) for batch in batches]
+        self.block_after_last = block_after_last
+        self.paths = []
+        self.closed = 0
+
+    def stream_text_lines(self, path, *, accept=None, read_timeout=None):
+        self.paths.append((path, accept, read_timeout))
+        client = self
+
+        async def stream():
+            try:
+                if client.batches:
+                    for line in client.batches.pop(0):
+                        yield line
+                    return
+                if client.block_after_last:
+                    while True:
+                        await asyncio.sleep(0.01)
+            finally:
+                client.closed += 1
+
+        return stream()
+
+
+def _wait_for(predicate, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.01)
+    return predicate()
+
+
+def test_broadcast_stream_publishes_games_and_completion(runtime):
+    client = FakePgnClient([BROADCAST_PGN.splitlines(keepends=True), BROADCAST_COMPLETE.splitlines(keepends=True)])
+    service = AsyncBroadcastRoundStreamService(client, "round001", runtime, retry_delay_seconds=0.01)
+    service.start()
+
+    assert _wait_for(lambda: service.finished), "the stream should complete and stop"
+    events = service.drain_events()
+    kinds = [event.kind for event in events]
+    # Every scripted batch ends the response, so the service reconnects before
+    # delivering the final update.
+    assert [kind for kind in kinds if kind in {"game", "complete"}] == ["game", "game", "complete"]
+    assert "reconnecting" in kinds and "reconnected" in kinds
+    assert events[0].game.game_id == "game0001"
+    assert events[0].game.revision == 1
+    assert [event.game.revision for event in events if event.kind == "game"] == [1, 2]
+    # Parity with the thread service: a completed round leaves 'connected' set
+    # because completion is delivered as an event, not a disconnection.
+    assert service.connected is True
+    assert client.paths[0][1] == "application/x-chess-pgn"
+    service.close()
+
+
+def test_broadcast_stream_deduplicates_identical_pgn(runtime):
+    client = FakePgnClient(
+        [
+            BROADCAST_PGN.splitlines(keepends=True),
+            BROADCAST_PGN.splitlines(keepends=True),
+            BROADCAST_COMPLETE.splitlines(keepends=True),
+        ]
+    )
+    service = AsyncBroadcastRoundStreamService(client, "round001", runtime, retry_delay_seconds=0.01)
+    service.start()
+
+    assert _wait_for(lambda: service.finished)
+    games = [event for event in service.drain_events() if event.kind == "game"]
+    assert [game.game.revision for game in games] == [1, 2], "an identical update must not bump the revision"
+    service.close()
+
+
+def test_broadcast_stream_close_is_immediate_and_cancels_the_task(runtime):
+    client = FakePgnClient([BROADCAST_PGN.splitlines(keepends=True)])
+    service = AsyncBroadcastRoundStreamService(client, "round001", runtime, retry_delay_seconds=0.01)
+    service.start()
+    assert _wait_for(lambda: service.connected)
+
+    service.close(join_timeout=0)
+
+    assert runtime.wait_for_idle(5.0), "the broadcast task must be cancelled"
+    assert service.finished is True
+    assert client.closed >= 1, "the stream must be closed by its own coroutine"
+
+
+def test_broadcast_stream_rejects_an_invalid_round_id(runtime):
+    with pytest.raises(ValueError):
+        AsyncBroadcastRoundStreamService(FakePgnClient([]), "not a round id", runtime)
+
+
+def test_broadcast_stream_reports_a_missing_round(runtime):
+    class MissingClient(FakePgnClient):
+        def stream_text_lines(self, path, *, accept=None, read_timeout=None):
+            async def stream():
+                raise LichessHTTPError(404)
+                yield ""  # pragma: no cover
+
+            return stream()
+
+    service = AsyncBroadcastRoundStreamService(MissingClient([]), "round001", runtime)
+    service.start()
+
+    assert _wait_for(lambda: service.terminal_reason is not None)
+    assert service.terminal_reason is StreamTerminalReason.NOT_FOUND
+    events = service.drain_events()
+    assert any(event.kind == "error" for event in events)
+    service.close()

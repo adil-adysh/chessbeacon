@@ -316,32 +316,53 @@ def broadcast_game_snapshot(game: BroadcastGame) -> SpectatorSnapshot:
 	)
 
 
+class BroadcastPgnFramer:
+	"""Incremental game-at-a-time framing for Lichess's round PGN stream.
+
+	The stream is line-oriented and a game may be delivered in several updates.
+	This framer owns the boundary rules so the synchronous and asynchronous
+	readers share them instead of duplicating a parser.
+	"""
+
+	__slots__ = ("_buffer", "_has_moves")
+
+	def __init__(self) -> None:
+		self._buffer: list[str] = []
+		self._has_moves = False
+
+	def feed(self, raw_line: str) -> tuple[BroadcastGame, ...]:
+		"""Feed one raw line; return the games completed by it."""
+		line = raw_line.rstrip("\r\n")
+		completed: list[BroadcastGame] = []
+		if line.startswith("[Event ") and self._buffer:
+			completed.extend(self._flush())
+		if line.strip():
+			self._buffer.append(line)
+			if not line.startswith("[") and not line.startswith("{"):
+				self._has_moves = True
+		elif self._has_moves and self._buffer:
+			completed.extend(self._flush())
+		return tuple(completed)
+
+	def close(self) -> tuple[BroadcastGame, ...]:
+		"""Flush any buffered game at end of stream."""
+		if not self._buffer:
+			return ()
+		return self._flush()
+
+	def _flush(self) -> tuple[BroadcastGame, ...]:
+		buffer, self._buffer = self._buffer, []
+		self._has_moves = False
+		game = _parse_buffer(buffer)
+		return (game,) if game is not None else ()
+
+
 def iter_broadcast_pgn_games(lines):
 	"""Frame game-at-a-time PGN updates from Lichess's round text stream."""
-	buffer: list[str] = []
-	has_moves = False
+	framer = BroadcastPgnFramer()
 	for raw_line in lines:
-		line = raw_line.rstrip("\r\n")
-		if line.startswith("[Event ") and buffer:
-			game = _parse_buffer(buffer)
-			if game is not None:
-				yield game
-			buffer = []
-			has_moves = False
-		if line.strip():
-			buffer.append(line)
-			if not line.startswith("[") and not line.startswith("{"):
-				has_moves = True
-		elif has_moves and buffer:
-			game = _parse_buffer(buffer)
-			if game is not None:
-				yield game
-			buffer = []
-			has_moves = False
-	if buffer:
-		game = _parse_buffer(buffer)
-		if game is not None:
-			yield game
+		yield from framer.feed(raw_line)
+	yield from framer.close()
 
 
 def confirm_broadcast_correction(round_pgn_text: str, candidate: BroadcastGame) -> BroadcastGame | None:

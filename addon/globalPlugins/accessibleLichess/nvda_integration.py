@@ -27,6 +27,8 @@ from .accessible_lichess.application.sound_coordinator import SoundCoordinator
 from .accessible_lichess.chess_core.pgn import PGNReview
 from .accessible_lichess.controller.controller import ChessController
 from .accessible_lichess.engine.settings import EngineSettingsStore
+from .accessible_lichess.lichess.async_client import AsyncAuthenticatedLichessClient
+from .accessible_lichess.lichess.async_streams import AsyncBroadcastRoundStreamService
 from .accessible_lichess.lichess.broadcast_stream import BroadcastRoundStreamService
 from .accessible_lichess.lichess.credentials import WindowsCredentialStore
 from .accessible_lichess.lichess.sync_service import LichessPlatform
@@ -144,6 +146,30 @@ def _destroy_window_quietly(window) -> None:
 		window.Destroy()
 	except RuntimeError:
 		pass
+
+
+def _broadcast_stream_factory(platform):
+	"""Return the stream factory for a broadcast round.
+
+	With an application runtime and an asynchronous transport, the round stream
+	runs as a coroutine task on the owned loop: closing it cancels the task and
+	the socket read is interrupted immediately. Without them the synchronous
+	reader is used, so the add-on still works in a composition root that has no
+	runtime.
+	"""
+	transport = getattr(platform, "async_transport", None)
+	runtime = getattr(platform, "runtime", None)
+	if transport is None or runtime is None:
+		return lambda client, round_id: BroadcastRoundStreamService(client, round_id)
+
+	def factory(client, round_id):
+		return AsyncBroadcastRoundStreamService(
+			AsyncAuthenticatedLichessClient(transport, client.token),
+			round_id,
+			runtime,
+		)
+
+	return factory
 
 
 def _app_main_loop_running() -> bool:
@@ -568,7 +594,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 				return discovery.get_round_pgn(round_id, force_refresh=True)
 
 			round_session = BroadcastRoundSession(
-				lambda client, round_id: BroadcastRoundStreamService(client, round_id),
+				_broadcast_stream_factory(platform),
 				pgn_loader=load_confirmed_round,
 				executor=executor,
 			)
