@@ -1,6 +1,7 @@
 from pathlib import Path
 
 from scripts.check_architecture import (
+	check_concurrency_boundaries,
 	check_package_identity,
 	check_source_boundaries,
 	check_vendor_paths,
@@ -235,3 +236,55 @@ def test_addon_package_and_metadata_identity_are_preserved(tmp_path) -> None:
 	violations = check_package_identity(tmp_path)
 	assert len(violations) == 1
 	assert violations[0].code == "addon-identity"
+
+
+def test_only_the_owned_runtime_module_may_create_or_run_an_event_loop() -> None:
+	violations = check_concurrency_boundaries(
+		{
+			f"{PACKAGE}/ui/workspace_dialog.py": (
+				"import asyncio\n\n"
+				"def open_board():\n"
+				"    asyncio.run(coro())\n"
+			),
+			f"{PACKAGE}/lichess/gateway.py": (
+				"def serve(loop):\n"
+				"    loop.run_forever()\n"
+			),
+			f"{PACKAGE}/application/runtime.py": (
+				"import asyncio\n\n"
+				"def start():\n"
+				"    loop = asyncio.new_event_loop()\n"
+				"    loop.run_forever()\n"
+			),
+		}
+	)
+
+	assert [violation.code for violation in violations if violation.code == "event-loop-ownership"] == [
+		"event-loop-ownership",
+		"event-loop-ownership",
+	]
+	assert all(
+		violation.path.endswith(("workspace_dialog.py", "gateway.py"))
+		for violation in violations
+		if violation.code == "event-loop-ownership"
+	)
+
+
+def test_raw_thread_creation_above_the_budget_is_rejected() -> None:
+	over_budget = "import threading\n" + "".join(
+		f"threading.Thread(target=work, name='t{index}')\n" for index in range(15)
+	)
+	at_budget = "import threading\n" + "".join(
+		f"threading.Thread(target=work, name='t{index}')\n" for index in range(1)
+	)
+	sources = {
+		f"{PACKAGE}/ui/workspace_dialog.py": over_budget,
+		f"{PACKAGE}/ui/main_thread_watchdog.py": at_budget,
+		f"{PACKAGE}/application/new_service.py": "import threading\nthreading.Thread(target=work)\n",
+	}
+	violations = check_concurrency_boundaries(sources)
+
+	codes = {(violation.code, violation.path.rsplit("/", 1)[-1]) for violation in violations}
+	assert ("raw-thread-budget", "workspace_dialog.py") in codes
+	assert ("raw-thread-budget", "new_service.py") in codes
+	assert ("raw-thread-budget", "main_thread_watchdog.py") not in codes
