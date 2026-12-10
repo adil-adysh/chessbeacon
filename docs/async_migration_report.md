@@ -1,7 +1,10 @@
 # Asynchronous migration report
 
 Status: in progress. This document is the before-and-after inventory required by
-the migration, kept current as services move.
+the migration, kept current as services move. The design description of the
+runtime (task scopes, cancellation, shutdown ordering, adding work) is
+`docs/async_runtime_architecture.md`; the measured evidence is
+`docs/validation_report.md`.
 
 ## 1. Decision
 
