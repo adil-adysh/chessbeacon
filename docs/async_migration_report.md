@@ -6,6 +6,38 @@ runtime (task scopes, cancellation, shutdown ordering, adding work) is
 `docs/async_runtime_architecture.md`; the measured evidence is
 `docs/validation_report.md`.
 
+## 0. Where the migration stands
+
+Migrated and verified:
+
+* one application-owned asyncio runtime (startup, admission, generations,
+  bounded shutdown, shutdown hooks, diagnostics) — `application/runtime.py`;
+* the asynchronous Lichess transport and clients on vendored HTTPX, exercised
+  against the real API (TLS user lookup, broadcast index, live stream cancel);
+* all four long-lived Lichess streams as runtime tasks: account events,
+  per-game board, official broadcast round (the original freeze), and public
+  spectator — each with a working `task.cancel()` close and measured clean
+  cycles;
+* a process-wide worker registry for the remaining OS threads, and the last
+  untracked production thread removed;
+* architecture enforcement (one event loop, shrinking raw-thread budget) and
+  subprocess interpreter-exit tests.
+
+Still to migrate (see §3 for the per-site table):
+
+* `lichess/gateway.py` — the last threaded network component; turning
+  `execute()` into a coroutine rewrites the repository, sync-service and account
+  service callers together;
+* `lichess/tournament_watch.py`, `lichess/sync_service.py` orchestration, and
+  the session close paths;
+* `engine/service.py`, `engine/exploration.py` (executor + timers) and
+  `ui/sound_player.py` — decisions recorded in §5;
+* the database execution model (§26 of the brief): `redb` calls are still made
+  on whichever thread invokes the store.
+
+Not verified yet: installed-NVDA acceptance (the installed add-on is still the
+previous build) and the `ucrtbase` exit abort (unresolved, unclassified).
+
 ## 1. Decision
 
 | Option | Verdict | Reason |
