@@ -188,3 +188,39 @@ def test_platform_with_a_runtime_owns_the_async_transport_and_event_service():
 		pass
 	else:  # pragma: no cover - must not happen
 		raise AssertionError("the Lichess HTTP transport survived runtime shutdown")
+
+
+def test_the_store_stays_open_until_the_runtime_has_stopped():
+	"""Closing the platform must not close the store while tasks may still write.
+
+	A cancelled repository task can be inside ``asyncio.to_thread`` writing to the
+	store; the composition root therefore closes the store only after the runtime
+	has stopped draining.
+	"""
+
+	def _store_usable(store) -> bool:
+		try:
+			store.load_active_account_profile()
+		except RuntimeError:
+			return False
+		return True
+
+	sync_platform = LichessPlatform(db_path=None)
+	try:
+		assert _store_usable(sync_platform.store) is True
+	finally:
+		sync_platform.close()
+	# No owned loop exists, so the platform closes the store itself.
+	assert _store_usable(sync_platform.store) is False
+
+	runtime = ApplicationRuntime(name="ChessBeaconStoreOrderingRuntime")
+	runtime.start()
+	async_platform = LichessPlatform(db_path=None, runtime=runtime)
+	try:
+		async_platform.close()
+		# The runtime may still be finishing a native write.
+		assert _store_usable(async_platform.store) is True
+	finally:
+		runtime.shutdown(timeout=2.0)
+		async_platform.close_store()
+	assert _store_usable(async_platform.store) is False

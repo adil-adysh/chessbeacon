@@ -166,16 +166,16 @@ Still to migrate (see §3 for the per-site table):
 Not verified yet: installed-NVDA acceptance (the installed add-on is still the
 previous build) and the `ucrtbase` exit abort (unresolved, unclassified).
 
-One ordering question is recorded rather than fixed: `LichessPlatform.close()`
-cancels each repository's submission and then closes the `redb` store, while a
-completion that is already inside `asyncio.to_thread` keeps running in the
-default executor. Cancellation is requested first, but it cannot interrupt a
-native call in progress, so a write could in principle reach the store after it
-is closed (it would surface as a task failure, not a native fault, because the
-bindings raise). The structural answer is the database execution model in §0:
-one owned database worker whose closure is the last step of the shutdown
-sequence, after the runtime has drained. It is the next item after the account
-lifecycle.
+Store-closure order is now explicit. `LichessPlatform.close()` cancels every
+repository submission and stops the gateway, but it no longer closes the `redb`
+store when an application runtime exists: a cancelled completion can still be
+inside `asyncio.to_thread`, and cancellation cannot interrupt a native call. The
+composition root calls `LichessPlatform.close_store()` **after**
+`runtime.shutdown()` has drained, and the plugin's teardown does exactly that
+(platform → retirement pool → runtime → store). A composition without a runtime
+has no owned tasks, so `close()` still closes the store itself. The remaining
+work is the database *execution* model (§26 of the brief): routing the calls
+through one owned worker instead of the default executor.
 
 ## 1. Decision
 
@@ -262,7 +262,7 @@ wx.CallAfter(apply_snapshot) <--publish-- immutable snapshot / event
 | Return to the main menu | activity scope cancelled; account and public scopes stay alive |
 | Sign-out | account generation retired; account tasks cancelled; HTTP client for that token closed |
 | Add-on reload | admission closed, tasks cancelled, runtime re-armed with a new loop; old worker records remain visible to diagnostics |
-| NVDA quit/restart | admission closed, tasks cancelled and awaited within the deadline, HTTP clients closed, loop thread joined, remaining OS threads joined with stacks logged if they survive |
+| NVDA quit/restart | admission closed, tasks cancelled and awaited within the deadline, HTTP clients closed, loop thread joined, the persistent store closed only after the drain, remaining OS threads joined with stacks logged if they survive |
 
 ## 5. Remaining synchronous workers and why
 

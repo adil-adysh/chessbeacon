@@ -475,6 +475,14 @@ class LichessPlatform:
 		return TournamentDiscoveryService(self.arena.client)
 
 	def close(self) -> None:
+		"""Stop every service and retire in-flight work.
+
+		The persistent store is deliberately **not** closed here when an
+		application runtime exists: a cancelled repository task may still be inside
+		``asyncio.to_thread`` writing to it, and closing it first would be a
+		use-after-close. The composition root closes it through
+		:meth:`close_store` once the runtime has stopped.
+		"""
 		self.sync_service.close()
 		self.active_games.close()
 		self.challenges.close()
@@ -485,4 +493,11 @@ class LichessPlatform:
 		if self.async_gateway is not None:
 			self.async_gateway.close()
 		self.gateway.close()
+		if self.runtime is None:
+			# Nothing can be running a native store call: this composition has no
+			# owned loop, so the store can close with the platform.
+			self.store.close()
+
+	def close_store(self) -> None:
+		"""Close the persistent store; call after the runtime has stopped."""
 		self.store.close()

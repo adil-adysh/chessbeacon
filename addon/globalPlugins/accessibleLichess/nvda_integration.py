@@ -912,11 +912,14 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		self._dialog = None
 		self._review_dialog = None
 		self._offline_dialog = None
+		platform = None
 		if self._platform is not None:
 			platform, self._platform = self._platform, None
-			# platform.close() stops streams and closes the store; some services
-			# join their workers. Wait a bounded budget so the native store is
-			# closed before Python finalization, which otherwise can abort the
+			# platform.close() stops streams and retires in-flight work; some services
+			# join their workers. It deliberately leaves the persistent store open while
+			# the runtime may still be finishing a native write, so the store is closed
+			# below, after the runtime has stopped. The bounded waits matter: a daemon
+			# worker still inside the native storage module at finalization can abort the
 			# exiting process after NVDA has logged "NVDA exit".
 			_run_bounded_teardown("the Lichess platform", platform.close)
 		lifecycle.begin_termination()
@@ -928,6 +931,9 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		except Exception:
 			log.exception("Could not stop the stream retirement pool during add-on termination")
 		runtime_report = self._runtime.shutdown(1.5)
+		if platform is not None:
+			# Only now can no repository task hold the store.
+			_run_bounded_teardown("the Lichess store", platform.close_store)
 		lifecycle_report = lifecycle.join_all(1.5, context="addonTerminate")
 		lifecycle.mark_terminated()
 		clean = runtime_report.clean and lifecycle_report.all_terminated

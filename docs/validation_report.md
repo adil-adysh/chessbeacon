@@ -21,7 +21,7 @@ on Windows 11 (`feat/redb-persistent-storage`).
 
 | Command | Result |
 | --- | --- |
-| `python -m pytest` | **1757 passed, 6 skipped** (3 skipped are opt-in live network tests) |
+| `python -m pytest` | **1758 passed, 6 skipped** (3 skipped are opt-in live network tests) |
 | `$env:CHESSBEACON_LIVE_LICHESS_TESTS="1"; python -m pytest tests/integration/test_async_lichess_live.py` | **3 passed** against lichess.org over TLS |
 | `python -m ruff check addon/globalPlugins/accessibleLichess tests scripts` | clean |
 | `python -m pyright <new async modules>` | 0 errors, 0 warnings |
@@ -68,7 +68,7 @@ traffic. Those require the installed build.
 | `tests/unit/test_async_client.py` (22) | payload parsing, error vocabulary mapping, 429/Retry-After, reconnect policy, cancellation cleanup, the coroutine completed-game client (the incremental window query string, the `should_stop` fence ending collection after one row, invalid batch requests rejected, the single-game JSON export path), and the coroutine PGN export (path plus accept header, empty body rejected, bad id rejected, a public export left unauthenticated) |
 | `tests/integration/test_async_lichess_live.py` (3, opt-in) | the production async stack against the real Lichess API: TLS user lookup, broadcast index JSON, and cancelling a live game stream in under 2 s |
 | `tests/unit/test_async_streams.py` (16) | account events ordering/dedupe/terminal auth, retry-then-success, non-blocking close, game snapshots and game-id rejection, broadcast completion/dedupe/cancel/404 |
-| `tests/unit/test_platform_runtime.py` (6) | platform creates the async transport only with a runtime, registers it as a shutdown hook, builds the async event service from the token, and chooses the async tournament-discovery implementation (with the shared memory cache) only when a runtime exists |
+| `tests/unit/test_platform_runtime.py` (7) | platform creates the async transport only with a runtime, registers it as a shutdown hook, builds the async event service from the token, chooses the async tournament-discovery implementation (with the shared memory cache) only when a runtime exists, and keeps the persistent store open until `close_store()` so a cancelled completion cannot write to a closed store |
 | `tests/unit/test_retirement_pool.py` (6) | pool registration, off-thread close, join on shutdown, dropped work after shutdown, idempotent and bounded shutdown |
 | `tests/integration/test_async_stream_stability.py` (1) | 15 cycles x 3 stream kinds against a loopback server: every close returns the runtime to idle, thread count stays flat, 45 tasks finished, median close-to-idle 14 ms (includes the idle-poll granularity; raw cancellation is 0.5 ms in the transport tests) |
 | `tests/integration/test_interpreter_exit.py` (9) | **subprocess** exit: runtime only, cancelled silent stream, a pending request inside the coroutine gateway scheduler, a platform lifecycle (which owns the scheduler), a `redb` store opened/written/closed, account-event monitoring connected to a silent stream, an active challenges refresh pending when shutdown begins, an active completed-games batch pending when shutdown begins, and an active broadcast index refresh pending when shutdown begins — every case exit 0, clean, 0 survivors |
@@ -88,7 +88,7 @@ traffic. Those require the installed build.
 | `tests/unit/test_broadcast_index_async.py` (6) | the official broadcast index on the runtime: a refresh publishes and persists from a task, a superseded refresh cannot publish, a failure keeps the rows and records the error, `close()` cancels and withdraws "refreshing", a runtime-less repository keeps the executor path, and the coroutine index client reuses the shared memory cache (one wire request for two calls) |
 | `tests/unit/test_account_service_sign_out_async.py` (5) | signing out as a runtime task: the revocation runs on the loop and reports completion, a failed revocation still signs out locally with the local-only message, a refused sign-out (active game) never starts a task, `close()` cancels an in-flight sign-out and still clears the saved token, and a runtime-less service keeps the executor path |
 | `tests/unit/test_account_service_restore_async.py` (5) | saved-account restoration as a runtime task: the verified account is committed (id, username, scopes), a transient failure keeps the cached identity for offline viewing, a revoked token is reported without an identity, `close()` cancels the restore without fabricating a signed-in state, and a runtime-less service keeps the executor path |
-| Full suite | 1757 passed, 6 skipped |
+| Full suite | 1758 passed, 6 skipped |
 
 ## 5. Runtime evidence inside NVDA
 
