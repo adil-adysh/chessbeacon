@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from time import monotonic
 
 from ..application.lichess_platform import (
@@ -225,6 +225,9 @@ class LichessAccountService:
 
 	def restore_saved_account_async(self) -> None:
 		"""Asynchronously validate any saved token without opening a browser."""
+		notify: tuple[AccountStateSnapshot, tuple[Callable[[AccountStateSnapshot], None], ...]] | None = None
+		generation = 0
+		should_start = False
 		with self._lock:
 			if self._closed or self._restore_in_flight or self._auth_in_flight or self._sign_out_in_flight:
 				return
@@ -236,28 +239,32 @@ class LichessAccountService:
 				has_token = False
 			if not has_token:
 				if self._state.status is not AccountAuthStatus.SIGNED_OUT:
-					self._publish_state_locked(AccountStateSnapshot(status=AccountAuthStatus.SIGNED_OUT))
-				return
-			self._restore_in_flight = True
-			generation = self._session_generation
-			cached = self._store.load_active_account_profile() if self._store is not None else None
-			self._publish_state_locked(
-				AccountStateSnapshot(
-					status=AccountAuthStatus.RESTORING,
-					account_id=cached.account_id if cached else self._state.account_id,
-					username=cached.username if cached else self._state.username,
-					granted_scopes=cached.granted_scopes if cached else self._state.granted_scopes,
-					session_generation=generation,
-					last_verified_at=cached.last_verified_at if cached else self._state.last_verified_at,
-					message=(
-						f"Restoring saved Lichess account ({cached.username})…"
-						if cached is not None
-						else "Restoring saved Lichess account…"
-					),
+					notify = self._set_state_locked(AccountStateSnapshot(status=AccountAuthStatus.SIGNED_OUT))
+			else:
+				self._restore_in_flight = True
+				generation = self._session_generation
+				cached = self._store.load_active_account_profile() if self._store is not None else None
+				notify = self._set_state_locked(
+					AccountStateSnapshot(
+						status=AccountAuthStatus.RESTORING,
+						account_id=cached.account_id if cached else self._state.account_id,
+						username=cached.username if cached else self._state.username,
+						granted_scopes=cached.granted_scopes if cached else self._state.granted_scopes,
+						session_generation=generation,
+						last_verified_at=cached.last_verified_at if cached else self._state.last_verified_at,
+						message=(
+							f"Restoring saved Lichess account ({cached.username})…"
+							if cached is not None
+							else "Restoring saved Lichess account…"
+						),
+					)
 				)
-			)
+				should_start = True
 
-		self._executor(lambda: self._run_restore(generation), "ChessBeaconAccountRestore")
+		if notify is not None:
+			self._emit_state(*notify)
+		if should_start:
+			self._executor(lambda: self._run_restore(generation), "ChessBeaconAccountRestore")
 
 	def restore_saved_account(self) -> AccountStateSnapshot:
 		"""Synchronously validate saved credentials (for tests/headless flows)."""
@@ -309,13 +316,15 @@ class LichessAccountService:
 			failure_message = str(error)
 
 		waiters: list[Callable[[AccountStateSnapshot], None]] = []
+		notify: tuple[AccountStateSnapshot, tuple[Callable[[AccountStateSnapshot], None], ...]] | None = None
 		with self._lock:
 			self._restore_in_flight = False
 			if self._closed or generation != self._session_generation:
 				waiters = self._drain_restoration_waiters_locked()
 				snapshot = self._state
 			elif validated is not None:
-				snapshot = self._commit_verified_account_locked(validated, generation=generation)
+				notify = self._commit_verified_account_locked(validated, generation=generation)
+				snapshot = notify[0]
 				waiters = self._drain_restoration_waiters_locked()
 			elif failure_status is None:
 				# No saved credentials
@@ -323,7 +332,7 @@ class LichessAccountService:
 					status=AccountAuthStatus.SIGNED_OUT,
 					session_generation=generation,
 				)
-				self._publish_state_locked(snapshot)
+				notify = self._set_state_locked(snapshot)
 				waiters = self._drain_restoration_waiters_locked()
 			elif failure_status is AccountAuthStatus.TEMPORARILY_UNAVAILABLE:
 				# Preserve saved credentials and cached identity for offline viewing!
@@ -337,7 +346,7 @@ class LichessAccountService:
 					last_verified_at=cached.last_verified_at if cached else self._state.last_verified_at,
 					message=failure_message or "Could not verify your saved account while offline.",
 				)
-				self._publish_state_locked(snapshot)
+				notify = self._set_state_locked(snapshot)
 				waiters = self._drain_restoration_waiters_locked()
 			elif failure_status is AccountAuthStatus.MISSING_PERMISSIONS:
 				cached = self._store.load_active_account_profile() if self._store is not None else None
@@ -350,7 +359,7 @@ class LichessAccountService:
 					session_generation=generation,
 					message=f"Saved Lichess session needs additional permissions ({missing_text}). Sign in again to authorize.",
 				)
-				self._publish_state_locked(snapshot)
+				notify = self._set_state_locked(snapshot)
 				waiters = self._drain_restoration_waiters_locked()
 			else:
 				# Revoked or invalid token: clear only if generation still matches and not replaced.
@@ -365,9 +374,11 @@ class LichessAccountService:
 					session_generation=generation,
 					message=failure_message or "Your saved Lichess session expired or was revoked. Sign in again.",
 				)
-				self._publish_state_locked(snapshot)
+				notify = self._set_state_locked(snapshot)
 				waiters = self._drain_restoration_waiters_locked()
 
+		if notify is not None:
+			self._emit_state(*notify)
 		for waiter in waiters:
 			self._deliver_callback(lambda cb=waiter, snap=snapshot: cb(snap))
 
@@ -417,7 +428,7 @@ class LichessAccountService:
 			self._policy_service.mark_account_activity_unknown()
 			self._persist_active_game_marker_locked()
 			pending_label = pending.description if pending is not None else self._state.pending_operation_label
-			self._publish_state_locked(
+			notify_signin = self._set_state_locked(
 				AccountStateSnapshot(
 					status=AccountAuthStatus.AUTHORIZING,
 					account_id=self._state.account_id,
@@ -427,6 +438,8 @@ class LichessAccountService:
 					message="Waiting for Lichess browser sign-in…",
 				)
 			)
+
+		self._emit_state(*notify_signin)
 
 		def run() -> None:
 			validated: ValidatedAccount | None = None
@@ -447,13 +460,15 @@ class LichessAccountService:
 				error_message = str(error)
 
 			continuations_to_run: list[tuple[Callable[[], None], PendingOperationContext | None]] = []
+			notify_done: tuple[AccountStateSnapshot, tuple[Callable[[AccountStateSnapshot], None], ...]] | None = None
 			snapshot: AccountStateSnapshot
 			with self._lock:
 				self._auth_in_flight = False
 				if self._closed or generation != self._session_generation:
 					return
 				if validated is not None and error_message is None:
-					snapshot = self._commit_verified_account_locked(validated, generation=generation)
+					notify_done = self._commit_verified_account_locked(validated, generation=generation)
+					snapshot = notify_done[0]
 					continuations_to_run = self._take_matching_continuations_locked(snapshot)
 				else:
 					snapshot = AccountStateSnapshot(
@@ -461,8 +476,11 @@ class LichessAccountService:
 						session_generation=generation,
 						message=error_message or "Could not connect to Lichess.",
 					)
-					self._publish_state_locked(snapshot)
+					notify_done = self._set_state_locked(snapshot)
 					self._pending_continuations.clear()
+
+			if notify_done is not None:
+				self._emit_state(*notify_done)
 
 			if error_message is not None:
 				if on_failure is not None:
@@ -480,6 +498,7 @@ class LichessAccountService:
 		return True
 
 	def cancel_sign_in(self) -> None:
+		notify: tuple[AccountStateSnapshot, tuple[Callable[[AccountStateSnapshot], None], ...]] | None = None
 		with self._lock:
 			if not self._auth_in_flight:
 				return
@@ -487,13 +506,15 @@ class LichessAccountService:
 			self._session_generation += 1
 			self._auth_in_flight = False
 			self._pending_continuations.clear()
-			self._publish_state_locked(
+			notify = self._set_state_locked(
 				AccountStateSnapshot(
 					status=AccountAuthStatus.SIGNED_OUT,
 					session_generation=self._session_generation,
 					message="Lichess sign-in was canceled.",
 				)
 			)
+		if notify is not None:
+			self._emit_state(*notify)
 
 	# --- Operation-Level Authorization & Continuation ---
 
@@ -610,7 +631,7 @@ class LichessAccountService:
 			self._client = None
 			if self._store is not None:
 				self._store.clear_active_account_hint()
-			self._publish_state_locked(
+			notify_out = self._set_state_locked(
 				AccountStateSnapshot(
 					status=AccountAuthStatus.DISCONNECTING,
 					username=self._state.username,
@@ -618,6 +639,8 @@ class LichessAccountService:
 					message="Disconnecting from Lichess…",
 				)
 			)
+
+		self._emit_state(*notify_out)
 
 		def run() -> None:
 			revocation_error: str | None = None
@@ -627,6 +650,7 @@ class LichessAccountService:
 				self._oauth.logout()
 			except (LichessAPIError, OAuthError, OSError) as error:
 				revocation_error = str(error)
+			notify_done: tuple[AccountStateSnapshot, tuple[Callable[[AccountStateSnapshot], None], ...]] | None = None
 			with self._lock:
 				self._sign_out_in_flight = False
 				if self._closed or generation != self._session_generation:
@@ -636,13 +660,15 @@ class LichessAccountService:
 					if revocation_error
 					else None
 				)
-				self._publish_state_locked(
+				notify_done = self._set_state_locked(
 					AccountStateSnapshot(
 						status=AccountAuthStatus.SIGNED_OUT,
 						session_generation=generation,
 						message=message,
 					)
 				)
+			if notify_done is not None:
+				self._emit_state(*notify_done)
 			if on_complete is not None:
 				self._deliver_callback(lambda err=revocation_error: on_complete(True, err))
 
@@ -671,7 +697,7 @@ class LichessAccountService:
 		validated: ValidatedAccount,
 		*,
 		generation: int,
-	) -> AccountStateSnapshot:
+	) -> tuple[AccountStateSnapshot, tuple[Callable[[AccountStateSnapshot], None], ...]]:
 		previous_account_id = self._state.account_id
 		if previous_account_id and previous_account_id != validated.account.id:
 			# Account switch: advance policy unknown until reconciled for the new account.
@@ -710,8 +736,7 @@ class LichessAccountService:
 			session_generation=generation,
 			last_verified_at=verified_at,
 		)
-		self._publish_state_locked(snapshot)
-		return snapshot
+		return self._set_state_locked(snapshot)
 
 	def _handle_account_event(self, generation: int, event: AccountEvent) -> None:
 		with self._lock:
@@ -814,9 +839,17 @@ class LichessAccountService:
 		self._pending_continuations = remaining
 		return ready
 
-	def _publish_state_locked(self, snapshot: AccountStateSnapshot) -> None:
+	def _set_state_locked(
+		self, snapshot: AccountStateSnapshot
+	) -> tuple[AccountStateSnapshot, tuple[Callable[[AccountStateSnapshot], None], ...]]:
 		self._state = snapshot
-		listeners = tuple(self._state_listeners)
+		return snapshot, tuple(self._state_listeners)
+
+	def _emit_state(
+		self,
+		snapshot: AccountStateSnapshot,
+		listeners: Iterable[Callable[[AccountStateSnapshot], None]],
+	) -> None:
 		for listener in listeners:
 			self._deliver_callback(lambda cb=listener, snap=snapshot: cb(snap))
 

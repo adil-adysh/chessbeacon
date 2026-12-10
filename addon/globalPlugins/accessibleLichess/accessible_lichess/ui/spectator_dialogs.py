@@ -446,20 +446,32 @@ class WatchLiveDialog(wx.Dialog):
 			)
 			if index != wx.NOT_FOUND:
 				self.tournament_list.SetSelection(index)
+		if self.tournament_list.GetSelection() == wx.NOT_FOUND and self._tournaments:
+			self.tournament_list.SetSelection(0)
 		selected_after_refresh = self._selected_tournament_id()
-		if selected_after_refresh != self._game_list_state.selected_tournament_id:
+		selection_changed = selected_after_refresh != self._game_list_state.selected_tournament_id
+		if selection_changed:
 			self._game_list_state = self._game_list_state.select_tournament(selected_after_refresh)
 			self._service.cancel_games()
 			self._clear_game_list()
-		self.refresh_games_button.Enable(self.tournament_list.GetSelection() != wx.NOT_FOUND)
+		self.refresh_games_button.Enable(selected_after_refresh is not None)
 		if not self._tournaments:
 			message = "No Arena tournaments are currently in progress. Refresh to check again."
+			self._set_status(message, announce=True)
+		elif selected_after_refresh is not None and (
+			selection_changed
+			or (
+				not self._games
+				and self._game_list_state.active_request_id is None
+			)
+		):
+			self._refresh_games()
 		else:
 			message = (
 				f"Found {len(self._tournaments)} Arena tournaments in progress. "
 				"Choose one, then load its games."
 			)
-		self._set_status(message, announce=True)
+			self._set_status(message, announce=True)
 
 	def _render_games(self) -> None:
 		selected_id = self._selected_game_id()

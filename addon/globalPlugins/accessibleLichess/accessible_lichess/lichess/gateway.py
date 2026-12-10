@@ -109,7 +109,10 @@ class LichessApiGateway:
 		self._next_seq = 0
 		self._cooldown_until: float | None = None
 		self._closed = False
-		self._public_client = LichessClient(transport=self._transport, timeout=timeout)
+		self._public_client = LichessClient(
+			transport=lambda url, timeout, headers: self._transport(url, timeout, headers, "GET", None),
+			timeout=timeout,
+		)
 
 		# Sanitized metrics
 		self._network_requests = 0

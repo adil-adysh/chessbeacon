@@ -44,8 +44,8 @@ def urllib_request_transport(
 	url: str,
 	timeout: float,
 	headers: dict[str, str],
-	method: str,
-	body: bytes | None,
+	method: str = "GET",
+	body: bytes | None = None,
 ) -> HTTPResponse:
 	if method not in {"GET", "POST", "DELETE"}:
 		raise ValueError("Only GET, POST, and DELETE requests are supported")

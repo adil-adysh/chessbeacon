@@ -208,9 +208,10 @@ class ActiveGamesRepository:
 				self._account.persist_policy_marker()
 
 			run_again = False
+			should_persist_marker = False
+			current_account = self._account.state()
 			with self._lock:
 				self._refresh_in_flight = False
-				current_account = self._account.state()
 				stale = (
 					gen != self._generation
 					or current_account.account_id != account_id
@@ -222,7 +223,7 @@ class ActiveGamesRepository:
 							self._account.policy_service.reconcile_active_competitive_games(
 								g.game_id for g in games
 							)
-							self._account.persist_policy_marker()
+							should_persist_marker = True
 						now = self._wall_clock()
 						self._snapshot = DataSnapshot(
 							items=games,
@@ -264,6 +265,8 @@ class ActiveGamesRepository:
 				if self._pending_reconcile:
 					self._pending_reconcile = False
 					run_again = True
+			if should_persist_marker:
+				self._account.persist_policy_marker()
 			if run_again:
 				self.refresh(force=True, priority=priority, reconcile_policy=True)
 

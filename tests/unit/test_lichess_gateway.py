@@ -10,6 +10,23 @@ from globalPlugins.accessibleLichess.accessible_lichess.lichess.gateway import (
 	LichessRequestCancelledError,
 	RequestIdentity,
 )
+from globalPlugins.accessibleLichess.accessible_lichess.lichess.transport import HTTPResponse
+
+
+def test_gateway_public_client_adapts_5arg_request_transport() -> None:
+	seen: list[tuple[str, str]] = []
+
+	def strict_request_transport(url: str, timeout: float, headers: dict, method: str, body: bytes | None) -> HTTPResponse:
+		seen.append((method, url))
+		return HTTPResponse(200, {}, b'{"id":"player1","username":"Player1"}')
+
+	gateway = LichessApiGateway(transport=strict_request_transport)
+	try:
+		profile = gateway.public_client.get_user("player1")
+		assert profile.username == "Player1"
+		assert seen == [("GET", "https://lichess.org/api/user/player1")]
+	finally:
+		gateway.close()
 
 
 def test_gateway_deduplicates_equivalent_reads_and_not_mutations() -> None:

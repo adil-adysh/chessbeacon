@@ -343,7 +343,7 @@ class TournamentDiscoveryService:
 	def _run(self, request: _DiscoveryRequest, target) -> None:
 		try:
 			target(request)
-		except (OSError, RuntimeError, TimeoutError, ValueError, AttributeError) as error:
+		except (OSError, RuntimeError, TimeoutError, ValueError, AttributeError, TypeError) as error:
 			if not request.cancel.is_set():
 				self._publish(
 					request,

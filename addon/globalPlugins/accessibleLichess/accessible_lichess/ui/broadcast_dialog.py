@@ -415,7 +415,14 @@ class OfficialBroadcastsDialog(wx.Dialog):
 			self._event_rows.render(tuple(
 				AccessibleListItem(item.id, format_broadcast_tournament(item)) for item in self._tournaments
 			))
-			self._event_rows.select(state.event_selection.highlighted_id)
+			selected_event_id = state.event_selection.highlighted_id
+			if selected_event_id is None and self._tournaments:
+				selected_event_id = self._tournaments[0].id
+			self._event_rows.select(selected_event_id)
+			if hasattr(self, "open_event_button"):
+				has_event = self.tournament_list.GetSelection() != wx.NOT_FOUND
+				self.open_event_button.Enable(has_event)
+				self.event_details_button.Enable(has_event)
 			self._round_rows.render(tuple(
 				AccessibleListItem(item.id, format_broadcast_round(item)) for item in self._rounds
 			))
@@ -860,9 +867,12 @@ class OfficialBroadcastsDialog(wx.Dialog):
 		self._all_rounds = tournament.rounds
 		self._apply_round_filter()
 		self.load_round_button.Disable()
-		if tournament.default_round_id is not None:
+		target_round_id = tournament.default_round_id
+		if target_round_id is None and self._rounds:
+			target_round_id = self._rounds[0].id
+		if target_round_id is not None:
 			default_index = next(
-				(index for index, round_item in enumerate(self._rounds) if round_item.id == tournament.default_round_id),
+				(index for index, round_item in enumerate(self._rounds) if round_item.id == target_round_id),
 				wx.NOT_FOUND,
 			)
 			if default_index != wx.NOT_FOUND:
@@ -870,13 +880,25 @@ class OfficialBroadcastsDialog(wx.Dialog):
 				self._round_rows.select(default_round_id)
 				self._controller.highlight_round(default_round_id)
 				self.load_round_button.Enable()
+		is_signed_in = self._auth_client() is not None
 		self.export_round_button.Enable(
-			self.round_list.GetSelection() != wx.NOT_FOUND and self._auth_client() is not None
+			self.round_list.GetSelection() != wx.NOT_FOUND and is_signed_in
 		)
 		self._update_browser_page_layout()
-		self._set_status(f"Opened {tournament.name}. Choose a round, then load its games.")
+		if is_signed_in and target_round_id is not None and self.round_list.GetSelection() != wx.NOT_FOUND:
+			self._set_status(f"Opened {tournament.name}. Loading round games…")
+			wx.CallAfter(self._auto_load_default_round, target_round_id)
+		else:
+			self._set_status(f"Opened {tournament.name}. Choose a round, then load its games.")
 		if focus:
 			self.round_list.SetFocus()
+
+	def _auto_load_default_round(self, expected_round_id: str) -> None:
+		if self._closing or self._browser_page != "rounds":
+			return
+		if self._round_rows.selected_id() != expected_round_id:
+			return
+		self._load_selected_round()
 
 	def _on_tournament_selected(self, _event: wx.CommandEvent) -> None:
 		self._cancel_filter_announcement()
