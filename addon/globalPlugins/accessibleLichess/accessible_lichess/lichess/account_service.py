@@ -10,6 +10,7 @@ from time import monotonic
 from typing import Protocol
 
 from ..application import lifecycle
+from ..application.blocking import EMPTY_CONTEXTS, BlockingContexts
 from ..application.lichess_platform import (
 	AccountAuthStatus,
 	AccountStateSnapshot,
@@ -89,6 +90,7 @@ class LichessAccountService:
 		runtime: ApplicationRuntime | None = None,
 		async_logout_factory: Callable[[LichessOAuth], _AsyncLogoutSource] | None = None,
 		async_validation_factory: Callable[[LichessOAuth], _AsyncValidationSource] | None = None,
+		blocking: BlockingContexts = EMPTY_CONTEXTS,
 	) -> None:
 		self._gateway = gateway or LichessApiGateway(clock=clock)
 		self._oauth = oauth or LichessOAuth(
@@ -113,6 +115,7 @@ class LichessAccountService:
 		self._runtime = runtime
 		self._async_logout_factory = async_logout_factory
 		self._async_validation_factory = async_validation_factory
+		self._blocking = blocking
 		self._submission: Submission | None = None
 
 		self._lock = threading.RLock()
@@ -394,7 +397,7 @@ class LichessAccountService:
 			raise
 		except (OAuthError, LichessAPIError, OSError, TimeoutError, ValueError) as error:
 			failure_status, failure_message, missing_scopes, granted_on_missing = self._restore_failure_outcome(error)
-		await asyncio.to_thread(
+		await self._blocking.run_database(
 			self._apply_restore,
 			generation,
 			validated,
@@ -786,11 +789,13 @@ class LichessAccountService:
 		except asyncio.CancelledError:
 			# The session was already retired above; still clear the saved token so a
 			# cancelled sign-out cannot leave a usable credential behind.
-			await asyncio.to_thread(self._oauth.clear_saved_credentials)
+			await self._blocking.run_credential(self._oauth.clear_saved_credentials)
 			raise
 		except (LichessAPIError, OAuthError, OSError) as error:
 			revocation_error = str(error)
-		await asyncio.to_thread(self._complete_sign_out, generation, revocation_error, on_complete)
+		await self._blocking.run_credential(
+			self._complete_sign_out, generation, revocation_error, on_complete
+		)
 
 	def _complete_sign_out(
 		self,
@@ -962,6 +967,18 @@ class LichessAccountService:
 	def persist_policy_marker(self) -> bool:
 		with self._lock:
 			return self._persist_active_game_marker_locked(require_persisted=False)
+
+	async def persist_policy_marker_async(self) -> bool:
+		"""Persist the protected-activity marker without blocking the loop.
+
+		The write is a native credential call, so it runs on the owned credential
+		context. It is *not* skipped when the awaiting task is cancelled: losing
+		the persisted marker would let a restarted add-on forget that competitive
+		games were active, so the write outlives a cancelled refresh.
+		"""
+		return await self._blocking.run_credential(
+			self.persist_policy_marker, skip_if_cancelled=False
+		)
 
 	def _drain_restoration_waiters_locked(self) -> list[Callable[[AccountStateSnapshot], None]]:
 		waiters = list(self._restoration_waiters)

@@ -193,9 +193,9 @@ def test_platform_with_a_runtime_owns_the_async_transport_and_event_service():
 def test_the_store_stays_open_until_the_runtime_has_stopped():
 	"""Closing the platform must not close the store while tasks may still write.
 
-	A cancelled repository task can be inside ``asyncio.to_thread`` writing to the
-	store; the composition root therefore closes the store only after the runtime
-	has stopped draining.
+	A cancelled repository task can still be queued behind a redb transaction, so
+	the composition root closes the store only after the runtime has stopped
+	draining and the database context has exited.
 	"""
 
 	def _store_usable(store) -> bool:
@@ -224,3 +224,51 @@ def test_the_store_stays_open_until_the_runtime_has_stopped():
 		runtime.shutdown(timeout=2.0)
 		async_platform.close_store()
 	assert _store_usable(async_platform.store) is False
+
+
+def test_a_platform_with_a_runtime_owns_both_blocking_contexts():
+	"""Native work gets one owned thread per domain, retired by the runtime."""
+
+	runtime = ApplicationRuntime(name="ChessBeaconBlockingContextsRuntime")
+	runtime.start()
+	platform = LichessPlatform(db_path=None, runtime=runtime)
+	database = platform.blocking.database
+	credentials = platform.blocking.credentials
+	try:
+		assert database is not None
+		assert credentials is not None
+		assert database.name == "ChessBeacon database"
+		assert credentials.name == "ChessBeacon credentials"
+		assert database is not credentials
+		# Every store-backed and account service received the bundle.
+		for service in (
+			platform.account_service,
+			platform.active_games,
+			platform.challenges,
+			platform.completed_games,
+			platform.game_exports,
+			platform.arena,
+			platform.broadcasts,
+		):
+			assert service._blocking is platform.blocking
+		assert database.stats().running is True
+	finally:
+		platform.close()
+		report = runtime.shutdown(timeout=2.0)
+
+	assert report.loop_thread_exited is True, report.summary()
+	# The shutdown hooks drained and exited both threads before the loop stopped.
+	assert database.stats().closed is True
+	assert credentials.stats().closed is True
+	assert database.stats().running is False
+	assert credentials.stats().running is False
+
+
+def test_a_platform_without_a_runtime_has_no_blocking_contexts():
+	platform = LichessPlatform(db_path=None)
+	try:
+		assert platform.blocking.database is None
+		assert platform.blocking.credentials is None
+	finally:
+		platform.close()
+

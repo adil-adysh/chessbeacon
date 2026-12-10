@@ -70,6 +70,9 @@ class FakeAccountService:
 		self.marker_writes += 1
 		return True
 
+	async def persist_policy_marker_async(self) -> bool:
+		return self.persist_policy_marker()
+
 	def subscribe(self, listener):
 		return lambda: None
 

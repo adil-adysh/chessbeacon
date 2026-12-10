@@ -27,6 +27,9 @@ class DiagnosticKind(str, Enum):
 	TASK_CANCEL_REQUESTED = "task_cancel_requested"
 	TASK_CANCELLED = "task_cancelled"
 	TASK_FAILED = "task_failed"
+	BLOCKING_WORKER_STARTED = "blocking_worker_started"
+	BLOCKING_WORKER_TERMINATED = "blocking_worker_terminated"
+	BLOCKING_WORKER_SHUTDOWN_INCOMPLETE = "blocking_worker_shutdown_incomplete"
 
 
 @dataclass(frozen=True)

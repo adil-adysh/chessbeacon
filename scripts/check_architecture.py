@@ -151,6 +151,7 @@ _FORBIDDEN_EVENT_LOOP_CALLS = frozenset({
 #: go through ``application.runtime`` (asyncio tasks) or ``application.lifecycle``
 #: (tracked workers), and these numbers may only go down.
 _RAW_THREAD_BUDGET: dict[str, int] = {
+	"accessible_lichess/application/blocking.py": 1,
 	"accessible_lichess/application/broadcast_ports.py": 1,
 	"accessible_lichess/application/lifecycle.py": 1,
 	"accessible_lichess/application/runtime.py": 1,
@@ -176,26 +177,15 @@ _RAW_THREAD_BUDGET: dict[str, int] = {
 #: call, so new uses are refused unless this budget (and the documentation in
 #: ``docs/async_runtime_architecture.md``) is updated deliberately.
 #:
-#: ``lichess/repositories.py`` = 9, all of them redb (a synchronous native
-#: binding), PGN validation, or the protected fair-play marker file:
-#: * 2 x ``persist_policy_marker`` in the active-games completion;
-#: * 2 x the Arena dataset completion;
-#: * ``_sync_window`` (cursor read) and ``_apply_batch`` (rows + cursor write) in
-#:   the completed-games batch;
-#: * ``_apply_finished_game`` for the single game-finish insert;
-#: * ``_commit_download`` for one PGN export (parse + persistent write);
-#: * the broadcast index completion (dataset write) in ``_refresh_index_async``.
-#: Each call is a small idempotent read or write with no network or unbounded
-#: loop, which is the only shape this budget allows.
+#: The only remaining use is the *fallback* in ``application/blocking.py``: a
+#: composition without an application runtime has no owned worker, so the
+#: coroutine paths fall back to the loop's default executor. Every production
+#: composition owns two worker threads instead (see ``BlockingContexts``), so
+#: redb transactions and Credential Manager calls no longer create default
+#: executor threads, and no repository, auth or account module calls
+#: ``to_thread`` at all.
 _TO_THREAD_BUDGET: dict[str, int] = {
-	"accessible_lichess/lichess/repositories.py": 9,
-	# The two Win32 Credential Manager calls in the coroutine sign-out (read the
-	# saved token, clear it) and the one credential read the coroutine restore
-	# validation needs. All are short native calls with no network.
-	"accessible_lichess/lichess/auth.py": 3,
-	# The sign-out and restore completions write the protected marker and publish
-	# state, and the cancelled-sign-out path clears the saved token the same way.
-	"accessible_lichess/lichess/account_service.py": 3,
+	"accessible_lichess/application/blocking.py": 1,
 }
 
 #: ``ThreadPoolExecutor`` pools that are still justified. A pool cannot be

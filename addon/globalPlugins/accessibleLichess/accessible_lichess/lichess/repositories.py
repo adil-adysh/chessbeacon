@@ -10,6 +10,7 @@ from time import monotonic
 from typing import Protocol
 
 from ..application import lifecycle
+from ..application.blocking import EMPTY_CONTEXTS, BlockingContexts
 from ..application.broadcast_models import (
 	BroadcastGame,
 	BroadcastRound,
@@ -117,6 +118,7 @@ class ActiveGamesRepository:
 		clock: Callable[[], float] = monotonic,
 		wall_clock: Callable[[], float] | None = None,
 		runtime: ApplicationRuntime | None = None,
+		blocking: BlockingContexts = EMPTY_CONTEXTS,
 		async_api_factory: Callable[[str, str], _AsyncGamesSource] | None = None,
 	) -> None:
 		self._account = account_service
@@ -126,6 +128,7 @@ class ActiveGamesRepository:
 		self._clock = clock
 		self._wall_clock = wall_clock or (lambda: 0.0)
 		self._runtime = runtime
+		self._blocking = blocking
 		self._async_api_factory = async_api_factory
 		self._submission: Submission | None = None
 		self._policy = DEFAULT_DATASET_POLICIES["active_games"]
@@ -307,7 +310,7 @@ class ActiveGamesRepository:
 			# Unknown activity is a fair-play transition: mark it immediately, then
 			# write the protected marker without blocking the loop.
 			self._account.policy_service.mark_account_activity_unknown()
-			await asyncio.to_thread(self._account.persist_policy_marker)
+			await self._account.persist_policy_marker_async()
 		should_persist, run_again = self._complete_refresh(
 			gen,
 			account_id,
@@ -319,7 +322,7 @@ class ActiveGamesRepository:
 			offline=offline,
 		)
 		if should_persist:
-			await asyncio.to_thread(self._account.persist_policy_marker)
+			await self._account.persist_policy_marker_async()
 		if run_again:
 			self.refresh(force=True, priority=priority, reconcile_policy=True)
 
@@ -488,6 +491,7 @@ class ChallengesRepository:
 		dispatch: Callable[[Callable[[], None]], None] | None = None,
 		wall_clock: Callable[[], float] | None = None,
 		runtime: ApplicationRuntime | None = None,
+		blocking: BlockingContexts = EMPTY_CONTEXTS,
 		async_api_factory: Callable[[str, str], _AsyncChallengeSource] | None = None,
 	) -> None:
 		self._account = account_service
@@ -496,6 +500,7 @@ class ChallengesRepository:
 		self._dispatch = dispatch
 		self._wall_clock = wall_clock or (lambda: 0.0)
 		self._runtime = runtime
+		self._blocking = blocking
 		self._async_api_factory = async_api_factory
 		self._submission: Submission | None = None
 		self._policy = DEFAULT_DATASET_POLICIES["challenges"]
@@ -806,6 +811,7 @@ class CompletedGamesRepository:
 		wall_clock: Callable[[], float] | None = None,
 		initial_batch_size: int = 50,
 		runtime: ApplicationRuntime | None = None,
+		blocking: BlockingContexts = EMPTY_CONTEXTS,
 		async_history_factory: Callable[[str, str], _AsyncHistorySource] | None = None,
 	) -> None:
 		self._account = account_service
@@ -816,6 +822,7 @@ class CompletedGamesRepository:
 		self._wall_clock = wall_clock or (lambda: 0.0)
 		self._initial_batch_size = initial_batch_size
 		self._runtime = runtime
+		self._blocking = blocking
 		self._async_history_factory = async_history_factory
 		self._submission: Submission | None = None
 		self._policy = DEFAULT_DATASET_POLICIES["completed_games_recent"]
@@ -1105,13 +1112,15 @@ class CompletedGamesRepository:
 		"""Fetch one batch on the runtime loop, then apply it off the loop.
 
 		The cursor read and the redb writes are short, bounded native calls, so
-		they run through ``asyncio.to_thread``; the network read is genuinely
+		they run on the owned database context; the network read is genuinely
 		asynchronous and is cancelled as a task. Only the fetch differs from the
 		thread path — the persistence and the generation fence are shared with
 		:meth:`_apply_batch`.
 		"""
 		api = self._async_history_factory(token, account_id)  # type: ignore[misc]
-		cursor, since_ms, until_ms = await asyncio.to_thread(self._sync_window, account_id, older)
+		cursor, since_ms, until_ms = await self._blocking.run_database(
+			self._sync_window, account_id, older
+		)
 		batch: tuple[CompletedGameSummary, ...] = ()
 		error_msg: str | None = None
 		offline = False
@@ -1133,7 +1142,7 @@ class CompletedGamesRepository:
 		except (LichessAPIError, OSError, TimeoutError, ValueError) as error:
 			error_msg = str(error)
 			offline = _is_network_unavailable(error)
-		run_again = await asyncio.to_thread(
+		run_again = await self._blocking.run_database(
 			self._apply_batch,
 			cursor=cursor,
 			account_id=account_id,
@@ -1422,7 +1431,7 @@ class CompletedGamesRepository:
 			# exactly as the thread path does.
 			self.refresh_recent(force=True, priority=RequestPriority.RECONCILIATION)
 			return
-		await asyncio.to_thread(
+		await self._blocking.run_database(
 			self._apply_finished_game, generation, account_id, session_gen, summary
 		)
 
@@ -1589,12 +1598,14 @@ class GameExportRepository:
 		*,
 		clock: Callable[[], float] = monotonic,
 		runtime: ApplicationRuntime | None = None,
+		blocking: BlockingContexts = EMPTY_CONTEXTS,
 		async_client_factory: Callable[[str | None, str | None], _AsyncPgnSource] | None = None,
 	) -> None:
 		self._account = account_service
 		self._store = store
 		self._gateway = gateway
 		self._runtime = runtime
+		self._blocking = blocking
 		self._async_client_factory = async_client_factory
 		self._memory = LichessDataCache(capacity=64, clock=clock)
 		self._policy = DEFAULT_DATASET_POLICIES["game_export_pgn"]
@@ -1695,7 +1706,7 @@ class GameExportRepository:
 		token = getattr(client, "token", None)
 		api = self._async_client_factory(token if account_id else None, account_id)  # type: ignore[misc]
 		pgn = await api.fetch_pgn(cleaned, priority=priority)
-		await asyncio.to_thread(self._commit_download, cleaned, account_id, key, gen, pgn)
+		await self._blocking.run_database(self._commit_download, cleaned, account_id, key, gen, pgn)
 		return pgn
 
 	def _commit_download(
@@ -1740,6 +1751,7 @@ class ArenaRepository:
 		clock: Callable[[], float] = monotonic,
 		wall_clock: Callable[[], float] | None = None,
 		runtime: ApplicationRuntime | None = None,
+		blocking: BlockingContexts = EMPTY_CONTEXTS,
 		async_client_factory: Callable[[], _AsyncTournamentSource] | None = None,
 	) -> None:
 		self._store = store
@@ -1749,6 +1761,7 @@ class ArenaRepository:
 		self._dispatch = dispatch
 		self._wall_clock = wall_clock or (lambda: 0.0)
 		self._runtime = runtime
+		self._blocking = blocking
 		self._async_client_factory = async_client_factory
 		self._submission: Submission | None = None
 		self._policy = DEFAULT_DATASET_POLICIES["arena_tournaments"]
@@ -1920,12 +1933,14 @@ class ArenaRepository:
 		try:
 			tournaments = await api.current_tournaments(force_refresh=True)
 		except asyncio.CancelledError:
-			await asyncio.to_thread(self._complete_refresh, gen, None, None, False)
+			await self._blocking.run_database(self._complete_refresh, gen, None, None, False)
 			raise
 		except (LichessAPIError, OSError, TimeoutError, ValueError) as error:
 			error_msg = str(error)
 			offline = _is_network_unavailable(error)
-		await asyncio.to_thread(self._complete_refresh, gen, tournaments, error_msg, offline)
+		await self._blocking.run_database(
+			self._complete_refresh, gen, tournaments, error_msg, offline
+		)
 
 	def _complete_refresh(
 		self,
@@ -2044,6 +2059,7 @@ class BroadcastRepository:
 		dispatch: Callable[[Callable[[], None]], None] | None = None,
 		wall_clock: Callable[[], float] | None = None,
 		runtime: ApplicationRuntime | None = None,
+		blocking: BlockingContexts = EMPTY_CONTEXTS,
 		async_index_factory: Callable[[], _AsyncBroadcastIndexSource] | None = None,
 	) -> None:
 		self._account = account_service
@@ -2054,6 +2070,7 @@ class BroadcastRepository:
 		self._dispatch = dispatch
 		self._wall_clock = wall_clock or (lambda: 0.0)
 		self._runtime = runtime
+		self._blocking = blocking
 		self._async_index_factory = async_index_factory
 		self._submission: Submission | None = None
 		self._index_policy = DEFAULT_DATASET_POLICIES["official_broadcast_index"]
@@ -2188,7 +2205,9 @@ class BroadcastRepository:
 		except (LichessAPIError, OSError, TimeoutError, ValueError) as error:
 			error_msg = str(error)
 			offline = _is_network_unavailable(error)
-		await asyncio.to_thread(self._complete_index_refresh, gen, events, error_msg, offline)
+		await self._blocking.run_database(
+			self._complete_index_refresh, gen, events, error_msg, offline
+		)
 
 	def _abandon_index_refresh(self, gen: int) -> None:
 		"""Withdraw the "refreshing" flag for a cancelled index read, keeping the rows."""

@@ -35,6 +35,9 @@ for _path in (str(REPO_ROOT), str(REPO_ROOT / "addon"), str(ADDON_ROOT), str(VEN
 	if _path not in sys.path:
 		sys.path.insert(0, _path)
 
+from globalPlugins.accessibleLichess.accessible_lichess.application.blocking import (
+	BlockingContexts,
+)
 from globalPlugins.accessibleLichess.accessible_lichess.application.runtime import (
 	ApplicationRuntime,
 )
@@ -400,6 +403,10 @@ def _repository_paths_benchmark(runtime: ApplicationRuntime, port: int) -> dict[
 		transport = AsyncLichessTransport(base_url=f"http://127.0.0.1:{port}", read_timeout=300.0)
 		public_client = AsyncLichessClient(transport)
 		store = BenchStore()
+		# The production composition: store work runs on the owned database
+		# context, never on the loop and never on the default executor.
+		database = runtime.blocking_worker("ChessBeacon benchmark store", capacity=8)
+		blocking = BlockingContexts(database=database)
 		try:
 			exports = GameExportRepository(
 				SimpleNamespace(authenticated_client=lambda: None),
@@ -407,6 +414,7 @@ def _repository_paths_benchmark(runtime: ApplicationRuntime, port: int) -> dict[
 				SimpleNamespace(public_client=object()),
 				clock=time.perf_counter,
 				runtime=runtime,
+				blocking=blocking,
 				async_client_factory=lambda token, account_id: AsyncLichessGameExport(public_client),
 			)
 			export_latencies: list[float] = []
@@ -430,6 +438,7 @@ def _repository_paths_benchmark(runtime: ApplicationRuntime, port: int) -> dict[
 				dispatch=None,
 				wall_clock=time.perf_counter,
 				runtime=runtime,
+				blocking=blocking,
 				async_index_factory=lambda: AsyncLichessBroadcastClient(public_client),
 			)
 			index_latencies: list[float] = []
@@ -455,6 +464,7 @@ def _repository_paths_benchmark(runtime: ApplicationRuntime, port: int) -> dict[
 			}
 			broadcasts.close()
 		finally:
+			await database.aclose()
 			await transport.aclose()
 			finished.set()
 
@@ -514,6 +524,50 @@ def _network_benchmark(runtime: ApplicationRuntime, port: int) -> dict[str, obje
 	return results
 
 
+def _blocking_context_benchmark(runtime: ApplicationRuntime) -> dict[str, object]:
+	"""Measure the owned synchronous context the coroutine paths now use.
+
+	The number that matters is "await worker.run(...) to result", which includes
+	the hop to the worker thread and the delivery back to the loop. The close
+	number is the drain-plus-exit time, because that is what shutdown waits for
+	before the persistent store is allowed to close.
+	"""
+	results: dict[str, object] = {}
+	finished = threading.Event()
+
+	async def scenario() -> None:
+		worker = runtime.blocking_worker("ChessBeacon benchmark database", capacity=8)
+		try:
+			latencies: list[float] = []
+			for _ in range(100):
+				began = time.perf_counter()
+				await worker.run(lambda: None)
+				latencies.append((time.perf_counter() - began) * 1000)
+			results["blocking_call_ms"] = {
+				"count": len(latencies),
+				"p50": round(statistics.median(latencies), 3),
+				"p95": round(_percentile(latencies, 0.95), 3),
+				"max": round(max(latencies), 3),
+			}
+			results["blocking_thread_is_not_the_loop"] = (
+				await worker.run(threading.current_thread)
+			).name != threading.current_thread().name
+			began = time.perf_counter()
+			await worker.aclose()
+			results["blocking_close_ms"] = round((time.perf_counter() - began) * 1000, 3)
+			stats = worker.stats()
+			results["blocking_completed"] = stats.completed
+			results["blocking_failed"] = stats.failed
+			results["blocking_closed"] = stats.closed
+		finally:
+			finished.set()
+
+	runtime.submit(scenario, name="bench-blocking-context", owner="benchmark")
+	if not finished.wait(60):
+		raise RuntimeError("blocking context benchmark did not finish")
+	return results
+
+
 def run_benchmark() -> dict[str, object]:
 	results: dict[str, object] = {}
 	threads_before = threading.active_count()
@@ -529,6 +583,7 @@ def run_benchmark() -> dict[str, object]:
 
 	results["dispatch"] = _dispatch_benchmark(runtime)
 	results["throughput"] = _throughput_benchmark(runtime)
+	results.update(_blocking_context_benchmark(runtime))
 
 	server = _LoopbackServer().start()
 	try:

@@ -293,22 +293,26 @@ def test_raw_thread_creation_above_the_budget_is_rejected() -> None:
 def test_to_thread_use_above_the_budget_is_rejected() -> None:
 	from scripts.check_architecture import _TO_THREAD_BUDGET
 
-	repository_budget = _TO_THREAD_BUDGET[f"{PACKAGE}/lichess/repositories.py".replace(f"{PACKAGE}/", "accessible_lichess/")]
-	at_budget = "import asyncio\n" + "".join(
-		f"async def call{index}():\n    await asyncio.to_thread(work)\n" for index in range(repository_budget)
+	assert _TO_THREAD_BUDGET == {"accessible_lichess/application/blocking.py": 1}, (
+		"the fallback in application/blocking.py must be the only to_thread use"
 	)
+	at_budget = "import asyncio\nasync def call():\n    await asyncio.to_thread(work)\n"
 	over_budget = at_budget + "async def extra():\n    await asyncio.to_thread(work)\n"
 	sources = {
+		f"{PACKAGE}/application/blocking.py": at_budget,
+		f"{PACKAGE}/lichess/new_service.py": at_budget,
+		# A migrated module that regresses to the default executor is refused even
+		# though it was inside the old budget.
 		f"{PACKAGE}/lichess/repositories.py": at_budget,
-		f"{PACKAGE}/lichess/new_service.py": "import asyncio\nasync def run():\n    await asyncio.to_thread(work)\n",
 	}
 	violations = check_concurrency_boundaries(sources)
 
 	codes = {(violation.code, violation.path.rsplit("/", 1)[-1]) for violation in violations}
 	assert ("to-thread-budget", "new_service.py") in codes
-	assert ("to-thread-budget", "repositories.py") not in codes
+	assert ("to-thread-budget", "repositories.py") in codes
+	assert ("to-thread-budget", "blocking.py") not in codes
 
-	over = check_concurrency_boundaries({f"{PACKAGE}/lichess/repositories.py": over_budget})
+	over = check_concurrency_boundaries({f"{PACKAGE}/application/blocking.py": over_budget})
 	assert any(violation.code == "to-thread-budget" for violation in over)
 
 

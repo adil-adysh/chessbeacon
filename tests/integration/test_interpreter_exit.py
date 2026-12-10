@@ -609,3 +609,65 @@ def test_platform_lifecycle_process_exits_cleanly():
 	assert result["clean"] is True, result
 	assert result["loop_exited"] is True
 	assert result["survivors"] == 0
+	# The two blocking contexts the platform created are gone with the process.
+	assert "ChessBeacon database" not in result["threads"], result["threads"]
+	assert "ChessBeacon credentials" not in result["threads"], result["threads"]
+
+
+PENDING_BLOCKING_WORK = """
+import asyncio, json, threading, time
+from globalPlugins.accessibleLichess.accessible_lichess.application.runtime import ApplicationRuntime
+
+runtime = ApplicationRuntime(name="ExitProbeRuntime")
+runtime.start()
+worker = runtime.blocking_worker("ChessBeacon database", capacity=4)
+release = threading.Event()
+started = threading.Event()
+finished = []
+
+def slow(index):
+    started.set()
+    release.wait(30.0)
+    finished.append(index)
+
+async def scenario():
+    await asyncio.gather(*[worker.run(slow, index) for index in range(3)])
+
+runtime.submit(scenario, name="queue-blocking-work", owner="exit-probe")
+started.wait(30)
+# Let the first call reach the native wait and the other two queue behind it,
+# then release and wait for the queue to drain. The scenario task is still
+# awaiting the gather, so shutdown still has live work to cancel.
+time.sleep(0.2)
+release.set()
+deadline = time.time() + 10
+while time.time() < deadline and len(finished) < 3:
+    time.sleep(0.01)
+report = runtime.shutdown(2.0)
+print("RESULT:" + json.dumps({
+    "started": started.is_set(),
+    "finished": finished,
+    "clean": report.clean,
+    "loop_exited": report.loop_thread_exited,
+    "survivors": len(report.survivors),
+    "worker_closed": worker.stats().closed,
+    "worker_pending": worker.stats().inflight,
+    "threads": [t.name for t in threading.enumerate()],
+}))
+"""
+
+
+def test_pending_blocking_work_does_not_delay_process_exit():
+	result = _parse_result(_run_child(PENDING_BLOCKING_WORK))
+	assert result["started"] is True, result
+	# Every queued call ran, in submission order, before the worker exited: the
+	# drain is real, so the store can be closed afterwards without a
+	# use-after-close, and the process still exits without a surviving thread.
+	assert result["finished"] == [0, 1, 2], result
+	assert result["worker_closed"] is True, result
+	assert result["worker_pending"] == 0, result
+	assert result["clean"] is True, result
+	assert result["loop_exited"] is True
+	assert result["survivors"] == 0
+	assert "ChessBeacon database" not in result["threads"], result["threads"]
+

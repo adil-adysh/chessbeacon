@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import logging
 import threading
 from collections.abc import Callable
 from pathlib import Path
 from time import monotonic
 
+from ..application.blocking import EMPTY_CONTEXTS, BlockingContexts
 from ..application.lichess_platform import (
 	AccountAuthStatus,
 	AccountStateSnapshot,
@@ -43,6 +45,8 @@ from .repositories import (
 	GameExportRepository,
 )
 from .streams import AccountConnectionState
+
+log = logging.getLogger(__name__)
 
 
 def _last_request_duration(value: object) -> float | None:
@@ -213,6 +217,16 @@ class LichessPlatform:
 		self.store = PersistentLichessStore(db_path, wall_clock=effective_wall_clock)
 		self.gateway = gateway or LichessApiGateway(clock=clock)
 		self.runtime = runtime
+		# Synchronous execution contexts: one owned thread for the persistent store
+		# and one for the Windows credential guard, created through the runtime so
+		# they are registered as shutdown hooks *first* and therefore retired last.
+		# Nothing here runs native work on NVDA's thread or on the event loop.
+		self.blocking = EMPTY_CONTEXTS
+		if runtime is not None:
+			self.blocking = BlockingContexts(
+				database=runtime.blocking_worker("ChessBeacon database", capacity=8),
+				credentials=runtime.blocking_worker("ChessBeacon credentials", capacity=4),
+			)
 		# The asynchronous transport exists only when an application runtime does:
 		# it owns HTTPX clients that must be closed by the runtime's shutdown
 		# hooks, never by an unrelated test or a synchronous caller.
@@ -251,6 +265,7 @@ class LichessPlatform:
 			transport = self.async_transport
 			async_gateway = self.async_gateway
 			memory_cache = self.memory_cache
+			blocking = self.blocking
 
 			def make_challenges(token: str, account_id: str) -> AsyncLichessChallenges:
 				return AsyncLichessChallenges(
@@ -307,6 +322,7 @@ class LichessPlatform:
 					source,
 					transport,
 					gateway=async_gateway,
+					blocking=blocking,
 				)
 
 			def make_validation(source: LichessOAuth) -> AsyncLichessOAuthValidation:
@@ -314,6 +330,7 @@ class LichessPlatform:
 					source,
 					transport,
 					gateway=async_gateway,
+					blocking=blocking,
 				)
 
 			challenges_async_factory = make_challenges
@@ -340,6 +357,7 @@ class LichessPlatform:
 			runtime=runtime,
 			async_logout_factory=logout_async_factory,
 			async_validation_factory=validation_async_factory,
+			blocking=self.blocking,
 		)
 		repo_exec = executor or LichessAccountService._default_executor
 		self.active_games = ActiveGamesRepository(
@@ -350,6 +368,7 @@ class LichessPlatform:
 			clock=clock,
 			wall_clock=effective_wall_clock,
 			runtime=runtime,
+			blocking=self.blocking,
 			async_api_factory=games_async_factory,
 		)
 		self.challenges = ChallengesRepository(
@@ -359,6 +378,7 @@ class LichessPlatform:
 			dispatch=dispatch,
 			wall_clock=effective_wall_clock,
 			runtime=runtime,
+			blocking=self.blocking,
 			async_api_factory=challenges_async_factory,
 		)
 		self.completed_games = CompletedGamesRepository(
@@ -369,6 +389,7 @@ class LichessPlatform:
 			dispatch=dispatch,
 			wall_clock=effective_wall_clock,
 			runtime=runtime,
+			blocking=self.blocking,
 			async_history_factory=history_async_factory,
 		)
 		self.game_exports = GameExportRepository(
@@ -377,6 +398,7 @@ class LichessPlatform:
 			self.gateway,
 			clock=clock,
 			runtime=runtime,
+			blocking=self.blocking,
 			async_client_factory=export_async_factory,
 		)
 		self.arena = ArenaRepository(
@@ -388,6 +410,7 @@ class LichessPlatform:
 			clock=clock,
 			wall_clock=effective_wall_clock,
 			runtime=runtime,
+			blocking=self.blocking,
 			async_client_factory=arena_async_factory,
 		)
 		self.broadcasts = BroadcastRepository(
@@ -399,6 +422,7 @@ class LichessPlatform:
 			dispatch=dispatch,
 			wall_clock=effective_wall_clock,
 			runtime=runtime,
+			blocking=self.blocking,
 			async_index_factory=broadcast_index_async_factory,
 		)
 		self.sync_service = LichessSynchronizationService(
@@ -478,10 +502,11 @@ class LichessPlatform:
 		"""Stop every service and retire in-flight work.
 
 		The persistent store is deliberately **not** closed here when an
-		application runtime exists: a cancelled repository task may still be inside
-		``asyncio.to_thread`` writing to it, and closing it first would be a
-		use-after-close. The composition root closes it through
-		:meth:`close_store` once the runtime has stopped.
+		application runtime exists: a cancelled repository task may still be
+		inside the owned database context writing to it, and closing it first
+		would be a use-after-close. The composition root closes it through
+		:meth:`close_store` once the runtime has stopped, which also means the
+		database worker has already drained and exited.
 		"""
 		self.sync_service.close()
 		self.active_games.close()
@@ -499,5 +524,17 @@ class LichessPlatform:
 			self.store.close()
 
 	def close_store(self) -> None:
-		"""Close the persistent store; call after the runtime has stopped."""
+		"""Close the persistent store; call after the runtime has stopped.
+
+		The database worker is closed by a runtime shutdown hook, so by the time
+		this runs no thread can be inside a redb transaction. The check below
+		turns that ordering into an observation: if a native call is somehow
+		still in flight, the log records it instead of the store being closed
+		underneath it silently.
+		"""
+		database = self.blocking.database
+		if database is not None and not getattr(database, "closed", True):
+			log.warning(
+				"ChessBeacon: closing the persistent store while its database worker is alive"
+			)
 		self.store.close()

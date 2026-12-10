@@ -46,6 +46,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from time import monotonic
 
+from .blocking import BlockingWorker
 from .diagnostics import DiagnosticEvent, DiagnosticKind, record_diagnostic
 
 log = logging.getLogger(__name__)
@@ -727,6 +728,29 @@ class ApplicationRuntime:
 				log.warning("ChessBeacon runtime: shutdown hook %r exceeded the deadline", name)
 			except Exception:
 				log.exception("ChessBeacon runtime: shutdown hook %r failed", name)
+
+	# -- synchronous execution contexts ---------------------------------
+
+	def blocking_worker(self, name: str, *, capacity: int = 16) -> BlockingWorker:
+		"""Create, start and own one synchronous execution context.
+
+		The worker is registered as a shutdown hook when it is created, so hooks
+		registered later (the request scheduler, the HTTP clients) are retired
+		*before* it: native store work is the last thing the runtime stops. A
+		caller that arrives after the hook phase started gets
+		:class:`RuntimeClosed` instead of a thread nothing would ever retire.
+		"""
+		worker = BlockingWorker(name, capacity=capacity, diagnostic_sink=self._diagnostic_sink)
+		if not self.add_shutdown_hook(name, worker.aclose):
+			raise RuntimeClosed(f"the ChessBeacon runtime is shutting down; no worker for {name!r}")
+		worker.start()
+		self._record_diagnostic(
+			DiagnosticKind.BLOCKING_WORKER_STARTED,
+			operation=name,
+			outcome="started",
+			reason_code=f"capacity={capacity}",
+		)
+		return worker
 
 	# -- observation ----------------------------------------------------
 

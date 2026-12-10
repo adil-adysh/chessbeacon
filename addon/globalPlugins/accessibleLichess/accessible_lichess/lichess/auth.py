@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 import base64
 import hashlib
 import http.server
@@ -14,6 +13,7 @@ from time import monotonic
 from typing import Any, Protocol
 from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
 
+from ..application.blocking import EMPTY_CONTEXTS, BlockingContexts
 from ..application.lichess_platform import RequestPriority
 from .async_client import AsyncAuthenticatedLichessClient
 from .async_gateway import AsyncLichessApiGateway
@@ -371,10 +371,10 @@ class AsyncLichessOAuthLogout:
 	"""Coroutine credential revocation for the runtime path.
 
 	The credential store is a native Win32 API, so the two credential calls run
-	through ``asyncio.to_thread``; only the revocation request is asynchronous.
-	The token is cleared even when revocation fails, exactly like
-	:meth:`LichessOAuth.logout`: signing out locally must not depend on the
-	network.
+	on the owned credential context (``BlockingContexts.run_credential``); only
+	the revocation request is asynchronous. The token is cleared even when
+	revocation fails, exactly like :meth:`LichessOAuth.logout`: signing out
+	locally must not depend on the network.
 	"""
 
 	def __init__(
@@ -383,14 +383,16 @@ class AsyncLichessOAuthLogout:
 		transport: AsyncLichessTransport,
 		*,
 		gateway: AsyncLichessApiGateway | None = None,
+		blocking: BlockingContexts = EMPTY_CONTEXTS,
 	) -> None:
 		self._oauth = oauth
 		self._transport = transport
 		self._gateway = gateway
+		self._blocking = blocking
 
 	async def logout(self, *, priority: RequestPriority = RequestPriority.RECONCILIATION) -> None:
 		"""Revoke the saved token remotely, then clear it locally."""
-		token = await asyncio.to_thread(self._oauth.saved_token)
+		token = await self._blocking.run_credential(self._oauth.saved_token)
 		try:
 			if not token:
 				return
@@ -411,7 +413,7 @@ class AsyncLichessOAuthLogout:
 				deduplicable=False,
 			)
 		finally:
-			await asyncio.to_thread(self._oauth.clear_saved_credentials)
+			await self._blocking.run_credential(self._oauth.clear_saved_credentials)
 
 
 def raise_validation_failure(error: BaseException, *, profile: bool = False) -> None:
@@ -483,9 +485,9 @@ def interpret_account_record(token: str, token_records: Any, account_data: Any) 
 class AsyncLichessOAuthValidation:
 	"""Coroutine saved-account validation for the runtime restore path.
 
-	The credential read is a native call and runs in the default executor; the
-	two requests are asynchronous and share the coroutine gateway, so a restore
-	in flight can be cancelled like any other task.
+	The credential read is a native call and runs on the owned credential
+	context; the two requests are asynchronous and share the coroutine gateway,
+	so a restore in flight can be cancelled like any other task.
 	"""
 
 	def __init__(
@@ -494,10 +496,12 @@ class AsyncLichessOAuthValidation:
 		transport: AsyncLichessTransport,
 		*,
 		gateway: AsyncLichessApiGateway | None = None,
+		blocking: BlockingContexts = EMPTY_CONTEXTS,
 	) -> None:
 		self._oauth = oauth
 		self._transport = transport
 		self._gateway = gateway
+		self._blocking = blocking
 
 	async def validate_saved_account(
 		self,
@@ -505,7 +509,7 @@ class AsyncLichessOAuthValidation:
 		priority: RequestPriority = RequestPriority.RECONCILIATION,
 	) -> ValidatedAccount | None:
 		"""Validate the saved token, or return None when there is none."""
-		token = await asyncio.to_thread(self._oauth.saved_token)
+		token = await self._blocking.run_credential(self._oauth.saved_token)
 		if not token:
 			return None
 		api = AsyncAuthenticatedLichessClient(self._transport, token)
