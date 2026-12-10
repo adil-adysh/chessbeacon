@@ -503,17 +503,20 @@ class LichessPlatform:
 	) -> AsyncBroadcastDiscoveryPort | None:
 		"""Coroutine broadcast discovery for the browser, or None without a runtime.
 
-		The authenticated coroutine client carries the same ``study:read`` token
-		the signed-in account holds, shares the platform memory cache with the
-		thread client, and schedules every read through the coroutine gateway, so
-		the browser never needs a worker thread when a runtime exists.
+		The public index needs no credential, so a signed-out browser still gets a
+		coroutine discovery port; the authenticated reads then raise the same
+		``PermissionError`` their thread counterparts do. The client shares the
+		platform memory cache with the thread client and schedules every read
+		through the coroutine gateway.
 		"""
 		transport = self.async_transport
-		if transport is None or not token:
+		if transport is None:
 			return None
 		return AsyncLichessBroadcastClient(
 			AsyncLichessClient(transport),
-			authenticated_client=AsyncAuthenticatedLichessClient(transport, token),
+			authenticated_client=(
+				AsyncAuthenticatedLichessClient(transport, token) if token else None
+			),
 			cache=self.memory_cache,
 			gateway=self.async_gateway,
 			account_id=account_id,

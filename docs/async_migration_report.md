@@ -299,13 +299,14 @@ genuinely open is the short list at the end of this section.
 | `engine/service.py`, `engine/exploration.py` | UCI I/O, analysis timers | `ThreadPoolExecutor(1)` + `threading.Timer` | retained: the engine is a subprocess with blocking pipes, and an asyncio rewrite would move a third-party library (`python-chess` ``SimpleEngine``) onto our loop for no responsiveness gain (see §5) |
 | `lichess/auth.py` callback server | OAuth callback | local HTTP server thread | retained by decision (see §5): a synchronous loopback server with a bounded timeout, already off the UI thread |
 
-Still genuinely open: the retirement pool (it disappears once every reader is a
-coroutine), *save PGN*'s remaining download-and-write action, and the
-installed-NVDA acceptance pass. The broadcast browser's discovery reads are no
-longer on this list: all five now run as runtime tasks through the coroutine
-client (see §3 and §7). The synchronization coordinator's shape is now settled
-and documented in §2.1: its account fan-out stays independent by design, and its
-cache clear moved off the UI thread.
+Still genuinely open: *save PGN*'s remaining download-and-write action and the
+installed-NVDA acceptance pass. Everything else is settled: all five broadcast
+discovery reads (index, details, PGN, search) run as runtime tasks, the
+synchronization coordinator's shape and its cache clear are documented in §2.1,
+and the retirement pool is resolved as a lazily created fallback-only facility
+(§5). The remaining `to_thread` calls in the product code are exactly two, both
+budgeted and documented (the no-runtime blocking fallback and the bounded PGN
+file write).
 
 ## 4. Shutdown guarantees
 
@@ -320,8 +321,21 @@ cache clear moved off the UI thread.
 
 ## 5. Remaining synchronous workers and why
 
-* **Retirement pool** — tracked by the lifecycle registry, bounded to four workers, and stopped by `retirement.shutdown()` during teardown (busy workers are reported). It exists only because a reader blocked in `recv` cannot be
-  woken on Windows; it disappears once every stream reader is a coroutine.
+* **Retirement pool** — every production reader is now a coroutine: the four
+  stream services, the request scheduler and the broadcast browser's index,
+  detail, PGN and search reads all cancel through task ownership, so nothing in
+  a runtime composition opens a buffered response that a second thread must
+  close. `retire()` has exactly one caller left —
+  `client._OwnedStream.close()` in the synchronous client — and that client is
+  reachable only from the no-runtime fallbacks (thread streams, the thread
+  gateway, the OAuth sign-in validation). The pool is therefore created
+  *lazily*: a session that never retires a close costs zero threads, which
+  `test_retirement_pool.py` now pins alongside the existing checks that a retired
+  close runs off the caller, that workers are registered with the lifecycle
+  registry, and that `shutdown()` joins them within a deadline and refuses new
+  work afterwards. It stays for the fallback path only, bounded to four workers,
+  because a blocked `recv` cannot be woken on Windows and the fallback would
+  otherwise close a 300 s broadcast stream on the caller's thread.
 * **UI watchdog** — must not depend on the async runtime it is observing.
 * **Sound sink** — owns native audio playback; must not run on the loop.
 * **Engine workers** — a UCI engine is a subprocess with synchronous pipes;
@@ -515,7 +529,7 @@ property were removed; it never means "the code looks right".
 | 1 | Development tree coherent and buildable | **met** | `pytest`, Ruff, architecture check, Pyright, SCons and the package validator all run clean on this branch; the tree is committed |
 | 2 | Selected runtime works inside the supported NVDA environment | **partially met** | the probe ran inside the NVDA process (`docs/nvda_runtime_compatibility.md` §3: module availability, TaskGroup, timeout, loopback HTTP, chunked NDJSON, 0.6 ms silent-stream cancel, clean loop exit). The *add-on* has not been reinstalled and re-verified inside NVDA |
 | 3 | Most network operations use genuinely asynchronous I/O | **met** | transport, clients, scheduler, four long-lived streams, Arena discovery, every repository, account restore/sign-out, and all five broadcast discovery reads (details, PGN, search, index); the thread gateway, urllib and the browser's thread executor remain only as no-runtime fallbacks |
-| 4 | Long-lived streaming needs no managed blocking reader threads | **met in production** | every stream service is created as a runtime task by `LichessPlatform`; the thread implementations are reachable only without a runtime |
+| 4 | Long-lived streaming needs no managed blocking reader threads | **met** | every stream service, the request scheduler, and the browser's index/detail/PGN/search reads are created as runtime tasks by `LichessPlatform`; the thread implementations are reachable only without a runtime, which is why the retirement pool is lazily created and never starts in a production session (§5) |
 | 5 | Application, account and activity tasks have structured ownership | **met** | `ApplicationRuntime` admission/ownership/generations, `Submission.cancel`, per-service cancellation (`close()` on every repository, stream, controller and the sync coordinator), and `asyncio.TaskGroup` where children share one lifetime (the request scheduler's workers). §2.1 records where a scope is deliberately a fan-out of independent fences instead |
 | 6 | Stream cancellation stays responsive | **met** | 0.4–0.9 ms measured cancellation of a silent stream (loopback); 0.6 ms measured inside NVDA |
 | 7 | Resource cleanup is context-managed where appropriate | **met** | `aclosing` around every stream, async shutdown hooks in reverse dependency order, `AsyncExitStack`-style ordering documented in `docs/async_runtime_architecture.md` |

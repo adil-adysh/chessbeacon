@@ -34,6 +34,25 @@ def _wait(predicate, timeout=5.0):
 	return predicate()
 
 
+def test_the_pool_starts_no_worker_until_a_close_is_retired(pool):
+	"""A production session never reaches this pool, so it must cost no thread."""
+	assert pool._alive_count() == 0
+	assert not [
+		thread for thread in threading.enumerate() if thread.name.startswith("ChessBeaconStreamRetire-")
+	]
+
+	ran = threading.Event()
+	pool.retire(ran.set)
+
+	assert ran.wait(5.0)
+	# Only a retired close creates the workers; they stay bounded to the pool size.
+	workers = [
+		thread for thread in threading.enumerate() if thread.name.startswith("ChessBeaconStreamRetire-")
+	]
+	assert len(workers) == pool._WORKER_COUNT
+	assert pool.wait_until_idle(5.0)
+
+
 def test_retire_runs_the_close_off_the_calling_thread(pool):
 	ran = threading.Event()
 	threads: list[str] = []

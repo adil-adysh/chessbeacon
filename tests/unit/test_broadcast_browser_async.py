@@ -23,12 +23,28 @@ import pytest
 from globalPlugins.accessibleLichess.accessible_lichess.application.broadcast_browser import (
 	BroadcastAccountState,
 	BroadcastBrowserController,
+	DiscoverySource,
+)
+from globalPlugins.accessibleLichess.accessible_lichess.application.broadcast_models import (
+	BroadcastSearchPage,
+	BroadcastTournament,
 )
 from globalPlugins.accessibleLichess.accessible_lichess.application.operations import (
 	OperationCoordinator,
 )
 from globalPlugins.accessibleLichess.accessible_lichess.application.runtime import (
 	ApplicationRuntime,
+)
+from globalPlugins.accessibleLichess.accessible_lichess.lichess.streaming import retirement
+
+_EVENTS = (
+	BroadcastTournament(
+		id="tour0001",
+		name="Benchmark Broadcast",
+		slug="bench",
+		url="https://lichess.org/broadcast/bench/tour0001",
+		rounds=(),
+	),
 )
 
 
@@ -39,6 +55,8 @@ class FakeAsyncDiscovery:
 		self.round_calls: list[str] = []
 		self.tournament_calls: list[str] = []
 		self.pgn_calls: list[str] = []
+		self.index_calls: list[int] = []
+		self.search_calls: list[tuple[str, int]] = []
 		# A threading event, because the test gates it from its own thread while
 		# the read is parked on the runtime loop.
 		self.hold: threading.Event | None = None
@@ -46,6 +64,7 @@ class FakeAsyncDiscovery:
 		self.round_result = SimpleNamespace(round=SimpleNamespace(id="round001"))
 		self.tournament_result = SimpleNamespace(id="tour0001")
 		self.pgn_result = ()
+		self.index_result = _EVENTS
 
 	async def _wait(self) -> None:
 		if self.hold is not None:
@@ -70,10 +89,21 @@ class FakeAsyncDiscovery:
 		return self.pgn_result
 
 	async def list_official(self, *, force_refresh: bool = False):
-		return ()
+		self.index_calls.append(1 if force_refresh else 0)
+		await self._wait()
+		return self.index_result
 
 	async def search(self, query: str, page: int = 1, *, force_refresh: bool = False):
-		return SimpleNamespace(events=(), query=query)
+		self.search_calls.append((query, page))
+		await self._wait()
+		return BroadcastSearchPage(
+			query=query,
+			current_page=page,
+			max_per_page=15,
+			previous_page=None,
+			next_page=None,
+			events=self.index_result,
+		)
 
 
 @pytest.fixture
@@ -84,6 +114,16 @@ def runtime():
 		yield instance
 	finally:
 		instance.shutdown(timeout=2.0)
+
+
+class RecordingExecutor:
+	"""Counts fallback submissions; the runtime path must never reach it."""
+
+	def __init__(self) -> None:
+		self.submissions = 0
+
+	def submit(self, task, complete) -> None:
+		self.submissions += 1
 
 
 def _controller(runtime, discovery, completions, *, dispatch=None):
@@ -275,4 +315,85 @@ def test_without_a_coroutine_discovery_the_browser_reports_that_it_cannot_submit
 
 	assert controller.supports_async_discovery is True
 	assert controller.submit_round_load("round001", lambda r, e: None) is None
+	controller.close()
+
+
+def test_the_public_index_loads_as_a_task_and_never_touches_the_executor(runtime):
+	"""The index read was the last UI-reachable sync stream; it is a task now."""
+	discovery = FakeAsyncDiscovery()
+	executor = RecordingExecutor()
+	retirement_threads_before = retirement._alive_count()
+	controller = BroadcastBrowserController(
+		FakeAsyncDiscovery(),  # public thread port: must stay unused
+		OperationCoordinator("broadcast-browser-public-index"),
+		executor=executor,
+		account=BroadcastAccountState(account_id="me", client=SimpleNamespace(token="t")),
+		runtime=runtime,
+		dispatch=lambda callback: callback(),
+		async_discovery_factory=lambda client, account_id: discovery,
+	)
+
+	try:
+		controller.load_public_index(force_refresh=True)
+
+		assert _wait_for(lambda: controller.state.all_events)
+		assert [event.id for event in controller.state.all_events] == ["tour0001"]
+		assert controller.state.discovery_source is DiscoverySource.PUBLIC_INDEX
+		assert controller.state.loading is False
+		assert discovery.index_calls == [1]
+		# The thread fallback and the stream-retirement pool were never used.
+		assert executor.submissions == 0
+		assert retirement._alive_count() == retirement_threads_before
+	finally:
+		controller.close()
+
+
+def test_a_search_runs_as_a_task_and_publishes_its_page(runtime):
+	discovery = FakeAsyncDiscovery()
+	executor = RecordingExecutor()
+	controller = BroadcastBrowserController(
+		FakeAsyncDiscovery(),
+		OperationCoordinator("broadcast-browser-search"),
+		executor=executor,
+		account=BroadcastAccountState(account_id="me", client=SimpleNamespace(token="t")),
+		runtime=runtime,
+		dispatch=lambda callback: callback(),
+		async_discovery_factory=lambda client, account_id: discovery,
+	)
+
+	try:
+		controller.submit_search("World Chess Championship", page=2)
+
+		assert _wait_for(lambda: controller.state.search_page is not None)
+		assert controller.state.submitted_query == "World Chess Championship"
+		assert controller.state.discovery_source is DiscoverySource.REMOTE_SEARCH
+		assert controller.state.loading is False
+		assert discovery.search_calls == [("World Chess Championship", 2)]
+		assert executor.submissions == 0
+	finally:
+		controller.close()
+
+
+def test_without_a_runtime_the_public_index_still_uses_the_executor():
+	"""The runtime-less path keeps its thread executor, exactly as before."""
+	submissions: list[object] = []
+
+	class Executor:
+		def submit(self, task, complete) -> None:
+			submissions.append(task)
+			complete(_EVENTS, None)
+
+	controller = BroadcastBrowserController(
+		SimpleNamespace(
+			list_official=lambda cancel_event, force_refresh=False: _EVENTS,
+		),
+		OperationCoordinator("broadcast-browser-index-fallback"),
+		executor=Executor(),
+		account=BroadcastAccountState(account_id=None, client=None),
+	)
+
+	controller.load_public_index()
+
+	assert len(submissions) == 1
+	assert [event.id for event in controller.state.events] == ["tour0001"]
 	controller.close()

@@ -422,14 +422,21 @@ class BroadcastBrowserController:
 		return self._operations.begin(OperationKind.BROADCAST_DISCOVERY, identity=identity)
 
 	def load_public_index(self, *, force_refresh: bool = False) -> OperationTicket:
-		if self._executor is None:
-			raise RuntimeError("A background broadcast executor is required")
 		self._cancel.set()
 		ticket = self._operations.begin(OperationKind.BROADCAST_DISCOVERY, identity="public-index")
 		self._operations.start(ticket)
 		cancel_event = Event()
 		self._cancel = cancel_event
 		self._publish(replace(self._state, loading=True, error=None))
+		submission = self._submit_discovery(
+			"public-index",
+			lambda discovery: discovery.list_official(force_refresh=force_refresh),
+			lambda result, error: self._public_index_complete(ticket, result, error),
+		)
+		if submission is not None:
+			return ticket
+		if self._executor is None:
+			raise RuntimeError("A background broadcast executor is required")
 		self._executor.submit(
 			lambda: self._discovery.list_official(cancel_event, force_refresh=force_refresh),
 			lambda result, error: self._public_index_complete(ticket, result, error),
@@ -458,17 +465,24 @@ class BroadcastBrowserController:
 		return True
 
 	def submit_search(self, query: str, page: int = 1) -> OperationTicket:
-		if self._executor is None:
-			raise RuntimeError("A background broadcast executor is required")
 		client = self._account.client
 		if client is None:
 			raise PermissionError("Connect a Lichess account before searching all broadcasts")
-		discovery = self.authenticated_discovery(client, self._account.account_id)
 		self._cancel.set()
 		self._cancel = Event()
 		ticket = self._operations.begin(OperationKind.BROADCAST_DISCOVERY, identity=f"{query.strip()}:{page}")
 		self._operations.start(ticket)
 		self._publish(replace(self._state, editable_query=query, submitted_query=query.strip(), loading=True, error=None))
+		submission = self._submit_discovery(
+			"search",
+			lambda discovery: discovery.search(query.strip(), page=page),
+			lambda result, error: self._search_complete(ticket, result, error),
+		)
+		if submission is not None:
+			return ticket
+		if self._executor is None:
+			raise RuntimeError("A background broadcast executor is required")
+		discovery = self.authenticated_discovery(client, self._account.account_id)
 		self._executor.submit(
 			lambda: discovery.search(query.strip(), page=page),
 			lambda result, error: self._search_complete(ticket, result, error),
