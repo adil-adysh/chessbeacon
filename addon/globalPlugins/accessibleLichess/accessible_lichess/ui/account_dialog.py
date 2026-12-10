@@ -217,6 +217,10 @@ class LichessAccountDialog(wx.Dialog):
 		else:
 			self.Destroy()
 
+	def prepare_for_shutdown(self) -> None:
+		"""Stop owned work; NVDA ends the modal loop during exit."""
+		self._begin_close()
+
 	def close_for_shutdown(self) -> None:
 		self._begin_close()
 		dismiss_dialog(self, wx.ID_CANCEL)

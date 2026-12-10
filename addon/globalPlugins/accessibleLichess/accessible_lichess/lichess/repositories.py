@@ -7,6 +7,7 @@ import threading
 from collections.abc import Callable
 from time import monotonic
 
+from ..application import lifecycle
 from ..application.broadcast_models import (
 	BroadcastGame,
 	BroadcastRound,
@@ -64,7 +65,16 @@ DEFAULT_DATASET_POLICIES: dict[str, DatasetPolicy] = {
 
 
 def _default_executor(work: Callable[[], None], name: str) -> None:
-	threading.Thread(target=work, name=name, daemon=True).start()
+	"""Run one repository refresh on a tracked background worker.
+
+	Shutdown admission is enforced by the lifecycle registry, so a refresh that
+	was already queued when the add-on started unloading is refused instead of
+	starting a worker that teardown would not be able to see.
+	"""
+	try:
+		lifecycle.start(work, name=name, owner="lichess.repositories")
+	except lifecycle.LifecycleClosed:
+		log.debug("ChessBeacon repositories: skipped %s after shutdown admission closed", name)
 
 
 def _is_network_unavailable(error: Exception) -> bool:

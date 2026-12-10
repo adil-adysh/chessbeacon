@@ -37,6 +37,54 @@ Lichess OAuth uses Authorization Code with PKCE and stores access tokens in Wind
 `scripts/check_architecture.py` checks import direction across the production packages, policy/UI separation, known direct UI writes to authoritative fields, engine/infrastructure UI coupling, internal import cycles, vendored-file changes and add-on package identity. NVDA/wx imports are restricted to UI adapters and the plugin composition root. CI runs the checker against the pull-request base. Pyright checks the application package, and Ruff checks formatting and static lint rules. These static checks complement tests; they do not prove worker scheduling, NVDA focus/speech or native control behavior. Mocked tests do not verify OAuth against a real account, Windows Credential Manager behavior or live online gameplay. Chessmart is an existing NVDA chess add-on with broad board, engine and variant features; ChessBeacon builds a separate controller/client foundation and intentionally does not duplicate those features. See [Chessmart](https://github.com/blindpandas/chessmart).
 
 
+## NVDA responsiveness and process-safety contract
+
+ChessBeacon runs inside NVDA's process. A blocked UI thread is indistinguishable from a crashed screen reader: speech stops, keyboard scripts stop executing, and the user's only recovery is restarting NVDA. A native fault in our code takes NVDA down with it. This contract is therefore a release requirement, not an aspiration. Every new service, worker, timer and dialog must be assignable to one row of the table below, and the UI thread must remain able to dispatch a keystroke and produce speech at all times.
+
+| Thread | Responsibilities | Current owners |
+| --- | --- | --- |
+| NVDA UI thread | Keyboard handling, wx rendering, focus, speech dispatch, lightweight immutable state transitions | `nvda_integration`, `ui.*` dialogs, `ui.navigation` |
+| Network workers | HTTP requests, stream reading and parsing, bounded event queues | `lichess` clients/services, `streaming.StreamRunner`, `sessions.*` |
+| Lifecycle coordinator | Cancellation, interruption, resource retirement, generation fencing | `streaming.lifecycle`, `streaming.retirement`, session `close()`/`deactivate()` |
+| Database worker | Persistent storage operations and cache maintenance | `lichess.persistent_store` (thread-safe API; see compliance) |
+| Engine workers | UCI I/O, analysis scheduling, engine process lifecycle | `engine.service`, `engine.exploration`, `application.analysis_*` |
+| Diagnostic watchdog | UI stall detection and bounded diagnostic collection | `ui.main_thread_watchdog` |
+
+### Non-negotiable rules
+
+1. **The UI thread never blocks.** No HTTP request, no stream read, no `join()` on a worker, no UCI I/O, no unbounded wait, and no large parse or file write runs in a wx handler, timer callback, NVDA script or dialog constructor. Slow work is submitted to a worker and its result is marshalled back with `wx.CallAfter`.
+2. **Cancellation is a signal, not a close.** A close path sets its cancellation event, fences the generation, and returns. It does not assume the reader has stopped; it assumes only that no further state from that generation will be accepted.
+3. **Retirement never waits on the UI thread.** Teardown that can block is handed to `streaming.retirement.retire`, which runs on daemon workers. This is required because Windows does not reliably wake a thread blocked in `recv()` when another thread calls `shutdown()` or `closesocket()`: the buffered close then waits for the full read timeout. `tests/unit/test_stream_interrupt.py` pins this behavior.
+4. **wx and MSAA belong to the UI thread.** Workers publish immutable snapshots or events through an injected dispatch callable. No worker touches a control, calls `SetFocus`, opens or ends a modal loop, or speaks.
+5. **Modal loops start only from a UI event.** A timer, stream callback or snapshot handler may schedule a modal dialog with `wx.CallAfter`; it never opens one from inside its own dispatch, because re-entrant modal loops from timer callbacks are a known source of native callback faults.
+6. **One owner per resource.** A stream, engine process, worker or timer has exactly one owner with one documented lifecycle. Owners close their own resources; other components only signal them.
+7. **Every queue, retry and wait is bounded.** Event queues have capacities, retries have consecutive-failure budgets and capped backoff, and no loop retries without delay.
+8. **Failure is contained at the boundary.** Exceptions are caught where they cross an NVDA/wx/thread/network boundary, logged without credentials, move text, FEN or account identifiers, and converted into a user-safe message or a degraded state. Broad `except Exception` is acceptable only at those boundaries.
+9. **Storage does not run heavy work on the UI thread.** `PersistentLichessStore` uses ACID transactions and a write lock; callers hand it small, already-computed values from workers. Opening the store is the documented startup exception below.
+10. **Shutdown signals before it retires.** Add-on termination stops timers and the watchdog, invalidates speech, signals every worker and closes retained windows, but never blocks on a worker from the UI thread. Resources whose close can block are retired asynchronously.
+11. **Diagnostics are always available.** The watchdog beats from a wx timer and, if the UI thread misses its heartbeat, writes one bounded stack report per stall episode to the NVDA log. The report contains thread names and Python frames only, never credentials or user data.
+
+### Compliance status
+
+| Area | State |
+| --- | --- |
+| Cancellation-first stream close, off-thread response retirement | Implemented for owned HTTP streams (`client._OwnedStream`, `streaming.retirement`); regression-tested |
+| Stream read timeout / wake strategy | Broadcast PGN stream keeps its 300 s staleness timeout; retirement keeps the close off the UI thread. Idle-poll cancellation for the silent NDJSON streams is a follow-up |
+| UI stall detection and diagnostic capture | Implemented (`ui.main_thread_watchdog`, `ChessBeaconUiWatchdog`) |
+| Modal viewer opened from timer/snapshot callback | Removed; `OfficialBroadcastsDialog` defers through `wx.CallAfter` |
+| Retained modal dialog during NVDA shutdown | NVDA ends and destroys modal dialogs itself during exit (`ending modal … during exit process`). The add-on now only stops timers, streams and engine work synchronously (`prepare_for_shutdown`) and requests `Close()` from a fresh wx event. A competing `EndModal()` raised `Use ScheduleExit() on not running loop` and was removed; window destruction tolerates NVDA having already deleted the object |
+| Shutdown waits on network, storage or audio workers | Bounded: platform and sound-sink teardown wait at most 2 s, which is long enough for the native store to close before Python finalization and short enough not to stall exit. A warning is logged if a step overruns |
+| Native abort after NVDA logs its exit | Open: `ucrtbase.dll` `0xc0000409` with `P9=7` (`FAST_FAIL_FATAL_APP_EXIT`), about 2 s after `NVDA exit`. It persists with a complete guarded bounded teardown, no modal assertion and no add-on exception, and it occurs on both restart and plain quit when the add-on is loaded; a quit without the add-on was clean. `__fastfail` bypasses NVDA's crash handler and minidump capture, and thirty isolated `redb` open/write/close/exit runs in plain Python exited cleanly. An isolation build that forces the memory backend (so `redb` is never imported) is the current test |
+| Add-on install/disable teardown | Verified from the NVDA log: one build called a non-existent `wx.CallLater` method, aborted `terminate()` mid-way and NVDA fast-failed during shutdown. Every teardown step is now individually guarded so one failure cannot skip the rest, and the timer is stopped with `Stop()` |
+| Broadcast polling cadence | Reduced from 100 ms to 250 ms to lower lock and render pressure |
+| `wx.Accessible` adapter lifetime | Adapters retained for the dialog lifetime instead of a local list |
+| Database worker separation | Not yet implemented; the store is thread-safe but store opens still occur synchronously at startup/warm-up. Tracked as follow-up, not as a blocker for the current contract |
+| Native wx crash isolation | Partially evidenced: the shutdown-with-modal path was reproduced and captured in a minidump (faulting module `wxbase32u_vc140_x64.dll`, `0xc0000005`). The separate historical `wxmsw32u_core` `0xc000041d` signature is still unexplained |
+
+### Long-term fault isolation
+
+If native crashes continue after resource ownership and threading are corrected, the next architectural step is to move non-UI infrastructure (network streams, persistent storage, engine supervision) into a separate helper process. That would give a hard fault boundary: a native fault in a worker would terminate the helper, not NVDA, and the add-on could restart it. It is deliberately not pursued yet because it adds IPC, packaging, upgrade and lifecycle complexity, and because the current evidence does not yet distinguish a worker fault from a UI-thread lifecycle fault. The exit criterion for staying in-process is observable: with this contract in place, a representative session of broadcast browsing, engine analysis, online play and dialog teardown should complete without a UI stall report and without an `nvda.exe` crash entry. That evidence must come from a running NVDA installation; unit tests and packaging checks cannot provide it.
+
 ## Ranked exploration and position inspection
 
 The board command parser validates ranked selectors into an `ExplorationRequest`. The shared workspace dispatcher checks mode and authorization before passing the request to either board adapter. Exploration runs staged searches against independent board copies and retains move history supplied by the source or the analysis branch. Explicit selectors are resolved at their own positions. The final ranked PV can supply remaining plies, and terminal positions finish without another engine query. An exploration never commits moves to the source game.

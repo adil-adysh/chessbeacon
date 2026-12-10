@@ -7,6 +7,7 @@ import threading
 from collections.abc import Callable, Iterable
 from time import monotonic
 
+from ..application import lifecycle
 from ..application.lichess_platform import (
 	AccountAuthStatus,
 	AccountStateSnapshot,
@@ -112,8 +113,15 @@ class LichessAccountService:
 
 	@staticmethod
 	def _default_executor(work: Callable[[], None], name: str) -> None:
-		thread = threading.Thread(target=work, name=name, daemon=True)
-		thread.start()
+		"""Run one account operation on a tracked background worker.
+
+		Admission is enforced by the lifecycle registry: account work requested
+		after the add-on started unloading is refused rather than started.
+		"""
+		try:
+			lifecycle.start(work, name=name, owner="lichess.account_service")
+		except lifecycle.LifecycleClosed:
+			log.debug("ChessBeacon account: skipped %s after shutdown admission closed", name)
 
 	def _build_initial_state(self) -> AccountStateSnapshot:
 		try:

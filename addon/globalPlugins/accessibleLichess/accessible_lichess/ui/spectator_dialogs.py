@@ -560,6 +560,14 @@ class WatchLiveDialog(wx.Dialog):
 		else:
 			event.Skip()
 
+	def prepare_for_shutdown(self) -> None:
+		"""Stop timers, streams and the nested viewer's work; NVDA ends the modal."""
+		self._begin_close()
+		watcher = self._watcher
+		prepare = getattr(watcher, "prepare_for_shutdown", None)
+		if prepare is not None:
+			prepare()
+
 	def close_for_shutdown(self) -> None:
 		if self._watcher is not None:
 			self._watcher.Close()
@@ -3061,33 +3069,41 @@ class WatchGameDialog(wx.Dialog):
 				revision=revision,
 			)
 
+	def _begin_close(self) -> None:
+		if self._closing:
+			return
+		self._closing = True
+		self.cursor.history_reconciliation.cancel()
+		self.workspace_session.close()
+		self.analysis_job_manager.cancel_workspace(self._analysis_job_workspace_id)
+		self.analysis_orchestrator.close()
+		self._unsubscribe_policy_revision()
+		self._unsubscribe_broadcast_session()
+		self._speech.invalidate_session(self._speech_session_id)
+		if self._sound_feedback is not None:
+			self._sound_feedback.cancel_workspace(self._speech_session_id)
+		if self._speech.foreground_session == self._speech_session_id:
+			self._speech.set_foreground_session(None)
+		self._timer.Stop()
+		self._unsubscribe_cursor()
+		if self.position_source is not None:
+			self.position_source.close()
+		self.engine_exploration.close()
+		self._stop_branch_analysis()
+		self.engine_controller.release()
+		threading.Thread(
+			target=self._engine_service.shutdown, name="ChessBeaconSpectatorEngineShutdown", daemon=True,
+		).start()
+		self.analysis_source.close()
+		if self.stream is not None:
+			threading.Thread(target=self.stream.close, name="ChessBeaconSpectatorShutdown", daemon=True).start()
+
+	def prepare_for_shutdown(self) -> None:
+		"""Stop owned timers, streams and engine work without ending the modal loop."""
+		self._begin_close()
+
 	def _on_close(self, event: wx.CloseEvent) -> None:
-		if not self._closing:
-			self.cursor.history_reconciliation.cancel()
-			self.workspace_session.close()
-			self.analysis_job_manager.cancel_workspace(self._analysis_job_workspace_id)
-			self._closing = True
-			self.analysis_orchestrator.close()
-			self._unsubscribe_policy_revision()
-			self._unsubscribe_broadcast_session()
-			self._speech.invalidate_session(self._speech_session_id)
-			if self._sound_feedback is not None:
-				self._sound_feedback.cancel_workspace(self._speech_session_id)
-			if self._speech.foreground_session == self._speech_session_id:
-				self._speech.set_foreground_session(None)
-			self._timer.Stop()
-			self._unsubscribe_cursor()
-			if self.position_source is not None:
-				self.position_source.close()
-			self.engine_exploration.close()
-			self._stop_branch_analysis()
-			self.engine_controller.release()
-			threading.Thread(
-				target=self._engine_service.shutdown, name="ChessBeaconSpectatorEngineShutdown", daemon=True,
-			).start()
-			self.analysis_source.close()
-			if self.stream is not None:
-				threading.Thread(target=self.stream.close, name="ChessBeaconSpectatorShutdown", daemon=True).start()
+		self._begin_close()
 		if self.IsModal():
 			self.EndModal(wx.ID_CANCEL)
 		else:

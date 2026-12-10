@@ -12,6 +12,7 @@ from typing import Any, Self
 from urllib.parse import quote, urlencode
 
 from .streaming.rate_limit import DEFAULT_RATE_LIMIT_COOLDOWN_SECONDS, rate_limit_cooldown
+from .streaming.retirement import retire
 from .transport import (
 	HTTPResponse,
 	RequestTransport,
@@ -206,18 +207,56 @@ class LichessClient:
 		raise LichessHTTPError(response.status_code)
 
 
-class LichessStream:
-	"""An independently owned NDJSON response; closing it releases only this stream."""
+class _OwnedStream:
+	"""Cancellation-first ownership of one independently owned HTTP response."""
 
 	def __init__(self, response: HTTPResponse):
 		self._response = response
 		self._closed = False
+		self._reading = False
+		self._read_lock = threading.Lock()
+
+	def _begin_read(self) -> bool:
+		with self._read_lock:
+			if self._closed:
+				return False
+			self._reading = True
+			return True
+
+	def _end_read(self) -> None:
+		with self._read_lock:
+			self._reading = False
+
+	def close(self) -> None:
+		"""Signal cancellation and release the response without blocking the caller."""
+		with self._read_lock:
+			if self._closed:
+				return
+			self._closed = True
+			reader_inside_call = self._reading
+		self._response.interrupt()
+		if reader_inside_call:
+			# The buffered close waits for the reader's in-flight socket call,
+			# which can last until the read timeout. Never do that on the caller.
+			retire(self._response.close)
+		else:
+			self._response.close()
+
+	def __enter__(self) -> Self:
+		return self
+
+	def __exit__(self, exc_type, exc_value, traceback) -> None:
+		self.close()
+
+
+class LichessStream(_OwnedStream):
+	"""An independently owned NDJSON response; closing it releases only this stream."""
 
 	def iter_events(self, cancel_event: threading.Event | None = None) -> Iterator[dict[str, Any]]:
-		if self._closed:
-			return
 		lines = iter(self._response.iter_lines())
-		while not self._closed and (cancel_event is None or not cancel_event.is_set()):
+		while cancel_event is None or not cancel_event.is_set():
+			if not self._begin_read():
+				return
 			try:
 				line = next(lines)
 			except StopIteration:
@@ -226,6 +265,8 @@ class LichessStream:
 				if self._closed or (cancel_event is not None and cancel_event.is_set()):
 					return
 				raise
+			finally:
+				self._end_read()
 			if self._closed or (cancel_event is not None and cancel_event.is_set()):
 				return
 			if not line.strip():
@@ -241,30 +282,15 @@ class LichessStream:
 	def read_events(self) -> list[dict[str, Any]]:
 		return list(self.iter_events())
 
-	def close(self) -> None:
-		if not self._closed:
-			self._closed = True
-			self._response.close()
 
-	def __enter__(self) -> Self:
-		return self
-
-	def __exit__(self, exc_type, exc_value, traceback) -> None:
-		self.close()
-
-
-class LichessTextStream:
+class LichessTextStream(_OwnedStream):
 	"""An independently owned text export response such as a multi-game PGN stream."""
 
-	def __init__(self, response: HTTPResponse):
-		self._response = response
-		self._closed = False
-
 	def iter_lines(self, cancel_event: threading.Event | None = None) -> Iterator[str]:
-		if self._closed:
-			return
 		lines = iter(self._response.iter_lines())
-		while not self._closed and (cancel_event is None or not cancel_event.is_set()):
+		while cancel_event is None or not cancel_event.is_set():
+			if not self._begin_read():
+				return
 			try:
 				line = next(lines)
 			except StopIteration:
@@ -273,23 +299,14 @@ class LichessTextStream:
 				if self._closed or (cancel_event is not None and cancel_event.is_set()):
 					return
 				raise
+			finally:
+				self._end_read()
 			if self._closed or (cancel_event is not None and cancel_event.is_set()):
 				return
 			try:
 				yield line.decode("utf-8")
 			except UnicodeDecodeError as error:
 				raise ValueError("Lichess text stream contains invalid UTF-8") from error
-
-	def close(self) -> None:
-		if not self._closed:
-			self._closed = True
-			self._response.close()
-
-	def __enter__(self) -> Self:
-		return self
-
-	def __exit__(self, exc_type, exc_value, traceback) -> None:
-		self.close()
 
 
 class AuthenticatedLichessClient:

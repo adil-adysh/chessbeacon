@@ -364,7 +364,7 @@ class OfficialBroadcastsDialog(wx.Dialog):
 		self.Bind(wx.EVT_CLOSE, self._on_close)
 		self._timer = wx.Timer(self)
 		self.Bind(wx.EVT_TIMER, self._poll_round_stream, self._timer)
-		self._timer.Start(100)
+		self._timer.Start(250)
 		self._unsubscribe_browser_controller = self._controller.subscribe(self._on_browser_controller_changed)
 		if self._controller.state.all_events:
 			self._on_browser_controller_changed(self._controller.state)
@@ -1399,7 +1399,9 @@ class OfficialBroadcastsDialog(wx.Dialog):
 		if self._direct_game_id is not None and self._direct_game_id in visible_ids:
 			self._game_rows.select(self._direct_game_id)
 			self._direct_game_id = None
-			self._watch_selected_game()
+			# Never open a modal viewer from a timer/snapshot callback: finish this
+			# dispatch first, then run the modal loop from a fresh UI event.
+			wx.CallAfter(self._open_direct_game_if_open)
 		if snapshot.state.value == "connected":
 			self._set_round_connection_status("Connected.", retry_available=False, retry_connecting=False)
 
@@ -1428,6 +1430,10 @@ class OfficialBroadcastsDialog(wx.Dialog):
 
 	def _game_id_at(self, index: int) -> str | None:
 		return self._visible_games[index].game_id if 0 <= index < len(self._visible_games) else None
+
+	def _open_direct_game_if_open(self) -> None:
+		if not self._closing:
+			self._watch_selected_game()
 
 	def _watch_selected_game(self) -> None:
 		game_id = self._game_id_at(self.game_list.GetSelection())
@@ -1489,7 +1495,7 @@ class OfficialBroadcastsDialog(wx.Dialog):
 		except ValueError as error:
 			self._set_status(f"Could not save recently watched broadcast: {error}")
 
-	def _begin_close(self) -> None:
+	def _begin_close(self, *, end_viewer: bool = True) -> None:
 		if self._closing:
 			return
 		self._closing = True
@@ -1508,7 +1514,12 @@ class OfficialBroadcastsDialog(wx.Dialog):
 			self._unsubscribe_browser_controller = None
 		self._controller.close()
 		if self._watcher is not None:
-			self._watcher.Close()
+			if end_viewer:
+				self._watcher.Close()
+			else:
+				prepare_viewer = getattr(self._watcher, "prepare_for_shutdown", None)
+				if prepare_viewer is not None:
+					prepare_viewer()
 		self._retire_round_stream(
 			clear_active_round=False,
 			thread_name="ChessBeaconBroadcastShutdown",
@@ -1702,6 +1713,10 @@ class OfficialBroadcastsDialog(wx.Dialog):
 			self.EndModal(wx.ID_CANCEL)
 		else:
 			event.Skip()
+
+	def prepare_for_shutdown(self) -> None:
+		"""Stop browser work and the viewer's timers without ending a modal loop."""
+		self._begin_close(end_viewer=False)
 
 	def close_for_shutdown(self) -> None:
 		self._dismiss()

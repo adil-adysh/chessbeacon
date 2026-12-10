@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import os
+import threading
+from collections.abc import Callable
 from pathlib import Path
 
 import globalPluginHandler
@@ -9,6 +11,8 @@ import logHandler
 import wx
 from scriptHandler import script
 
+from .accessible_lichess.application import lifecycle
+from .accessible_lichess.application import runtime as runtime_module
 from .accessible_lichess.application.broadcast_browser import (
 	BroadcastAccountState,
 	BroadcastBrowserController,
@@ -40,6 +44,7 @@ from .accessible_lichess.ui.account_control_state import account_control_state_f
 from .accessible_lichess.ui.account_dialog import LichessAccountDialog
 from .accessible_lichess.ui.broadcast_dialog import OfficialBroadcastsDialog
 from .accessible_lichess.ui.main_menu import MainMenuDialog
+from .accessible_lichess.ui.main_thread_watchdog import MainThreadWatchdog
 from .accessible_lichess.ui.my_games_dialog import MyGamesDialog
 from .accessible_lichess.ui.navigation import (
 	Activity,
@@ -81,8 +86,15 @@ __all__ = [
 log = logHandler.log
 
 
-def _persistent_cache_db_path() -> Path:
+# Diagnostic isolation switch: True keeps the add-on fully functional but uses
+# the in-memory cache so the native redb module is never imported.
+_FORCE_MEMORY_STORE = False
+
+
+def _persistent_cache_db_path() -> Path | None:
 	"""Resolve per-user storage outside the add-on installation folder."""
+	if _FORCE_MEMORY_STORE:
+		return None
 	try:
 		import globalVars  # type: ignore[import-not-found]
 
@@ -93,6 +105,68 @@ def _persistent_cache_db_path() -> Path:
 		pass
 	base = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA") or str(Path.home())
 	return Path(base) / "ChessBeacon" / "lichess_cache.redb"
+
+
+def _close_quietly(name: str, close: Callable[[], None]) -> None:
+	"""Run one teardown step and contain its failure."""
+	try:
+		close()
+	except Exception:
+		log.exception("Could not close %s during add-on termination", name)
+
+
+def _run_bounded_teardown(name: str, close: Callable[[], None], budget_seconds: float = 2.0) -> None:
+	"""Run one teardown step and wait a bounded budget for it to finish.
+
+	The wait matters: if a daemon worker is still inside the native storage
+	module while Python finalizes, the process can abort after NVDA has already
+	logged its exit. Waiting here means the store is closed before finalization.
+	"""
+	thread = threading.Thread(
+		target=_close_quietly,
+		args=(name, close),
+		name=f"ChessBeaconTeardown-{name}",
+		daemon=True,
+	)
+	try:
+		thread.start()
+	except RuntimeError:
+		log.exception("Could not start teardown for %s", name)
+		return
+	thread.join(timeout=budget_seconds)
+	if thread.is_alive():
+		log.warning("ChessBeacon shutdown: %s did not finish within %.1f seconds", name, budget_seconds)
+
+
+def _destroy_window_quietly(window) -> None:
+	"""Destroy an owned window, tolerating NVDA having destroyed it already."""
+	try:
+		window.Destroy()
+	except RuntimeError:
+		pass
+
+
+def _app_main_loop_running() -> bool:
+	"""True while NVDA's wx main loop is alive.
+
+	During application exit the loop has already stopped, and NVDA itself ends
+	modal dialogs ("ending modal ... during exit process"). Calling EndModal from
+	our own EVT_CLOSE handler then asserts "Use ScheduleExit() on not running
+	loop", so the queued close is skipped in that case.
+	"""
+	try:
+		app = wx.GetApp()
+		return bool(app is not None and app.IsMainLoopRunning())
+	except Exception:  # noqa: BLE001 - wx may already be torn down here
+		return False
+
+
+def _request_window_close(window) -> None:
+	"""Close an owned window from a fresh wx event, tolerating shutdown."""
+	try:
+		window.Close()
+	except RuntimeError:
+		pass
 
 
 class _BroadcastAccountPortAdapter:
@@ -152,9 +226,43 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		self._menu_account_unsubscribe = None
 		self._coordinator: ApplicationCoordinator | None = None
 		self._terminated = False
+		self._runtime = runtime_module.runtime()
+		self._lifecycle_generation = 1
+		self._runtime_generation = 1
+		try:
+			# One owned event loop for all ChessBeacon background work. An add-on
+			# reload re-arms the same process-wide runtime instead of starting a
+			# second loop, and a new application generation keeps old worker
+			# records visible to shutdown diagnostics.
+			self._lifecycle_generation = lifecycle.begin_application_generation()
+			self._runtime.start()
+			self._runtime_generation = self._runtime.begin_generation()
+			log.info(
+				"ChessBeacon startup: lifecycle_generation=%d runtime_generation=%d %s",
+				self._lifecycle_generation,
+				self._runtime_generation,
+				self._runtime.describe(),
+			)
+		except Exception:
+			log.exception("ChessBeacon startup: could not start the application runtime")
+		self._ui_watchdog = MainThreadWatchdog()
+		self._ui_heartbeat = None
+		self._ui_watchdog.start()
+		self._schedule_ui_heartbeat()
 		try:
 			wx.CallAfter(self._warmup_platform_on_idle)
 		except RuntimeError:
+			pass
+
+	def _schedule_ui_heartbeat(self) -> None:
+		"""Prove on a wx timer that the UI thread still dispatches work."""
+		if self._terminated:
+			return
+		try:
+			self._ui_watchdog.beat()
+			self._ui_heartbeat = wx.CallLater(500, self._schedule_ui_heartbeat)
+		except RuntimeError:
+			# wx is shutting down; the watchdog stops with the plugin.
 			pass
 
 	def _warmup_platform_on_idle(self) -> None:
@@ -324,11 +432,12 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			try:
 				dialog.ShowModal()
 			finally:
-				dialog.Destroy()
+				_destroy_window_quietly(dialog)
 				self._account_window = None
 		except Exception:
 			log.exception("Could not open the Lichess Account dialog")
-			self._announce_application("Unable to open Lichess Account.")
+			if not self._terminated:
+				self._announce_application("Unable to open Lichess Account.")
 		finally:
 			if self._navigation.current_activity is Activity.LICHESS_ACCOUNT:
 				self._navigation.close_current_dialog()
@@ -386,11 +495,12 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			try:
 				dialog.ShowModal()
 			finally:
-				dialog.Destroy()
+				_destroy_window_quietly(dialog)
 				self._my_games_window = None
 		except Exception:
 			log.exception("Could not open My Games")
-			self._announce_application("Unable to open My Games.")
+			if not self._terminated:
+				self._announce_application("Unable to open My Games.")
 		finally:
 			if not opened_review:
 				if self._navigation.current_activity is Activity.MY_GAMES:
@@ -423,11 +533,12 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			try:
 				browser.ShowModal()
 			finally:
-				browser.Destroy()
+				_destroy_window_quietly(browser)
 				self._watch_live_window = None
 		except Exception:
 			log.exception("Could not open the Watch Live tournament browser")
-			self._announce_application("Unable to open Watch Live.")
+			if not self._terminated:
+				self._announce_application("Unable to open Watch Live.")
 		finally:
 			if self._navigation.current_activity is Activity.WATCH_LIVE:
 				self._navigation.close_current_dialog()
@@ -502,11 +613,12 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			try:
 				browser.ShowModal()
 			finally:
-				browser.Destroy()
+				_destroy_window_quietly(browser)
 				self._broadcast_window = None
 		except Exception:
 			log.exception("Could not open the official broadcasts browser")
-			self._announce_application("Unable to open official broadcasts.")
+			if not self._terminated:
+				self._announce_application("Unable to open official broadcasts.")
 		finally:
 			if self._navigation.current_activity is Activity.OFFICIAL_BROADCASTS:
 				self._navigation.close_current_dialog()
@@ -698,26 +810,59 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			),
 		)
 		self._terminated = True
+		# Close admission first: no new background work may start while teardown is
+		# stopping services that such work would depend on.
+		lifecycle.close_admission("addonTerminate")
+		self._runtime.close_admission("addonTerminate")
+		heartbeat = self._ui_heartbeat
+		self._ui_heartbeat = None
+		if heartbeat is not None:
+			# wx.CallLater is a wx.Timer: the API is Stop(), not Cancel().
+			# A wrong method name here used to abort teardown and crash NVDA.
+			try:
+				heartbeat.Stop()
+			except Exception:
+				log.exception("Could not stop the UI heartbeat during add-on termination")
+		try:
+			self._ui_watchdog.stop()
+		except Exception:
+			log.exception("Could not stop the UI watchdog during add-on termination")
 		if self._menu_account_unsubscribe is not None:
-			self._menu_account_unsubscribe()
+			try:
+				self._menu_account_unsubscribe()
+			except Exception:
+				log.exception("Could not unsubscribe the menu account listener during add-on termination")
 			self._menu_account_unsubscribe = None
-		self._sound_sink.close()
+		_run_bounded_teardown("the sound sink", self._sound_sink.close)
 		self._navigation.close_chessbeacon()
-		if self._account_window is not None:
-			account_window, self._account_window = self._account_window, None
-			wx.CallAfter(account_window.close_for_shutdown)
-		if self._my_games_window is not None:
-			my_games_window, self._my_games_window = self._my_games_window, None
-			wx.CallAfter(my_games_window.close_for_shutdown)
-		if self._watch_live_window is not None:
-			watch_live, self._watch_live_window = self._watch_live_window, None
-			wx.CallAfter(watch_live.close_for_shutdown)
-		if self._broadcast_window is not None:
-			broadcast_window, self._broadcast_window = self._broadcast_window, None
-			wx.CallAfter(broadcast_window.close_for_shutdown)
+		# Stop view-local work, but do not end the modal loop from here. NVDA's
+		# own exit path ends and destroys modal dialogs ("ending modal ... during
+		# exit process"); calling EndModal as well raises
+		# "Use ScheduleExit() on not running loop" and used to fault during exit.
+		# On add-on disable the app keeps running, so a fresh wx event closes the
+		# window normally through its EVT_CLOSE handler.
+		for attribute in ("_account_window", "_my_games_window", "_watch_live_window", "_broadcast_window"):
+			window = getattr(self, attribute, None)
+			if window is None:
+				continue
+			setattr(self, attribute, None)
+			try:
+				prepare = getattr(window, "prepare_for_shutdown", None)
+				if prepare is not None:
+					prepare()
+			except Exception:
+				log.exception("Could not stop a retained ChessBeacon window during add-on termination")
+			try:
+				if _app_main_loop_running():
+					wx.CallAfter(_request_window_close, window)
+			except RuntimeError:
+				log.debug("wx was already shutting down; window close skipped")
 		if self._menu is not None:
 			menu, self._menu = self._menu, None
-			wx.CallAfter(menu.Destroy)
+			try:
+				wx.CallAfter(menu.Destroy)
+			except RuntimeError:
+				log.debug("wx was already shutting down; menu destruction skipped")
 		for dialog in (self._dialog, self._review_dialog, self._offline_dialog):
 			if dialog is not None:
 				try:
@@ -730,10 +875,33 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		self._offline_dialog = None
 		if self._platform is not None:
 			platform, self._platform = self._platform, None
-			try:
-				platform.close()
-			except Exception:
-				log.exception("Could not close the Lichess platform during add-on termination")
+			# platform.close() stops streams and closes the store; some services
+			# join their workers. Wait a bounded budget so the native store is
+			# closed before Python finalization, which otherwise can abort the
+			# exiting process after NVDA has logged "NVDA exit".
+			_run_bounded_teardown("the Lichess platform", platform.close)
+		lifecycle.begin_termination()
+		runtime_report = self._runtime.shutdown(1.5)
+		lifecycle_report = lifecycle.join_all(1.5, context="addonTerminate")
+		lifecycle.mark_terminated()
+		clean = runtime_report.clean and lifecycle_report.all_terminated
+		if clean:
+			log.info(
+				"ChessBeacon shutdown: add-on teardown complete; %s; %s",
+				runtime_report.summary(),
+				lifecycle_report.summary(),
+			)
+		else:
+			# A degraded shutdown is never reported as success. The surviving
+			# stacks below are the only evidence a frozen worker leaves behind.
+			log.warning(
+				"ChessBeacon shutdown: add-on teardown incomplete; %s; %s",
+				runtime_report.summary(),
+				lifecycle_report.summary(),
+			)
+			for detail in (runtime_report.describe_survivors(), lifecycle_report.describe_remaining()):
+				if detail:
+					log.warning("%s", detail)
 		super().terminate()
 
 	@staticmethod
@@ -742,4 +910,4 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			dialog._shutdown_engine()
 		except Exception:
 			log.exception("Could not stop the chess engine before destroying the dialog")
-		dialog.Destroy()
+		_destroy_window_quietly(dialog)

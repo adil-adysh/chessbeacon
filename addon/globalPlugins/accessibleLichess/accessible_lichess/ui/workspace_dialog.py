@@ -249,6 +249,9 @@ class ChessDialog(wx.Dialog):
 		self._diagnostic_sink = diagnostic_sink
 		self._sound_feedback = sound_feedback
 		self._sound_preferences = sound_preferences
+		# wx.Accessible adapters must outlive the windows they describe. A local
+		# list can be collected while the native control still holds the pointer.
+		self._named_accessibles: list[wx.Accessible] = []
 		effective_policy = policy_service or (
 			lichess_platform.policy_service if (account_enabled and lichess_platform is not None) else PolicyService(diagnostic_sink=diagnostic_sink)
 		)
@@ -2530,7 +2533,7 @@ class ChessDialog(wx.Dialog):
 		increment.SetName("Clock increment seconds")
 		auto_flip = wx.CheckBox(panel, label="Flip board automatically after each turn")
 		auto_flip.SetValue(defaults["autoFlip"])
-		named_accessibles: list[wx.Accessible] = []
+		named_accessibles = self._named_accessibles
 		for label, control in (
 			("Opponent", opponent),
 			("Your color", color),
