@@ -56,6 +56,7 @@ Application runtime (one loop, one thread)
 | Public data | repositories / discovery tasks | runtime shutdown | application generation |
 | Activity | `WatchGameDialog`, `WatchLiveDialog`, broadcast browser | the dialog/session that created it (`close()`) | activity/game id identity |
 | Infrastructure | `LichessPlatform.__init__` | runtime shutdown hooks | n/a |
+| Finite requests | `AsyncLichessApiGateway` (one supervisor task on the runtime) | `close()` / `aclose()` shutdown hook | application generation |
 
 Because `asyncio.TaskGroup` waits for children on normal exit, long-lived
 services are **not** placed in a group that is expected to exit on its own.
@@ -108,9 +109,10 @@ behaviour; the in-NVDA probe verifies that it works there.
 7. `runtime.shutdown(deadline)`:
    a. cancel every task, await with one monotonic deadline (`asyncio.wait`, so a
       task that swallows cancellation cannot extend it),
-   b. run shutdown hooks in reverse registration order (HTTP clients), with at
-      most half of the remaining time reserved for them, so the finalisation
-      below still fits inside the caller's deadline,
+   b. run shutdown hooks in reverse registration order (the request scheduler,
+      then the HTTP clients), with at most half of the remaining time reserved
+      for them, so the finalisation below still fits inside the caller's
+      deadline,
    c. shut down async generators and the default executor,
    d. stop and close the loop; the thread exits and records it;
 8. `lifecycle.join_all(deadline)` — join remaining OS threads;
@@ -122,6 +124,7 @@ behaviour; the in-NVDA probe verifies that it works there.
 | Resource | Owner | Released by |
 | --- | --- | --- |
 | `httpx.AsyncClient` per credential | `AsyncLichessTransport` | runtime shutdown hook (`aclose`), or `retire_token` on account switch |
+| Scheduler task and queued finite requests | `AsyncLichessApiGateway` | `aclose()` shutdown hook (registered after the clients, so it runs first) |
 | Stream response | the coroutine iterating it | `contextlib.aclosing` / `async with` inside the coroutine |
 | asyncio task | the service that submitted it | `submission.cancel()` or runtime shutdown |
 | OS thread | `application.lifecycle` record | the thread itself on exit; joined by `join_all` |
@@ -136,15 +139,20 @@ process-wide thread or client.
 ## 7. Adding a new background operation
 
 1. Is it network, streaming or CPU-light IO? → submit a task to the runtime.
-2. Is it a long-lived stream? → reuse `AsyncStreamRunner` with
+2. Is it a *finite* Lichess request? → `await gateway.execute(identity, coroutine,
+   priority=…)` on the platform's `AsyncLichessApiGateway`; never call the
+   thread gateway from the loop, and never perform the request outside the
+   scheduler (that would lose single-flight, priority order and the shared 429
+   cooldown).
+3. Is it a long-lived stream? → reuse `AsyncStreamRunner` with
    `open_stream`/`consume`/`close_stream` coroutines; do not hand-roll retries.
-3. Is it synchronous native work (redb, Credential Manager, audio, UCI)? →
+4. Is it synchronous native work (redb, Credential Manager, audio, UCI)? →
    use a dedicated worker registered with `application.lifecycle`, never a
    one-off daemon thread.
-4. Does it publish state? → build an immutable snapshot and publish with the
+5. Does it publish state? → build an immutable snapshot and publish with the
    injected `dispatch` (`wx.CallAfter`); re-check the generation and window
    lifetime inside the callback.
-5. Does it need cleanup on unload? → register a runtime shutdown hook (async) or
+6. Does it need cleanup on unload? → register a runtime shutdown hook (async) or
    a lifecycle worker with `essential=True`; never rely on interpreter exit.
 
 `scripts/check_architecture.py` enforces the mechanical parts: one event loop,

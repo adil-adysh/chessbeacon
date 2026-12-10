@@ -209,6 +209,74 @@ def test_cancelled_silent_stream_does_not_delay_process_exit():
 	assert elapsed < 60.0, f"child took {elapsed:.1f}s to exit"
 
 
+PENDING_SCHEDULED_REQUEST = """
+import asyncio, json, threading, sys
+from globalPlugins.accessibleLichess.accessible_lichess.application.runtime import ApplicationRuntime
+from globalPlugins.accessibleLichess.accessible_lichess.lichess.async_client import AsyncLichessClient
+from globalPlugins.accessibleLichess.accessible_lichess.lichess.async_gateway import AsyncLichessApiGateway
+from globalPlugins.accessibleLichess.accessible_lichess.lichess.async_transport import AsyncLichessTransport
+from globalPlugins.accessibleLichess.accessible_lichess.lichess.gateway import RequestIdentity
+
+base_url = sys.argv[1]
+runtime = ApplicationRuntime(name="ExitProbeRuntime")
+runtime.start()
+transport = AsyncLichessTransport(base_url=base_url, read_timeout=300.0)
+runtime.add_shutdown_hook("transport", transport.aclose)
+gateway = AsyncLichessApiGateway(runtime)
+gateway.start()
+runtime.add_shutdown_hook("gateway", gateway.aclose)
+client = AsyncLichessClient(transport)
+identity = RequestIdentity(method="GET", endpoint="/silent", accept="application/json")
+started = threading.Event()
+
+async def read():
+    started.set()
+    return await client.get_text("/silent", accept="application/json")
+
+async def scenario():
+    runtime.submit(read, name="scheduled-request", owner="exit-probe")
+
+runtime.submit(scenario, name="scenario", owner="exit-probe")
+started.wait(30)
+# Let the request reach the socket and park on the quiet response body.
+import time
+time.sleep(0.4)
+report = runtime.shutdown(2.0)
+print("RESULT:" + json.dumps({
+    "scheduled": started.is_set(),
+    "clean": report.clean,
+    "loop_exited": report.loop_thread_exited,
+    "survivors": len(report.survivors),
+    "cancel_requested": report.cancelled,
+    "threads": [t.name for t in threading.enumerate()],
+}))
+"""
+
+
+def test_a_pending_scheduled_request_does_not_delay_process_exit():
+	httpd = ThreadingHTTPServer(("127.0.0.1", 0), _SilentHandler)
+	httpd.daemon_threads = True
+	server_thread = threading.Thread(target=httpd.serve_forever, name="ExitTestServer", daemon=True)
+	server_thread.start()
+	host, port = httpd.server_address[:2]
+	began = time.monotonic()
+	try:
+		completed = _run_child(PENDING_SCHEDULED_REQUEST, f"http://{host}:{port}")
+	finally:
+		httpd.shutdown()
+		httpd.server_close()
+		server_thread.join(timeout=5.0)
+	elapsed = time.monotonic() - began
+
+	result = _parse_result(completed)
+	assert result["scheduled"] is True, result
+	assert result["clean"] is True, result
+	assert result["loop_exited"] is True
+	assert result["survivors"] == 0
+	assert all("ExitProbeRuntime" not in name for name in result["threads"]), result["threads"]
+	assert elapsed < 60.0, f"child took {elapsed:.1f}s to exit"
+
+
 def test_platform_lifecycle_process_exits_cleanly():
 	result = _parse_result(_run_child(PLATFORM_LIFECYCLE))
 	assert result["clean"] is True, result

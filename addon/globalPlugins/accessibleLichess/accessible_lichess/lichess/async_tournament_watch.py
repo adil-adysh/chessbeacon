@@ -33,8 +33,10 @@ import threading
 from dataclasses import dataclass
 from urllib.parse import quote
 
+from ..application.lichess_platform import RequestPriority
 from ..application.runtime import ApplicationRuntime, Submission
 from .cache import LichessDataCache
+from .gateway import RequestIdentity
 from .tournament_watch import (
 	ArenaTournament,
 	TournamentWatchEvent,
@@ -46,6 +48,14 @@ from .tournament_watch import (
 _INDEX_CACHE_KEY = ("public", "arena-tournaments", "started")
 _INDEX_TTL_SECONDS = 15.0
 _REQUEST_FAILURES = (OSError, RuntimeError, TimeoutError, ValueError, AttributeError, TypeError)
+_INDEX_IDENTITY = RequestIdentity(
+	method="GET",
+	endpoint="/api/tournament",
+	accept="application/json",
+	account_partition="public",
+	auth_partition="public",
+	semantics="read",
+)
 
 
 class AsyncLichessTournamentClient:
@@ -55,14 +65,34 @@ class AsyncLichessTournamentClient:
 	cached tournament list is served without a request even across the two
 	implementations, and a superseded refresh cannot commit its result
 	(``begin_refresh`` / ``put_if_current`` carry the generation).
+
+	With a gateway the index read is scheduled like every other finite request
+	(priority, single-flight and the shared 429 cooldown); without one it goes
+	straight to the client, which is what the runtime-less fallback does.
 	"""
 
-	def __init__(self, client, *, cache: LichessDataCache | None = None) -> None:
+	def __init__(
+		self,
+		client,
+		*,
+		cache: LichessDataCache | None = None,
+		gateway=None,
+	) -> None:
 		self._client = client
 		self._cache = cache or LichessDataCache()
+		self._gateway = gateway
 
 	def begin_tournament_refresh(self) -> int:
 		return self._cache.begin_refresh(_INDEX_CACHE_KEY)
+
+	async def _fetch_index(self) -> str:
+		if self._gateway is None:
+			return await self._client.get_text("/api/tournament", accept="application/json")
+		return await self._gateway.execute(
+			_INDEX_IDENTITY,
+			lambda: self._client.get_text("/api/tournament", accept="application/json"),
+			priority=RequestPriority.FOREGROUND,
+		)
 
 	async def current_tournaments(
 		self,
@@ -76,7 +106,7 @@ class AsyncLichessTournamentClient:
 		generation = (
 			refresh_generation if refresh_generation is not None else self.begin_tournament_refresh()
 		)
-		raw = await self._client.get_text("/api/tournament", accept="application/json")
+		raw = await self._fetch_index()
 		try:
 			payload = json.loads(raw)
 		except json.JSONDecodeError as error:

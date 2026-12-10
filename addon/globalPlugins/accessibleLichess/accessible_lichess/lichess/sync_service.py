@@ -17,6 +17,7 @@ from ..application.runtime import ApplicationRuntime
 from ..policies.service import PolicyService
 from .account_service import LichessAccountService
 from .async_client import AsyncAuthenticatedLichessClient, AsyncLichessClient
+from .async_gateway import AsyncLichessApiGateway
 from .async_streams import (
 	AsyncAccountEventService,
 	AsyncOnlineGameStreamService,
@@ -212,11 +213,17 @@ class LichessPlatform:
 		# it owns HTTPX clients that must be closed by the runtime's shutdown
 		# hooks, never by an unrelated test or a synchronous caller.
 		self.async_transport: AsyncLichessTransport | None = None
+		self.async_gateway: AsyncLichessApiGateway | None = None
 		account_events_factory = None
 		if runtime is not None:
 			self.async_transport = AsyncLichessTransport()
 			transport = self.async_transport
 			runtime.add_shutdown_hook("lichess-http-clients", transport.aclose)
+			# Shutdown hooks run in reverse order, so the scheduler stops (and
+			# cancels its requests) before the clients it uses are closed.
+			self.async_gateway = AsyncLichessApiGateway(runtime)
+			self.async_gateway.start()
+			runtime.add_shutdown_hook("lichess-async-gateway", self.async_gateway.aclose)
 
 			def _make_account_events(client, on_event, on_state):
 				return AsyncAccountEventService(
@@ -354,6 +361,7 @@ class LichessPlatform:
 				AsyncLichessTournamentClient(
 					AsyncLichessClient(self.async_transport),
 					cache=self.memory_cache,
+					gateway=self.async_gateway,
 				),
 				self.runtime,
 			)
@@ -367,5 +375,7 @@ class LichessPlatform:
 		self.challenges.close()
 		self.completed_games.close()
 		self.account_service.close()
+		if self.async_gateway is not None:
+			self.async_gateway.close()
 		self.gateway.close()
 		self.store.close()

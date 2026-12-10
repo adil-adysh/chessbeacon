@@ -12,6 +12,9 @@ import threading
 import time
 
 import pytest
+from globalPlugins.accessibleLichess.accessible_lichess.application.lichess_platform import (
+	RequestPriority,
+)
 from globalPlugins.accessibleLichess.accessible_lichess.application.runtime import ApplicationRuntime
 from globalPlugins.accessibleLichess.accessible_lichess.lichess.async_tournament_watch import (
 	AsyncLichessTournamentClient,
@@ -151,6 +154,35 @@ def _collect(
 			return events
 		time.sleep(0.01)
 	return events
+
+
+class RecordingGateway:
+	"""Stands in for ``AsyncLichessApiGateway`` at the scheduling boundary."""
+
+	def __init__(self) -> None:
+		self.identities: list[object] = []
+		self.priorities: list[object] = []
+
+	async def execute(self, identity, work, *, priority=None):
+		self.identities.append(identity)
+		self.priorities.append(priority)
+		return await work()
+
+
+def test_the_index_read_is_scheduled_through_the_gateway_when_present(runtime, fast_client):
+	gateway = RecordingGateway()
+	service = AsyncTournamentDiscoveryService(
+		AsyncLichessTournamentClient(fast_client, cache=LichessDataCache(), gateway=gateway),
+		runtime,
+	)
+	service.refresh_tournaments()
+	events = _collect(service, "tournaments_complete")
+	assert [event.kind for event in events] == ["tournaments", "tournaments_complete"]
+	assert len(gateway.identities) == 1
+	assert gateway.identities[0].endpoint == "/api/tournament"
+	assert gateway.identities[0].semantics == "read"
+	assert int(gateway.priorities[0]) == int(RequestPriority.FOREGROUND)
+	service.close()
 
 
 def test_tournament_index_is_fetched_once_and_then_served_from_cache(runtime, fast_client):

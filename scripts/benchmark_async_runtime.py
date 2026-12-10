@@ -284,6 +284,64 @@ def _discovery_benchmark(runtime: ApplicationRuntime, port: int) -> dict[str, ob
 	return results
 
 
+def _scheduler_benchmark(runtime: ApplicationRuntime, port: int) -> dict[str, object]:
+	"""Measure the coroutine request scheduler end to end over loopback."""
+	results: dict[str, object] = {}
+	finished = threading.Event()
+
+	async def scenario() -> None:
+		from globalPlugins.accessibleLichess.accessible_lichess.lichess.async_gateway import (
+			AsyncLichessApiGateway,
+		)
+		from globalPlugins.accessibleLichess.accessible_lichess.lichess.gateway import RequestIdentity
+
+		transport = AsyncLichessTransport(base_url=f"http://127.0.0.1:{port}", read_timeout=300.0)
+		client = AsyncLichessClient(transport)
+		gateway = AsyncLichessApiGateway(runtime, max_concurrent_finite=1)
+		gateway.start()
+		identity = RequestIdentity(
+			method="GET",
+			endpoint="/json",
+			accept="application/json",
+			account_partition="public",
+			auth_partition="public",
+			semantics="read",
+		)
+
+		async def read() -> str:
+			return await client.get_text("/json", accept="application/json")
+
+		try:
+			latencies: list[float] = []
+			for _ in range(10):
+				began = time.perf_counter()
+				await gateway.execute(identity, read)
+				latencies.append((time.perf_counter() - began) * 1000)
+			results["scheduled_request_ms"] = {
+				"count": len(latencies),
+				"p50": round(statistics.median(latencies), 2),
+				"p95": round(_percentile(latencies, 0.95), 2),
+			}
+
+			before = int(gateway.metrics()["network_requests"])  # type: ignore[arg-type]
+			await asyncio.gather(*(gateway.execute(identity, read) for _ in range(10)))
+			after = int(gateway.metrics()["network_requests"])  # type: ignore[arg-type]
+			results["deduplicated_reads"] = {
+				"submitted": 10,
+				"wire_requests": after - before,
+				"deduplicated": gateway.metrics()["deduplicated_requests"],
+			}
+		finally:
+			await gateway.aclose()
+			await transport.aclose()
+			finished.set()
+
+	runtime.submit(scenario, name="bench-scheduler", owner="benchmark")
+	if not finished.wait(60):
+		raise RuntimeError("scheduler benchmark did not finish")
+	return results
+
+
 def _network_benchmark(runtime: ApplicationRuntime, port: int) -> dict[str, object]:
 	results: dict[str, object] = {}
 	finished = threading.Event()
@@ -354,6 +412,7 @@ def run_benchmark() -> dict[str, object]:
 	try:
 		results.update(_network_benchmark(runtime, server.port))
 		results.update(_discovery_benchmark(runtime, server.port))
+		results.update(_scheduler_benchmark(runtime, server.port))
 	finally:
 		server.stop()
 

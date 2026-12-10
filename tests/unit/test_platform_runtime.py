@@ -121,8 +121,10 @@ def test_platform_chooses_the_tournament_discovery_implementation():
 		assert isinstance(service, AsyncTournamentDiscoveryService)
 		assert service.nonblocking_close is True
 		# The coroutine client shares the platform memory cache, so a list fetched
-		# by either implementation is reused within its freshness window.
+		# by either implementation is reused within its freshness window, and it
+		# schedules its index read through the platform's async gateway.
 		assert service._client._cache is async_platform.memory_cache
+		assert service._client._gateway is async_platform.async_gateway
 		service.close()
 	finally:
 		async_platform.close()
@@ -135,6 +137,7 @@ def test_platform_with_a_runtime_owns_the_async_transport_and_event_service():
 	platform = LichessPlatform(db_path=None, runtime=runtime)
 	try:
 		assert platform.async_transport is not None
+		assert platform.async_gateway is not None
 		factory = platform.account_service._account_events_factory
 		service = factory(
 			_FakeSyncClient("test-token"),
