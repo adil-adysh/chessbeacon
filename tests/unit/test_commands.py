@@ -102,11 +102,12 @@ def test_parse_board_command_rejects_non_text_input() -> None:
 		("view", BoardCommand("mode_view")),
 		("ANALYZE", BoardCommand("mode_analyze")),
 		("play", BoardCommand("mode_play")),
-		("line 1(4)", BoardCommand("analysis_line", exploration=ExplorationRequest(4, (1,)))),
-		("line 2 > 1 > 2 ( 6 )", BoardCommand("analysis_line", exploration=ExplorationRequest(6, (2, 1, 2)))),
+		("line 1(4)", BoardCommand("analysis_line", exploration=ExplorationRequest(8, (1,)))),
+		("line 2 > 1 > 2 ( 6 )", BoardCommand("analysis_line", exploration=ExplorationRequest(12, (2, 1, 2)))),
 		("line 1(4m)", BoardCommand("analysis_line", exploration=ExplorationRequest(8, (1,)))),
-		("lines 4(8)", BoardCommand("analysis_lines", exploration=ExplorationRequest(8, line_count=4))),
-		("nextline 2>1(4)", BoardCommand("analysis_nextline", exploration=ExplorationRequest(4, (2, 1)))),
+		("lines 4(8)", BoardCommand("analysis_lines", exploration=ExplorationRequest(16, line_count=4))),
+		("line 1(2p)", BoardCommand("analysis_line", exploration=ExplorationRequest(2, (1,)))),
+		("nextline 2>1(4)", BoardCommand("analysis_nextline", exploration=ExplorationRequest(8, (2, 1)))),
 		("selectline 3", BoardCommand("analysis_select_line", "3")),
 		("readline", BoardCommand("analysis_read_line")),
 		("Readline DETAILS", BoardCommand("analysis_read_line", "details")),
@@ -133,8 +134,8 @@ def test_parse_analysis_mode_and_exploration_commands(text, expected):
 @pytest.mark.parametrize(
 	"text",
 	[
-		"line 0(4)", "line 5(4)", "line 2>1(1)", "line 1>2>3>1>2>3>1>2>1(9)",
-		"line 1(11m)", "line 1(0)", "line 1(x)", "lines 0(4)", "lines 5(4)",
+		"line 0(4)", "line 5(4)", "line 2>1>1(1)", "line 1>2>3>1>2>3>1>2>1(9)",
+		"line 1(11m)", "line 1(11)", "line 1(0)", "line 1(x)", "lines 0(4)", "lines 5(4)",
 		"lines 2(11m)", "line 1 4", "line 1((4))", "nextline 1(21)", "selectline 0",
 		"branch 0", "branch x", "redo 0", "help too many words",
 	]
@@ -144,12 +145,24 @@ def test_parse_analysis_mode_commands_rejects_invalid_bounds(text):
 		parse_board_command(text)
 
 
+def test_exploration_lengths_count_complete_moves_unless_suffixed_with_p() -> None:
+	"""A length is a move count, the way a player says it; p asks for plies.
+
+	``(4)`` is four moves for both colours, eight plies. ``p`` keeps the precise
+	half-move length available and ``m`` stays accepted from earlier commands.
+	"""
+	assert parse_board_command("lines 4(4)").exploration == ExplorationRequest(8, line_count=4)
+	assert parse_board_command("line 1(2)").exploration == ExplorationRequest(4, (1,))
+	assert parse_board_command("line 1(4p)").exploration == ExplorationRequest(4, (1,))
+	assert parse_board_command("line 1(4m)").exploration == ExplorationRequest(8, (1,))
+
+
 def test_exploration_errors_name_the_requested_value_and_a_recovery_example() -> None:
-	with pytest.raises(ValueError, match=r"Requested 40 plies.*Try line 2>1\(4\)"):
+	with pytest.raises(ValueError, match=r"Requested 80 plies.*Try line 2>1\(2\)"):
 		parse_board_command("line 2>1(40)")
-	with pytest.raises(ValueError, match=r"Requested 5 candidates.*Try lines 4\(8\)"):
+	with pytest.raises(ValueError, match=r"Requested 5 candidates.*Try lines 4\(4\)"):
 		parse_board_command("lines 5(8)")
-	with pytest.raises(ValueError, match=r"each from 1 to 4.*line 2>1\(4\)"):
+	with pytest.raises(ValueError, match=r"each from 1 to 4.*line 2>1\(2\)"):
 		parse_board_command("line 5(4)")
 
 

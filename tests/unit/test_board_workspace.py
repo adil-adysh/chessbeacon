@@ -214,6 +214,16 @@ def test_command_and_source_change_diagnostics_share_a_correlation_id_without_po
 	assert sink.events[-1].kind is DiagnosticKind.WORKSPACE_CLOSED
 
 
+def test_selecting_a_line_without_any_engine_line_explains_the_next_step() -> None:
+	workspace, *_ = _workspace()
+
+	result = workspace.dispatch(BoardCommand("analysis_select_line", "4"))
+
+	assert result.accepted is False
+	assert "Explore a line first" in (result.message or "")
+	assert "lines 4(4)" in (result.message or "")
+
+
 def test_analysis_move_without_notation_is_rejected_without_changing_branch() -> None:
 	workspace, *_ = _workspace()
 	assert workspace.dispatch(BoardCommand("mode_analyze")).accepted
@@ -1535,13 +1545,13 @@ def test_documented_rank_commands_through_workspace_with_real_uci():
 	original = workspace.snapshot().source_position
 	try:
 		for command, ranks, plies in (
-			("line 1(4)", ((1,),), 4),
-			("line 2(4)", ((2,),), 4),
-			("line 2>1(4)", ((2, 1),), 4),
-			("line 2>1>2(6)", ((2, 1, 2),), 6),
-			("lines 4(8)", ((1,), (2,), (3,), (4,)), 8),
+			("line 1(4)", ((1,),), 8),
+			("line 2(4)", ((2,),), 8),
+			("line 2>1(4)", ((2, 1),), 8),
+			("line 2>1>2(6)", ((2, 1, 2),), 12),
+			("lines 4(8)", ((1,), (2,), (3,), (4,)), 16),
 			("line 1(4m)", ((1,),), 8),
-			("nextline 2>1(4)", ((2, 1),), 4),
+			("nextline 2>1(4)", ((2, 1),), 8),
 		):
 			assert execute_board_command(command, workspace.dispatch).accepted
 			result = results.get(timeout=20)

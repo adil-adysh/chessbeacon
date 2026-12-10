@@ -60,6 +60,22 @@ def _choice(rank: int) -> str:
 	return _CHOICE_NAMES.get(rank, f"Choice number {rank}")
 
 
+def _length_phrase(plies: int) -> str:
+	"""Say a search length in moves, the way players and the command count it.
+
+	A command length counts complete moves, so the speech never talks about
+	plies; an odd explicit plies length is spoken as a half move.
+	"""
+	if plies < 1:
+		raise ValueError("Exploration length must be positive")
+	if plies == 1:
+		return "half a move"
+	if plies % 2:
+		return f"{plies // 2} and a half moves"
+	moves = plies // 2
+	return "1 move" if moves == 1 else f"{moves} moves"
+
+
 def _sentence(text: str) -> str:
 	"""Finish a move description with a full stop without doubling it."""
 	return text if text.endswith((".", "!", "?")) else f"{text}."
@@ -227,7 +243,7 @@ def describe_exploration_request(
 		if continued_from_ply is not None
 		else ""
 	)
-	length = f"{requested_plies} move" if requested_plies == 1 else f"{requested_plies} moves"
+	length = _length_phrase(requested_plies)
 	if line_count is not None:
 		if line_count < 1:
 			raise ValueError("Requested line count must be positive")

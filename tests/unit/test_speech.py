@@ -71,18 +71,18 @@ def test_mode_and_exploration_speech_is_concise_and_partial_is_explicit() -> Non
 		"Second choice: no move is available. White is slightly better."
 	)
 	assert format_exploration_request((2, 1), 4) == (
-		"Looking 4 moves ahead for the second choice, then the first choice."
+		"Looking 2 moves ahead for the second choice, then the first choice."
 	)
-	assert format_exploration_request((), 8, line_count=4) == "Calculating up to 4 engine lines, looking 8 moves ahead."
+	assert format_exploration_request((), 8, line_count=4) == "Calculating up to 4 engine lines, looking 4 moves ahead."
 
 
 def test_continued_exploration_speech_names_the_move_it_continues_from() -> None:
 	assert format_exploration_request((1, 2), 4, continued_from_ply=6) == (
-		"Looking 4 moves ahead for the first choice, then the second choice. "
+		"Looking 2 moves ahead for the first choice, then the second choice. "
 		"Continuing from move 6 of the current line."
 	)
 	assert format_exploration_request((), 8, line_count=2, continued_from_ply=3) == (
-		"Calculating up to 2 engine lines, looking 8 moves ahead. Continuing from move 3 of the current line."
+		"Calculating up to 2 engine lines, looking 4 moves ahead. Continuing from move 3 of the current line."
 	)
 	with pytest.raises(ValueError, match="positive move"):
 		format_exploration_request((1,), 4, continued_from_ply=0)
@@ -231,4 +231,4 @@ def test_exploration_failure_speech_distinguishes_stage_and_command_deadlines():
 	assert format_exploration_summary(command) == (
 		"The engine took too long. Try fewer lines or a shorter continuation."
 	)
-	assert format_exploration_request((1,), 1) == "Looking 1 move ahead for the first choice."
+	assert format_exploration_request((1,), 1) == "Looking half a move ahead for the first choice."

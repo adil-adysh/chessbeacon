@@ -8,7 +8,7 @@ EXPLORATION_ACTIONS = {
 	"lines": "analysis_lines",
 	"nextline": "analysis_nextline",
 }
-_SYNTAX = re.compile(r"(line|lines|nextline)\s+([^()]*)\(\s*([0-9]+)\s*(m)?\s*\)", re.IGNORECASE)
+_SYNTAX = re.compile(r"(line|lines|nextline)\s+([^()]*)\(\s*([0-9]+)\s*([mp])?\s*\)", re.IGNORECASE)
 _RANK_PATH = re.compile(r"[0-9]+(?:\s*>\s*[0-9]+)*")
 
 
@@ -29,14 +29,15 @@ class ExplorationRequest:
 	def validate(self, *, multiple: bool, limits: ExplorationLimits = ExplorationLimits()) -> None:
 		if type(self.plies) is not int or not 1 <= self.plies <= limits.max_plies:
 			raise ValueError(
-				f"Requested {self.plies} plies, but line and nextline allow 1 to {limits.max_plies}. "
-				"Try line 2>1(4)."
+				f"Requested {self.plies} plies, but line and nextline allow 1 to "
+				f"{limits.max_plies} plies, meaning up to {limits.max_plies // 2} moves. "
+				"Try line 2>1(2)."
 			)
 		if multiple:
 			if self.rank_path or type(self.line_count) is not int or not 1 <= self.line_count <= limits.max_lines:
 				raise ValueError(
 					f"Requested {self.line_count} candidates, but lines allows 1 to {limits.max_lines} "
-					"without a rank path. Try lines 4(8)."
+					"without a rank path. Try lines 4(4)."
 				)
 			return
 		if (
@@ -45,7 +46,7 @@ class ExplorationRequest:
 		):
 			raise ValueError(
 				f"Use 1 to {limits.max_selectors} ranks separated by >, each from 1 to {limits.max_rank}, "
-				"as in line 2>1(4)."
+				"as in line 2>1(2)."
 			)
 		if len(self.rank_path) > self.plies:
 			raise ValueError(
@@ -58,25 +59,28 @@ def parse_exploration(
 	text: str, *, multiple: bool, limits: ExplorationLimits = ExplorationLimits()
 ) -> ExplorationRequest:
 	if len(text) > 256:
-		raise ValueError("Exploration command is too long. Try line 2>1(4).")
+		raise ValueError("Exploration command is too long. Try line 2>1(2).")
 	match = _SYNTAX.fullmatch(text)
 	if match is None:
-		raise ValueError("Use line 2>1(4), lines 4(8), or nextline 1(4m).")
-	action, selection, length, full_moves = match.groups()
+		raise ValueError("Use line 2>1(2), lines 4(4), or nextline 1(2p).")
+	action, selection, length, unit = match.groups()
 	if (action.lower() == "lines") != multiple:
 		raise ValueError("Use lines for a candidate count and line or nextline for a rank path.")
-	plies = int(length) * (2 if full_moves else 1)
+	# A bare length counts complete moves, the way a chess player counts them:
+	# (4) looks four moves, eight plies, ahead. "p" counts plies for a precise
+	# length, and "m" stays accepted for commands written before the change.
+	plies = int(length) * (1 if unit is not None and unit.lower() == "p" else 2)
 	selection = selection.strip()
 	if multiple:
 		if not selection.isascii() or not selection.isdecimal():
 			raise ValueError(
 				f"Candidate count must be a number from 1 to {limits.max_lines}; "
-				f"got {selection or 'nothing'}. Try lines 4(8)."
+				f"got {selection or 'nothing'}. Try lines 4(4)."
 			)
 		request = ExplorationRequest(plies, line_count=int(selection))
 	else:
 		if not _RANK_PATH.fullmatch(selection):
-			raise ValueError(f"Enter ranks 1 through {limits.max_rank} separated by >, as in line 2>1(4).")
+			raise ValueError(f"Enter ranks 1 through {limits.max_rank} separated by >, as in line 2>1(2).")
 		request = ExplorationRequest(plies, tuple(int(rank) for rank in selection.split(">")))
 	request.validate(multiple=multiple, limits=limits)
 	return request

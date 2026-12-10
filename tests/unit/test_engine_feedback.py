@@ -121,11 +121,11 @@ def test_unreplayable_engine_line_falls_back_to_san_with_the_root_color() -> Non
 
 def test_exploration_request_and_summary_avoid_ply_and_rank_terms() -> None:
 	assert describe_exploration_request((2, 1), 4) == (
-		"Looking 4 moves ahead for the second choice, then the first choice."
+		"Looking 2 moves ahead for the second choice, then the first choice."
 	)
-	assert describe_exploration_request((), 8, line_count=4) == "Calculating up to 4 engine lines, looking 8 moves ahead."
+	assert describe_exploration_request((), 8, line_count=4) == "Calculating up to 4 engine lines, looking 4 moves ahead."
 	assert describe_exploration_request((1,), 4, continued_from_ply=6) == (
-		"Looking 4 moves ahead for the first choice. Continuing from move 6 of the current line."
+		"Looking 2 moves ahead for the first choice. Continuing from move 6 of the current line."
 	)
 
 

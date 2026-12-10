@@ -4,12 +4,12 @@ These are ChessBeacon-specific commands, not Lichess website shortcuts or server
 
 | Command | Meaning |
 | --- | --- |
-| `line 1(4)` | At the current View source or Analyze-branch position, follow rank 1 for four plies, searching again at each explicit rank step. |
-| `line 2>1(4)` | Select rank 2 at the current position, then rank 1 at the resulting position; continue with the best available PV for the remaining plies. |
-| `line 2>1>2(6)` | Re-search each selector at its own current position, then continue for six total plies. |
-| `line 1(4m)` | Request four full moves (eight plies). |
-| `lines 4(8)` | Retain up to four engine-returned root candidates, each with an eight-ply PV. |
-| `nextline 2>1(4)` | Continue from the displayed preview ply. The result retains the followed prefix so you can replay it from the original board. |
+| `line 1(2)` | At the current View source or Analyze-branch position, follow rank 1 for two moves (four plies), searching again at each explicit rank step. |
+| `line 2>1(2)` | Select rank 2 at the current position, then rank 1 at the resulting position; continue with the best available PV for the rest of the two moves. |
+| `line 2>1>2(3)` | Re-search each selector at its own current position, then continue for three moves in total. |
+| `line 1(4p)` | Request exactly four plies (two moves) when you want a half-move boundary. |
+| `lines 4(4)` | Retain up to four engine-returned root candidates, each with a four-move (eight-ply) PV. |
+| `nextline 2>1(2)` | Continue from the displayed preview ply. The result retains the followed prefix so you can replay it from the original board. |
 | `selectline` or `selectline 2` | Open the currently selected line or choose engine rank 2. Both begin at ply zero. |
 | `readline` | Open the selected line in NVDA's browseable move list: the moves already played under **Previous moves** and the line under **Current line**. Every item names the moving color in words, for example "1. White pawn to e4". A line that starts at the first move is listed once, under a single heading. |
 | `readline details` | Read the advanced report: each ranked decision, its evaluation, whether the search was reused and the score. Normal announcements never use this engine terminology. |
@@ -19,7 +19,7 @@ These are ChessBeacon-specific commands, not Lichess website shortcuts or server
 
 ## Continue from the position you are viewing
 
-`line`, `lines` and `nextline` share one rule: they search from the position currently displayed. Open a preview with `line 1(8)`, step into it with **Alt+Shift+D** until you reach the sixth ply, then enter `line 1>2(4)`. Ranks 1 and 2 are chosen from the position at ply six, and the four new plies extend from there. The finished line still reads from where the preview began, so `readline`, `insertline` and source navigation are unaffected. ChessBeacon announces "Continuing from move 6 of the current line" so the search root is never a surprise.
+`line`, `lines` and `nextline` share one rule: they search from the position currently displayed. Open a preview with `line 1(4)`, step into it with **Alt+Shift+D** until you reach the sixth ply, then enter `line 1>2(2)`. Ranks 1 and 2 are chosen from the position at ply six, and the two new moves extend from there. The finished line still reads from where the preview began, so `readline`, `insertline` and source navigation are unaffected. ChessBeacon announces "Continuing from move 6 of the current line" so the search root is never a surprise.
 
 At ply zero, or with no preview open, the same commands start from the branch or source position as before. To search the original position again, use `returnline` (or Escape) first, then run the command.
 
@@ -36,7 +36,7 @@ At ply zero, or with no preview open, the same commands start from the branch or
 
 ## Explore from the board
 
-1. Enter a command such as `lines 4(8)` and wait for the completion announcement.
+1. Enter a command such as `lines 4(4)` and wait for the completion announcement. **Alt+1** through **Alt+8** also work without this step: they open a line from the current analysis result, and search the position for that many lines when no result exists yet.
 2. On the board, press **Alt+1** through **Alt+8** to choose a returned rank, use `selectline N` for higher ranks, or press **Alt+Shift+D** to advance into the selected line.
 3. Press **Alt+Shift+D** for the next move or **Alt+Shift+A** for the previous move. ChessBeacon announces the move and its color, for example "White knight from c3 to b1, check", plus your place in the line. It does not narrate the action itself: no "undo", "applied" or "back one move" wording. Arrow keys still browse squares.
 4. Press **Escape** with a square focused to return to the position and square where you opened the preview. **Return to starting position** and `returnline` do the same. Reopen a rank to compare it from the beginning.
@@ -48,7 +48,7 @@ Spaces around selectors and parentheses are accepted. Ranks are integers 1–4 s
 ## Bounds and result semantics
 
 - A rank path has 1–8 selectors, and requested length cannot be shorter than the selector count.
-- A request is 1–20 plies. The `m` suffix doubles full moves into plies; values above 20 are rejected.
+- A length counts complete moves, the way players count them: `(4)` is four moves, eight plies. The `p` suffix counts plies instead (`(4p)` is four plies), and `m` is still accepted as an explicit move. A request is 1–20 plies (up to ten moves); values above 20 are rejected.
 - `lines` accepts 1–4 candidates. An engine that returns fewer candidates reports the actual available count and a partial result; ChessBeacon does not invent or substitute a move.
 - Every returned UCI move is checked for legality and SAN consistency with bundled python-chess. Illegal or malformed engine PVs are rejected.
 - `line` ranks are selected from a fresh MultiPV search at the position reached by the previous selector. After the last selector, ChessBeacon uses its PV if it covers the requested continuation. A shorter PV can require a separate continuation search. Checkmate and other terminal positions end a line early.

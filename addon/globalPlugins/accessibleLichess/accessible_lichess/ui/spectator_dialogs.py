@@ -2128,7 +2128,13 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 	def _execute_semantic_action(self, name: str, argument: str | None = None) -> bool:
 		return self._run_workspace_command(BoardCommand(name, argument))
 
-	def _run_workspace_command(self, command: BoardCommand) -> bool:
+	def _run_workspace_command(self, command: BoardCommand, *, _line_ready: bool = False) -> bool:
+		if (
+			not _line_ready
+			and command.name == "analysis_select_line"
+			and self.analysis_modes.engine_line_viewer is None
+		):
+			return self._open_engine_line_rank(command.argument)
 		result = self.workspace_session.dispatch(command)
 		presented = present_navigation_result(
 			command,
@@ -3076,9 +3082,13 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 		)
 		return True
 
-	def _request_candidate_search(self, rank: int) -> bool:
+	def _request_candidate_search(self, rank: int, *, action: str = "best_move") -> bool:
 		"""Search this viewed position again with at least ``rank`` lines."""
-		self._pending_engine_action = f"best_move:{rank}"
+		if self._analysis_mode_state.mode is InteractionMode.ANALYZE and self._analysis_branch is not None:
+			# A widened source search would answer from a different position than
+			# the branch being analysed, so the branch keeps what it returned.
+			return False
+		self._pending_engine_action = f"{action}:{rank}"
 		try:
 			options = resolve_candidate_search(self._current_engine_options(), rank)
 		except ValueError:
@@ -3086,7 +3096,11 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 			self._announce(f"Choice {rank} is out of range.")
 			return False
 		self._widened_candidate_rank = rank
-		self._announce(f"Searching this position for choice {rank}.")
+		self._announce(
+			f"Searching this position for {rank} candidate lines."
+			if action == "select_line"
+			else f"Searching this position for choice {rank}."
+		)
 		try:
 			self.engine_controller.start_analysis(
 				options,
@@ -3103,6 +3117,45 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 			log.exception("Could not search for the requested candidate")
 			self._announce("Unable to search for that candidate. Check the engine path and settings.")
 			return False
+		return True
+
+	def _open_engine_line_rank(self, argument: str | None) -> bool:
+		"""Open the engine line behind an Alt+number shortcut.
+
+		Without a staged exploration the shortcut had nothing to select; the
+		current analysis result is a line list too, so it becomes the viewer. With
+		no result yet, the position is searched for that many lines and the line
+		opens when the result arrives.
+		"""
+		text = (argument or "").strip()
+		rank = int(text) if text.isdecimal() else 1
+		if self._ensure_engine_line_viewer():
+			return self._run_workspace_command(BoardCommand("analysis_select_line", str(rank)), _line_ready=True)
+		return self._request_candidate_search(rank, action="select_line")
+
+	def _ensure_engine_line_viewer(self) -> bool:
+		"""Make the current analysis result selectable without a staged exploration."""
+		if self.analysis_modes.engine_line_viewer is not None:
+			return True
+		result = self._analysis_result
+		if (
+			result is None
+			or result.status is not AnalysisStatus.COMPLETE
+			or not result.variations
+			or not self.engine_controller.is_result_current(result)
+		):
+			return False
+		branch_result = (
+			self._analysis_mode_state.mode is InteractionMode.ANALYZE
+			and self._analysis_branch is not None
+			and result is self._analysis_branch.current_node.evaluation
+		)
+		viewer = EngineLineViewer(result.fen, result.variations, result.position_id)
+		self.analysis_modes.set_engine_line_viewer(
+			viewer,
+			origin_branch=self._analysis_branch if branch_result else None,
+			base_node_id=self._analysis_branch.current_node_id if branch_result else None,
+		)
 		return True
 
 	def _on_engine_result(self, result: AnalysisResult) -> None:
@@ -3126,6 +3179,9 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 				return
 			if pending_action and pending_action.startswith("best_move:"):
 				self._announce_best_move(int(pending_action.split(":", 1)[1]))
+				return
+			if pending_action and pending_action.startswith("select_line:"):
+				self._open_engine_line_rank(pending_action.split(":", 1)[1])
 				return
 			if not getattr(self, "_suppress_auto_engine_speech", False):
 				self._announce_engine_result(result)

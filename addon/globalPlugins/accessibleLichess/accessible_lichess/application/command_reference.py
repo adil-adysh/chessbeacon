@@ -69,8 +69,8 @@ COMMAND_HELP: tuple[CommandHelpEntry, ...] = (
 	CommandHelpEntry(
 		topic="exploration",
 		label="Ranked exploration",
-		summary="Request bounded staged searches. Lengths are plies unless suffixed with m for full moves.",
-		examples=("line 1(4)", "line 2>1(4)", "lines 4(8)", "nextline 1(4m)"),
+		summary="Request bounded staged searches. Lengths count complete moves; suffix a length with p to count plies.",
+		examples=("line 1(2)", "line 2>1(2)", "lines 4(4)", "nextline 1(2p)"),
 		aliases=("line", "lines", "nextline"),
 	),
 	CommandHelpEntry(

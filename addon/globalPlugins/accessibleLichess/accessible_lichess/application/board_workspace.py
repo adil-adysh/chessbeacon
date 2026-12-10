@@ -498,7 +498,7 @@ class BoardWorkspaceSession:
 			if self.analysis_modes.mode_state.mode is InteractionMode.ANALYZE:
 				self._require_valid_branch_context()
 			if command.exploration is None:
-				return CommandResult(False, False, "Enter a valid exploration command, such as line 2>1(4).")
+				return CommandResult(False, False, "Enter a valid exploration command, such as line 2>1(2).")
 			try:
 				command.exploration.validate(multiple=name == "analysis_lines")
 			except ValueError as error:
@@ -512,10 +512,10 @@ class BoardWorkspaceSession:
 			if self.analysis_modes.mode_state.mode not in {InteractionMode.VIEW, InteractionMode.ANALYZE}:
 				return CommandResult(False, False, "Engine lines can be inspected in View or Analyze mode.")
 			self.analysis_modes.require_engine_access()
-			self._require_valid_engine_line_context()
 			viewer = self.analysis_modes.engine_line_viewer
 			if viewer is None:
-				return CommandResult(False, False, "Explore a line first, for example line 1(4).")
+				return CommandResult(False, False, "Explore a line first, for example lines 4(4).")
+			self._require_valid_engine_line_context()
 			rank_text = (command.argument or "").strip()
 			try:
 				rank = int(rank_text) if rank_text else viewer.selected_rank

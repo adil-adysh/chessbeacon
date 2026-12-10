@@ -52,7 +52,7 @@ def test_help_for_a_topic_includes_summary_and_examples() -> None:
 	text = format_command_help("line")
 
 	assert "Ranked exploration." in text
-	assert "line 2>1(4)" in text
+	assert "line 2>1(2)" in text
 
 
 def test_help_for_a_topic_includes_its_board_shortcuts() -> None:
