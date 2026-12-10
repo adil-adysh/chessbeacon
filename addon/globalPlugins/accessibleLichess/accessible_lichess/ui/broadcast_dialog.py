@@ -715,7 +715,6 @@ class OfficialBroadcastsDialog(wx.Dialog):
 		self._direct_game_id = None
 		generation = self._direct_url_generation
 		self._set_status("Loading the linked broadcast round in the background…", announce=True)
-		discovery = self._controller.authenticated_discovery(client, account_id)
 
 		def complete(result, error) -> None:
 			self._direct_round_loaded(
@@ -728,8 +727,10 @@ class OfficialBroadcastsDialog(wx.Dialog):
 			)
 
 		# The detail read is a runtime task when the composition has one; the
-		# thread executor is the fallback for a runtime-less composition.
+		# thread executor is the fallback for a runtime-less composition, and only
+		# then is the synchronous discovery port built.
 		if self._controller.submit_round_load(link.round_id, complete) is None:
+			discovery = self._controller.authenticated_discovery(client, account_id)
 			self._executor.submit(lambda: discovery.get_round(link.round_id), complete)
 
 	def _direct_round_loaded(
@@ -810,7 +811,6 @@ class OfficialBroadcastsDialog(wx.Dialog):
 		tournament_id = tournament.id
 		account_id = self._controller.account.account_id
 		self._set_status(f"Loading all rounds for {tournament.name} in the background…", announce=True)
-		discovery = self._controller.authenticated_discovery(client, account_id)
 
 		def complete(result, error) -> None:
 			self._event_details_loaded(
@@ -823,6 +823,7 @@ class OfficialBroadcastsDialog(wx.Dialog):
 			)
 
 		if self._controller.submit_tournament_load(tournament_id, complete) is None:
+			discovery = self._controller.authenticated_discovery(client, account_id)
 			self._executor.submit(lambda: discovery.get_tournament(tournament_id), complete)
 
 	def _event_details_loaded(
@@ -966,9 +967,9 @@ class OfficialBroadcastsDialog(wx.Dialog):
 		generation = self._round_export_generation
 		account_id = self._controller.account.account_id
 		self._set_status(f"Exporting {round_item.name} in the background…", announce=True)
-		discovery = self._controller.authenticated_discovery(client, account_id)
 
 		def export() -> None:
+			discovery = self._controller.authenticated_discovery(client, account_id)
 			games = discovery.get_round_pgn(round_item.id)
 			if not games:
 				raise ValueError("Lichess returned no PGN games for this round")
@@ -1145,7 +1146,6 @@ class OfficialBroadcastsDialog(wx.Dialog):
 		generation = self._completed_round_generation
 		account_id = self._controller.account.account_id
 		self._set_status(f"Loading completed games for {round_item.name} in the background…", announce=True)
-		discovery = self._controller.authenticated_discovery(client, account_id)
 
 		def complete(result, error) -> None:
 			self._completed_round_loaded(
@@ -1158,6 +1158,7 @@ class OfficialBroadcastsDialog(wx.Dialog):
 			)
 
 		if self._controller.submit_round_pgn(round_item.id, complete) is None:
+			discovery = self._controller.authenticated_discovery(client, account_id)
 			self._executor.submit(lambda: discovery.get_round_pgn(round_item.id), complete)
 
 	def _completed_round_loaded(
