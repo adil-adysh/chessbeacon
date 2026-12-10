@@ -70,7 +70,7 @@ Press **I**, type one command, then press Enter. Pressing Enter clears the comma
 | `o` | Announce the online opponent name; its rating is unavailable in ChessBeacon's current data. |
 | `e4`, `Nf3`, `nf3`, `bc4` | Play a legal SAN move on the current board. Piece letters are accepted in either case; the board resolves lowercase input against legal moves. This includes captures, disambiguation, check/checkmate suffixes, promotions, and `o-o` / `o-o-o` castling. If lowercase text could name more than one legal move, ChessBeacon asks for standard SAN capitalization. |
 | `e2e4`, `a7a8n` | Play a legal UCI move; promotion suffixes `q`, `r`, `b`, or `n` are supported. |
-| `eval`, `best`, `best N` | In eligible analysis, announce the current engine evaluation / best move. `best 2` reads the second candidate returned for the current position; N can be 1–128 and is limited by configured MultiPV. |
+| `eval`, `best`, `best N` | In eligible analysis, announce the current engine evaluation / best move. `best 2` reads the second candidate for the current position; N can be 1–128. Asking for a rank beyond the current search's MultiPV searches that position again with enough candidates, without changing the saved MultiPV; if the position simply has fewer legal moves, ChessBeacon says how many are available. |
 | `prev`, `next` | Navigate one move backward / forward in PGN or online-game history. |
 | `prev line`, `next line` | In Analyze, step backward/forward through the selected staged line; otherwise select the previous / next engine PV variation. |
 | `view`, `analyze`, `play` | Switch interaction mode. Analyze creates or resumes a separate branch; View is read-only; Play routes moves through the owning game session. |

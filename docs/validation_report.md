@@ -21,13 +21,13 @@ concurrency and Phase 3 stabilization work, and — just as importantly — what
 
 | Command | Result |
 | --- | --- |
-| `python -m pytest` | **1904 passed, 7 skipped** (27.65 s; includes 21 `test_phase3_regressions.py` + `test_real_transport_async.py` + 12 `test_interpreter_exit.py`; skipped are opt-in live Lichess tests + 1 in `test_board_workspace.py`) |
+| `python -m pytest` | **1916 passed, 7 skipped** (24.76 s; includes 21 `test_phase3_regressions.py` + `test_real_transport_async.py` + 12 `test_interpreter_exit.py`; skipped are opt-in live Lichess tests + 1 in `test_board_workspace.py`) |
 | `python -m ruff check addon/globalPlugins/accessibleLichess tests scripts` | All checks passed (0 errors) |
 | `python -m pyright addon/globalPlugins/accessibleLichess/accessible_lichess/application` | **0 errors, 0 warnings, 0 informations** (CI type-check gate) |
 | `python -m pyright addon/globalPlugins/accessibleLichess` | 254 errors, 3 warnings (missing NVDA/wx modules outside NVDA and pre-existing UI/core typing issues) |
 | `python scripts/check_architecture.py` | Architecture boundaries passed (includes Phase 3 UI/process-safety contracts) |
 | `python scripts/check_nvda_runtime_compatibility.py` | NVDA runtime compatibility check passed (`redb.pyd` x86_64 vs `C:\Program Files\NVDA`) |
-| `scons` | Built `accessibleLichess-0.1.0.nvda-addon` (3,688,574 bytes / 3.52 MiB) |
+| `scons` | Built `accessibleLichess-0.1.0.nvda-addon` (3,689,762 bytes / 3.52 MiB) |
 | `python scripts/validate_addon_package.py` | Validated `accessibleLichess-0.1.0.nvda-addon` |
 | Phase 3 scale benchmark + 30-cycle stability + 6 subprocess isolation experiments | Passed cleanly (see §3 and §4a) |
 | Live installed NVDA acceptance | Not run in this session (NVDA 2026.3.1 was running without authorization to reinstall/restart user's primary screen reader) |
@@ -88,7 +88,7 @@ Wait times and latency targets for live Lichess traffic and native wx rendering 
 | `tests/unit/test_phase3_regressions.py` (21) | Complete Phase 3 regression matrix covering CB-34..CB-53 (shutdown truth, DB owner lifecycle, physical worker bounds, exit signals, task-creation cancellation, dispatch cooldown, shared rate-limit authority, 50k bounded My Games projection & query supersession, deferred store/runtime startup, off-UI PGN review, non-blocking account creds, per-timestamp DST offsets, generation-fenced direct navigation, single shutdown deadline, scope isolation, lock-free listener publication) |
 | `tests/integration/test_real_transport_async.py` (1) | Real HTTPX loopback transport: finite JSON GET, chunked NDJSON streaming, <1 s silent-stream cancellation vs 10 s timeout, and HTTP 429 cooldown enforcement before subsequent dispatch |
 | `tests/integration/test_interpreter_exit.py` (12) | Fresh subprocess interpreter-exit verification across normal, silent-stream, pending request, `redb` store, account stream, repository sync, batch commit, broadcast index refresh, platform lifecycle, pending blocking work, failed shutdown hook, and `async finally` + 2-generation reload transitions |
-| Full suite | 1904 passed, 7 skipped |
+| Full suite | 1916 passed, 7 skipped |
 
 ## 5. Runtime evidence inside NVDA
 
@@ -309,10 +309,40 @@ gained four tests for the workspace and spectator result paths plus the Watch
 Game save handler. The new wx choices themselves need one NVDA restart with the
 rebuilt package before they can be exercised through the UI.
 
+### `best 4` refused beyond the configured MultiPV (2026-12-10, 20:43 session)
+
+The command grammar accepted `best 1`–`best 128`, but the handler only looked at
+the lines the last search had returned. With the saved MultiPV at 3, the running
+build answered `best 4` with:
+
+```
+Only 3 candidate moves are available for this position; choice 4 is unavailable.
+```
+
+captured live from the open Watch Game window. The engine was not the limit: a
+single search of the same position with `multipv=4` returned four complete
+variations (`choice 4 = Bf4 a5`).
+
+`best N` is now a request rather than a claim: when N is larger than the current
+result, the position is searched once more with at least N candidates
+(`resolve_candidate_search`, bounded by 1–128), the saved MultiPV is untouched,
+and the answer is announced when it arrives. When no analysis is running,
+`best N` starts that search instead of saying none is available. Only one
+widened search is attempted, so a position with fewer legal moves reports
+"Only N candidate moves are available" instead of looping. Branch evaluation is
+left alone, because widening there would answer from a different position.
+
+Tests: `test_candidate_requests.py` (12) covers the one-off widening, rank
+validation, both dialogs, the no-analysis path, the single retry and the
+already-present case. A pre-existing order dependency in
+`test_ui_presentation_boundaries.py` surfaced while adding these (an earlier UI
+import cached `command_field` against a different fake `wx`); that test now
+re-imports the module it measures.
+
 ## 6. Not verified (explicit gaps)
 1. **Installed NVDA acceptance has not been re-run on the Phase 3 build**
    (live NVDA 2026.3.1 was running without authorization to reinstall or restart):
-   while 1,904 pure-Python/integration/subprocess tests pass, interactive NVDA
+   while 1,916 pure-Python/integration/subprocess tests pass, interactive NVDA
    focus/speech, My Games live wx keyset browsing, Escape from live silent
    broadcasts, add-on reload, and quit/restart must be validated inside NVDA.
 2. **The `ucrtbase.dll 0xc0000409` abort (`0xa527e`) remains an open release

@@ -32,6 +32,8 @@ EXPLORATION_STAGE_MIN_SECONDS = 1.0
 EXPLORATION_STAGE_MAX_SECONDS = 600.0
 EXPLORATION_OVERALL_MIN_SECONDS = 1.0
 EXPLORATION_OVERALL_MAX_SECONDS = 3600.0
+#: The command grammar accepts ``best 1`` through ``best 128``.
+MAX_CANDIDATE_RANK = 128
 
 _DEFAULT_STAGE_SECONDS = ExplorationBudgets().per_stage_seconds
 _DEFAULT_OVERALL_SECONDS = ExplorationBudgets().overall_seconds
@@ -106,6 +108,21 @@ def resolve_exploration_stage_options(
 		pv_length=pv_length,
 		time_limit=min(options.time_limit, budgets.per_stage_seconds),
 	)
+
+
+def resolve_candidate_search(options: EngineOptions, rank: int) -> EngineOptions:
+	"""Widen one search so ``best rank`` can actually be answered.
+
+	A saved MultiPV of three cannot report a fourth choice, so asking for rank N
+	searches that position again with at least N candidates instead of refusing.
+	The saved preference is untouched: the widened value applies to this search
+	only.
+	"""
+	if isinstance(rank, bool) or not isinstance(rank, int) or not 1 <= rank <= MAX_CANDIDATE_RANK:
+		raise EngineConfigurationError(
+			f"Candidate rank must be between 1 and {MAX_CANDIDATE_RANK}"
+		)
+	return replace(options, multipv=max(options.multipv, rank))
 
 
 def resolve_opponent_search(

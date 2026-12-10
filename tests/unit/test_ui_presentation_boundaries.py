@@ -185,6 +185,10 @@ def test_shared_command_field_clears_input_after_execution_or_failure(monkeypatc
 	fake_wx = SimpleNamespace(TextCtrl=object, KeyEvent=object, CommandEvent=object, EVT_TEXT_ENTER=object())
 	monkeypatch.setitem(modules, "wx", fake_wx)
 	module_name = "globalPlugins.accessibleLichess.accessible_lichess.ui.command_field"
+	# An earlier test may already have imported this module against the shared
+	# fake wx, whose EVT_TEXT_ENTER is a plain string. Import it again so the
+	# field binds this test's fake event object and the identity check is real.
+	modules.pop(module_name, None)
 	module = import_module(module_name)
 	try:
 		class Field:
@@ -254,6 +258,10 @@ def test_command_field_transfers_focus_only_for_board_target(monkeypatch):
 	fake_wx = SimpleNamespace(TextCtrl=object, KeyEvent=object, CommandEvent=object, EVT_TEXT_ENTER=object())
 	monkeypatch.setitem(modules, "wx", fake_wx)
 	module_name = "globalPlugins.accessibleLichess.accessible_lichess.ui.command_field"
+	# An earlier test may already have imported this module against the shared
+	# fake wx, whose EVT_TEXT_ENTER is a plain string. Import it again so the
+	# field binds this test's fake event object and the identity check is real.
+	modules.pop(module_name, None)
 	module = import_module(module_name)
 	try:
 		class Field:

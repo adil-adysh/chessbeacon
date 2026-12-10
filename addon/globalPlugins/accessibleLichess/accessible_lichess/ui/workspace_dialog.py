@@ -79,7 +79,12 @@ from ..engine.models import (
 from ..engine.opponent import EngineOpponentController
 from ..engine.selection import EngineSelectionService
 from ..engine.service import EngineService
-from ..engine.settings import EngineSettingsSnapshot, EngineSettingsStore, prefetch_block_reason
+from ..engine.settings import (
+	EngineSettingsSnapshot,
+	EngineSettingsStore,
+	prefetch_block_reason,
+	resolve_candidate_search,
+)
 from ..engine.variation import (
 	StaleVariationError,
 	VariationNavigator,
@@ -368,6 +373,8 @@ class ChessDialog(wx.Dialog):
 		)
 		self._engine_presenter = EngineFeedbackPresenter(self._current_engine_verbosity)
 		self._engine_announcements = EngineAnnouncementPlanner()
+		# Set while a search asks for more candidate lines than the saved MultiPV.
+		self._widened_candidate_rank: int | None = None
 		self.engine_controller = EngineAnalysisController(
 			self.controller,
 			self.engine_service,
@@ -5431,6 +5438,7 @@ class ChessDialog(wx.Dialog):
 		*,
 		require_base_position: bool = True,
 		pending_action: str | None = None,
+		widen_rank: int | None = None,
 	) -> AnalysisResult | None:
 		if self.controller.interaction_mode is InteractionMode.ANALYZE and self._analysis_branch is not None:
 			if not self._guard_analysis_mode():
@@ -5454,6 +5462,10 @@ class ChessDialog(wx.Dialog):
 			if pending_action and self.engine_controller.auto_analysis_enabled:
 				self._pending_engine_action = pending_action
 				self._announce("Engine analysis is running. Your request will be announced when it finishes.")
+			elif widen_rank is not None:
+				# ``best N`` is a request, not a claim about what the last search
+				# returned: search for enough candidates to answer it.
+				self._request_candidate_search(widen_rank)
 			else:
 				self._announce("No current engine analysis is available.")
 			return None
@@ -5476,7 +5488,10 @@ class ChessDialog(wx.Dialog):
 		return True
 
 	def _announce_best_move(self, rank: int = 1) -> bool:
-		result = self._current_engine_result(pending_action=f"best_move:{rank}")
+		result = self._current_engine_result(
+			pending_action=f"best_move:{rank}",
+			widen_rank=rank,
+		)
 		if result is None:
 			return self._pending_engine_action == f"best_move:{rank}"
 		if not result.variations:
@@ -5484,8 +5499,18 @@ class ChessDialog(wx.Dialog):
 			return False
 		variation = variation_by_rank(result.variations, rank)
 		if variation is None:
-			self._announce(f"Only {len(result.variations)} candidate moves are available for this position; choice {rank} is unavailable.")
+			if self._widened_candidate_rank == rank:
+				# The engine answered with fewer lines than asked for (the
+				# position itself may have that few moves); stop instead of
+				# searching forever.
+				self._widened_candidate_rank = None
+			elif self._request_candidate_search(rank):
+				return True
+			self._announce(
+				f"Only {len(result.variations)} candidate moves are available for this position; choice {rank} is unavailable."
+			)
 			return False
+		self._widened_candidate_rank = None
 		if not variation.san_moves:
 			self._announce(f"Choice {rank} is unavailable.")
 			return False
@@ -5493,6 +5518,35 @@ class ChessDialog(wx.Dialog):
 			self._engine_presenter.best_move(variation, result.fen),
 			kind=FeedbackKind.USER_QUERY,
 		)
+		return True
+
+	def _request_candidate_search(self, rank: int) -> bool:
+		"""Search this position again with at least ``rank`` candidate lines."""
+		self._pending_engine_action = f"best_move:{rank}"
+		try:
+			options = resolve_candidate_search(self._engine_options_from_controls(), rank)
+		except ValueError:
+			self._pending_engine_action = None
+			self._announce(f"Choice {rank} is out of range.")
+			return False
+		self._widened_candidate_rank = rank
+		self._announce(f"Searching this position for choice {rank}.")
+		try:
+			self.engine_controller.start_analysis(
+				options,
+				callback=lambda result: wx.CallAfter(self._on_engine_result, result),
+			)
+		except PolicyError as error:
+			self._pending_engine_action = None
+			self._widened_candidate_rank = None
+			self._announce(describe_feedback_error(error))
+			return False
+		except (OSError, RuntimeError, ValueError):
+			self._pending_engine_action = None
+			self._widened_candidate_rank = None
+			log.exception("Could not search for the requested candidate")
+			self._announce("Unable to search for that candidate. Check the engine path and settings.")
+			return False
 		return True
 
 	def _play_best_move(self) -> None:
