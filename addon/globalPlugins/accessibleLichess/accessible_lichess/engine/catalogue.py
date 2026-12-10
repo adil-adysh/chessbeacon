@@ -12,7 +12,7 @@ from typing import Any
 
 from .download import EngineHttpClient
 from .models import EngineRelease, ReleaseAsset
-from .providers import EngineProvider, StockfishProvider
+from .providers import EngineProvider, Lc0Provider, StockfishProvider
 
 log = logging.getLogger(__name__)
 
@@ -105,7 +105,7 @@ class EngineCatalogue:
 		self._ttl_seconds = ttl_seconds
 		self._clock = clock
 		self._providers: dict[str, EngineProvider] = {}
-		for provider in (providers if providers is not None else (StockfishProvider(),)):
+		for provider in (providers if providers is not None else (StockfishProvider(), Lc0Provider())):
 			self.register_provider(provider)
 		self._cache: dict[str, tuple[float, tuple[EngineRelease, ...]]] = {}
 		if self._cache_path is not None:

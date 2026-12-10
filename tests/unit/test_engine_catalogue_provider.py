@@ -180,3 +180,71 @@ def test_engine_catalogue_caches_releases_for_offline_browsing(tmp_path: Path):
 		assert cached.stale is True
 
 	asyncio.run(run())
+
+
+def test_lc0_provider_discovers_releases_and_prefers_cpu_build():
+	from globalPlugins.accessibleLichess.accessible_lichess.engine.providers.lc0 import Lc0Provider
+
+	payload = [
+		{
+			"tag_name": "v0.33.0-rc0",
+			"name": "v0.33.0-rc0",
+			"prerelease": True,
+			"draft": False,
+			"assets": [],
+		},
+		{
+			"tag_name": "v0.32.1",
+			"name": "v0.32.1",
+			"prerelease": False,
+			"draft": False,
+			"assets": [
+				{
+					"name": "lc0-v0.32.1-windows-gpu-nvidia-cuda12.zip",
+					"browser_download_url": "https://github.com/LeelaChessZero/lc0/releases/download/v0.32.1/lc0-v0.32.1-windows-gpu-nvidia-cuda12.zip",
+					"size": 581970338,
+					"digest": "sha256:" + "4" * 64,
+				},
+				{
+					"name": "lc0-v0.32.1-windows-cpu-dnnl.zip",
+					"browser_download_url": "https://github.com/LeelaChessZero/lc0/releases/download/v0.32.1/lc0-v0.32.1-windows-cpu-dnnl.zip",
+					"size": 24001097,
+					"digest": "sha256:" + "5" * 64,
+				},
+				{
+					"name": "lc0-v0.32.1-windows-cpu-openblas.zip",
+					"browser_download_url": "https://github.com/LeelaChessZero/lc0/releases/download/v0.32.1/lc0-v0.32.1-windows-cpu-openblas.zip",
+					"size": 23818982,
+					"digest": "sha256:" + "6" * 64,
+				},
+			],
+		},
+	]
+
+	def handler(_request: httpx.Request) -> httpx.Response:
+		return httpx.Response(200, content=json.dumps(payload).encode("utf-8"))
+
+	async def run() -> None:
+		client = EngineHttpClient(transport=httpx.MockTransport(handler))
+		try:
+			provider = Lc0Provider()
+			releases = await provider.list_releases(client)
+			assert len(releases) == 1
+			rel = releases[0]
+			assert rel.version == "0.32.1"
+			assert rel.display_name == "Leela Chess Zero 0.32.1"
+			assert rel.license_name == "GPL-3.0-only"
+
+			x64_host = HostHardwareInfo(os_name="windows", native_arch="x86_64", process_arch="x86_64")
+			selected = provider.select_compatible_asset(rel, x64_host)
+			assert selected is not None
+			assert selected.name == "lc0-v0.32.1-windows-cpu-dnnl.zip"
+			assert selected.sha256_digest == "5" * 64
+			assert "CPU" in provider.explain_asset_selection(selected, x64_host)
+		finally:
+			await client.aclose()
+
+	asyncio.run(run())
+
+	cat = EngineCatalogue()
+	assert [p.provider_id for p in cat.providers()] == ["stockfish", "lc0"]
