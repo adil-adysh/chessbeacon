@@ -501,6 +501,32 @@ def check_source_boundaries(sources: Mapping[str, str]) -> list[ArchitectureViol
 					"infrastructure-ui-import", normalized_path,
 					f"Infrastructure code imports UI module {target!r}.", line,
 				))
+			if _is_under(target, ("sqlite3",)):
+				violations.append(ArchitectureViolation(
+					"sqlite-forbidden", normalized_path,
+					"Runtime add-on code must not import sqlite3 (missing from NVDA embedded Python).", line,
+				))
+			if _is_under(target, ("redb",)) and not normalized_path.endswith("/lichess/persistent_store.py"):
+				violations.append(ArchitectureViolation(
+					"redb-boundary", normalized_path,
+					"Only accessible_lichess.lichess.persistent_store may import redb.", line,
+				))
+		if normalized_path.endswith("/lichess/persistent_store.py"):
+			top_tree = ast.parse(source)
+			for node in top_tree.body:
+				if isinstance(node, (ast.Import, ast.ImportFrom)):
+					mod = (
+						node.module
+						if isinstance(node, ast.ImportFrom) and node.module
+						else ""
+					)
+					names = [a.name for a in node.names] if isinstance(node, ast.Import) else [mod]
+					if any(_is_under(n, ("redb",)) for n in names if n):
+						violations.append(ArchitectureViolation(
+							"redb-top-level-import", normalized_path,
+							"persistent_store must import redb lazily inside initialization rather than at module top level.",
+							node.lineno,
+						))
 	module_paths = {
 		_local_module_name(module.removesuffix(".__init__")): _normalize_path(source_path)
 		for source_path in sources

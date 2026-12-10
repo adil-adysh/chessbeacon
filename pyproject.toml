@@ -21,7 +21,11 @@ testpaths = ["tests"]
 line-length = 110
 target-version = "py311"
 builtins = ["_"]
-extend-exclude = ["addon/globalPlugins/accessibleLichess/vendor/chess"]
+extend-exclude = [
+	"addon/globalPlugins/accessibleLichess/vendor/chess",
+	"addon/globalPlugins/accessibleLichess/vendor/redb",
+	"addon/globalPlugins/accessibleLichess/vendor/pytz",
+]
 
 [tool.ruff.format]
 indent-style = "tab"
