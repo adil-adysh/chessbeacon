@@ -312,6 +312,7 @@ class ChessDialog(wx.Dialog):
 		self._engine_selection = engine_selection
 		self._on_manage_engines = on_manage_engines
 		self._selected_analysis_engine_id: str | None = None
+		self._suppress_auto_engine_speech = False
 		self._unsub_engine_selection: Callable[[], None] | None = (
 			engine_selection.subscribe(lambda: wx.CallAfter(self._on_engine_selection_changed))
 			if engine_selection is not None
@@ -727,6 +728,7 @@ class ChessDialog(wx.Dialog):
 				self.controller.select_square(moves[index].from_square)
 			elif command.name == "next_move" and index > 0:
 				self.controller.select_square(moves[index - 1].to_square)
+			self._suppress_auto_engine_speech = command.name in {"previous_move", "next_move"}
 			self._reset_ray_cycle()
 			self._render_all(focus_board=True)
 			if command.name == "previous_move" and index < len(moves):
@@ -3014,6 +3016,7 @@ class ChessDialog(wx.Dialog):
 				return False
 			self._announce(format_pgn_boundary(forward=forward, has_pgn=self.controller.mode is AppMode.PGN_REVIEW))
 			return False
+		self._suppress_auto_engine_speech = True
 		self._reset_ray_cycle()
 		self._render_move(move)
 		self.focus_selected_square()
@@ -5252,6 +5255,7 @@ class ChessDialog(wx.Dialog):
 			self.engine_exploration.cancel_prefetch()
 
 	def _start_engine_analysis(self, _event: wx.CommandEvent | None = None) -> None:
+		self._suppress_auto_engine_speech = False
 		try:
 			snapshot = self._engine_settings_from_controls()
 			options = snapshot.options
@@ -5447,7 +5451,8 @@ class ChessDialog(wx.Dialog):
 		self._analysis_result = result
 		self.engine_results.Set([self._engine_presenter.variation(variation, result.fen) for variation in result.variations])
 		if not result.variations:
-			self._announce("Analysis complete, but the engine returned no candidate line.")
+			if not getattr(self, "_suppress_auto_engine_speech", False):
+				self._announce("Analysis complete, but the engine returned no candidate line.")
 			return
 		pending_action = self._pending_engine_action
 		self._pending_engine_action = None
@@ -5460,10 +5465,11 @@ class ChessDialog(wx.Dialog):
 		if pending_action == "play_best_move":
 			self._play_best_move()
 			return
-		self._announce(
-			f"Analysis complete. {len(result.variations)} candidate moves available. "
-			f"{self._engine_presenter.variation(result.variations[0], result.fen)}",
-		)
+		if not getattr(self, "_suppress_auto_engine_speech", False):
+			self._announce(
+				f"Analysis complete. {len(result.variations)} candidate moves available. "
+				f"{self._engine_presenter.variation(result.variations[0], result.fen)}",
+			)
 
 	def _select_engine_variation(self, _event: wx.CommandEvent) -> None:
 		result = self._analysis_result

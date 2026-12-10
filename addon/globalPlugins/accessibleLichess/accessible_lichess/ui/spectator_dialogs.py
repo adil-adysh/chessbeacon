@@ -664,6 +664,7 @@ class WatchGameDialog(wx.Dialog):
 		self.cursor = SpectatorCursor(game_id)
 		self.position_source: SpectatorPositionSource | None = None
 		self._analysis_denial_announced = False
+		self._suppress_auto_engine_speech = False
 		self.stream = (
 			None
 			if self._broadcast_mode
@@ -2141,6 +2142,7 @@ class WatchGameDialog(wx.Dialog):
 	def _on_workspace_source_position_changed(
 		self, command: BoardCommand, _position: PositionRef, was_following_live: bool
 	) -> None:
+		self._suppress_auto_engine_speech = command.name in {"previous_move", "next_move"}
 		self._view_snapshot_override = None
 		self._leave_variation()
 		if command.name == "return_live":
@@ -2606,6 +2608,7 @@ class WatchGameDialog(wx.Dialog):
 		if not self.cursor.previous_move():
 			self._announce("Earlier game history is unavailable.")
 			return False
+		self._suppress_auto_engine_speech = True
 		self._leave_variation()
 		self._play_history_navigation_sound()
 		self._render_position()
@@ -2617,6 +2620,7 @@ class WatchGameDialog(wx.Dialog):
 		if not self.cursor.next_move():
 			self._announce("No later position is available in the exported game history.")
 			return False
+		self._suppress_auto_engine_speech = True
 		self._leave_variation()
 		self._play_history_navigation_sound()
 		self._render_position()
@@ -2981,8 +2985,9 @@ class WatchGameDialog(wx.Dialog):
 			if pending_action and pending_action.startswith("best_move:"):
 				self._announce_best_move(int(pending_action.split(":", 1)[1]))
 				return
-			self._announce(f"Analysis complete. {self._engine_presenter.variation(result.variations[0], result.fen)}")
-		else:
+			if not getattr(self, "_suppress_auto_engine_speech", False):
+				self._announce(f"Analysis complete. {self._engine_presenter.variation(result.variations[0], result.fen)}")
+		elif not getattr(self, "_suppress_auto_engine_speech", False):
 			self._announce("Engine analysis returned no candidate lines.")
 
 	def _select_variation(self, _event: wx.CommandEvent) -> None:
