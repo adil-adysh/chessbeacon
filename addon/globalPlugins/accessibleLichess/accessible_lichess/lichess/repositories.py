@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import threading
 from collections.abc import Callable
 from time import monotonic
+from typing import Protocol
 
 from ..application import lifecycle
 from ..application.broadcast_models import (
@@ -30,6 +32,7 @@ from ..application.lichess_platform import (
 	SynchronizationState,
 	validate_completed_game_id,
 )
+from ..application.runtime import ApplicationRuntime, Submission
 from ..chess_core.pgn import PGNReview
 from .account_service import LichessAccountService
 from .broadcasts import (
@@ -345,6 +348,12 @@ class ActiveGamesRepository:
 		self._unsub_events()
 
 
+class _AsyncChallengeSource(Protocol):
+	"""Minimal coroutine challenge API the repository refresh needs."""
+
+	async def list_challenges(self, *, force_refresh: bool = False) -> ChallengeLists: ...
+
+
 class ChallengesRepository:
 	"""Memory-only, event-invalidated repository for incoming & outgoing Lichess challenges."""
 
@@ -356,12 +365,17 @@ class ChallengesRepository:
 		executor: Callable[[Callable[[], None], str], None] = _default_executor,
 		dispatch: Callable[[Callable[[], None]], None] | None = None,
 		wall_clock: Callable[[], float] | None = None,
+		runtime: ApplicationRuntime | None = None,
+		async_api_factory: Callable[[str, str], _AsyncChallengeSource] | None = None,
 	) -> None:
 		self._account = account_service
 		self._gateway = gateway
 		self._executor = executor
 		self._dispatch = dispatch
 		self._wall_clock = wall_clock or (lambda: 0.0)
+		self._runtime = runtime
+		self._async_api_factory = async_api_factory
+		self._submission: Submission | None = None
 		self._policy = DEFAULT_DATASET_POLICIES["challenges"]
 		self._lock = threading.RLock()
 		self._generation = 0
@@ -464,72 +478,120 @@ class ChallengesRepository:
 			)
 			self._publish_locked()
 
-		def work() -> None:
-			api = LichessChallenges(client, gateway=self._gateway, account_id=account_id)
-			result: ChallengeLists | None = None
-			error_msg: str | None = None
-			offline = False
-			try:
-				result = api.list_challenges(force_refresh=True)
-			except (LichessAPIError, OSError, TimeoutError, ValueError) as error:
-				error_msg = str(error)
-				offline = _is_network_unavailable(error)
+		token = getattr(client, "token", None)
+		if self._runtime is not None and self._async_api_factory is not None and token:
+			# Fenced by the same generation/account/session check as the thread
+			# path: the completion handler is shared, so only the fetch differs.
+			self._submission = self._runtime.submit(
+				lambda: self._refresh_async(gen, account_id, session_gen, token, priority),
+				name="ChessBeaconChallengesSync",
+				owner="lichess.repositories",
+			)
+			return
+		self._executor(
+			lambda: self._refresh_sync(gen, account_id, session_gen, client, priority),
+			"ChessBeaconChallengesSync",
+		)
 
-			run_again = False
-			with self._lock:
-				self._refresh_in_flight = False
-				current = self._account.state()
-				stale = (
-					gen != self._generation
-					or current.account_id != account_id
-					or current.session_generation != session_gen
-				)
-				if not stale:
-					if result is not None:
-						now = self._wall_clock()
-						self._snapshot = DataSnapshot(
-							items=result,
-							has_value=True,
-							dataset_identity="challenges",
-							account_identity=account_id,
-							revision=self._snapshot.revision + 1,
-							fetched_at=now,
-							freshness=DataFreshness.FRESH,
-							synchronization_state=SynchronizationState.FRESH,
-							completeness="complete",
-							refresh_in_progress=False,
-							next_refresh_eligible_at=now + self._policy.fresh_ttl_seconds,
-							last_error=None,
-							source="network",
-						)
-					else:
-						self._snapshot = DataSnapshot(
-							items=self._snapshot.items,
-							has_value=self._snapshot.has_value,
-							dataset_identity="challenges",
-							account_identity=account_id,
-							revision=self._snapshot.revision + 1,
-							fetched_at=self._snapshot.fetched_at,
-							freshness=DataFreshness.STALE if self._snapshot.has_value else DataFreshness.MISSING,
-							synchronization_state=(
-								SynchronizationState.OFFLINE
-								if (offline and self._snapshot.has_value)
-								else SynchronizationState.STALE
-								if self._snapshot.has_value
-								else SynchronizationState.UNAVAILABLE
-							),
-							refresh_in_progress=False,
-							last_error=error_msg,
-							source=self._snapshot.source,
-						)
-					self._publish_locked()
-				if self._pending_refresh:
-					self._pending_refresh = False
-					run_again = True
-			if run_again:
-				self.refresh(force=True, priority=priority)
+	def _refresh_sync(self, gen, account_id, session_gen, client, priority) -> None:
+		api = LichessChallenges(client, gateway=self._gateway, account_id=account_id)
+		result: ChallengeLists | None = None
+		error_msg: str | None = None
+		offline = False
+		try:
+			result = api.list_challenges(force_refresh=True)
+		except (LichessAPIError, OSError, TimeoutError, ValueError) as error:
+			error_msg = str(error)
+			offline = _is_network_unavailable(error)
+		self._complete_refresh(gen, account_id, session_gen, result, error_msg, priority, offline=offline)
 
-		self._executor(work, "ChessBeaconChallengesSync")
+	async def _refresh_async(self, gen, account_id, session_gen, token, priority) -> None:
+		api = self._async_api_factory(token, account_id)  # type: ignore[misc]
+		result: ChallengeLists | None = None
+		error_msg: str | None = None
+		offline = False
+		try:
+			result = await api.list_challenges(force_refresh=True)
+		except asyncio.CancelledError:
+			# Cancelled work still clears "refreshing" and keeps the old rows; the
+			# cancellation then propagates so the runtime records it as cancelled.
+			self._complete_refresh(
+				gen, account_id, session_gen, None, None, priority, allow_rerun=False
+			)
+			raise
+		except (LichessAPIError, OSError, TimeoutError, ValueError) as error:
+			error_msg = str(error)
+			offline = _is_network_unavailable(error)
+		self._complete_refresh(gen, account_id, session_gen, result, error_msg, priority, offline=offline)
+
+	def _complete_refresh(
+		self,
+		gen: int,
+		account_id: str,
+		session_gen: int,
+		result: ChallengeLists | None,
+		error_msg: str | None,
+		priority: RequestPriority,
+		*,
+		offline: bool = False,
+		allow_rerun: bool = True,
+	) -> None:
+		"""Apply one refresh outcome under the generation/account/session fence."""
+		run_again = False
+		with self._lock:
+			self._refresh_in_flight = False
+			current = self._account.state()
+			stale = (
+				gen != self._generation
+				or current.account_id != account_id
+				or current.session_generation != session_gen
+			)
+			if not stale:
+				if result is not None:
+					now = self._wall_clock()
+					self._snapshot = DataSnapshot(
+						items=result,
+						has_value=True,
+						dataset_identity="challenges",
+						account_identity=account_id,
+						revision=self._snapshot.revision + 1,
+						fetched_at=now,
+						freshness=DataFreshness.FRESH,
+						synchronization_state=SynchronizationState.FRESH,
+						completeness="complete",
+						refresh_in_progress=False,
+						next_refresh_eligible_at=now + self._policy.fresh_ttl_seconds,
+						last_error=None,
+						source="network",
+					)
+				else:
+					self._snapshot = DataSnapshot(
+						items=self._snapshot.items,
+						has_value=self._snapshot.has_value,
+						dataset_identity="challenges",
+						account_identity=account_id,
+						revision=self._snapshot.revision + 1,
+						fetched_at=self._snapshot.fetched_at,
+						freshness=DataFreshness.STALE if self._snapshot.has_value else DataFreshness.MISSING,
+						synchronization_state=(
+							SynchronizationState.OFFLINE
+							if (offline and self._snapshot.has_value)
+							else SynchronizationState.STALE
+							if self._snapshot.has_value
+							else SynchronizationState.UNAVAILABLE
+						),
+						refresh_in_progress=False,
+						last_error=error_msg,
+						source=self._snapshot.source,
+					)
+				self._publish_locked()
+			if allow_rerun and self._pending_refresh:
+				self._pending_refresh = False
+				run_again = True
+			elif not allow_rerun:
+				self._pending_refresh = False
+		if run_again:
+			self.refresh(force=True, priority=priority)
 
 	def _on_account_changed(self, state: AccountStateSnapshot) -> None:
 		with self._lock:
@@ -575,6 +637,10 @@ class ChallengesRepository:
 	def close(self) -> None:
 		self._unsub_account()
 		self._unsub_events()
+		submission = self._submission
+		self._submission = None
+		if submission is not None:
+			submission.cancel()
 
 
 class CompletedGamesRepository:

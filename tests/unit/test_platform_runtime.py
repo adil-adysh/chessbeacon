@@ -131,6 +131,25 @@ def test_platform_chooses_the_tournament_discovery_implementation():
 		runtime.shutdown(timeout=2.0)
 
 
+def test_platform_chooses_the_challenges_repository_execution_model():
+	sync_platform = LichessPlatform(db_path=None)
+	try:
+		assert sync_platform.challenges._runtime is None
+		assert sync_platform.challenges._async_api_factory is None
+	finally:
+		sync_platform.close()
+
+	runtime = ApplicationRuntime(name="ChessBeaconChallengesCompositionRuntime")
+	runtime.start()
+	async_platform = LichessPlatform(db_path=None, runtime=runtime)
+	try:
+		assert async_platform.challenges._runtime is runtime
+		assert async_platform.challenges._async_api_factory is not None
+	finally:
+		async_platform.close()
+		runtime.shutdown(timeout=2.0)
+
+
 def test_platform_with_a_runtime_owns_the_async_transport_and_event_service():
 	runtime = ApplicationRuntime(name="ChessBeaconPlatformTestRuntime")
 	runtime.start()

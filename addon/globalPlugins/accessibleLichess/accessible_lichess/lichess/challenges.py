@@ -6,6 +6,7 @@ from typing import Any
 from urllib.parse import quote, urlencode
 
 from ..application.lichess_platform import RequestPriority
+from .async_gateway import AsyncLichessApiGateway
 from .cache import LichessDataCache
 from .gateway import LichessApiGateway, RequestIdentity
 
@@ -37,6 +38,38 @@ class ChallengeSummary:
 class ChallengeLists:
 	incoming: tuple[ChallengeSummary, ...]
 	outgoing: tuple[ChallengeSummary, ...]
+
+
+def parse_challenge_lists(data: object) -> ChallengeLists:
+	"""Parse a ``/api/challenge`` response into incoming and outgoing summaries.
+
+	Shared by the thread and coroutine clients so the wire format is interpreted
+	in exactly one place.
+	"""
+	if not isinstance(data, dict):
+		raise ValueError("Lichess challenge list response must be an object")
+	return ChallengeLists(
+		_parse_challenge_list(data.get("in"), "challenger"),
+		_parse_challenge_list(data.get("out"), "destUser"),
+	)
+
+
+def _parse_challenge_list(value: object, opponent_key: str) -> tuple[ChallengeSummary, ...]:
+	if not isinstance(value, list):
+		raise ValueError("Lichess challenge list is missing an expected array")
+	result = []
+	for item in value:
+		if not isinstance(item, dict) or not isinstance(item.get("id"), str):
+			raise ValueError("Lichess challenge entry is missing a valid id")
+		person = item.get(opponent_key)
+		if not isinstance(person, dict):
+			person = {}
+		name = person.get("name") or person.get("id") or "Unknown player"
+		status = item.get("status", "unknown")
+		if not isinstance(name, str) or not isinstance(status, str):
+			raise ValueError("Lichess challenge entry contains invalid player or status data")
+		result.append(ChallengeSummary(item["id"], name, status, item.get("rated") is True))
+	return tuple(result)
 
 
 class LichessChallenges:
@@ -80,12 +113,7 @@ class LichessChallenges:
 			)
 		else:
 			data = self._api.get_json("/api/challenge")
-		if not isinstance(data, dict):
-			raise ValueError("Lichess challenge list response must be an object")
-		result = ChallengeLists(
-			self._parse_list(data.get("in"), "challenger"),
-			self._parse_list(data.get("out"), "destUser"),
-		)
+		result = parse_challenge_lists(data)
 		self._cache.put_if_current(self._cache_key, generation, result, self._cache_ttl_seconds)
 		return result
 
@@ -171,20 +199,57 @@ class LichessChallenges:
 			raise ValueError("challenge_id must not be empty")
 		return f"/api/challenge/{quote(challenge_id, safe='')}/{action}"
 
-	@staticmethod
-	def _parse_list(value: Any, opponent_key: str) -> tuple[ChallengeSummary, ...]:
-		if not isinstance(value, list):
-			raise ValueError("Lichess challenge list is missing an expected array")
-		result = []
-		for item in value:
-			if not isinstance(item, dict) or not isinstance(item.get("id"), str):
-				raise ValueError("Lichess challenge entry is missing a valid id")
-			person = item.get(opponent_key)
-			if not isinstance(person, dict):
-				person = {}
-			name = person.get("name") or person.get("id") or "Unknown player"
-			status = item.get("status", "unknown")
-			if not isinstance(name, str) or not isinstance(status, str):
-				raise ValueError("Lichess challenge entry contains invalid player or status data")
-			result.append(ChallengeSummary(item["id"], name, status, item.get("rated") is True))
-		return tuple(result)
+
+class AsyncLichessChallenges:
+	"""Coroutine challenge reads for the repository refresh path.
+
+	Only the list read has a coroutine caller today: the challenge dialog still
+	creates, accepts, declines and cancels on worker threads, so those mutations
+	stay in ``LichessChallenges`` rather than being duplicated here before their
+	dialog call sites become coroutines.
+	"""
+
+	def __init__(
+		self,
+		api,
+		*,
+		clock=monotonic,
+		cache_ttl_seconds: float = 15,
+		cache: LichessDataCache | None = None,
+		account_id: str | None = None,
+		gateway: AsyncLichessApiGateway | None = None,
+	):
+		self._api = api
+		self._cache = cache or LichessDataCache(capacity=1, clock=clock)
+		self._cache_ttl_seconds = cache_ttl_seconds
+		self._account_id = account_id
+		self._gateway = gateway
+		self._cache_key = (
+			("account", account_id, "challenges") if account_id else ("account", "challenges")
+		)
+
+	async def list_challenges(self, *, force_refresh: bool = False) -> ChallengeLists:
+		cached = self._cache.get_fresh(self._cache_key)
+		if cached is not None and not force_refresh:
+			return cached.value
+		generation = self._cache.begin_refresh(self._cache_key)
+		if self._gateway is not None:
+			data: Any = await self._gateway.execute(
+				RequestIdentity(
+					method="GET",
+					endpoint="/api/challenge",
+					account_partition=self._account_id or "account",
+					auth_partition="challenge:read",
+					semantics="read",
+				),
+				lambda: self._api.get_json("/api/challenge"),
+				priority=RequestPriority.FOREGROUND,
+			)
+		else:
+			data = await self._api.get_json("/api/challenge")
+		result = parse_challenge_lists(data)
+		self._cache.put_if_current(self._cache_key, generation, result, self._cache_ttl_seconds)
+		return result
+
+	def invalidate_cache(self) -> None:
+		self._cache.invalidate(self._cache_key)
