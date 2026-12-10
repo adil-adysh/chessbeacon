@@ -133,6 +133,8 @@ class LichessSynchronizationService:
 				if gw["last_request_duration_ms"] is not None
 				else None
 			),
+			storage_backend=self._store.backend_kind,
+			storage_degraded_reason=self._store.degraded_reason,
 		)
 
 	def _on_account_state(self, state: AccountStateSnapshot) -> None:

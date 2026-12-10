@@ -65,7 +65,7 @@ def _completed_game(game_id: str, opponent: str, ts: int = 1_700_000_000_000) ->
 
 
 def test_scenario_a_and_c_returning_user_and_offline_startup(tmp_path: Path) -> None:
-	db = tmp_path / "platform.sqlite3"
+	db = tmp_path / "platform.redb"
 	pgn_requests = 0
 	browser_opened = False
 
@@ -162,7 +162,7 @@ def test_scenario_a_and_c_returning_user_and_offline_startup(tmp_path: Path) -> 
 
 
 def test_scenario_b_and_f_and_g_continuation_rate_limit_and_account_switch(tmp_path: Path) -> None:
-	db = tmp_path / "scenarios.sqlite3"
+	db = tmp_path / "scenarios.redb"
 	now = [100.0]
 	rate_limited = [False]
 	active_user = ["AccountA"]
@@ -281,7 +281,7 @@ def test_scenario_b_and_f_and_g_continuation_rate_limit_and_account_switch(tmp_p
 
 
 def test_scenario_e_and_race_active_game_finish_and_completed_broadcast_reuse(tmp_path: Path) -> None:
-	db = tmp_path / "races.sqlite3"
+	db = tmp_path / "races.redb"
 	pgn_round_calls = 0
 	playing_gate = threading.Event()
 	playing_entered = threading.Event()

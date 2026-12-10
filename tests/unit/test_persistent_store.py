@@ -61,9 +61,12 @@ def _sample_game(
 
 
 def test_persistent_store_survives_restart_and_distinguishes_empty_from_missing(tmp_path: Path) -> None:
-	db = tmp_path / "cache.sqlite3"
+	db = tmp_path / "cache.redb"
 	now = [1_000.0]
 	store = PersistentLichessStore(db, wall_clock=lambda: now[0])
+	assert store.backend_kind == "redb"
+	assert store.is_persistent is True
+	assert store.degraded_reason is None
 	assert store.get_dataset(namespace="public", dataset_key="missing") is None
 	store.put_dataset(
 		namespace="public",
@@ -100,7 +103,7 @@ def test_persistent_store_survives_restart_and_distinguishes_empty_from_missing(
 
 
 def test_persistent_store_isolates_accounts_and_clears_without_cross_exposure(tmp_path: Path) -> None:
-	db = tmp_path / "cache.sqlite3"
+	db = tmp_path / "cache.redb"
 	store = PersistentLichessStore(db)
 	try:
 		store.upsert_completed_games("accA", (_sample_game("aaaa1111", opponent="Alice"),))
@@ -116,9 +119,11 @@ def test_persistent_store_isolates_accounts_and_clears_without_cross_exposure(tm
 
 
 def test_persistent_store_recovers_from_corrupt_database_file(tmp_path: Path) -> None:
-	db = tmp_path / "corrupt.sqlite3"
-	db.write_bytes(b"not a valid sqlite database header at all!!!")
+	db = tmp_path / "corrupt.redb"
+	db.write_bytes(b"not a valid redb database header at all!!!")
 	store = PersistentLichessStore(db)
+	assert store.is_persistent is True
+	assert db.with_name("corrupt.redb.corrupt").exists()
 	try:
 		store.put_dataset(
 			namespace="public",
@@ -136,13 +141,16 @@ def test_persistent_store_recovers_from_corrupt_database_file(tmp_path: Path) ->
 
 
 def test_persistent_store_rolls_back_interrupted_transaction(tmp_path: Path) -> None:
-	db = tmp_path / "tx.sqlite3"
+	db = tmp_path / "tx.redb"
 	store = PersistentLichessStore(db)
 	try:
 		store.upsert_completed_games("u1", (_sample_game("11112222"),))
 
-		def failing_tx(conn) -> None:
-			conn.execute("DELETE FROM completed_games WHERE account_id = 'u1'")
+		def failing_tx(txn) -> None:
+			assert store._tables is not None
+			tbl = txn.open_table(store._tables.completed_games)
+			for k, _ in list(tbl.range()):
+				tbl.remove(k)
 			raise RuntimeError("interrupted mid-transaction")
 
 		try:
@@ -155,7 +163,7 @@ def test_persistent_store_rolls_back_interrupted_transaction(tmp_path: Path) -> 
 
 
 def test_persistent_store_evicts_lru_entries_when_budget_exceeded(tmp_path: Path) -> None:
-	db = tmp_path / "budget.sqlite3"
+	db = tmp_path / "budget.redb"
 	now = [100.0]
 	store = PersistentLichessStore(db, max_bytes=2048, wall_clock=lambda: now[0])
 	try:
@@ -175,7 +183,7 @@ def test_persistent_store_evicts_lru_entries_when_budget_exceeded(tmp_path: Path
 
 
 def test_persistent_store_normalizes_broadcast_entities_and_search(tmp_path: Path) -> None:
-	db = tmp_path / "broadcast.sqlite3"
+	db = tmp_path / "broadcast.redb"
 	store = PersistentLichessStore(db)
 	try:
 		r1 = BroadcastRound("rnd00001", "Round 1", "round-1", "https://lichess.org/r1", False, finished_at=1_700_000_000)
@@ -221,7 +229,7 @@ def test_persistent_store_normalizes_broadcast_entities_and_search(tmp_path: Pat
 
 
 def test_persistent_store_handles_concurrent_readers_writers_and_2000_games(tmp_path: Path) -> None:
-	db = tmp_path / "scale.sqlite3"
+	db = tmp_path / "scale.redb"
 	store = PersistentLichessStore(db)
 	try:
 		games = [
@@ -280,3 +288,95 @@ def test_persistent_store_handles_concurrent_readers_writers_and_2000_games(tmp_
 		assert errors == []
 	finally:
 		store.close()
+
+
+def test_persistent_store_secondary_indexes_pagination_updates_and_rebuild(tmp_path: Path) -> None:
+	db = tmp_path / "indexes.redb"
+	store = PersistentLichessStore(db)
+	try:
+		same_ts = 1_700_000_500_000
+		g_a = _sample_game("gameaaaa", ts=same_ts, opponent="Alpha")
+		g_b = _sample_game("gamebbbb", ts=same_ts, opponent="Zulu")
+		g_c = _sample_game("gamecccc", ts=same_ts + 1000, opponent="Beta")
+		store.upsert_completed_games("u1", (g_a, g_b, g_c))
+
+		page1 = store.query_completed_games("u1", sort=CompletedGameSort.RECENT, limit=2, offset=0)
+		page2 = store.query_completed_games("u1", sort=CompletedGameSort.RECENT, limit=2, offset=2)
+		assert [g.game_id for g in page1] == ["gamecccc", "gameaaaa"]
+		assert [g.game_id for g in page2] == ["gamebbbb"]
+		by_opp = store.query_completed_games("u1", sort=CompletedGameSort.OPPONENT)
+		assert [g.opponent_name for g in by_opp] == ["Alpha", "Beta", "Zulu"]
+
+		# Update timestamp & opponent -> stale index entries must be removed, count stays 3.
+		updated_a = CompletedGameSummary(**{**g_a.__dict__, "last_move_at_ms": same_ts + 5000, "opponent_name": "Omega"})
+		store.upsert_completed_games("u1", (updated_a,))
+		assert store.count_completed_games("u1") == 3
+		newest = store.query_completed_games("u1", sort=CompletedGameSort.RECENT)
+		assert [g.game_id for g in newest] == ["gameaaaa", "gamecccc", "gamebbbb"]
+		oldest = store.query_completed_games("u1", sort=CompletedGameSort.OLDEST)
+		assert [g.game_id for g in oldest] == ["gamebbbb", "gamecccc", "gameaaaa"]
+		assert [g.opponent_name for g in store.query_completed_games("u1", sort=CompletedGameSort.OPPONENT)] == [
+			"Beta",
+			"Omega",
+			"Zulu",
+		]
+		assert store.rebuild_completed_game_indexes("u1") == 3
+		assert [g.game_id for g in store.query_completed_games("u1", sort=CompletedGameSort.RECENT)] == [
+			"gameaaaa",
+			"gamecccc",
+			"gamebbbb",
+		]
+	finally:
+		store.close()
+
+
+def test_persistent_store_degrades_gracefully_on_missing_locked_permission_or_schema_mismatch(tmp_path: Path) -> None:
+	# 1. Missing redb module degrades to memory without touching existing files
+	missing_path = tmp_path / "keep_me.redb"
+	missing_path.write_bytes(b"sentinel")
+	mem_store = PersistentLichessStore(
+		missing_path,
+		redb_loader=lambda: (_ for _ in ()).throw(ImportError("No module named 'redb'")),
+	)
+	assert mem_store.backend_kind == "memory"
+	assert mem_store.degraded_reason is not None
+	assert missing_path.read_bytes() == b"sentinel"
+	mem_store.put_dataset(
+		namespace="public", dataset_key="k", dataset_kind="test", payload=[1], revision=1, ttl_seconds=60.0
+	)
+	assert mem_store.get_dataset(namespace="public", dataset_key="k") is not None
+	mem_store.close()
+
+	# 2. Already-open database lock degrades without deleting DB
+	lock_path = tmp_path / "locked.redb"
+	primary = PersistentLichessStore(lock_path)
+	try:
+		primary.upsert_completed_games("u1", (_sample_game("lock0001"),))
+		secondary = PersistentLichessStore(lock_path)
+		assert secondary.backend_kind == "memory"
+		assert secondary.degraded_reason is not None
+		secondary.close()
+	finally:
+		primary.close()
+
+	# 3. Future schema version preserves DB file cleanly
+	future_path = tmp_path / "future.redb"
+	creator = PersistentLichessStore(future_path)
+	assert creator._tables is not None
+	with creator._db.begin_write() as txn:
+		txn.open_table(creator._tables.schema_metadata)["version"] = b"999"
+	creator.close()
+	reopened = PersistentLichessStore(future_path)
+	assert reopened.backend_kind == "memory"
+	assert reopened.degraded_reason is not None and "newer format" in reopened.degraded_reason
+	assert future_path.exists()
+	reopened.close()
+
+	# 4. PermissionError on open preserves fallback cleanly
+	perm_store = PersistentLichessStore(
+		tmp_path / "perm.redb",
+		redb_loader=lambda: (_ for _ in ()).throw(PermissionError("Access denied")),
+	)
+	assert perm_store.backend_kind == "memory"
+	assert perm_store.degraded_reason is not None
+	perm_store.close()

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
-import builtins
-from datetime import date
+from datetime import date, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -34,22 +33,17 @@ def test_event_date_range_uses_injected_local_timezone_boundary() -> None:
 	criteria = EventFilter(date_range=DateRange(date(2026, 1, 1), date(2026, 1, 1)))
 
 	assert filter_events((event,), criteria, local_timezone="Asia/Kolkata") == (event,)
+	assert filter_events((event,), criteria, local_timezone="+05:30") == (event,)
+	assert filter_events((event,), criteria, local_timezone=timezone(timedelta(hours=5, minutes=30))) == (event,)
 	assert filter_events((event,), criteria, local_timezone="UTC") == ()
 
 
-def test_broadcast_filters_import_without_zoneinfo_and_fail_only_for_named_date_filter(monkeypatch) -> None:
+def test_broadcast_filters_use_pytz_without_zoneinfo_and_reject_invalid_timezone() -> None:
 	event = SimpleNamespace(id="a", name="Event", description=None, dates=(1767223800000,))
 	criteria = EventFilter(date_range=DateRange(date(2026, 1, 1), date(2026, 1, 1)))
-	original_import = builtins.__import__
 
-	def import_without_zoneinfo(name, *args, **kwargs):
-		if name == "zoneinfo":
-			raise ModuleNotFoundError("No module named 'zoneinfo'")
-		return original_import(name, *args, **kwargs)
-
-	monkeypatch.setattr(builtins, "__import__", import_without_zoneinfo)
-	with pytest.raises(ValueError, match="unavailable in this Python runtime"):
-		filter_events((event,), criteria, local_timezone="Asia/Kolkata")
+	with pytest.raises(ValueError, match="valid time zone"):
+		filter_events((event,), criteria, local_timezone="Invalid/Nowhere_Zone")
 
 
 def test_round_sort_is_natural_and_keeps_unknown_ordered_after_numbered() -> None:

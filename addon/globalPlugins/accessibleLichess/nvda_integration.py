@@ -88,11 +88,11 @@ def _persistent_cache_db_path() -> Path:
 
 		config_path = getattr(getattr(globalVars, "appArgs", None), "configPath", None)
 		if config_path:
-			return Path(config_path) / "chessbeacon" / "lichess_cache.sqlite3"
+			return Path(config_path) / "chessbeacon" / "lichess_cache.redb"
 	except ImportError:
 		pass
 	base = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA") or str(Path.home())
-	return Path(base) / "ChessBeacon" / "lichess_cache.sqlite3"
+	return Path(base) / "ChessBeacon" / "lichess_cache.redb"
 
 
 class _BroadcastAccountPortAdapter:
@@ -152,6 +152,17 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		self._menu_account_unsubscribe = None
 		self._coordinator: ApplicationCoordinator | None = None
 		self._terminated = False
+		try:
+			wx.CallAfter(self._warmup_platform_on_idle)
+		except RuntimeError:
+			pass
+
+	def _warmup_platform_on_idle(self) -> None:
+		if not self._terminated:
+			try:
+				self._ensure_platform()
+			except Exception:
+				log.exception("ChessBeacon startup warm-up failed")
 
 	def _shared_engine_settings(self) -> EngineSettingsStore:
 		if self._engine_settings is None:
@@ -181,12 +192,28 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 
 	def _ensure_platform(self) -> LichessPlatform:
 		if self._platform is None:
+			db_path = _persistent_cache_db_path()
 			self._platform = LichessPlatform(
-				db_path=_persistent_cache_db_path(),
+				db_path=db_path,
 				policy_service=self._account_policy(),
 				dispatch=lambda callback: wx.CallAfter(callback),
 				can_sign_out_check=self._can_sign_out_message,
 			)
+			log.info(
+				"ChessBeacon persistent storage initialized: backend=%s degraded=%s path=%s",
+				self._platform.store.backend_kind,
+				self._platform.store.degraded_reason is not None,
+				str(db_path),
+			)
+			if (
+				self._platform.store.degraded_reason is not None
+				and not getattr(self, "_cache_degraded_announced", False)
+			):
+				self._cache_degraded_announced = True
+				log.warning("ChessBeacon cache degraded to memory: %s", self._platform.store.degraded_reason)
+				self._announce_application(
+					"Local cache is unavailable. ChessBeacon will continue without saved online data."
+				)
 			self._platform.sync_service.warm_up_startup()
 		return self._platform
 

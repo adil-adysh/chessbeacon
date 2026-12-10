@@ -88,7 +88,7 @@ def test_parse_user_game_ndjson_summary_and_concise_formatting() -> None:
 
 
 def test_incremental_sync_boundary_overlap_older_pagination_and_game_finish(tmp_path: Path) -> None:
-	db = tmp_path / "my_games.sqlite3"
+	db = tmp_path / "my_games.redb"
 	user_game_calls: list[dict[str, str]] = []
 	pgn_calls: list[str] = []
 	games_batch = [

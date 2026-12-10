@@ -1,14 +1,17 @@
-"""SQLite-backed persistent local storage for ChessBeacon Lichess datasets."""
+"""redb-backed persistent local storage with safe in-memory fallback for ChessBeacon."""
 
 from __future__ import annotations
 
+import copy
 import json
-import sqlite3
+import os
+import struct
 import threading
 import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from ..application.broadcast_models import (
 	BroadcastGameStatus,
@@ -25,10 +28,13 @@ from ..application.lichess_platform import (
 	CompletedGameSort,
 	CompletedGameSummary,
 	CompletedGameSyncCursor,
+	filter_and_sort_completed_games,
 )
 
 SCHEMA_VERSION = 1
 _DEFAULT_MAX_BYTES = 32 * 1024 * 1024
+_EXPORT_HEADER = struct.Struct(">ddQ")
+_TS_MAX = (1 << 63) - 1
 
 
 @dataclass(frozen=True)
@@ -55,10 +61,62 @@ class StoredAccountProfile:
 	last_verified_at: float | None
 
 
+class _SchemaVersionMismatchError(RuntimeError):
+	"""Raised when an existing redb file declares a newer unsupported schema version."""
+
+
 def _account_namespace(account_id: str | None) -> str:
 	if account_id is None or not account_id.strip():
 		return "public"
 	return f"account:{account_id.strip()}"
+
+
+def _len_prefix(value: str) -> str:
+	return f"{len(value):04x}:{value}"
+
+
+def _ns_key(scope: str, item_id: str) -> str:
+	return f"{_len_prefix(scope)}\x00{item_id}"
+
+
+def _scope_prefix_bounds(scope: str) -> tuple[str, str]:
+	prefix = f"{_len_prefix(scope)}\x00"
+	end = f"{_len_prefix(scope)}\x01"
+	return prefix, end
+
+
+def _ts_hex(ms: int) -> str:
+	clamped = max(0, min(_TS_MAX, int(ms)))
+	return f"{clamped:016x}"
+
+
+def _lru_key(accessed_at: float, kind: str, item_key: str) -> str:
+	ts_ms = _ts_hex(int(max(0.0, accessed_at) * 1000.0))
+	return f"{ts_ms}\x00{kind}\x00{item_key}"
+
+
+def _inv_ts_hex(ms: int) -> str:
+	clamped = max(0, min(_TS_MAX, int(ms)))
+	return f"{(_TS_MAX - clamped):016x}"
+
+
+def _date_index_key(account_id: str, game: CompletedGameSummary) -> str:
+	# Invert timestamps so forward B-tree range order yields most-recent-first with ascending game_id tie-break.
+	return (
+		f"{_len_prefix(account_id)}\x00"
+		f"{_inv_ts_hex(game.last_move_at_ms)}\x00"
+		f"{_inv_ts_hex(game.created_at_ms)}\x00"
+		f"{game.game_id}"
+	)
+
+
+def _opponent_index_key(account_id: str, game: CompletedGameSummary) -> str:
+	return (
+		f"{_len_prefix(account_id)}\x00"
+		f"{game.opponent_name.casefold()}\x00"
+		f"{_ts_hex(game.last_move_at_ms)}\x00"
+		f"{game.game_id}"
+	)
 
 
 def _serialize_tournament(event: BroadcastTournament) -> dict[str, object]:
@@ -194,8 +252,269 @@ def _deserialize_round_details(data: dict[str, object]) -> BroadcastRoundDetails
 	return BroadcastRoundDetails(round=round_info, games=tuple(games), metadata_completeness=completeness)
 
 
+def _serialize_completed_game(game: CompletedGameSummary, *, has_pgn: bool, updated_at: float) -> bytes:
+	payload = {
+		"game_id": game.game_id,
+		"created_at_ms": game.created_at_ms,
+		"last_move_at_ms": game.last_move_at_ms,
+		"rated": game.rated,
+		"variant": game.variant,
+		"speed": game.speed,
+		"perf": game.perf,
+		"status": game.status,
+		"winner": game.winner,
+		"user_color": game.user_color,
+		"user_result": game.user_result,
+		"white_name": game.white_name,
+		"black_name": game.black_name,
+		"white_rating": game.white_rating,
+		"black_rating": game.black_rating,
+		"opponent_name": game.opponent_name,
+		"opponent_rating": game.opponent_rating,
+		"opening_eco": game.opening_eco,
+		"opening_name": game.opening_name,
+		"clock_initial_seconds": game.clock_initial_seconds,
+		"clock_increment_seconds": game.clock_increment_seconds,
+		"days_per_turn": game.days_per_turn,
+		"turns": game.turns,
+		"has_pgn": has_pgn,
+		"updated_at": updated_at,
+	}
+	return json.dumps(payload, separators=(",", ":")).encode("utf-8")
+
+
+def _deserialize_completed_game(raw: bytes | dict[str, object]) -> CompletedGameSummary | None:
+	try:
+		data = json.loads(raw.decode("utf-8")) if isinstance(raw, (bytes, bytearray)) else raw
+	except (UnicodeDecodeError, json.JSONDecodeError):
+		return None
+	if not isinstance(data, dict):
+		return None
+	try:
+		return CompletedGameSummary(
+			game_id=str(data["game_id"]),
+			created_at_ms=int(data["created_at_ms"]),
+			last_move_at_ms=int(data["last_move_at_ms"]),
+			rated=bool(data["rated"]),
+			variant=str(data["variant"]),
+			speed=str(data["speed"]),
+			perf=str(data["perf"]),
+			status=str(data["status"]),
+			winner=str(data["winner"]) if data.get("winner") is not None else None,
+			user_color=str(data["user_color"]),
+			user_result=str(data["user_result"]),
+			white_name=str(data["white_name"]),
+			black_name=str(data["black_name"]),
+			white_rating=int(data["white_rating"]) if data.get("white_rating") is not None else None,
+			black_rating=int(data["black_rating"]) if data.get("black_rating") is not None else None,
+			opponent_name=str(data["opponent_name"]),
+			opponent_rating=int(data["opponent_rating"]) if data.get("opponent_rating") is not None else None,
+			opening_eco=str(data["opening_eco"]) if data.get("opening_eco") is not None else None,
+			opening_name=str(data["opening_name"]) if data.get("opening_name") is not None else None,
+			clock_initial_seconds=int(data["clock_initial_seconds"]) if data.get("clock_initial_seconds") is not None else None,
+			clock_increment_seconds=int(data["clock_increment_seconds"]) if data.get("clock_increment_seconds") is not None else None,
+			days_per_turn=int(data["days_per_turn"]) if data.get("days_per_turn") is not None else None,
+			turns=int(data["turns"]) if data.get("turns") is not None else None,
+			has_pgn=bool(data.get("has_pgn", False)),
+		)
+	except (KeyError, TypeError, ValueError):
+		return None
+
+
+def _matches_game_filter(game: CompletedGameSummary, criteria: CompletedGameFilter) -> bool:
+	if criteria.opponent_query.strip() and criteria.opponent_query.strip().casefold() not in game.opponent_name.casefold():
+		return False
+	if criteria.color.casefold() not in {"", "all"} and game.user_color.casefold() != criteria.color.casefold():
+		return False
+	if criteria.result.casefold() not in {"", "all"} and game.user_result.casefold() != criteria.result.casefold():
+		return False
+	if criteria.rated.casefold() == "rated" and not game.rated:
+		return False
+	if criteria.rated.casefold() == "casual" and game.rated:
+		return False
+	if criteria.speed.casefold() not in {"", "all"} and game.speed.casefold() != criteria.speed.casefold():
+		return False
+	if criteria.variant.casefold() not in {"", "all"} and game.variant.casefold() != criteria.variant.casefold():
+		return False
+	if criteria.opening_query.strip():
+		opening_hay = f"{game.opening_eco or ''} {game.opening_name or ''}".casefold()
+		if criteria.opening_query.strip().casefold() not in opening_hay:
+			return False
+	if criteria.since_ms is not None and game.last_move_at_ms < criteria.since_ms:
+		return False
+	return not (criteria.until_ms is not None and game.last_move_at_ms > criteria.until_ms)
+
+
+def _merge_event_preserving_complete(
+	event: BroadcastTournament, existing_payload: dict[str, object] | None
+) -> BroadcastTournament:
+	if existing_payload is None:
+		return event
+	if (
+		existing_payload.get("metadata_completeness") == MetadataCompleteness.COMPLETE.value
+		and event.metadata_completeness is MetadataCompleteness.PREVIEW
+	):
+		try:
+			prior = _deserialize_tournament(existing_payload)
+			return BroadcastTournament(
+				id=event.id,
+				name=event.name or prior.name,
+				slug=event.slug or prior.slug,
+				url=event.url or prior.url,
+				rounds=event.rounds or prior.rounds,
+				dates=event.dates or prior.dates,
+				description=event.description or prior.description,
+				default_round_id=event.default_round_id or prior.default_round_id,
+				metadata_completeness=(
+					prior.metadata_completeness if not event.rounds else event.metadata_completeness
+				),
+			)
+		except (KeyError, TypeError, ValueError):
+			pass
+	return event
+
+
+def _encode_json(value: object) -> bytes:
+	return json.dumps(value, separators=(",", ":")).encode("utf-8")
+
+
+def _decode_json(raw: bytes | None) -> object | None:
+	if raw is None:
+		return None
+	try:
+		return json.loads(raw.decode("utf-8"))
+	except (UnicodeDecodeError, json.JSONDecodeError):
+		return None
+
+
+def _encode_u64(value: int) -> bytes:
+	return max(0, int(value)).to_bytes(8, "big", signed=False)
+
+
+def _decode_u64(raw: bytes | None) -> int:
+	if raw is None or len(raw) != 8:
+		return 0
+	return int.from_bytes(raw, "big", signed=False)
+
+
+def _encode_export_value(pgn_text: str, fetched_at: float, last_accessed_at: float) -> tuple[bytes, int]:
+	pgn_bytes = pgn_text.encode("utf-8")
+	byte_size = len(pgn_bytes)
+	return _EXPORT_HEADER.pack(fetched_at, last_accessed_at, byte_size) + pgn_bytes, byte_size
+
+
+def _decode_export_value(raw: bytes | None) -> tuple[str, float, float, int] | None:
+	if raw is None or len(raw) < _EXPORT_HEADER.size:
+		return None
+	fetched_at, last_accessed_at, byte_size = _EXPORT_HEADER.unpack_from(raw, 0)
+	try:
+		pgn_text = raw[_EXPORT_HEADER.size :].decode("utf-8")
+	except UnicodeDecodeError:
+		return None
+	return pgn_text, float(fetched_at), float(last_accessed_at), int(byte_size)
+
+
+def _default_redb_loader() -> Any:
+	import redb  # Lazily imported so global plugin startup cannot fail if native module is unsupported.
+
+	return redb
+
+
+def _is_corrupt_redb_error(redb_mod: Any, exc: BaseException) -> bool:
+	corrupted_cls = getattr(redb_mod, "Corrupted", None)
+	if corrupted_cls is not None and isinstance(exc, corrupted_cls):
+		return True
+	io_cls = getattr(redb_mod, "Io", None)
+	if io_cls is not None and isinstance(exc, io_cls):
+		msg = str(exc).casefold()
+		return any(
+			token in msg
+			for token in ("magic number mismatch", "corrupt", "not a redb database", "invalid header")
+		)
+	return False
+
+
+def _sanitize_degraded_reason(redb_mod: Any | None, exc: BaseException) -> str:
+	if isinstance(exc, (ImportError, ModuleNotFoundError)):
+		return "Persistent database module is unavailable in this NVDA runtime; using memory cache."
+	if isinstance(exc, _SchemaVersionMismatchError):
+		return f"Existing local cache uses a newer format; preserved on disk. {exc}"
+	if isinstance(exc, PermissionError):
+		return "Persistent cache folder is not writable; using memory cache."
+	if redb_mod is not None:
+		already_open = getattr(redb_mod, "DatabaseAlreadyOpen", None)
+		would_block = getattr(redb_mod, "WouldBlock", None)
+		if (already_open and isinstance(exc, already_open)) or (would_block and isinstance(exc, would_block)):
+			return "Local cache database is already open in another process; using memory cache."
+		repair_aborted = getattr(redb_mod, "RepairAborted", None)
+		if repair_aborted and isinstance(exc, repair_aborted):
+			return "Local cache database could not complete repair; using memory cache."
+	return f"Local cache could not initialize ({type(exc).__name__}); using memory cache."
+
+
+def _quarantine_corrupt_file(path: Path) -> bool:
+	if not path.exists():
+		return True
+	backup = path.with_name(f"{path.name}.corrupt")
+	try:
+		if backup.exists():
+			backup.unlink()
+		os.replace(path, backup)
+		return True
+	except OSError:
+		return False
+
+
+class _MemoryState:
+	"""In-memory snapshot storage preserving exact transactional and index semantics."""
+
+	def __init__(self) -> None:
+		self.schema_version = SCHEMA_VERSION
+		self.active_account_id: str | None = None
+		self.accounts: dict[str, dict[str, object]] = {}
+		self.datasets: dict[tuple[str, str], dict[str, object]] = {}
+		self.broadcast_events: dict[str, dict[str, object]] = {}
+		self.broadcast_rounds: dict[str, dict[str, object]] = {}
+		self.completed_games: dict[str, dict[str, CompletedGameSummary]] = {}
+		self.game_pgns: dict[tuple[str, str], tuple[str, float, float, int]] = {}
+		self.game_sync_cursors: dict[str, CompletedGameSyncCursor] = {}
+
+
+class _RedbTables:
+	"""Typed redb TableDefinition registry."""
+
+	def __init__(self, redb_mod: Any) -> None:
+		td = redb_mod.TableDefinition
+		r_str = redb_mod.str
+		r_bytes = redb_mod.bytes
+		self.schema_metadata = td("schema_metadata", r_str, r_bytes)
+		self.accounts = td("accounts", r_str, r_bytes)
+		self.api_cache = td("api_cache", r_str, r_bytes)
+		self.cache_lru = td("cache_lru", r_str, r_bytes)
+		self.broadcast_events = td("broadcast_events", r_str, r_bytes)
+		self.broadcast_rounds = td("broadcast_rounds", r_str, r_bytes)
+		self.completed_games = td("completed_games", r_str, r_bytes)
+		self.games_by_date = td("games_by_date", r_str, r_str)
+		self.games_by_opponent = td("games_by_opponent", r_str, r_str)
+		self.game_exports = td("game_exports", r_str, r_bytes)
+		self.sync_checkpoints = td("sync_checkpoints", r_str, r_bytes)
+		self.all_definitions = (
+			self.schema_metadata,
+			self.accounts,
+			self.api_cache,
+			self.cache_lru,
+			self.broadcast_events,
+			self.broadcast_rounds,
+			self.completed_games,
+			self.games_by_date,
+			self.games_by_opponent,
+			self.game_exports,
+			self.sync_checkpoints,
+		)
+
+
 class PersistentLichessStore:
-	"""Atomic, corruption-recoverable SQLite store for Lichess cache & game history."""
+	"""Transactional redb-backed Lichess cache & history store with safe in-memory fallback."""
 
 	def __init__(
 		self,
@@ -203,223 +522,250 @@ class PersistentLichessStore:
 		*,
 		max_bytes: int = _DEFAULT_MAX_BYTES,
 		wall_clock: Callable[[], float] = time.time,
+		redb_loader: Callable[[], Any] | None = None,
 	) -> None:
 		if max_bytes < 1024:
 			raise ValueError("max_bytes must be at least 1024 bytes")
 		self._db_path = Path(db_path) if db_path not in (None, ":memory:") else None
-		self._is_memory = db_path == ":memory:" or db_path is None
+		self._is_memory_requested = db_path == ":memory:" or db_path is None
 		self._max_bytes = max_bytes
 		self._wall_clock = wall_clock
-		self._lock = threading.RLock()
+		self._redb_loader = redb_loader or _default_redb_loader
+		self._lifecycle_lock = threading.RLock()
+		self._write_lock = threading.RLock()
 		self._closed = False
-		self._conn: sqlite3.Connection | None = None
+		self._db: Any = None
+		self._redb: Any = None
+		self._tables: _RedbTables | None = None
+		self._mem: _MemoryState | None = None
+		self._backend_kind = "memory"
+		self._degraded_reason: str | None = None
 		self._open_and_initialize()
 
-	def _open_and_initialize(self) -> None:
-		with self._lock:
-			if self._db_path is not None:
-				self._db_path.parent.mkdir(parents=True, exist_ok=True)
-			try:
-				self._connect_and_migrate()
-			except sqlite3.DatabaseError:
-				self._recover_corrupt_database()
+	@property
+	def backend_kind(self) -> str:
+		return self._backend_kind
 
-	def _connect_and_migrate(self) -> None:
-		target = ":memory:" if self._is_memory or self._db_path is None else str(self._db_path)
-		conn = sqlite3.connect(target, check_same_thread=False, isolation_level=None)
-		self._conn = conn
-		if not self._is_memory:
-			conn.execute("PRAGMA journal_mode=WAL;")
-			conn.execute("PRAGMA synchronous=NORMAL;")
-		conn.execute("PRAGMA busy_timeout=5000;")
-		conn.execute("BEGIN IMMEDIATE;")
+	@property
+	def is_persistent(self) -> bool:
+		return self._backend_kind == "redb"
+
+	@property
+	def degraded_reason(self) -> str | None:
+		return self._degraded_reason
+
+	@property
+	def db_path(self) -> Path | None:
+		return self._db_path
+
+	def _close_redb_handle(self, db: Any) -> None:
+		redb_err = getattr(self._redb, "Error", RuntimeError) if self._redb is not None else RuntimeError
 		try:
-			conn.execute(
-				"CREATE TABLE IF NOT EXISTS schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
-			)
-			row = conn.execute("SELECT value FROM schema_meta WHERE key = 'version'").fetchone()
-			version = int(row[0]) if row is not None else 0
-			if version > SCHEMA_VERSION:
-				raise sqlite3.DatabaseError(f"Unsupported future schema version {version}")
-			if version < 1:
-				self._create_v1_schema(conn)
-				conn.execute(
-					"INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('version', ?)",
-					(str(SCHEMA_VERSION),),
-				)
-			if conn.in_transaction:
-				conn.execute("COMMIT;")
-		except Exception:
+			db.close()
+		except (OSError, RuntimeError, redb_err):
+			return
+
+	def _activate_memory_fallback(self, reason: str | None = None) -> None:
+		if self._db is not None:
+			self._close_redb_handle(self._db)
+			self._db = None
+		self._tables = None
+		self._mem = _MemoryState()
+		self._backend_kind = "memory"
+		self._degraded_reason = reason
+
+	def _open_and_initialize(self) -> None:
+		with self._lifecycle_lock:
+			if self._is_memory_requested or self._db_path is None:
+				self._activate_memory_fallback(None)
+				return
+			redb_mod: Any = None
 			try:
-				conn.execute("ROLLBACK;")
-			except sqlite3.Error:
-				pass
-			conn.close()
-			self._conn = None
+				redb_mod = self._redb_loader()
+				self._redb = redb_mod
+				self._tables = _RedbTables(redb_mod)
+				self._db_path.parent.mkdir(parents=True, exist_ok=True)
+				self._open_redb_and_migrate(redb_mod)
+				self._backend_kind = "redb"
+				self._degraded_reason = None
+			except _SchemaVersionMismatchError as exc:
+				self._activate_memory_fallback(_sanitize_degraded_reason(redb_mod, exc))
+			except Exception as exc:  # noqa: BLE001 - intentional storage boundary fallback across native redb/OS errors
+				if (
+					redb_mod is not None
+					and _is_corrupt_redb_error(redb_mod, exc)
+					and _quarantine_corrupt_file(self._db_path)
+				):
+					try:
+						self._open_redb_and_migrate(redb_mod)
+						self._backend_kind = "redb"
+						self._degraded_reason = None
+						return
+					except Exception as retry_exc:  # noqa: BLE001 - preserve files and degrade cleanly on retry failure
+						self._activate_memory_fallback(_sanitize_degraded_reason(redb_mod, retry_exc))
+						return
+				self._activate_memory_fallback(_sanitize_degraded_reason(redb_mod, exc))
+
+	def _open_redb_and_migrate(self, redb_mod: Any) -> None:
+		assert self._db_path is not None
+		assert self._tables is not None
+		db = redb_mod.Database.create(str(self._db_path))
+		self._db = db
+		try:
+			with db.begin_write() as txn:
+				meta = txn.open_table(self._tables.schema_metadata)
+				raw_ver = meta.get("version")
+				ver_obj = _decode_json(raw_ver) if raw_ver is not None else None
+				version = int(ver_obj) if isinstance(ver_obj, (int, float)) else 0
+				if version > SCHEMA_VERSION:
+					raise _SchemaVersionMismatchError(f"Unsupported future schema version {version}")
+				for table_def in self._tables.all_definitions:
+					txn.open_table(table_def)
+				if version < SCHEMA_VERSION:
+					meta["version"] = _encode_json(SCHEMA_VERSION)
+					if meta.get("total_cache_bytes") is None:
+						meta["total_cache_bytes"] = _encode_u64(0)
+		except Exception:
+			self._close_redb_handle(db)
+			self._db = None
 			raise
 
-	def _recover_corrupt_database(self) -> None:
-		if self._conn is not None:
-			try:
-				self._conn.close()
-			except sqlite3.Error:
-				pass
-			self._conn = None
-		if self._db_path is not None:
-			for candidate in (
-				self._db_path,
-				Path(f"{self._db_path}-wal"),
-				Path(f"{self._db_path}-shm"),
-			):
-				try:
-					if candidate.exists():
-						candidate.unlink()
-				except OSError:
-					pass
-		self._connect_and_migrate()
+	def _require_open(self) -> None:
+		if self._closed:
+			raise RuntimeError("PersistentLichessStore is closed")
+
+	def _run_tx(self, fn: Callable[[Any], object]) -> object:
+		"""Run an atomic write transaction (aborts & rolls back cleanly if fn raises)."""
+		with self._write_lock:
+			self._require_open()
+			if self._backend_kind == "redb":
+				assert self._db is not None
+				with self._db.begin_write() as txn:
+					return fn(txn)
+			assert self._mem is not None
+			working = copy.deepcopy(self._mem)
+			result = fn(working)
+			self._mem = working
+			return result
+
+	# --- Internal Accounting & Budget Helpers (called inside write lock/tx) ---
 
 	@staticmethod
-	def _create_v1_schema(conn: sqlite3.Connection) -> None:
-		statements = (
-			"""
-			CREATE TABLE IF NOT EXISTS app_meta (
-				key TEXT PRIMARY KEY,
-				value TEXT NOT NULL
-			)
-			""",
-			"""
-			CREATE TABLE IF NOT EXISTS account_profiles (
-				account_id TEXT PRIMARY KEY,
-				username TEXT NOT NULL,
-				granted_scopes_json TEXT NOT NULL,
-				last_verified_at REAL,
-				updated_at REAL NOT NULL
-			)
-			""",
-			"""
-			CREATE TABLE IF NOT EXISTS dataset_entries (
-				namespace TEXT NOT NULL,
-				dataset_key TEXT NOT NULL,
-				dataset_kind TEXT NOT NULL,
-				payload_json TEXT NOT NULL,
-				revision INTEGER NOT NULL,
-				fetched_at REAL NOT NULL,
-				expires_at REAL NOT NULL,
-				max_retain_until REAL,
-				last_accessed_at REAL NOT NULL,
-				byte_size INTEGER NOT NULL,
-				PRIMARY KEY (namespace, dataset_key)
-			)
-			""",
-			"""
-			CREATE TABLE IF NOT EXISTS broadcast_events (
-				event_id TEXT PRIMARY KEY,
-				payload_json TEXT NOT NULL,
-				completeness TEXT NOT NULL,
-				updated_at REAL NOT NULL
-			)
-			""",
-			"""
-			CREATE TABLE IF NOT EXISTS broadcast_rounds (
-				round_id TEXT PRIMARY KEY,
-				event_id TEXT NOT NULL,
-				payload_json TEXT,
-				completed_pgn_text TEXT,
-				pgn_fetched_at REAL,
-				updated_at REAL NOT NULL
-			)
-			""",
-			"""
-			CREATE TABLE IF NOT EXISTS completed_games (
-				account_id TEXT NOT NULL,
-				game_id TEXT NOT NULL,
-				created_at_ms INTEGER NOT NULL,
-				last_move_at_ms INTEGER NOT NULL,
-				rated INTEGER NOT NULL,
-				variant TEXT NOT NULL,
-				speed TEXT NOT NULL,
-				perf TEXT NOT NULL,
-				status TEXT NOT NULL,
-				winner TEXT,
-				user_color TEXT NOT NULL,
-				user_result TEXT NOT NULL,
-				white_name TEXT NOT NULL,
-				black_name TEXT NOT NULL,
-				white_rating INTEGER,
-				black_rating INTEGER,
-				opponent_name TEXT NOT NULL,
-				opponent_rating INTEGER,
-				opening_eco TEXT,
-				opening_name TEXT,
-				clock_initial_seconds INTEGER,
-				clock_increment_seconds INTEGER,
-				days_per_turn INTEGER,
-				turns INTEGER,
-				has_pgn INTEGER NOT NULL DEFAULT 0,
-				updated_at REAL NOT NULL,
-				PRIMARY KEY (account_id, game_id)
-			)
-			""",
-			"""
-			CREATE INDEX IF NOT EXISTS idx_completed_games_recent
-				ON completed_games(account_id, last_move_at_ms DESC, created_at_ms DESC, game_id)
-			""",
-			"""
-			CREATE INDEX IF NOT EXISTS idx_completed_games_opponent
-				ON completed_games(account_id, opponent_name COLLATE NOCASE)
-			""",
-			"""
-			CREATE INDEX IF NOT EXISTS idx_completed_games_result
-				ON completed_games(account_id, user_result)
-			""",
-			"""
-			CREATE INDEX IF NOT EXISTS idx_completed_games_speed
-				ON completed_games(account_id, speed)
-			""",
-			"""
-			CREATE TABLE IF NOT EXISTS game_pgns (
-				namespace TEXT NOT NULL,
-				game_id TEXT NOT NULL,
-				pgn_text TEXT NOT NULL,
-				fetched_at REAL NOT NULL,
-				last_accessed_at REAL NOT NULL,
-				byte_size INTEGER NOT NULL,
-				PRIMARY KEY (namespace, game_id)
-			)
-			""",
-			"""
-			CREATE TABLE IF NOT EXISTS game_sync_cursors (
-				account_id TEXT PRIMARY KEY,
-				newest_ms INTEGER,
-				oldest_ms INTEGER,
-				exhausted_older INTEGER NOT NULL DEFAULT 0,
-				total_synced INTEGER NOT NULL DEFAULT 0,
-				last_sync_at REAL
-			)
-			""",
-		)
-		for sql in statements:
-			conn.execute(sql)
+	def _redb_get_total_bytes(meta_tbl: Any) -> int:
+		return _decode_u64(meta_tbl.get("total_cache_bytes"))
 
-	def _require_conn(self) -> sqlite3.Connection:
-		if self._closed or self._conn is None:
-			raise RuntimeError("PersistentLichessStore is closed")
-		return self._conn
+	@staticmethod
+	def _redb_set_total_bytes(meta_tbl: Any, value: int) -> None:
+		meta_tbl["total_cache_bytes"] = _encode_u64(max(0, value))
 
-	def _run_tx(self, fn: Callable[[sqlite3.Connection], object]) -> object:
-		with self._lock:
-			conn = self._require_conn()
-			conn.execute("BEGIN IMMEDIATE;")
-			try:
-				result = fn(conn)
-				conn.execute("COMMIT;")
-				return result
-			except Exception:
-				try:
-					conn.execute("ROLLBACK;")
-				except sqlite3.Error:
-					pass
-				raise
+	def _redb_enforce_budget(self, txn: Any, now: float) -> None:
+		assert self._tables is not None
+		meta_tbl = txn.open_table(self._tables.schema_metadata)
+		cache_tbl = txn.open_table(self._tables.api_cache)
+		lru_tbl = txn.open_table(self._tables.cache_lru)
+		export_tbl = txn.open_table(self._tables.game_exports)
+		games_tbl = txn.open_table(self._tables.completed_games)
+
+		total = self._redb_get_total_bytes(meta_tbl)
+
+		# Purge expired max-retention dataset entries first.
+		expired_entries: list[tuple[str, str | None, int]] = []
+		for key, raw in cache_tbl.range():
+			entry = _decode_json(raw)
+			if isinstance(entry, dict):
+				max_retain = entry.get("max_retain_until")
+				if isinstance(max_retain, (int, float)) and float(max_retain) < now:
+					lru_k = entry.get("lru_key")
+					expired_entries.append(
+						(
+							key,
+							str(lru_k) if isinstance(lru_k, str) else None,
+							int(entry.get("byte_size") or 0),  # type: ignore[arg-type]
+						)
+					)
+		for ds_key, lru_k, bsz in expired_entries:
+			cache_tbl.remove(ds_key)
+			if lru_k is not None:
+				lru_tbl.remove(lru_k)
+			total = max(0, total - bsz)
+
+		while total > self._max_bytes:
+			victim = lru_tbl.pop_first()
+			if victim is None:
+				break
+			_lru_k, victim_raw = victim
+			info = _decode_json(victim_raw)
+			if not isinstance(info, dict):
+				continue
+			kind = str(info.get("kind") or "")
+			item_key = str(info.get("item_key") or "")
+			if kind == "ds":
+				old_raw = cache_tbl.remove(item_key)
+				old_entry = _decode_json(old_raw)
+				if isinstance(old_entry, dict):
+					total = max(0, total - int(old_entry.get("byte_size") or 0))  # type: ignore[arg-type]
+			elif kind == "pgn":
+				old_raw = export_tbl.remove(item_key)
+				decoded = _decode_export_value(old_raw)
+				if decoded is not None:
+					total = max(0, total - decoded[3])
+				ns = str(info.get("namespace") or "")
+				gid = str(info.get("game_id") or "")
+				if ns.startswith("account:") and gid:
+					acct = ns.removeprefix("account:")
+					gkey = _ns_key(acct, gid)
+					g_raw = games_tbl.get(gkey)
+					g_obj = _decode_json(g_raw)
+					if isinstance(g_obj, dict) and g_obj.get("has_pgn"):
+						g_obj["has_pgn"] = False
+						games_tbl[gkey] = _encode_json(g_obj)
+
+		self._redb_set_total_bytes(meta_tbl, total)
+
+	def _mem_enforce_budget(self, state: _MemoryState, now: float) -> None:
+		expired = [
+			k
+			for k, v in state.datasets.items()
+			if v.get("max_retain_until") is not None and float(v["max_retain_until"]) < now  # type: ignore[arg-type]
+		]
+		for k in expired:
+			del state.datasets[k]
+
+		def total_bytes() -> int:
+			ds_bytes = sum(int(v.get("byte_size") or 0) for v in state.datasets.values())  # type: ignore[arg-type]
+			pgn_bytes = sum(v[3] for v in state.game_pgns.values())
+			return ds_bytes + pgn_bytes
+
+		while total_bytes() > self._max_bytes:
+			oldest_ds = min(
+				state.datasets.items(),
+				key=lambda item: float(item[1].get("last_accessed_at") or 0.0),  # type: ignore[arg-type]
+				default=None,
+			)
+			oldest_pgn = min(
+				state.game_pgns.items(),
+				key=lambda item: item[1][2],
+				default=None,
+			)
+			if oldest_ds is None and oldest_pgn is None:
+				break
+			evict_ds = oldest_ds is not None and (
+				oldest_pgn is None
+				or float(oldest_ds[1].get("last_accessed_at") or 0.0) <= oldest_pgn[1][2]  # type: ignore[arg-type]
+			)
+			if evict_ds and oldest_ds is not None:
+				del state.datasets[oldest_ds[0]]
+			elif oldest_pgn is not None:
+				ns, gid = oldest_pgn[0]
+				del state.game_pgns[(ns, gid)]
+				if ns.startswith("account:"):
+					acct = ns.removeprefix("account:")
+					acct_games = state.completed_games.get(acct)
+					if acct_games and gid in acct_games:
+						existing = acct_games[gid]
+						acct_games[gid] = CompletedGameSummary(
+							**{**existing.__dict__, "has_pgn": False}
+						)
 
 	# --- Non-secret Account Profile Metadata (NO tokens) ---
 
@@ -432,96 +778,165 @@ class PersistentLichessStore:
 		last_verified_at: float | None = None,
 	) -> None:
 		now = self._wall_clock()
-		scopes_json = json.dumps(sorted(set(granted_scopes)))
+		scopes = sorted(set(granted_scopes))
+		record = {
+			"account_id": account_id,
+			"username": username,
+			"granted_scopes": scopes,
+			"last_verified_at": last_verified_at,
+			"updated_at": now,
+		}
 
-		def work(conn: sqlite3.Connection) -> None:
-			conn.execute(
-				"""
-				INSERT OR REPLACE INTO account_profiles
-					(account_id, username, granted_scopes_json, last_verified_at, updated_at)
-				VALUES (?, ?, ?, ?, ?)
-				""",
-				(account_id, username, scopes_json, last_verified_at, now),
-			)
-			conn.execute(
-				"INSERT OR REPLACE INTO app_meta (key, value) VALUES ('active_account_id', ?)",
-				(account_id,),
-			)
+		def work(tx: Any) -> None:
+			if self._backend_kind == "redb":
+				assert self._tables is not None
+				tx.open_table(self._tables.accounts)[account_id] = _encode_json(record)
+				tx.open_table(self._tables.schema_metadata)["active_account_id"] = _encode_json(account_id)
+			else:
+				tx.accounts[account_id] = record
+				tx.active_account_id = account_id
 
 		self._run_tx(work)
 
 	def load_active_account_profile(self) -> StoredAccountProfile | None:
-		with self._lock:
-			conn = self._require_conn()
-			row = conn.execute(
-				"SELECT value FROM app_meta WHERE key = 'active_account_id'"
-			).fetchone()
-			if row is None or not row[0]:
-				return None
-			account_id = str(row[0])
-			profile = conn.execute(
-				"""
-				SELECT account_id, username, granted_scopes_json, last_verified_at
-				FROM account_profiles WHERE account_id = ?
-				""",
-				(account_id,),
-			).fetchone()
-			if profile is None:
-				return None
-			scopes = frozenset(json.loads(str(profile[2])))
-			return StoredAccountProfile(
-				account_id=str(profile[0]),
-				username=str(profile[1]),
-				granted_scopes=scopes,
-				last_verified_at=float(profile[3]) if profile[3] is not None else None,
-			)
+		with self._lifecycle_lock:
+			self._require_open()
+			if self._backend_kind == "redb":
+				assert self._db is not None and self._tables is not None
+				with self._db.begin_read() as rtxn:
+					meta = rtxn.open_table(self._tables.schema_metadata)
+					active_raw = meta.get("active_account_id")
+					account_id_obj = _decode_json(active_raw)
+					if not isinstance(account_id_obj, str) or not account_id_obj:
+						return None
+					prof_raw = rtxn.open_table(self._tables.accounts).get(account_id_obj)
+					prof = _decode_json(prof_raw)
+					if not isinstance(prof, dict):
+						return None
+					return StoredAccountProfile(
+						account_id=str(prof["account_id"]),
+						username=str(prof["username"]),
+						granted_scopes=frozenset(str(s) for s in (prof.get("granted_scopes") or ())),
+						last_verified_at=(
+							float(prof["last_verified_at"])
+							if prof.get("last_verified_at") is not None
+							else None
+						),
+					)
+			with self._write_lock:
+				self._require_open()
+				assert self._mem is not None
+				if not self._mem.active_account_id:
+					return None
+				prof = self._mem.accounts.get(self._mem.active_account_id)
+				if not prof:
+					return None
+				return StoredAccountProfile(
+					account_id=str(prof["account_id"]),
+					username=str(prof["username"]),
+					granted_scopes=frozenset(str(s) for s in (prof.get("granted_scopes") or ())),  # type: ignore[arg-type]
+					last_verified_at=(
+						float(prof["last_verified_at"])  # type: ignore[arg-type]
+						if prof.get("last_verified_at") is not None
+						else None
+					),
+				)
 
 	def clear_active_account_hint(self) -> None:
-		self._run_tx(lambda conn: conn.execute("DELETE FROM app_meta WHERE key = 'active_account_id'"))
+		def work(tx: Any) -> None:
+			if self._backend_kind == "redb":
+				assert self._tables is not None
+				tx.open_table(self._tables.schema_metadata).remove("active_account_id")
+			else:
+				tx.active_account_id = None
+
+		self._run_tx(work)
 
 	# --- Generic Dataset Entries ---
 
 	def get_dataset(self, *, namespace: str, dataset_key: str) -> StoredDatasetRecord | None:
 		now = self._wall_clock()
-		with self._lock:
-			conn = self._require_conn()
-			row = conn.execute(
-				"""
-				SELECT dataset_kind, payload_json, revision, fetched_at, expires_at, max_retain_until
-				FROM dataset_entries
-				WHERE namespace = ? AND dataset_key = ?
-				""",
-				(namespace, dataset_key),
-			).fetchone()
-			if row is None:
-				return None
-			max_retain = float(row[5]) if row[5] is not None else None
-			if max_retain is not None and now > max_retain:
-				self._run_tx(
-					lambda tx: tx.execute(
-						"DELETE FROM dataset_entries WHERE namespace = ? AND dataset_key = ?",
-						(namespace, dataset_key),
+		key = _ns_key(namespace, dataset_key)
+		with self._lifecycle_lock:
+			self._require_open()
+			if self._backend_kind != "redb":
+				with self._write_lock:
+					assert self._mem is not None
+					entry = self._mem.datasets.get((namespace, dataset_key))
+					if entry is None:
+						return None
+					max_retain = (
+						float(entry["max_retain_until"])  # type: ignore[arg-type]
+						if entry.get("max_retain_until") is not None
+						else None
 					)
-				)
+					if max_retain is not None and now > max_retain:
+						del self._mem.datasets[(namespace, dataset_key)]
+						return None
+					entry["last_accessed_at"] = now
+					return StoredDatasetRecord(
+						namespace=namespace,
+						dataset_key=dataset_key,
+						dataset_kind=str(entry["dataset_kind"]),
+						payload=copy.deepcopy(entry["payload"]),
+						revision=int(entry["revision"]),  # type: ignore[arg-type]
+						fetched_at=float(entry["fetched_at"]),  # type: ignore[arg-type]
+						expires_at=float(entry["expires_at"]),  # type: ignore[arg-type]
+						max_retain_until=max_retain,
+					)
+
+			assert self._db is not None and self._tables is not None
+			with self._db.begin_read() as rtxn:
+				raw = rtxn.open_table(self._tables.api_cache).get(key)
+				entry = _decode_json(raw)
+			if not isinstance(entry, dict):
 				return None
-			try:
-				payload = json.loads(str(row[1]))
-			except json.JSONDecodeError:
+			max_retain_raw = entry.get("max_retain_until")
+			max_retain = float(max_retain_raw) if isinstance(max_retain_raw, (int, float)) else None
+			if max_retain is not None and now > max_retain:
+				def purge(txn: Any) -> None:
+					assert self._tables is not None
+					old_raw = txn.open_table(self._tables.api_cache).remove(key)
+					old_e = _decode_json(old_raw)
+					if isinstance(old_e, dict):
+						if isinstance(old_e.get("lru_key"), str):
+							txn.open_table(self._tables.cache_lru).remove(old_e["lru_key"])
+						meta = txn.open_table(self._tables.schema_metadata)
+						total = self._redb_get_total_bytes(meta)
+						self._redb_set_total_bytes(meta, total - int(old_e.get("byte_size") or 0))  # type: ignore[arg-type]
+
+				self._run_tx(purge)
 				return None
-			self._run_tx(
-				lambda tx: tx.execute(
-					"UPDATE dataset_entries SET last_accessed_at = ? WHERE namespace = ? AND dataset_key = ?",
-					(now, namespace, dataset_key),
-				)
-			)
+
+			old_ts_ms = int(float(entry.get("last_accessed_at") or 0.0) * 1000.0)  # type: ignore[arg-type]
+			if int(now * 1000.0) != old_ts_ms:
+				def touch(txn: Any) -> None:
+					assert self._tables is not None
+					cache_tbl = txn.open_table(self._tables.api_cache)
+					cur_raw = cache_tbl.get(key)
+					cur = _decode_json(cur_raw)
+					if not isinstance(cur, dict):
+						return
+					lru_tbl = txn.open_table(self._tables.cache_lru)
+					old_lru = cur.get("lru_key")
+					if isinstance(old_lru, str):
+						lru_tbl.remove(old_lru)
+					new_lru = _lru_key(now, "ds", key)
+					cur["last_accessed_at"] = now
+					cur["lru_key"] = new_lru
+					cache_tbl[key] = _encode_json(cur)
+					lru_tbl[new_lru] = _encode_json({"kind": "ds", "item_key": key})
+
+				self._run_tx(touch)
+
 			return StoredDatasetRecord(
 				namespace=namespace,
 				dataset_key=dataset_key,
-				dataset_kind=str(row[0]),
-				payload=payload,
-				revision=int(row[2]),
-				fetched_at=float(row[3]),
-				expires_at=float(row[4]),
+				dataset_kind=str(entry["dataset_kind"]),
+				payload=entry["payload"],
+				revision=int(entry["revision"]),  # type: ignore[arg-type]
+				fetched_at=float(entry["fetched_at"]),  # type: ignore[arg-type]
+				expires_at=float(entry["expires_at"]),  # type: ignore[arg-type]
 				max_retain_until=max_retain,
 			)
 
@@ -541,29 +956,40 @@ class PersistentLichessStore:
 		byte_size = len(payload_json.encode("utf-8"))
 		expires_at = now + ttl_seconds
 		max_retain_until = (now + max_retention_seconds) if max_retention_seconds is not None else None
+		key = _ns_key(namespace, dataset_key)
+		new_lru = _lru_key(now, "ds", key)
+		entry = {
+			"dataset_kind": dataset_kind,
+			"payload": payload,
+			"revision": revision,
+			"fetched_at": now,
+			"expires_at": expires_at,
+			"max_retain_until": max_retain_until,
+			"last_accessed_at": now,
+			"byte_size": byte_size,
+			"lru_key": new_lru,
+		}
 
-		def work(conn: sqlite3.Connection) -> None:
-			conn.execute(
-				"""
-				INSERT OR REPLACE INTO dataset_entries (
-					namespace, dataset_key, dataset_kind, payload_json, revision,
-					fetched_at, expires_at, max_retain_until, last_accessed_at, byte_size
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-				""",
-				(
-					namespace,
-					dataset_key,
-					dataset_kind,
-					payload_json,
-					revision,
-					now,
-					expires_at,
-					max_retain_until,
-					now,
-					byte_size,
-				),
-			)
-			self._enforce_budget_locked(conn)
+		def work(tx: Any) -> None:
+			if self._backend_kind != "redb":
+				tx.datasets[(namespace, dataset_key)] = copy.deepcopy(entry)
+				self._mem_enforce_budget(tx, now)
+				return
+			assert self._tables is not None
+			cache_tbl = tx.open_table(self._tables.api_cache)
+			lru_tbl = tx.open_table(self._tables.cache_lru)
+			meta_tbl = tx.open_table(self._tables.schema_metadata)
+			total = self._redb_get_total_bytes(meta_tbl)
+			old_raw = cache_tbl.get(key)
+			old = _decode_json(old_raw)
+			if isinstance(old, dict):
+				if isinstance(old.get("lru_key"), str):
+					lru_tbl.remove(old["lru_key"])
+				total = max(0, total - int(old.get("byte_size") or 0))  # type: ignore[arg-type]
+			cache_tbl[key] = _encode_json(entry)
+			lru_tbl[new_lru] = _encode_json({"kind": "ds", "item_key": key})
+			self._redb_set_total_bytes(meta_tbl, total + byte_size)
+			self._redb_enforce_budget(tx, now)
 
 		self._run_tx(work)
 		return StoredDatasetRecord(
@@ -578,12 +1004,31 @@ class PersistentLichessStore:
 		)
 
 	def delete_dataset_prefix(self, *, namespace: str, prefix: str) -> None:
-		self._run_tx(
-			lambda conn: conn.execute(
-				"DELETE FROM dataset_entries WHERE namespace = ? AND dataset_key LIKE ?",
-				(namespace, f"{prefix}%"),
-			)
-		)
+		start_key = _ns_key(namespace, prefix)
+		end_key = f"{start_key}\U0010ffff"
+
+		def work(tx: Any) -> None:
+			if self._backend_kind != "redb":
+				keys = [k for k in tx.datasets if k[0] == namespace and k[1].startswith(prefix)]
+				for k in keys:
+					del tx.datasets[k]
+				return
+			assert self._tables is not None
+			cache_tbl = tx.open_table(self._tables.api_cache)
+			lru_tbl = tx.open_table(self._tables.cache_lru)
+			meta_tbl = tx.open_table(self._tables.schema_metadata)
+			total = self._redb_get_total_bytes(meta_tbl)
+			victims = list(cache_tbl.range(start_key, end_key))
+			for k, raw in victims:
+				cache_tbl.remove(k)
+				old = _decode_json(raw)
+				if isinstance(old, dict):
+					if isinstance(old.get("lru_key"), str):
+						lru_tbl.remove(old["lru_key"])
+					total = max(0, total - int(old.get("byte_size") or 0))  # type: ignore[arg-type]
+			self._redb_set_total_bytes(meta_tbl, total)
+
+		self._run_tx(work)
 
 	# --- Normalized Broadcast Entities ---
 
@@ -593,137 +1038,179 @@ class PersistentLichessStore:
 		if not items:
 			return
 
-		def work(conn: sqlite3.Connection) -> None:
-			for event in items:
-				existing = conn.execute(
-					"SELECT payload_json, completeness FROM broadcast_events WHERE event_id = ?",
-					(event.id,),
-				).fetchone()
-				to_store = event
-				if (
-					existing is not None
-					and existing[1] == MetadataCompleteness.COMPLETE.value
-					and event.metadata_completeness is MetadataCompleteness.PREVIEW
-				):
-					# Preserve richer details/rounds when a preview record arrives later.
-					try:
-						prior = _deserialize_tournament(json.loads(str(existing[0])))
-						to_store = BroadcastTournament(
-							id=event.id,
-							name=event.name or prior.name,
-							slug=event.slug or prior.slug,
-							url=event.url or prior.url,
-							rounds=event.rounds or prior.rounds,
-							dates=event.dates or prior.dates,
-							description=event.description or prior.description,
-							default_round_id=event.default_round_id or prior.default_round_id,
-							metadata_completeness=(
-								prior.metadata_completeness
-								if not event.rounds
-								else event.metadata_completeness
-							),
-						)
-					except (json.JSONDecodeError, KeyError, ValueError):
-						pass
-				payload_json = json.dumps(_serialize_tournament(to_store), separators=(",", ":"))
-				conn.execute(
-					"""
-					INSERT OR REPLACE INTO broadcast_events (event_id, payload_json, completeness, updated_at)
-					VALUES (?, ?, ?, ?)
-					""",
-					(to_store.id, payload_json, to_store.metadata_completeness.value, now),
-				)
-				for round_item in to_store.rounds:
-					conn.execute(
-						"""
-						INSERT INTO broadcast_rounds (round_id, event_id, payload_json, completed_pgn_text, pgn_fetched_at, updated_at)
-						VALUES (?, ?, NULL, NULL, NULL, ?)
-						ON CONFLICT(round_id) DO UPDATE SET
-							event_id = excluded.event_id,
-							updated_at = excluded.updated_at
-						""",
-						(round_item.id, to_store.id, now),
+		def work(tx: Any) -> None:
+			if self._backend_kind != "redb":
+				for event in items:
+					existing = tx.broadcast_events.get(event.id)
+					existing_payload = existing.get("payload") if isinstance(existing, dict) else None
+					merged = _merge_event_preserving_complete(
+						event, existing_payload if isinstance(existing_payload, dict) else None
 					)
+					tx.broadcast_events[merged.id] = {
+						"payload": _serialize_tournament(merged),
+						"completeness": merged.metadata_completeness.value,
+						"updated_at": now,
+					}
+					for round_item in merged.rounds:
+						rnd = tx.broadcast_rounds.setdefault(round_item.id, {})
+						rnd["event_id"] = merged.id
+						rnd["updated_at"] = now
+				return
+
+			assert self._tables is not None
+			evt_tbl = tx.open_table(self._tables.broadcast_events)
+			rnd_tbl = tx.open_table(self._tables.broadcast_rounds)
+			for event in items:
+				existing_raw = evt_tbl.get(event.id)
+				existing_rec = _decode_json(existing_raw)
+				existing_payload = existing_rec.get("payload") if isinstance(existing_rec, dict) else None
+				merged = _merge_event_preserving_complete(
+					event, existing_payload if isinstance(existing_payload, dict) else None
+				)
+				evt_tbl[merged.id] = _encode_json({
+					"payload": _serialize_tournament(merged),
+					"completeness": merged.metadata_completeness.value,
+					"updated_at": now,
+				})
+				for round_item in merged.rounds:
+					cur_rnd = _decode_json(rnd_tbl.get(round_item.id))
+					rec = dict(cur_rnd) if isinstance(cur_rnd, dict) else {}
+					rec["event_id"] = merged.id
+					rec["updated_at"] = now
+					rnd_tbl[round_item.id] = _encode_json(rec)
 
 		self._run_tx(work)
 
 	def get_broadcast_event(self, event_id: str) -> BroadcastTournament | None:
-		with self._lock:
-			conn = self._require_conn()
-			row = conn.execute(
-				"SELECT payload_json FROM broadcast_events WHERE event_id = ?",
-				(event_id,),
-			).fetchone()
-			if row is None:
+		with self._lifecycle_lock:
+			self._require_open()
+			if self._backend_kind != "redb":
+				with self._write_lock:
+					assert self._mem is not None
+					rec = self._mem.broadcast_events.get(event_id)
+					payload = rec.get("payload") if isinstance(rec, dict) else None
+					if not isinstance(payload, dict):
+						return None
+					try:
+						return _deserialize_tournament(payload)
+					except (KeyError, TypeError, ValueError):
+						return None
+			assert self._db is not None and self._tables is not None
+			with self._db.begin_read() as rtxn:
+				raw = rtxn.open_table(self._tables.broadcast_events).get(event_id)
+			rec = _decode_json(raw)
+			payload = rec.get("payload") if isinstance(rec, dict) else None
+			if not isinstance(payload, dict):
 				return None
 			try:
-				return _deserialize_tournament(json.loads(str(row[0])))
-			except (json.JSONDecodeError, KeyError, ValueError):
+				return _deserialize_tournament(payload)
+			except (KeyError, TypeError, ValueError):
 				return None
 
 	def upsert_broadcast_round_details(
 		self, details: BroadcastRoundDetails, *, event_id: str = ""
 	) -> None:
 		now = self._wall_clock()
-		payload_json = json.dumps(_serialize_round_details(details), separators=(",", ":"))
+		serialized = _serialize_round_details(details)
 
-		def work(conn: sqlite3.Connection) -> None:
-			conn.execute(
-				"""
-				INSERT INTO broadcast_rounds (round_id, event_id, payload_json, completed_pgn_text, pgn_fetched_at, updated_at)
-				VALUES (?, ?, ?, NULL, NULL, ?)
-				ON CONFLICT(round_id) DO UPDATE SET
-					event_id = CASE WHEN excluded.event_id != '' THEN excluded.event_id ELSE broadcast_rounds.event_id END,
-					payload_json = excluded.payload_json,
-					updated_at = excluded.updated_at
-				""",
-				(details.round.id, event_id, payload_json, now),
-			)
+		def work(tx: Any) -> None:
+			if self._backend_kind != "redb":
+				rec = tx.broadcast_rounds.setdefault(details.round.id, {})
+				if event_id:
+					rec["event_id"] = event_id
+				rec["details"] = serialized
+				rec["updated_at"] = now
+				return
+			assert self._tables is not None
+			rnd_tbl = tx.open_table(self._tables.broadcast_rounds)
+			cur = _decode_json(rnd_tbl.get(details.round.id))
+			rec = dict(cur) if isinstance(cur, dict) else {}
+			if event_id:
+				rec["event_id"] = event_id
+			elif "event_id" not in rec:
+				rec["event_id"] = ""
+			rec["details"] = serialized
+			rec["updated_at"] = now
+			rnd_tbl[details.round.id] = _encode_json(rec)
 
 		self._run_tx(work)
 
 	def get_broadcast_round_details(self, round_id: str) -> BroadcastRoundDetails | None:
-		with self._lock:
-			conn = self._require_conn()
-			row = conn.execute(
-				"SELECT payload_json FROM broadcast_rounds WHERE round_id = ?",
-				(round_id,),
-			).fetchone()
-			if row is None or not row[0]:
+		with self._lifecycle_lock:
+			self._require_open()
+			if self._backend_kind != "redb":
+				with self._write_lock:
+					assert self._mem is not None
+					rec = self._mem.broadcast_rounds.get(round_id)
+					det = rec.get("details") if isinstance(rec, dict) else None
+					if not isinstance(det, dict):
+						return None
+					try:
+						return _deserialize_round_details(det)
+					except (KeyError, TypeError, ValueError):
+						return None
+			assert self._db is not None and self._tables is not None
+			with self._db.begin_read() as rtxn:
+				raw = rtxn.open_table(self._tables.broadcast_rounds).get(round_id)
+			rec = _decode_json(raw)
+			det = rec.get("details") if isinstance(rec, dict) else None
+			if not isinstance(det, dict):
 				return None
 			try:
-				return _deserialize_round_details(json.loads(str(row[0])))
-			except (json.JSONDecodeError, KeyError, ValueError):
+				return _deserialize_round_details(det)
+			except (KeyError, TypeError, ValueError):
 				return None
 
 	def save_completed_broadcast_round_pgn(self, round_id: str, event_id: str, pgn_text: str) -> None:
 		now = self._wall_clock()
 
-		def work(conn: sqlite3.Connection) -> None:
-			conn.execute(
-				"""
-				INSERT INTO broadcast_rounds (round_id, event_id, payload_json, completed_pgn_text, pgn_fetched_at, updated_at)
-				VALUES (?, ?, NULL, ?, ?, ?)
-				ON CONFLICT(round_id) DO UPDATE SET
-					completed_pgn_text = excluded.completed_pgn_text,
-					pgn_fetched_at = excluded.pgn_fetched_at,
-					updated_at = excluded.updated_at
-				""",
-				(round_id, event_id, pgn_text, now, now),
-			)
+		def work(tx: Any) -> None:
+			if self._backend_kind != "redb":
+				rec = tx.broadcast_rounds.setdefault(round_id, {})
+				if event_id or "event_id" not in rec:
+					rec["event_id"] = event_id
+				rec["completed_pgn_text"] = pgn_text
+				rec["pgn_fetched_at"] = now
+				rec["updated_at"] = now
+				return
+			assert self._tables is not None
+			rnd_tbl = tx.open_table(self._tables.broadcast_rounds)
+			cur = _decode_json(rnd_tbl.get(round_id))
+			rec = dict(cur) if isinstance(cur, dict) else {}
+			if event_id or "event_id" not in rec:
+				rec["event_id"] = event_id
+			rec["completed_pgn_text"] = pgn_text
+			rec["pgn_fetched_at"] = now
+			rec["updated_at"] = now
+			rnd_tbl[round_id] = _encode_json(rec)
 
 		self._run_tx(work)
 
 	def get_completed_broadcast_round_pgn(self, round_id: str) -> tuple[str, float] | None:
-		with self._lock:
-			conn = self._require_conn()
-			row = conn.execute(
-				"SELECT completed_pgn_text, pgn_fetched_at FROM broadcast_rounds WHERE round_id = ?",
-				(round_id,),
-			).fetchone()
-			if row is None or not row[0] or row[1] is None:
+		with self._lifecycle_lock:
+			self._require_open()
+			if self._backend_kind != "redb":
+				with self._write_lock:
+					assert self._mem is not None
+					rec = self._mem.broadcast_rounds.get(round_id)
+					if not isinstance(rec, dict):
+						return None
+					text = rec.get("completed_pgn_text")
+					ts = rec.get("pgn_fetched_at")
+					if not isinstance(text, str) or not text or not isinstance(ts, (int, float)):
+						return None
+					return (text, float(ts))
+			assert self._db is not None and self._tables is not None
+			with self._db.begin_read() as rtxn:
+				raw = rtxn.open_table(self._tables.broadcast_rounds).get(round_id)
+			rec = _decode_json(raw)
+			if not isinstance(rec, dict):
 				return None
-			return (str(row[0]), float(row[1]))
+			text = rec.get("completed_pgn_text")
+			ts = rec.get("pgn_fetched_at")
+			if not isinstance(text, str) or not text or not isinstance(ts, (int, float)):
+				return None
+			return (text, float(ts))
 
 	def save_broadcast_index(
 		self,
@@ -757,10 +1244,9 @@ class PersistentLichessStore:
 		events: list[BroadcastTournament] = []
 		for event_id in record.payload:
 			event = self.get_broadcast_event(str(event_id))
-			if event is not None:
-				events.append(event)
-		if len(events) != len(record.payload):
-			return None
+			if event is None:
+				return None
+			events.append(event)
 		return (tuple(events), record)
 
 	def save_broadcast_search_page(
@@ -817,7 +1303,7 @@ class PersistentLichessStore:
 			record,
 		)
 
-	# --- Account-Partitioned Completed Games & PGNs ---
+	# --- Account-Partitioned Completed Games, Secondary Indexes & PGNs ---
 
 	def upsert_completed_games(self, account_id: str, games: Iterable[CompletedGameSummary]) -> int:
 		items = tuple(games)
@@ -825,56 +1311,76 @@ class PersistentLichessStore:
 			return 0
 		now = self._wall_clock()
 		namespace = _account_namespace(account_id)
+		count_key = f"completed_count:{account_id}"
 
-		def work(conn: sqlite3.Connection) -> int:
+		def work(tx: Any) -> int:
+			if self._backend_kind != "redb":
+				acct_map = tx.completed_games.setdefault(account_id, {})
+				changed = 0
+				for game in items:
+					pgn_exists = (namespace, game.game_id) in tx.game_pgns
+					prior = acct_map.get(game.game_id)
+					has_pgn = bool(game.has_pgn or pgn_exists or (prior.has_pgn if prior is not None else False))
+					acct_map[game.game_id] = CompletedGameSummary(
+						**{**game.__dict__, "has_pgn": has_pgn}
+					)
+					changed += 1
+				return changed
+
+			assert self._tables is not None
+			games_tbl = tx.open_table(self._tables.completed_games)
+			date_tbl = tx.open_table(self._tables.games_by_date)
+			opp_tbl = tx.open_table(self._tables.games_by_opponent)
+			export_tbl = tx.open_table(self._tables.game_exports)
+			meta_tbl = tx.open_table(self._tables.schema_metadata)
+			count = _decode_u64(meta_tbl.get(count_key))
 			changed = 0
 			for game in items:
-				pgn_exists = conn.execute(
-					"SELECT 1 FROM game_pgns WHERE namespace = ? AND game_id = ?",
-					(namespace, game.game_id),
-				).fetchone() is not None
-				conn.execute(
-					"""
-					INSERT OR REPLACE INTO completed_games (
-						account_id, game_id, created_at_ms, last_move_at_ms, rated, variant,
-						speed, perf, status, winner, user_color, user_result,
-						white_name, black_name, white_rating, black_rating,
-						opponent_name, opponent_rating, opening_eco, opening_name,
-						clock_initial_seconds, clock_increment_seconds, days_per_turn,
-						turns, has_pgn, updated_at
-					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-					""",
-					(
-						account_id,
-						game.game_id,
-						game.created_at_ms,
-						game.last_move_at_ms,
-						1 if game.rated else 0,
-						game.variant,
-						game.speed,
-						game.perf,
-						game.status,
-						game.winner,
-						game.user_color,
-						game.user_result,
-						game.white_name,
-						game.black_name,
-						game.white_rating,
-						game.black_rating,
-						game.opponent_name,
-						game.opponent_rating,
-						game.opening_eco,
-						game.opening_name,
-						game.clock_initial_seconds,
-						game.clock_increment_seconds,
-						game.days_per_turn,
-						game.turns,
-						1 if (game.has_pgn or pgn_exists) else 0,
-						now,
-					),
-				)
+				gkey = _ns_key(account_id, game.game_id)
+				old_raw = games_tbl.get(gkey)
+				old_game = _deserialize_completed_game(old_raw) if old_raw is not None else None
+				if old_game is not None:
+					date_tbl.remove(_date_index_key(account_id, old_game))
+					opp_tbl.remove(_opponent_index_key(account_id, old_game))
+				else:
+					count += 1
+				pgn_exists = export_tbl.get(_ns_key(namespace, game.game_id)) is not None
+				has_pgn = bool(game.has_pgn or pgn_exists or (old_game.has_pgn if old_game is not None else False))
+				games_tbl[gkey] = _serialize_completed_game(game, has_pgn=has_pgn, updated_at=now)
+				date_tbl[_date_index_key(account_id, game)] = game.game_id
+				opp_tbl[_opponent_index_key(account_id, game)] = game.game_id
 				changed += 1
+			meta_tbl[count_key] = _encode_u64(count)
 			return changed
+
+		return int(self._run_tx(work))  # type: ignore[arg-type]
+
+	def rebuild_completed_game_indexes(self, account_id: str) -> int:
+		"""Rebuild chronological and opponent secondary indexes atomically from primary game records."""
+
+		def work(tx: Any) -> int:
+			if self._backend_kind != "redb":
+				return len(tx.completed_games.get(account_id, {}))
+			assert self._tables is not None
+			games_tbl = tx.open_table(self._tables.completed_games)
+			date_tbl = tx.open_table(self._tables.games_by_date)
+			opp_tbl = tx.open_table(self._tables.games_by_opponent)
+			meta_tbl = tx.open_table(self._tables.schema_metadata)
+			p_start, p_end = _scope_prefix_bounds(account_id)
+			for idx_k, _ in list(date_tbl.range(p_start, p_end)):
+				date_tbl.remove(idx_k)
+			for idx_k, _ in list(opp_tbl.range(p_start, p_end)):
+				opp_tbl.remove(idx_k)
+			rebuilt = 0
+			for _k, raw in games_tbl.range(p_start, p_end):
+				game = _deserialize_completed_game(raw)
+				if game is None:
+					continue
+				date_tbl[_date_index_key(account_id, game)] = game.game_id
+				opp_tbl[_opponent_index_key(account_id, game)] = game.game_id
+				rebuilt += 1
+			meta_tbl[f"completed_count:{account_id}"] = _encode_u64(rebuilt)
+			return rebuilt
 
 		return int(self._run_tx(work))  # type: ignore[arg-type]
 
@@ -888,178 +1394,246 @@ class PersistentLichessStore:
 		offset: int = 0,
 	) -> tuple[CompletedGameSummary, ...]:
 		criteria = criteria or CompletedGameFilter()
-		clauses = ["account_id = ?"]
-		params: list[object] = [account_id]
-		if criteria.opponent_query.strip():
-			clauses.append("LOWER(opponent_name) LIKE ?")
-			params.append(f"%{criteria.opponent_query.strip().casefold()}%")
-		if criteria.color.casefold() not in {"", "all"}:
-			clauses.append("LOWER(user_color) = ?")
-			params.append(criteria.color.casefold())
-		if criteria.result.casefold() not in {"", "all"}:
-			clauses.append("LOWER(user_result) = ?")
-			params.append(criteria.result.casefold())
-		if criteria.rated.casefold() == "rated":
-			clauses.append("rated = 1")
-		elif criteria.rated.casefold() == "casual":
-			clauses.append("rated = 0")
-		if criteria.speed.casefold() not in {"", "all"}:
-			clauses.append("LOWER(speed) = ?")
-			params.append(criteria.speed.casefold())
-		if criteria.variant.casefold() not in {"", "all"}:
-			clauses.append("LOWER(variant) = ?")
-			params.append(criteria.variant.casefold())
-		if criteria.opening_query.strip():
-			clauses.append("LOWER(COALESCE(opening_eco, '') || ' ' || COALESCE(opening_name, '')) LIKE ?")
-			params.append(f"%{criteria.opening_query.strip().casefold()}%")
-		if criteria.since_ms is not None:
-			clauses.append("last_move_at_ms >= ?")
-			params.append(criteria.since_ms)
-		if criteria.until_ms is not None:
-			clauses.append("last_move_at_ms <= ?")
-			params.append(criteria.until_ms)
+		start_offset = max(0, offset)
+		with self._lifecycle_lock:
+			self._require_open()
+			if self._backend_kind != "redb":
+				with self._write_lock:
+					assert self._mem is not None
+					rows = filter_and_sort_completed_games(
+						self._mem.completed_games.get(account_id, {}).values(),
+						criteria,
+						sort,
+					)
+					if limit is not None:
+						return tuple(rows[start_offset : start_offset + max(0, limit)])
+					return tuple(rows[start_offset:])
 
-		if sort is CompletedGameSort.OLDEST:
-			order_by = "last_move_at_ms ASC, created_at_ms ASC, game_id ASC"
-		elif sort is CompletedGameSort.OPPONENT:
-			order_by = "opponent_name COLLATE NOCASE ASC, last_move_at_ms DESC, game_id ASC"
-		else:
-			order_by = "last_move_at_ms DESC, created_at_ms DESC, game_id ASC"
+			assert self._db is not None and self._tables is not None
+			p_start, p_end = _scope_prefix_bounds(account_id)
+			matched: list[CompletedGameSummary] = []
+			skipped = 0
+			with self._db.begin_read() as rtxn:
+				games_tbl = rtxn.open_table(self._tables.completed_games)
+				if sort is CompletedGameSort.OPPONENT:
+					idx_tbl = rtxn.open_table(self._tables.games_by_opponent)
+					r_start, r_end, reverse = p_start, p_end, False
+				elif sort is CompletedGameSort.OLDEST:
+					idx_tbl = rtxn.open_table(self._tables.games_by_date)
+					r_start = (
+						f"{p_start}{_inv_ts_hex(criteria.until_ms)}\x00"
+						if criteria.until_ms is not None
+						else p_start
+					)
+					r_end = (
+						f"{p_start}{_inv_ts_hex(criteria.since_ms)}\x01"
+						if criteria.since_ms is not None
+						else p_end
+					)
+					reverse = True
+				else:
+					idx_tbl = rtxn.open_table(self._tables.games_by_date)
+					r_start = (
+						f"{p_start}{_inv_ts_hex(criteria.until_ms)}\x00"
+						if criteria.until_ms is not None
+						else p_start
+					)
+					r_end = (
+						f"{p_start}{_inv_ts_hex(criteria.since_ms)}\x01"
+						if criteria.since_ms is not None
+						else p_end
+					)
+					reverse = False
 
-		sql = (
-			"SELECT game_id, created_at_ms, last_move_at_ms, rated, variant, speed, perf, "
-			"status, winner, user_color, user_result, white_name, black_name, "
-			"white_rating, black_rating, opponent_name, opponent_rating, "
-			"opening_eco, opening_name, clock_initial_seconds, clock_increment_seconds, "
-			"days_per_turn, turns, has_pgn "
-			f"FROM completed_games WHERE {' AND '.join(clauses)} ORDER BY {order_by}"
-		)
-		if limit is not None:
-			sql += " LIMIT ? OFFSET ?"
-			params.extend([limit, max(0, offset)])
+				if sort is CompletedGameSort.OLDEST:
+					# Drain timestamp groups cleanly so identical timestamps still tie-break ascending by game_id.
+					pending_group: list[CompletedGameSummary] = []
+					pending_ts: tuple[int, int] | None = None
 
-		with self._lock:
-			conn = self._require_conn()
-			rows = conn.execute(sql, params).fetchall()
-			return tuple(
-				CompletedGameSummary(
-					game_id=str(row[0]),
-					created_at_ms=int(row[1]),
-					last_move_at_ms=int(row[2]),
-					rated=bool(row[3]),
-					variant=str(row[4]),
-					speed=str(row[5]),
-					perf=str(row[6]),
-					status=str(row[7]),
-					winner=str(row[8]) if row[8] is not None else None,
-					user_color=str(row[9]),
-					user_result=str(row[10]),
-					white_name=str(row[11]),
-					black_name=str(row[12]),
-					white_rating=int(row[13]) if row[13] is not None else None,
-					black_rating=int(row[14]) if row[14] is not None else None,
-					opponent_name=str(row[15]),
-					opponent_rating=int(row[16]) if row[16] is not None else None,
-					opening_eco=str(row[17]) if row[17] is not None else None,
-					opening_name=str(row[18]) if row[18] is not None else None,
-					clock_initial_seconds=int(row[19]) if row[19] is not None else None,
-					clock_increment_seconds=int(row[20]) if row[20] is not None else None,
-					days_per_turn=int(row[21]) if row[21] is not None else None,
-					turns=int(row[22]) if row[22] is not None else None,
-					has_pgn=bool(row[23]),
-				)
-				for row in rows
-			)
+					def _flush_group() -> bool:
+						nonlocal skipped
+						pending_group.sort(key=lambda item: item.game_id)
+						for g in pending_group:
+							if skipped < start_offset:
+								skipped += 1
+								continue
+							matched.append(g)
+							if limit is not None and len(matched) >= limit:
+								pending_group.clear()
+								return True
+						pending_group.clear()
+						return False
+
+					for _idx_k, game_id in idx_tbl.range(r_start, r_end, reverse=reverse):
+						raw = games_tbl.get(_ns_key(account_id, game_id))
+						if raw is None:
+							continue
+						game = _deserialize_completed_game(raw)
+						if game is None or not _matches_game_filter(game, criteria):
+							continue
+						ts_pair = (game.last_move_at_ms, game.created_at_ms)
+						if pending_ts is not None and ts_pair != pending_ts and _flush_group():
+							break
+						pending_ts = ts_pair
+						pending_group.append(game)
+					else:
+						if pending_group:
+							_flush_group()
+				else:
+					for _idx_k, game_id in idx_tbl.range(r_start, r_end, reverse=reverse):
+						raw = games_tbl.get(_ns_key(account_id, game_id))
+						if raw is None:
+							continue
+						game = _deserialize_completed_game(raw)
+						if game is None or not _matches_game_filter(game, criteria):
+							continue
+						if skipped < start_offset:
+							skipped += 1
+							continue
+						matched.append(game)
+						if limit is not None and len(matched) >= limit:
+							break
+			return tuple(matched)
 
 	def get_game_sync_cursor(self, account_id: str) -> CompletedGameSyncCursor | None:
-		with self._lock:
-			conn = self._require_conn()
-			row = conn.execute(
-				"""
-				SELECT newest_ms, oldest_ms, exhausted_older, total_synced, last_sync_at
-				FROM game_sync_cursors WHERE account_id = ?
-				""",
-				(account_id,),
-			).fetchone()
-			if row is None:
+		with self._lifecycle_lock:
+			self._require_open()
+			if self._backend_kind != "redb":
+				with self._write_lock:
+					assert self._mem is not None
+					return self._mem.game_sync_cursors.get(account_id)
+			assert self._db is not None and self._tables is not None
+			with self._db.begin_read() as rtxn:
+				raw = rtxn.open_table(self._tables.sync_checkpoints).get(account_id)
+			data = _decode_json(raw)
+			if not isinstance(data, dict):
 				return None
 			return CompletedGameSyncCursor(
 				account_id=account_id,
-				newest_ms=int(row[0]) if row[0] is not None else None,
-				oldest_ms=int(row[1]) if row[1] is not None else None,
-				exhausted_older=bool(row[2]),
-				total_synced=int(row[3]),
-				last_sync_at=float(row[4]) if row[4] is not None else None,
+				newest_ms=int(data["newest_ms"]) if data.get("newest_ms") is not None else None,  # type: ignore[arg-type]
+				oldest_ms=int(data["oldest_ms"]) if data.get("oldest_ms") is not None else None,  # type: ignore[arg-type]
+				exhausted_older=bool(data.get("exhausted_older", False)),
+				total_synced=int(data.get("total_synced") or 0),  # type: ignore[arg-type]
+				last_sync_at=float(data["last_sync_at"]) if data.get("last_sync_at") is not None else None,  # type: ignore[arg-type]
 			)
 
 	def save_game_sync_cursor(self, cursor: CompletedGameSyncCursor) -> None:
-		def work(conn: sqlite3.Connection) -> None:
-			conn.execute(
-				"""
-				INSERT OR REPLACE INTO game_sync_cursors (
-					account_id, newest_ms, oldest_ms, exhausted_older, total_synced, last_sync_at
-				) VALUES (?, ?, ?, ?, ?, ?)
-				""",
-				(
-					cursor.account_id,
-					cursor.newest_ms,
-					cursor.oldest_ms,
-					1 if cursor.exhausted_older else 0,
-					cursor.total_synced,
-					cursor.last_sync_at,
-				),
-			)
+		payload = {
+			"newest_ms": cursor.newest_ms,
+			"oldest_ms": cursor.oldest_ms,
+			"exhausted_older": cursor.exhausted_older,
+			"total_synced": cursor.total_synced,
+			"last_sync_at": cursor.last_sync_at,
+		}
+
+		def work(tx: Any) -> None:
+			if self._backend_kind != "redb":
+				tx.game_sync_cursors[cursor.account_id] = cursor
+				return
+			assert self._tables is not None
+			tx.open_table(self._tables.sync_checkpoints)[cursor.account_id] = _encode_json(payload)
 
 		self._run_tx(work)
 
 	def count_completed_games(self, account_id: str) -> int:
-		with self._lock:
-			conn = self._require_conn()
-			row = conn.execute(
-				"SELECT COUNT(*) FROM completed_games WHERE account_id = ?",
-				(account_id,),
-			).fetchone()
-			return int(row[0]) if row is not None else 0
+		with self._lifecycle_lock:
+			self._require_open()
+			if self._backend_kind != "redb":
+				with self._write_lock:
+					assert self._mem is not None
+					return len(self._mem.completed_games.get(account_id, {}))
+			assert self._db is not None and self._tables is not None
+			with self._db.begin_read() as rtxn:
+				raw = rtxn.open_table(self._tables.schema_metadata).get(f"completed_count:{account_id}")
+				return _decode_u64(raw)
 
 	def get_game_pgn(self, game_id: str, *, account_id: str | None = None) -> tuple[str, float] | None:
 		namespace = _account_namespace(account_id)
 		now = self._wall_clock()
-		with self._lock:
-			conn = self._require_conn()
-			row = conn.execute(
-				"SELECT pgn_text, fetched_at FROM game_pgns WHERE namespace = ? AND game_id = ?",
-				(namespace, game_id),
-			).fetchone()
-			if row is None:
+		key = _ns_key(namespace, game_id)
+		with self._lifecycle_lock:
+			self._require_open()
+			if self._backend_kind != "redb":
+				with self._write_lock:
+					assert self._mem is not None
+					entry = self._mem.game_pgns.get((namespace, game_id))
+					if entry is None:
+						return None
+					pgn_text, fetched_at, _last_acc, bsz = entry
+					self._mem.game_pgns[(namespace, game_id)] = (pgn_text, fetched_at, now, bsz)
+					return (pgn_text, fetched_at)
+
+			assert self._db is not None and self._tables is not None
+			with self._db.begin_read() as rtxn:
+				raw = rtxn.open_table(self._tables.game_exports).get(key)
+			decoded = _decode_export_value(raw)
+			if decoded is None:
 				return None
-			self._run_tx(
-				lambda tx: tx.execute(
-					"UPDATE game_pgns SET last_accessed_at = ? WHERE namespace = ? AND game_id = ?",
-					(now, namespace, game_id),
-				)
-			)
-			return (str(row[0]), float(row[1]))
+			pgn_text, fetched_at, prev_accessed, _byte_size = decoded
+			if int(now * 1000.0) != int(prev_accessed * 1000.0):
+				def touch(txn: Any) -> None:
+					assert self._tables is not None
+					export_tbl = txn.open_table(self._tables.game_exports)
+					lru_tbl = txn.open_table(self._tables.cache_lru)
+					cur_decoded = _decode_export_value(export_tbl.get(key))
+					if cur_decoded is None:
+						return
+					cur_text, cur_fetched, cur_acc, _bsz = cur_decoded
+					lru_tbl.remove(_lru_key(cur_acc, "pgn", key))
+					new_raw, _ = _encode_export_value(cur_text, cur_fetched, now)
+					export_tbl[key] = new_raw
+					lru_tbl[_lru_key(now, "pgn", key)] = _encode_json({
+						"kind": "pgn",
+						"item_key": key,
+						"namespace": namespace,
+						"game_id": game_id,
+					})
+
+				self._run_tx(touch)
+			return (pgn_text, fetched_at)
 
 	def save_game_pgn(self, game_id: str, pgn_text: str, *, account_id: str | None = None) -> None:
 		namespace = _account_namespace(account_id)
 		now = self._wall_clock()
-		byte_size = len(pgn_text.encode("utf-8"))
+		key = _ns_key(namespace, game_id)
+		encoded, byte_size = _encode_export_value(pgn_text, now, now)
 
-		def work(conn: sqlite3.Connection) -> None:
-			conn.execute(
-				"""
-				INSERT OR REPLACE INTO game_pgns (
-					namespace, game_id, pgn_text, fetched_at, last_accessed_at, byte_size
-				) VALUES (?, ?, ?, ?, ?, ?)
-				""",
-				(namespace, game_id, pgn_text, now, now, byte_size),
-			)
+		def work(tx: Any) -> None:
+			if self._backend_kind != "redb":
+				tx.game_pgns[(namespace, game_id)] = (pgn_text, now, now, byte_size)
+				if account_id and account_id in tx.completed_games and game_id in tx.completed_games[account_id]:
+					old_g = tx.completed_games[account_id][game_id]
+					tx.completed_games[account_id][game_id] = CompletedGameSummary(
+						**{**old_g.__dict__, "has_pgn": True}
+					)
+				self._mem_enforce_budget(tx, now)
+				return
+
+			assert self._tables is not None
+			export_tbl = tx.open_table(self._tables.game_exports)
+			lru_tbl = tx.open_table(self._tables.cache_lru)
+			meta_tbl = tx.open_table(self._tables.schema_metadata)
+			games_tbl = tx.open_table(self._tables.completed_games)
+			total = self._redb_get_total_bytes(meta_tbl)
+			prev_decoded = _decode_export_value(export_tbl.get(key))
+			if prev_decoded is not None:
+				lru_tbl.remove(_lru_key(prev_decoded[2], "pgn", key))
+				total = max(0, total - prev_decoded[3])
+			export_tbl[key] = encoded
+			lru_tbl[_lru_key(now, "pgn", key)] = _encode_json({
+				"kind": "pgn",
+				"item_key": key,
+				"namespace": namespace,
+				"game_id": game_id,
+			})
 			if account_id:
-				conn.execute(
-					"UPDATE completed_games SET has_pgn = 1 WHERE account_id = ? AND game_id = ?",
-					(account_id, game_id),
-				)
-			self._enforce_budget_locked(conn)
+				gkey = _ns_key(account_id, game_id)
+				g_obj = _decode_json(games_tbl.get(gkey))
+				if isinstance(g_obj, dict) and not g_obj.get("has_pgn"):
+					g_obj["has_pgn"] = True
+					games_tbl[gkey] = _encode_json(g_obj)
+			self._redb_set_total_bytes(meta_tbl, total + byte_size)
+			self._redb_enforce_budget(tx, now)
 
 		self._run_tx(work)
 
@@ -1068,13 +1642,72 @@ class PersistentLichessStore:
 	def clear_account_data(self, account_id: str) -> int:
 		namespace = _account_namespace(account_id)
 
-		def work(conn: sqlite3.Connection) -> int:
+		def work(tx: Any) -> int:
+			if self._backend_kind != "redb":
+				removed = 0
+				for k in [k for k in tx.datasets if k[0] == namespace]:
+					del tx.datasets[k]
+					removed += 1
+				for k in [k for k in tx.game_pgns if k[0] == namespace]:
+					del tx.game_pgns[k]
+					removed += 1
+				if account_id in tx.completed_games:
+					removed += len(tx.completed_games.pop(account_id))
+				if tx.game_sync_cursors.pop(account_id, None) is not None:
+					removed += 1
+				if tx.accounts.pop(account_id, None) is not None:
+					removed += 1
+				if tx.active_account_id == account_id:
+					tx.active_account_id = None
+				return removed
+
+			assert self._tables is not None
 			deleted = 0
-			deleted += conn.execute("DELETE FROM dataset_entries WHERE namespace = ?", (namespace,)).rowcount
-			deleted += conn.execute("DELETE FROM game_pgns WHERE namespace = ?", (namespace,)).rowcount
-			deleted += conn.execute("DELETE FROM completed_games WHERE account_id = ?", (account_id,)).rowcount
-			deleted += conn.execute("DELETE FROM game_sync_cursors WHERE account_id = ?", (account_id,)).rowcount
-			deleted += conn.execute("DELETE FROM account_profiles WHERE account_id = ?", (account_id,)).rowcount
+			cache_tbl = tx.open_table(self._tables.api_cache)
+			export_tbl = tx.open_table(self._tables.game_exports)
+			lru_tbl = tx.open_table(self._tables.cache_lru)
+			meta_tbl = tx.open_table(self._tables.schema_metadata)
+			games_tbl = tx.open_table(self._tables.completed_games)
+			date_tbl = tx.open_table(self._tables.games_by_date)
+			opp_tbl = tx.open_table(self._tables.games_by_opponent)
+			total = self._redb_get_total_bytes(meta_tbl)
+
+			ns_start, ns_end = _scope_prefix_bounds(namespace)
+			for k, raw in list(cache_tbl.range(ns_start, ns_end)):
+				cache_tbl.remove(k)
+				old = _decode_json(raw)
+				if isinstance(old, dict):
+					if isinstance(old.get("lru_key"), str):
+						lru_tbl.remove(old["lru_key"])
+					total = max(0, total - int(old.get("byte_size") or 0))  # type: ignore[arg-type]
+				deleted += 1
+
+			for k, raw in list(export_tbl.range(ns_start, ns_end)):
+				export_tbl.remove(k)
+				decoded = _decode_export_value(raw)
+				if decoded is not None:
+					lru_tbl.remove(_lru_key(decoded[2], "pgn", k))
+					total = max(0, total - decoded[3])
+				deleted += 1
+
+			acct_start, acct_end = _scope_prefix_bounds(account_id)
+			for k, _ in list(games_tbl.range(acct_start, acct_end)):
+				games_tbl.remove(k)
+				deleted += 1
+			for k, _ in list(date_tbl.range(acct_start, acct_end)):
+				date_tbl.remove(k)
+			for k, _ in list(opp_tbl.range(acct_start, acct_end)):
+				opp_tbl.remove(k)
+
+			meta_tbl.remove(f"completed_count:{account_id}")
+			if tx.open_table(self._tables.sync_checkpoints).remove(account_id) is not None:
+				deleted += 1
+			if tx.open_table(self._tables.accounts).remove(account_id) is not None:
+				deleted += 1
+			active_raw = meta_tbl.get("active_account_id")
+			if _decode_json(active_raw) == account_id:
+				meta_tbl.remove("active_account_id")
+			self._redb_set_total_bytes(meta_tbl, total)
 			return deleted
 
 		return int(self._run_tx(work))  # type: ignore[arg-type]
@@ -1082,86 +1715,101 @@ class PersistentLichessStore:
 	def clear_downloaded_data(self, *, include_game_library: bool = False) -> int:
 		"""Clear disposable API cache and optionally downloaded completed-game library."""
 
-		def work(conn: sqlite3.Connection) -> int:
+		def work(tx: Any) -> int:
+			if self._backend_kind != "redb":
+				removed = len(tx.datasets) + len(tx.broadcast_events) + len(tx.broadcast_rounds)
+				tx.datasets.clear()
+				tx.broadcast_events.clear()
+				tx.broadcast_rounds.clear()
+				if include_game_library:
+					removed += len(tx.game_pgns) + sum(len(m) for m in tx.completed_games.values()) + len(
+						tx.game_sync_cursors
+					)
+					tx.game_pgns.clear()
+					tx.completed_games.clear()
+					tx.game_sync_cursors.clear()
+				return removed
+
+			assert self._tables is not None
 			removed = 0
-			removed += conn.execute("DELETE FROM dataset_entries").rowcount
-			removed += conn.execute("DELETE FROM broadcast_events").rowcount
-			removed += conn.execute("DELETE FROM broadcast_rounds").rowcount
+			cache_tbl = tx.open_table(self._tables.api_cache)
+			evt_tbl = tx.open_table(self._tables.broadcast_events)
+			rnd_tbl = tx.open_table(self._tables.broadcast_rounds)
+			lru_tbl = tx.open_table(self._tables.cache_lru)
+			meta_tbl = tx.open_table(self._tables.schema_metadata)
+			export_tbl = tx.open_table(self._tables.game_exports)
+
+			for k, _ in list(cache_tbl.range()):
+				cache_tbl.remove(k)
+				removed += 1
+			for k, _ in list(evt_tbl.range()):
+				evt_tbl.remove(k)
+				removed += 1
+			for k, _ in list(rnd_tbl.range()):
+				rnd_tbl.remove(k)
+				removed += 1
+
 			if include_game_library:
-				removed += conn.execute("DELETE FROM game_pgns").rowcount
-				removed += conn.execute("DELETE FROM completed_games").rowcount
-				removed += conn.execute("DELETE FROM game_sync_cursors").rowcount
+				for k, _ in list(export_tbl.range()):
+					export_tbl.remove(k)
+					removed += 1
+				for k, _ in list(lru_tbl.range()):
+					lru_tbl.remove(k)
+				games_tbl = tx.open_table(self._tables.completed_games)
+				date_tbl = tx.open_table(self._tables.games_by_date)
+				opp_tbl = tx.open_table(self._tables.games_by_opponent)
+				ckpt_tbl = tx.open_table(self._tables.sync_checkpoints)
+				for k, _ in list(games_tbl.range()):
+					games_tbl.remove(k)
+					removed += 1
+				for k, _ in list(date_tbl.range()):
+					date_tbl.remove(k)
+				for k, _ in list(opp_tbl.range()):
+					opp_tbl.remove(k)
+				for k, _ in list(ckpt_tbl.range()):
+					ckpt_tbl.remove(k)
+					removed += 1
+				for mk, _ in list(meta_tbl.range("completed_count:", "completed_count;")):
+					meta_tbl.remove(mk)
+				self._redb_set_total_bytes(meta_tbl, 0)
+			else:
+				# Rebuild LRU table and total byte counter strictly from remaining game_exports.
+				for lk, _ in list(lru_tbl.range()):
+					lru_tbl.remove(lk)
+				new_total = 0
+				for k, raw in export_tbl.range():
+					decoded = _decode_export_value(raw)
+					if decoded is None:
+						continue
+					new_total += decoded[3]
+					lru_tbl[_lru_key(decoded[2], "pgn", k)] = _encode_json({"kind": "pgn", "item_key": k})
+				self._redb_set_total_bytes(meta_tbl, new_total)
 			return removed
 
 		return int(self._run_tx(work))  # type: ignore[arg-type]
 
 	def storage_size_bytes(self) -> int:
-		with self._lock:
-			conn = self._require_conn()
-			total = conn.execute(
-				"""
-				SELECT
-					COALESCE((SELECT SUM(byte_size) FROM dataset_entries), 0)
-					+ COALESCE((SELECT SUM(byte_size) FROM game_pgns), 0)
-					+ COALESCE((SELECT SUM(LENGTH(CAST(payload_json AS BLOB))) FROM broadcast_events), 0)
-					+ COALESCE((SELECT SUM(LENGTH(CAST(COALESCE(completed_pgn_text, '') AS BLOB))) FROM broadcast_rounds), 0)
-				"""
-			).fetchone()
-			return int(total[0]) if total is not None else 0
-
-	def _enforce_budget_locked(self, conn: sqlite3.Connection) -> None:
-		now = self._wall_clock()
-		conn.execute(
-			"DELETE FROM dataset_entries WHERE max_retain_until IS NOT NULL AND max_retain_until < ?",
-			(now,),
-		)
-		while True:
-			row = conn.execute(
-				"""
-				SELECT
-					COALESCE((SELECT SUM(byte_size) FROM dataset_entries), 0)
-					+ COALESCE((SELECT SUM(byte_size) FROM game_pgns), 0)
-				"""
-			).fetchone()
-			used = int(row[0]) if row is not None else 0
-			if used <= self._max_bytes:
-				break
-			victim_dataset = conn.execute(
-				"SELECT namespace, dataset_key, last_accessed_at FROM dataset_entries ORDER BY last_accessed_at ASC LIMIT 1"
-			).fetchone()
-			victim_pgn = conn.execute(
-				"SELECT namespace, game_id, last_accessed_at FROM game_pgns ORDER BY last_accessed_at ASC LIMIT 1"
-			).fetchone()
-			if victim_dataset is None and victim_pgn is None:
-				break
-			evict_dataset = (
-				victim_dataset is not None
-				and (victim_pgn is None or float(victim_dataset[2]) <= float(victim_pgn[2]))
-			)
-			if evict_dataset and victim_dataset is not None:
-				conn.execute(
-					"DELETE FROM dataset_entries WHERE namespace = ? AND dataset_key = ?",
-					(victim_dataset[0], victim_dataset[1]),
-				)
-			elif victim_pgn is not None:
-				ns = str(victim_pgn[0])
-				gid = str(victim_pgn[1])
-				conn.execute("DELETE FROM game_pgns WHERE namespace = ? AND game_id = ?", (ns, gid))
-				if ns.startswith("account:"):
-					account_id = ns.removeprefix("account:")
-					conn.execute(
-						"UPDATE completed_games SET has_pgn = 0 WHERE account_id = ? AND game_id = ?",
-						(account_id, gid),
-					)
+		with self._lifecycle_lock:
+			self._require_open()
+			if self._backend_kind != "redb":
+				with self._write_lock:
+					assert self._mem is not None
+					total = sum(int(v.get("byte_size") or 0) for v in self._mem.datasets.values())  # type: ignore[arg-type]
+					total += sum(v[3] for v in self._mem.game_pgns.values())
+					return total
+			if self._db_path is not None and self._db_path.is_file():
+				return self._db_path.stat().st_size
+			assert self._db is not None and self._tables is not None
+			with self._db.begin_read() as rtxn:
+				return self._redb_get_total_bytes(rtxn.open_table(self._tables.schema_metadata))
 
 	def close(self) -> None:
-		with self._lock:
+		with self._lifecycle_lock, self._write_lock:
 			if self._closed:
 				return
 			self._closed = True
-			if self._conn is not None:
-				try:
-					self._conn.close()
-				except sqlite3.Error:
-					pass
-				self._conn = None
+			if self._db is not None:
+				self._close_redb_handle(self._db)
+				self._db = None
+			self._tables = None
+			self._mem = None

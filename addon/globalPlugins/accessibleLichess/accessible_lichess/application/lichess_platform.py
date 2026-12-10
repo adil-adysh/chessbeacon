@@ -237,6 +237,8 @@ class PlatformMetricsSnapshot:
 	active_subscriptions: int = 0
 	storage_size_bytes: int = 0
 	last_request_duration_ms: float | None = None
+	storage_backend: str = "memory"
+	storage_degraded_reason: str | None = None
 
 
 class AccountPort(Protocol):
