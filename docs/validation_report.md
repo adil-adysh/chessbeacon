@@ -21,7 +21,7 @@ on Windows 11 (`feat/redb-persistent-storage`).
 
 | Command | Result |
 | --- | --- |
-| `python -m pytest` | **1642 passed, 6 skipped** (3 skipped are opt-in live network tests) |
+| `python -m pytest` | **1643 passed, 6 skipped** (3 skipped are opt-in live network tests) |
 | `$env:CHESSBEACON_LIVE_LICHESS_TESTS="1"; python -m pytest tests/integration/test_async_lichess_live.py` | **3 passed** against lichess.org over TLS |
 | `python -m ruff check addon/globalPlugins/accessibleLichess tests scripts` | clean |
 | `python -m pyright <new async modules>` | 0 errors, 0 warnings |
@@ -64,6 +64,7 @@ traffic. Those require the installed build.
 | `tests/unit/test_async_streams.py` (16) | account events ordering/dedupe/terminal auth, retry-then-success, non-blocking close, game snapshots and game-id rejection, broadcast completion/dedupe/cancel/404 |
 | `tests/unit/test_platform_runtime.py` (2) | platform creates the async transport only with a runtime, registers it as a shutdown hook, builds the async event service from the token |
 | `tests/unit/test_retirement_pool.py` (6) | pool registration, off-thread close, join on shutdown, dropped work after shutdown, idempotent and bounded shutdown |
+| `tests/integration/test_async_stream_stability.py` (1) | 15 cycles x 3 stream kinds against a loopback server: every close returns the runtime to idle, thread count stays flat, 45 tasks finished, median close-to-idle 14 ms (includes the idle-poll granularity; raw cancellation is 0.5 ms in the transport tests) |
 | `tests/integration/test_interpreter_exit.py` (3) | **subprocess** exit: runtime only, cancelled silent stream, platform lifecycle — exit 0, clean, 0 survivors |
 | `tests/unit/test_architecture_boundaries.py` (19) | import boundaries, event-loop ownership, raw-thread budget ratchet |
 | `tests/unit/test_stream_interrupt.py` (4), `test_main_thread_watchdog.py` (5) | the original freeze and the watchdog regressions |
