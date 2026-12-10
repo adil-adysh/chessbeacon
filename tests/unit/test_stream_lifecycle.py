@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import logging
 import threading
 
 from globalPlugins.accessibleLichess.accessible_lichess.lichess.client import (
+	LichessConnectionError,
 	LichessHTTPError,
 	LichessRateLimitError,
 )
@@ -22,6 +24,8 @@ class _Clock:
 
 	def __call__(self) -> float:
 		return self.now
+
+LIFECYCLE_LOGGER = "globalPlugins.accessibleLichess.accessible_lichess.lichess.streaming.lifecycle"
 
 
 def _policy(**overrides) -> RetryPolicy:
@@ -191,3 +195,59 @@ def test_rate_limit_attempt_uses_finite_delay_from_sanitized_retry_after() -> No
 	runner.run()
 
 	assert delays == [60.0]
+
+def test_stream_lifecycle_is_logged_with_the_stream_name(caplog) -> None:
+	"""The log must say which stream did what: a silent stop is unactionable."""
+	cancel = threading.Event()
+	terminals = []
+
+	def open_stream():
+		raise LichessHTTPError(401)
+
+	with caplog.at_level(logging.INFO, logger=LIFECYCLE_LOGGER):
+		StreamRunner(
+			cancel=cancel,
+			policy=_policy(),
+			open_stream=open_stream,
+			consume=lambda _stream: False,
+			close_stream=lambda _stream: None,
+			on_opened=lambda: None,
+			on_retrying=lambda _attempt, _delay, _failure: None,
+			on_terminal=terminals.append,
+			sleep=lambda _d: False,
+			clock=_Clock(),
+			name="broadcast-round round001",
+		).run()
+
+	messages = [record.getMessage() for record in caplog.records]
+	assert any("broadcast-round round001" in message for message in messages)
+	stopped = [message for message in messages if "stopped" in message]
+	assert stopped and "reason=authentication" in stopped[0]
+	assert terminals[0].reason is StreamTerminalReason.AUTHENTICATION
+
+
+def test_a_retry_is_logged_before_the_backoff(caplog) -> None:
+	cancel = threading.Event()
+	sleeps = []
+
+	def open_stream():
+		raise LichessConnectionError("connection reset")
+
+	with caplog.at_level(logging.INFO, logger=LIFECYCLE_LOGGER):
+		StreamRunner(
+			cancel=cancel,
+			policy=_policy(max_consecutive_failures=1),
+			open_stream=open_stream,
+			consume=lambda _stream: False,
+			close_stream=lambda _stream: None,
+			on_opened=lambda: None,
+			on_retrying=lambda _attempt, _delay, _failure: None,
+			on_terminal=lambda _terminal: None,
+			sleep=lambda delay: sleeps.append(delay) or False,
+			clock=_Clock(),
+			name="game abc12345",
+		).run()
+
+	messages = [record.getMessage() for record in caplog.records]
+	assert any("game abc12345" in message and "retrying" in message for message in messages)
+	assert sleeps, "the runner should have waited before retrying"

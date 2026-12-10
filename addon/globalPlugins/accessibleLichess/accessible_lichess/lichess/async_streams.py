@@ -214,6 +214,7 @@ class AsyncAccountEventService:
 			on_terminal=self._on_terminal,
 			sleep=asyncio.sleep,
 			rate_limit_authority=self._authority,
+			name="account-events",
 		)
 		# The runner's terminal callback owns the final state: a terminal failure
 		# must stay FAILED, and cancellation is reported by close() as CLOSED.
@@ -391,6 +392,7 @@ class AsyncOnlineGameStreamService:
 			on_terminal=self._on_terminal,
 			sleep=asyncio.sleep,
 			rate_limit_authority=self._authority,
+			name=f"game {self._game_id}",
 		)
 		await runner.run()
 
@@ -528,6 +530,7 @@ class AsyncBroadcastRoundStreamService:
 			submission.cancel()
 
 	async def _run(self) -> None:
+		name = f"broadcast-round {self.round_id}"
 		policy = RetryPolicy(
 			max_consecutive_failures=self._max_reconnect_attempts,
 			base_delay=self._retry_delay_seconds,
@@ -545,6 +548,7 @@ class AsyncBroadcastRoundStreamService:
 			on_terminal=self._on_terminal,
 			sleep=asyncio.sleep,
 			rate_limit_authority=self._authority,
+			name=name,
 		)
 		try:
 			await runner.run()
@@ -561,7 +565,7 @@ class AsyncBroadcastRoundStreamService:
 		return AsyncEventStream(iterator)
 
 	async def _consume(self, stream: AsyncEventStream) -> bool:
-		framer = BroadcastPgnFramer()
+		framer = BroadcastPgnFramer(strict=False)
 		games: dict[str, str] = {}
 		async for line in stream.iterator:
 			for game in framer.feed(line):
@@ -572,6 +576,11 @@ class AsyncBroadcastRoundStreamService:
 			if not self._publish_game(game):
 				return True
 			games[game.game_id] = game.result
+		if not games and framer.skipped:
+			# Nothing in this response could be parsed: retrying the same request
+			# would repeat the failure forever, so treat it as a protocol error and
+			# let the runner stop with a reason the user can retry from.
+			raise ValueError("Lichess broadcast round PGN response contained no parseable game")
 		if games and all(result != "*" for result in games.values()):
 			self._publish(BroadcastStreamEvent("complete"))
 			return True
@@ -725,6 +734,7 @@ class AsyncSpectatorStreamService:
 		self.session.close()
 
 	async def _run(self) -> None:
+		name = f"spectator {self._game_id}"
 		policy = RetryPolicy(
 			max_consecutive_failures=self._max_reconnects,
 			base_delay=self._reconnect_delay,
@@ -742,6 +752,7 @@ class AsyncSpectatorStreamService:
 			on_terminal=self._on_terminal,
 			sleep=asyncio.sleep,
 			rate_limit_authority=self._authority,
+			name=name,
 		)
 		try:
 			await runner.run()

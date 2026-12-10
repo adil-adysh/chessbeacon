@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import io
+import logging
 import math
 import re
 from typing import Any
@@ -35,6 +36,8 @@ from .spectator import SpectatorPlayer
 from .spectator_stream import SpectatorSnapshot
 
 _BROADCAST_ID = re.compile(r"^[A-Za-z0-9]{8}$")
+
+log = logging.getLogger(__name__)
 
 
 def parse_broadcast_round(data: Any) -> BroadcastRound:
@@ -323,13 +326,23 @@ class BroadcastPgnFramer:
 	The stream is line-oriented and a game may be delivered in several updates.
 	This framer owns the boundary rules so the synchronous and asynchronous
 	readers share them instead of duplicating a parser.
+
+	``strict=True`` (the default, used for one-shot exports) turns a game block
+	that cannot be parsed into a ``ValueError``. ``strict=False`` is for the
+	*live* round stream: one unparseable update — a variant board, an illegal
+	move line, a partially delivered game — must not end a round that is still
+	being played, so the block is logged and skipped and the next ``[Event``
+	header resynchronises the framing. ``skipped`` counts those blocks so a
+	consumer can tell "this response was unusable" from "one update was bad".
 	"""
 
-	__slots__ = ("_buffer", "_has_moves")
+	__slots__ = ("_buffer", "_has_moves", "_strict", "skipped")
 
-	def __init__(self) -> None:
+	def __init__(self, *, strict: bool = True) -> None:
 		self._buffer: list[str] = []
 		self._has_moves = False
+		self._strict = strict
+		self.skipped = 0
 
 	def feed(self, raw_line: str) -> tuple[BroadcastGame, ...]:
 		"""Feed one raw line; return the games completed by it."""
@@ -354,13 +367,22 @@ class BroadcastPgnFramer:
 	def _flush(self) -> tuple[BroadcastGame, ...]:
 		buffer, self._buffer = self._buffer, []
 		self._has_moves = False
-		game = _parse_buffer(buffer)
+		try:
+			game = _parse_buffer(buffer)
+		except ValueError:
+			if self._strict:
+				raise
+			self.skipped += 1
+			log.warning(
+				"Skipping an unparseable Lichess broadcast PGN update; the round stream stays open"
+			)
+			return ()
 		return (game,) if game is not None else ()
 
 
-def iter_broadcast_pgn_games(lines):
+def iter_broadcast_pgn_games(lines, *, strict: bool = True):
 	"""Frame game-at-a-time PGN updates from Lichess's round text stream."""
-	framer = BroadcastPgnFramer()
+	framer = BroadcastPgnFramer(strict=strict)
 	for raw_line in lines:
 		yield from framer.feed(raw_line)
 	yield from framer.close()

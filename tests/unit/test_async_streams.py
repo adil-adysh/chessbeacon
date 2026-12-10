@@ -427,3 +427,28 @@ def test_spectator_stream_close_cancels_the_task(runtime):
 def test_spectator_stream_rejects_an_invalid_game_id(runtime):
     with pytest.raises(ValueError):
         AsyncSpectatorStreamService(FakeAsyncClient([]), FakeSpectatorSession(), "bad id!", runtime)
+
+BROADCAST_VARIANT_PGN = (
+    '[Event "Championship"]\n'
+    '[Site "https://lichess.org/broadcast/championship/round-1/round001/game0002"]\n'
+    '[White "Player Three"]\n'
+    '[Black "Player Four"]\n'
+    '[Result "*"]\n'
+    '[Variant "Chess960"]\n'
+    "\n"
+    "1. e4 e5 *\n"
+)
+
+
+def test_broadcast_stream_survives_one_unparseable_update(runtime):
+	"""One bad game update must not end a round that is still being played."""
+	client = FakePgnClient([(BROADCAST_VARIANT_PGN + "\n" + BROADCAST_PGN).splitlines(keepends=True)])
+	service = AsyncBroadcastRoundStreamService(client, "round001", runtime, retry_delay_seconds=0.01)
+	service.start()
+	try:
+		assert _wait_for(
+			lambda: any(event.kind == "game" for event in service.drain_events())
+		), "the parseable update should still be delivered"
+		assert not service.finished, "the stream must stay open, not terminate"
+	finally:
+		service.close()

@@ -445,3 +445,31 @@ def test_confirm_broadcast_correction_requires_exact_game_id_and_moves() -> None
 	assert confirmed.uci_moves == candidate.uci_moves
 	assert module.confirm_broadcast_correction(round_pgn_mismatch, candidate) is None
 
+
+def test_broadcast_pgn_framing_strictness_decides_whether_one_bad_update_ends_the_stream() -> None:
+	module = broadcasts_module()
+	standard = """[Event "Championship"]
+[Site "https://lichess.org/broadcast/championship/round-1/round001/game0001"]
+[GameURL "https://lichess.org/broadcast/championship/round-1/round001/game0001"]
+[White "Player One"]
+[Black "Player Two"]
+[Result "1-0"]
+[Variant "Standard"]
+
+1. e4 e5 1-0
+"""
+	# Live broadcast rounds can carry a board this parser does not support.
+	variant = standard.replace("game0001", "game0002").replace('[Variant "Standard"]', '[Variant "Chess960"]')
+	lines = (variant + "\n" + standard).splitlines()
+
+	# One-shot exports stay strict: an unparseable block is an error.
+	with pytest.raises(ValueError):
+		list(module.iter_broadcast_pgn_games(lines))
+
+	# The live stream skips it, keeps the parseable update and resynchronises.
+	framer = module.BroadcastPgnFramer(strict=False)
+	games = [game for line in lines for game in framer.feed(line)]
+	games.extend(framer.close())
+
+	assert [game.game_id for game in games] == ["game0001"]
+	assert framer.skipped == 1

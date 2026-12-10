@@ -21,7 +21,7 @@ concurrency and Phase 3 stabilization work, and — just as importantly — what
 
 | Command | Result |
 | --- | --- |
-| `python -m pytest` | **1833 passed, 6 skipped** (25.41 s; includes 21 `test_phase3_regressions.py` + `test_real_transport_async.py` + 12 `test_interpreter_exit.py`; 5 skipped are opt-in live Lichess tests + 1 in `test_board_workspace.py`) |
+| `python -m pytest` | **1839 passed, 6 skipped** (25.41 s; includes 21 `test_phase3_regressions.py` + `test_real_transport_async.py` + 12 `test_interpreter_exit.py`; 5 skipped are opt-in live Lichess tests + 1 in `test_board_workspace.py`) |
 | `python -m ruff check addon/globalPlugins/accessibleLichess tests scripts` | All checks passed (0 errors) |
 | `python -m pyright addon/globalPlugins/accessibleLichess/accessible_lichess/application` | **0 errors, 0 warnings, 0 informations** (CI type-check gate) |
 | `python -m pyright addon/globalPlugins/accessibleLichess` | 254 errors, 3 warnings (missing NVDA/wx modules outside NVDA and pre-existing UI/core typing issues) |
@@ -88,7 +88,7 @@ Wait times and latency targets for live Lichess traffic and native wx rendering 
 | `tests/unit/test_phase3_regressions.py` (21) | Complete Phase 3 regression matrix covering CB-34..CB-53 (shutdown truth, DB owner lifecycle, physical worker bounds, exit signals, task-creation cancellation, dispatch cooldown, shared rate-limit authority, 50k bounded My Games projection & query supersession, deferred store/runtime startup, off-UI PGN review, non-blocking account creds, per-timestamp DST offsets, generation-fenced direct navigation, single shutdown deadline, scope isolation, lock-free listener publication) |
 | `tests/integration/test_real_transport_async.py` (1) | Real HTTPX loopback transport: finite JSON GET, chunked NDJSON streaming, <1 s silent-stream cancellation vs 10 s timeout, and HTTP 429 cooldown enforcement before subsequent dispatch |
 | `tests/integration/test_interpreter_exit.py` (12) | Fresh subprocess interpreter-exit verification across normal, silent-stream, pending request, `redb` store, account stream, repository sync, batch commit, broadcast index refresh, platform lifecycle, pending blocking work, failed shutdown hook, and `async finally` + 2-generation reload transitions |
-| Full suite | 1833 passed, 6 skipped |
+| Full suite | 1839 passed, 6 skipped |
 
 ## 5. Runtime evidence inside NVDA
 
@@ -132,6 +132,32 @@ diagnostic events were `policy_denied` records produced by read-only capability
 refusals and made a routine re-render look like a denial loop. Queries now pass
 `record_denial=False`, and a recorded refusal names the capability instead of the
 shared `capabilityAccess` action (`test_policy_service.py`, 27 tests).
+
+### Broadcast round disconnect observed in `nvda.log` (2026-12-10, 17:36–17:47 session)
+
+The user reported the broadcast stream dropping. The log shows exactly that, and
+shows why it could not be diagnosed:
+
+| Time | Evidence |
+| --- | --- |
+| 17:37:17 | `Watch Official Broadcast Game` … `Broadcast connection: Connected.` `Move 11: Black pawn from g6 to g5.` |
+| 17:45:35 | same dialog, re-read: `Broadcast connection: Disconnected. Last confirmed position is available.` — still move 11 |
+| 17:47:15 | `sync` command: `Following the latest confirmed position, move 12, white to move. The stream is disconnected; the last position is confirmed.` |
+| whole session | **zero** add-on log records for the stream: no retry, no failure classification, no terminal reason. The round kept producing moves after the app stopped receiving them |
+
+Root cause as far as the code supports it: the live round reader parsed each
+game block with the strict PGN framer, and any `ValueError` from it (a variant
+board in the same round, an illegal move line, a partially delivered game)
+propagated to `AsyncStreamRunner`, whose classifier maps `ValueError` to
+`StreamFailure.PROTOCOL` — a **terminal** failure. One bad block anywhere in the
+round therefore ended the whole stream, permanently, with `retry_available=True`
+but no automatic recovery; and no code path logged the classification, so the
+event left no trace. Both halves are fixed: live readers skip and log an
+unparseable block (only a response with *nothing* parseable still terminates, so a
+permanently unusable response cannot loop), and both runners log every retry and
+terminal stop with the stream's identity. The next occurrence will name its cause
+in `nvda.log`. This is a code-supported diagnosis, not a reproduction: the
+installed build still predates the fix until the package is reinstalled.
 
 ## 6. Not verified (explicit gaps)
 

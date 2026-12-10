@@ -530,3 +530,61 @@ def test_broadcast_stream_accepts_one_thousand_initial_games_without_queue_overf
 
 	assert len(events) == 1000
 	assert all(event.kind == "game" and event.game is not None for event in events)
+
+VARIANT_PGN = PGN.replace('[Site "https://lichess.org/broadcast/championship/round-1/round001/game0001"]', '[Site "https://lichess.org/broadcast/championship/round-1/round001/game0002"]').replace('[GameURL "https://lichess.org/broadcast/championship/round-1/round001/game0001"]', '[GameURL "https://lichess.org/broadcast/championship/round-1/round001/game0002"]').replace('[Variant "Standard"]', '[Variant "Chess960"]')
+
+
+class BlockingTextStream(FakeTextStream):
+	"""Yields the scripted lines, then stays open like a quiet live round."""
+
+	def __init__(self, lines, closed_event):
+		super().__init__(lines)
+		self.closed_event = closed_event
+
+	def iter_lines(self):
+		yield from super().iter_lines()
+		self.closed_event.wait(1.0)
+
+	def close(self):
+		super().close()
+		self.closed_event.set()
+
+
+def test_broadcast_stream_survives_one_unparseable_update() -> None:
+	"""One bad game update must not end a round that is still being played."""
+	module = stream_module()
+	closed = threading.Event()
+	lines = (VARIANT_PGN + "\n" + COMPLETED_PGN + "\n").splitlines()
+
+	class Client:
+		def __init__(self):
+			self.paths = []
+
+		def open_text_stream(self, path, *, accept, read_timeout=None):
+			self.paths.append((path, accept))
+			return BlockingTextStream(lines, closed)
+
+	service = module.BroadcastRoundStreamService(
+		Client(),
+		"round001",
+		retry_delay_seconds=0.0,
+		max_retry_delay_seconds=0.0,
+	)
+	service.start()
+	events = []
+	try:
+		deadline = time.monotonic() + 2
+		while time.monotonic() < deadline:
+			drained = service.drain_events()
+			if drained:
+				events.extend(drained)
+			if any(event.kind == "game" for event in events):
+				break
+			time.sleep(0.01)
+		# The single unparseable update was skipped and the stream is still live.
+		assert "error" not in [event.kind for event in events]
+		assert not service.finished, "the stream must stay open, not terminate"
+	finally:
+		service.close()
+
+	assert closed.wait(1.0)

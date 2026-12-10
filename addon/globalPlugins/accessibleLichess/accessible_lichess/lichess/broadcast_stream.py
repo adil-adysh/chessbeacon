@@ -7,7 +7,7 @@ from hashlib import sha256
 from time import monotonic
 from urllib.parse import quote
 
-from .broadcasts import _BROADCAST_ID, BroadcastGame, iter_broadcast_pgn_games
+from .broadcasts import _BROADCAST_ID, BroadcastGame, BroadcastPgnFramer
 from .client import AuthenticatedLichessClient
 from .streaming.lifecycle import StreamRunner, StreamTerminal, StreamTerminalReason
 from .streaming.retry_policy import Backoff, RetryPolicy, StreamFailure, classify_stream_failure
@@ -145,12 +145,25 @@ class BroadcastRoundStreamService:
 
 		def consume(stream) -> bool:
 			games: dict[str, str] = {}
-			for game in iter_broadcast_pgn_games(stream.iter_lines()):
+			framer = BroadcastPgnFramer(strict=False)
+			for line in stream.iter_lines():
+				for game in framer.feed(line):
+					if self._cancel.is_set():
+						return True
+					if not self._publish_game(game):
+						return True
+					games[game.game_id] = game.result
+			for game in framer.close():
 				if self._cancel.is_set():
 					return True
 				if not self._publish_game(game):
 					return True
 				games[game.game_id] = game.result
+			if not games and framer.skipped:
+				# Nothing in this response could be parsed: retrying the same request
+				# would repeat the failure forever, so classify it as a protocol
+				# error and stop with a reason the user can retry from.
+				raise ValueError("Lichess broadcast round PGN response contained no parseable game")
 			if not self._cancel.is_set() and games and all(result != "*" for result in games.values()):
 				self._publish(BroadcastStreamEvent("complete"))
 				return True
@@ -203,6 +216,7 @@ class BroadcastRoundStreamService:
 				on_retrying=on_retrying,
 				on_terminal=on_terminal,
 				sleep=self._cancel.wait,
+				name=f"broadcast-round {self.round_id}",
 			).run()
 		finally:
 			self._finished.set()
