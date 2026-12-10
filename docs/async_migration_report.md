@@ -109,6 +109,25 @@ wx.CallAfter(apply_snapshot) <--publish-- immutable snapshot / event
 | Process exit after cancelling a silent stream (subprocess) | n/a | exit 0, cancellation < 1 s, 0 survivors |
 | Process exit for a platform lifecycle with warm-up + close (subprocess) | n/a | exit 0, `clean=True`, 0 survivors |
 
+### Measured with `scripts/benchmark_async_runtime.py` (system Python 3.13.17, this machine)
+
+| Metric | Value |
+| --- | --- |
+| Runtime startup (loop thread ready) | 1.7 ms |
+| Runtime threads alive | 1 (the loop thread) |
+| Submission dispatch latency (100 tasks) | p50 0.04 ms, p95 0.16 ms, max 0.33 ms |
+| 200 concurrent 5 ms tasks | 16.7 ms wall |
+| Loopback HTTP request (20 requests) | p50 1.6 ms, p95 4.3 ms |
+| Loopback silent-stream cancellation (5 runs) | p50 0.49 ms, max 0.69 ms |
+| Shutdown with 4 live tasks | 1.5 ms, `clean=True`, 0 survivors |
+| Threads before / after the whole run | 1 / 1 (0 runtime threads after) |
+| RSS growth for runtime + HTTPX imports | ~8 MB |
+| Packaged add-on | 3.65 MB (vendored async stack adds ~0.18 MB compressed) |
+
+The point of these numbers is not raw speed: they show dispatch, cancellation
+and shutdown are all sub-millisecond to low-millisecond operations that never
+touch the UI thread, and that the process returns to its original thread count.
+
 ## 7. Test coverage added
 
 * `tests/unit/test_application_runtime.py` — submission, refusal, essential
