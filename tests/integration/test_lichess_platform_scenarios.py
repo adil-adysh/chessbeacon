@@ -271,7 +271,7 @@ def test_scenario_b_and_f_and_g_continuation_rate_limit_and_account_switch(tmp_p
 		assert snap_429.has_value and snap_429.items[0].id == "bcast002"
 		assert platform.gateway.cooldown_remaining_seconds() > 0
 
-		now[0] += 25.0
+		now[0] += 61.0
 		rate_limited[0] = False
 		platform.broadcasts.refresh_official_index(force=True)
 		_wait_until(lambda: platform.broadcasts.official_index_snapshot().freshness is DataFreshness.FRESH)

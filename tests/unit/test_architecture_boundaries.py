@@ -3,6 +3,7 @@ from pathlib import Path
 from scripts.check_architecture import (
 	check_concurrency_boundaries,
 	check_package_identity,
+	check_process_safety_contracts,
 	check_source_boundaries,
 	check_vendor_paths,
 	check_workspace_contracts,
@@ -338,3 +339,18 @@ def test_new_thread_pool_executors_are_rejected() -> None:
 	codes = {(violation.code, violation.path.rsplit("/", 1)[-1]) for violation in violations}
 	assert ("thread-pool-budget", "new_service.py") in codes
 	assert ("thread-pool-budget", "service.py") not in codes
+
+
+def test_process_safety_contracts_reject_ui_native_db_and_blocking_future_waits() -> None:
+	violations = check_process_safety_contracts(
+		{
+			f"{PACKAGE}/ui/my_games_dialog.py": (
+				"import redb\n"
+				"def bad(future):\n"
+				"\treturn future.result()\n"
+			),
+		}
+	)
+	codes = {violation.code for violation in violations}
+	assert "ui-native-db" in codes
+	assert "ui-blocking-future-wait" in codes

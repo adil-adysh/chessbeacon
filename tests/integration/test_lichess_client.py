@@ -236,7 +236,7 @@ def test_stream_rate_limit_closes_response_and_applies_client_cooldown() -> None
 	assert len(responses) == 1
 	with pytest.raises(LichessRateLimitError) as exc:
 		client.get_json("/api/account")
-	assert exc.value.retry_after == "30"
+	assert exc.value.retry_after == "60"
 	assert len(responses) == 1
 
 

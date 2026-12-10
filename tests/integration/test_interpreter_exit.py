@@ -674,3 +674,79 @@ def test_pending_blocking_work_does_not_delay_process_exit():
 	assert result["survivors"] == 0
 	assert "ChessBeacon database" not in result["threads"], result["threads"]
 
+
+FAILED_HOOK_EXIT = """
+import json, threading
+from globalPlugins.accessibleLichess.accessible_lichess.application.runtime import ApplicationRuntime
+
+runtime = ApplicationRuntime(name="ExitHookFailRuntime")
+runtime.start(wait=True)
+runtime.add_shutdown_hook("failing-hook", lambda: (_ for _ in ()).throw(RuntimeError("hook failed")))
+report = runtime.shutdown(2.0)
+print("RESULT:" + json.dumps({
+    "clean": report.clean,
+    "loop_exited": report.loop_thread_exited,
+    "hook_failed": any(h.name == "failing-hook" and not h.ok for h in report.hook_results),
+    "threads": [t.name for t in threading.enumerate()],
+}))
+"""
+
+
+ASYNC_FINALLY_AND_RELOAD_EXIT = """
+import asyncio, json, threading
+from globalPlugins.accessibleLichess.accessible_lichess.application import lifecycle
+from globalPlugins.accessibleLichess.accessible_lichess.application.runtime import ApplicationRuntime
+
+lifecycle.begin_application_generation()
+runtime = ApplicationRuntime(name="ExitReloadRuntime")
+runtime.start(wait=True)
+finalized = []
+entered = threading.Event()
+
+async def with_cleanup():
+    entered.set()
+    try:
+        await asyncio.sleep(30.0)
+    finally:
+        finalized.append("done")
+
+runtime.submit(with_cleanup, name="cleanup-coro", owner="exit-probe")
+assert entered.wait(2.0) is True
+report1 = runtime.shutdown(2.0)
+
+lifecycle.begin_application_generation()
+runtime.start(wait=True)
+gen2_done = threading.Event()
+
+async def gen2_ping():
+    gen2_done.set()
+
+runtime.submit(gen2_ping, name="gen2-ping", owner="exit-probe")
+assert gen2_done.wait(2.0) is True
+report2 = runtime.shutdown(2.0)
+
+print("RESULT:" + json.dumps({
+    "finalized": finalized,
+    "clean1": report1.clean,
+    "clean2": report2.clean,
+    "threads": [t.name for t in threading.enumerate()],
+}))
+"""
+
+
+def test_failed_shutdown_hook_reports_incomplete_cleanly_at_exit():
+	result = _parse_result(_run_child(FAILED_HOOK_EXIT))
+	assert result["clean"] is False
+	assert result["loop_exited"] is True
+	assert result["hook_failed"] is True
+	assert all("ExitHookFailRuntime" not in name for name in result["threads"])
+
+
+def test_async_finally_and_runtime_reload_exit_cleanly():
+	result = _parse_result(_run_child(ASYNC_FINALLY_AND_RELOAD_EXIT))
+	assert result["finalized"] == ["done"]
+	assert result["clean1"] is True
+	assert result["clean2"] is True
+	assert all("ExitReloadRuntime" not in name for name in result["threads"])
+
+

@@ -26,42 +26,32 @@ wx.CallAfter(callback, snapshot)  <--publish---  result
 * The UI thread never calls `.result()` on a submission and never awaits a task.
   It submits, and receives state through `wx.CallAfter`.
 
-## 2. Task scopes
+## 2. Explicit readiness & TaskScopes
 
-There is no single global "root task"; the scopes below are enforced by
-*ownership* — each task names its owner, generation and exit path.
+`ApplicationRuntime.start(wait=False)` starts the background loop thread asynchronously without blocking NVDA's UI thread and transitions across explicit `RuntimePhase` states (`CREATED` -> `STARTING` -> `RUNNING` -> `QUIESCING` -> `TERMINATING` -> `TERMINATED` / `FAILED`). Submissions received during `STARTING` are queued in a bounded deferred buffer and flushed once `RUNNING` is reached (or cleanly retired on failure/shutdown). Pre-start or in-factory cancellations abort atomically before creating or running a task and close abandoned coroutines without warnings.
+
+Tasks are grouped into explicit `TaskScope` lifetimes created via `runtime.create_scope(scope_id, kind=...)` (`TaskScopeKind`: `INFRASTRUCTURE`, `PUBLIC_DATA`, `ACCOUNT`, `ACTIVITY`):
 
 ```text
-Application runtime (one loop, one thread)
+ApplicationRuntime (one loop, one thread)
 │
-├── account scope          generation-tagged, cancelled on sign-out / account switch
-│     account events stream, restore, sign-in/out, old-stream retirement
+├── INFRASTRUCTURE scope  (lifetime of runtime)
+│     AsyncLichessApiGateway worker, transport shutdown hooks
 │
-├── public-data scope      no credentials, cancelled only at shutdown
+├── PUBLIC_DATA scope     (cancelled at shutdown)
 │     broadcast index, arena discovery, public metadata, spectator stream
 │
-├── activity scope         owned by a dialog or session object
-│     broadcast round stream, game stream, activity-specific refresh
+├── ACCOUNT scope         (generation-tagged; retired on sign-out / account switch)
+│     account events, async restore/init, completed-games sync, challenges, active games
 │
-├── shared infrastructure  lives for the whole runtime
-│     HTTP client pool (closed by a shutdown hook)
+├── ACTIVITY scope        (owned by a dialog or session; retiring cancels only that activity)
+│     broadcast round stream, game stream, My Games query/PGN review tasks
 │
-└── remaining OS threads   tracked by application/lifecycle.py
-      retirement pool, UI watchdog, sound sink, engine workers, credentials
+└── BlockingWorker domains (ChessBeacon database [cap=8], ChessBeacon credentials [cap=4])
+      physically bounded deque + Condition, persistent exit signal, owner-only close
 ```
 
-| Scope | Created by | Cancelled by | Generation |
-| --- | --- | --- | --- |
-| Account | `LichessAccountService` via `AsyncAccountEventService` | `close()` on the stream service; account session retirement | account session generation |
-| Public data | repositories / discovery tasks | runtime shutdown | application generation |
-| Activity | `WatchGameDialog`, `WatchLiveDialog`, broadcast browser | the dialog/session that created it (`close()`) | activity/game id identity |
-| Infrastructure | `LichessPlatform.__init__` | runtime shutdown hooks | n/a |
-| Finite requests | `AsyncLichessApiGateway` (one supervisor task on the runtime) | `close()` / `aclose()` shutdown hook | application generation |
-
-Because `asyncio.TaskGroup` waits for children on normal exit, long-lived
-services are **not** placed in a group that is expected to exit on its own.
-They are tasks whose lifetime is ended by an explicit `cancel()`, and the
-`AsyncStreamRunner` closes the stream it opened in its `finally`.
+Retiring a scope (`runtime.retire_scope(scope_id)`) cancels and detaches only tasks owned by that scope, leaving unrelated public or account scopes unaffected.
 
 ## 3. Cancellation semantics
 
@@ -95,32 +85,25 @@ its children). `asyncio.TaskGroup` is the recommended tool only for a *bounded
 fan-out inside one task*, where cancelling the siblings is the desired
 behaviour; the in-NVDA probe verifies that it works there.
 
-## 5. Shutdown ordering
+## 5. Shutdown ordering & truthful outcomes
 
-`GlobalPlugin.terminate()` performs, in order:
+`GlobalPlugin._terminate_unchecked()` establishes **one monotonic application-wide shutdown budget** (`_TOTAL_SHUTDOWN_BUDGET_SECONDS = 3.0`) so every cleanup phase consumes the remaining budget rather than accumulating independent full timeouts:
 
 1. close admission (runtime + worker registry) — new ordinary work is rejected;
 2. stop the UI heartbeat timer and the UI watchdog;
-3. ask retained windows to `prepare_for_shutdown()` and close them through a
-   fresh wx event (NVDA ends its own modal loops);
-4. stop dialog engines;
-5. `platform.close()` — sync service, repositories, account service, gateway, store;
-6. stop the retirement pool (blocking closes finish or are reported);
-7. `runtime.shutdown(deadline)`:
-   a. cancel every task, await with one monotonic deadline (`asyncio.wait`, so a
-      task that swallows cancellation cannot extend it),
-   b. run shutdown hooks in reverse registration order (the request scheduler,
-      then the HTTP clients, then the `credentials` and `database` blocking
-      contexts — registered first, so retired last), with at most half of the
-      remaining time reserved for them, so the finalisation below still fits
-      inside the caller's deadline,
-   c. shut down async generators and the default executor,
-   d. stop and close the loop; the thread exits and records it;
-8. `platform.close_store()` — the store closes only now, when no database thread
-   can still be inside a transaction;
-9. `lifecycle.join_all(deadline)` — join remaining OS threads;
-10. log "teardown complete" only if both reports are clean; otherwise log the
-    degraded summary and the surviving task/worker stacks.
+3. ask retained windows to `prepare_for_shutdown()` and close them via fresh wx events;
+4. stop dialog engines and sound sink (`_run_bounded_teardown` within remaining budget);
+5. `platform.close()` — sync service, repositories, account service, gateway (does **not** close `redb` prematurely);
+6. stop the stream retirement pool within remaining budget;
+7. `runtime.shutdown(remaining)`:
+   a. transition phase to `TERMINATING`, fail/retire deferred submissions before factory execution,
+   b. cancel active tasks and await completion up to the shared deadline (never abandoning unfinished coroutine `finally` blocks silently),
+   c. run shutdown hooks in reverse registration order, recording typed `CleanupHookResult` (`SUCCEEDED`, `FAILED`, `TIMED_OUT`),
+   d. shut down async generators and the default executor, capturing explicit booleans,
+   e. stop and close the event loop and join the loop thread;
+8. `platform.close_store()` runs via the database owner hook / post-runtime check **only** when `db_worker.stats().closed` confirms no database worker remains active;
+9. `lifecycle.join_all(remaining)` — join remaining registered OS threads;
+10. publish `RuntimeShutdownReport` (`clean` is `True` only when admission closed, zero tasks survived, zero workers survived, all hooks succeeded, asyncgens & executor stopped, loop closed, thread exited, and no deadline expired). Subsequent `runtime.check_recovery()` calls report recovered workers without overwriting the original failure report (`_first_incomplete_report`).
 
 ## 6. Resource ownership
 
@@ -191,23 +174,11 @@ first and the native contexts are the last thing the runtime stops; the
 persistent store is closed after that (`LichessPlatform.close_store`), which is
 what makes the store's close ordering an observed property instead of a hope.
 
-`BlockingWorker` guarantees:
+`BlockingWorker` guarantees (CB-35, CB-36, CB-37):
 
-* **One thread per domain.** Native state is never entered by two threads, and
-  writes commit in submission order.
-* **Bounded admission.** A coroutine waits for a slot before its call is queued,
-  so a burst of refreshes cannot queue unbounded native work.
-* **Honest cancellation.** Cancelling the awaiting coroutine stops a call that
-  has not started yet (`skip_if_cancelled`, on by default) and never pretends a
-  call already running was interrupted. The fair-play marker write passes
-  `skip_if_cancelled=False`: a restarted add-on must not forget that
-  competitive games were active.
-* **Deterministic close.** `aclose()` refuses new work, queues the exit sentinel
-  *behind* everything already accepted, waits for the thread to signal its own
-  exit, and returns whether it did. On timeout it logs and records
-  `blocking_worker_shutdown_incomplete` rather than reporting success — the
-  thread is a daemon, so it cannot block interpreter exit, but nothing claims it
-  is gone.
+* **Complete database ownership.** When initialized with `defer_store_open=True`, `LichessPlatform.initialize_async()` opens `redb`, inspects/migrates schema, restores bounded projections (`page_size=50`), executes indexed keyset queries, commits batch+cursor updates atomically, and executes physical `close_store()` via `on_close` inside the single `ChessBeacon database` worker.
+* **Physical queue capacity.** Capacity bounds track total physical queued + running + pending-durable entries via a bounded `deque` and `Condition` (non-blocking async admission check; never blocks the loop or UI thread). Cancelling a non-durable item (`skip_if_cancelled=True`) removes/skips it cleanly and frees capacity once; cancelling a durable waiter (`skip_if_cancelled=False`) retains capacity until physical execution completes.
+* **Lost-exit elimination.** `_thread_exited` and `_exit_waiters` are initialized under lock before thread start and sentinel enqueue so fast exits before or concurrent with `aclose()` never drop wakeup notifications, and `aclose()`/`on_close()` failures surface cleanly into `RuntimeShutdownReport`.
 
 Because both contexts exist only when the composition has an application
 runtime, `asyncio.to_thread` survives in exactly one place: the fallback inside

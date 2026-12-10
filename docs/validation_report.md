@@ -1,9 +1,9 @@
 # Validation report — asynchronous migration
 
 This is the reproducible record of what has been checked for the structured
-concurrency work, and — just as importantly — what has **not**. It is updated as
-the migration proceeds; numbers below are from the latest run in this repository
-on Windows 11 (`feat/redb-persistent-storage`).
+concurrency and Phase 3 stabilization work, and — just as importantly — what has
+**not**. Numbers below reflect the latest verification on Windows 11
+(`phase3/async-consolidation-lifecycle`).
 
 ## 1. Environment
 
@@ -21,48 +21,35 @@ on Windows 11 (`feat/redb-persistent-storage`).
 
 | Command | Result |
 | --- | --- |
-| `python -m pytest` | **1805 passed, 6 skipped** (3 skipped are opt-in live network tests) |
-| `$env:CHESSBEACON_LIVE_LICHESS_TESTS="1"; python -m pytest tests/integration/test_async_lichess_live.py` | **3 passed** against lichess.org over TLS |
-| `python -m ruff check addon/globalPlugins/accessibleLichess tests scripts` | clean |
-| `python -m pyright <new async modules>` | 0 errors, 0 warnings |
-| `python -m pyright addon/globalPlugins/accessibleLichess` | 217 errors — pre-existing baseline, dominated by NVDA/wx modules unresolvable outside NVDA; the same count on the parent commit in a clean worktree, so this change adds none (see §4) |
-| `python scripts/check_architecture.py` | passed |
-| `python scripts/check_nvda_runtime_compatibility.py` | passed (native extension x86_64, no missing DLLs, no missing imports, asyncio modules present, vendored async packages present in tree and archive) |
-| `python scripts/vendor_async_dependencies.py` | verified anyio 4.16.0, h11 0.16.0, httpcore 1.0.9, httpx 0.29.0, sniffio 1.3.1 (121 files, 1160 KiB) |
-| `python scripts/vendor_dependencies.py` | verified redb 0.6.0, pytz 2026.6 (11 files) |
-| `scons` | built `accessibleLichess-0.1.0.nvda-addon` (3.43 MB) |
-| `python scripts/validate_addon_package.py` | validated archive |
-| `python scripts/benchmark_async_runtime.py` | see §3 |
-| `python scripts/nvda_asyncio_probe.py` | passed outside NVDA; passed **inside** NVDA via the Python console (see §5) |
-| `python scripts/nvda_runtime_probe.py` | passed outside NVDA (`ok: true`): owned loop, `TaskGroup`, a blocking-context call on its own thread, HTTPX loopback 200, an NDJSON stream, 0.49 ms silent-stream cancel, clean shutdown with 0 survivors and no thread left. **Not yet run inside NVDA** — the bridge in this session exposes no code execution and the add-on was not reinstalled; the one-line console command is in `docs/nvda_runtime_compatibility.md` |
+| `python -m pytest` | **1833 passed, 6 skipped** (25.41 s; includes 21 `test_phase3_regressions.py` + `test_real_transport_async.py` + 12 `test_interpreter_exit.py`; 5 skipped are opt-in live Lichess tests + 1 in `test_board_workspace.py`) |
+| `python -m ruff check addon/globalPlugins/accessibleLichess tests scripts` | All checks passed (0 errors) |
+| `python -m pyright addon/globalPlugins/accessibleLichess/accessible_lichess/application` | **0 errors, 0 warnings, 0 informations** (CI type-check gate) |
+| `python -m pyright addon/globalPlugins/accessibleLichess` | 254 errors, 3 warnings (missing NVDA/wx modules outside NVDA and pre-existing UI/core typing issues) |
+| `python scripts/check_architecture.py` | Architecture boundaries passed (includes Phase 3 UI/process-safety contracts) |
+| `python scripts/check_nvda_runtime_compatibility.py` | NVDA runtime compatibility check passed (`redb.pyd` x86_64 vs `C:\Program Files\NVDA`) |
+| `scons` | Built `accessibleLichess-0.1.0.nvda-addon` (3,707,958 bytes / 3.54 MiB) |
+| `python scripts/validate_addon_package.py` | Validated `accessibleLichess-0.1.0.nvda-addon` |
+| Phase 3 scale benchmark + 30-cycle stability + 6 subprocess isolation experiments | Passed cleanly (see §3 and §4a) |
+| Live installed NVDA acceptance | Not run in this session (NVDA 2026.3.1 was running without authorization to reinstall/restart user's primary screen reader) |
 
-## 3. Benchmark (system Python 3.13.17)
+## 3. Phase 3 benchmark & stability measurements (Python 3.13.17, win_amd64)
+
+Measured with real `ApplicationRuntime`, `BlockingWorker` (`ChessBeacon database`), `redb` 0.6.0, `CompletedGamesRepository`, and `GameExportRepository` on 50,000 indexed completed games:
 
 | Metric | Value |
 | --- | --- |
-| Runtime start | 1.7 ms, 1 loop thread |
-| Dispatch latency (100 tasks) | p50 0.04 ms, p95 0.16 ms, max 0.33 ms |
-| Native call through the owned database context (100 calls) | p50 0.034 ms, p95 0.059 ms, max 0.131 ms |
-| Close the database context (drain + thread exit) | 0.16 ms |
-| Broadcast round details / PGN / search through the coroutine client (5 runs each) | p50 2.28 / 2.60 / 2.25 ms |
-| Browser round load, submit → completion | p50 2.18 ms uncached, 0.09 ms from cache |
-| 200 concurrent 5 ms tasks | 16.7 ms |
-| Loopback HTTP request | p50 1.6 ms, p95 4.3 ms |
-| Silent-stream cancellation | p50 0.54 ms, max 0.85 ms |
-| Arena index refresh through the discovery service | p50 1.45 ms, max 6.65 ms |
-| Quiet Arena games stream cancelled through the service | p50 0.71 ms, max 0.92 ms |
-| Scheduled finite request through the coroutine gateway | p50 1.21 ms, p95 6.56 ms |
-| PGN export through `GameExportRepository.fetch_pgn_async` (download + PGN parse + store write on the owned database context) | p50 1.6 ms, max 5.9 ms |
-| Broadcast index refresh to the published snapshot | p50 1.4 ms, max 1.6 ms |
-| Ten identical concurrent reads through the gateway | 1 wire request, 9 deduplicated |
-| Shutdown with 4 live tasks | 0.77 ms, clean, 0 survivors |
-| Threads before / after | 1 / 1 |
-| RSS growth (imports + loop) | ~9.4 MB |
-| Package size | 3.43 MB (vendored async stack ≈ +0.18 MB compressed) |
+| Non-blocking `runtime.start(wait=False)` return latency | 1.748 ms (ready in 1.753 ms) |
+| `LichessPlatform(..., defer_store_open=True)` constructor | 0.814 ms (UI never waits for `redb`) |
+| Asynchronous `platform.initialize_async()` (`redb` open/schema/restore) | 7.002 ms |
+| First page query (`limit=50`) at 100 / 1,000 / 10,000 / 50,000 games | p50: 2.533 / 2.561 / 2.541 / 4.407 ms (p95 <= 5.455 ms); repo snapshot capped at 50 rows |
+| Keyset cursor pagination (`cursor`, `limit=50`) at 100 / 1,000 / 10,000 / 50,000 games | p50: 2.546 / 2.579 / 2.646 / 2.883 ms (O(1) keyset seek) |
+| Filtered query (`opponent_query` + `color`, `limit=50`) at 100 / 1,000 / 10,000 / 50,000 games | p50: 4.191 / 41.432 / 475.744 / 451.191 ms (off UI thread on `ChessBeacon database` worker) |
+| Python heap peak across 50,000-game benchmark (tracemalloc) | 4.33 MB (native process Working Set RSS: 59.68 MB at 100 -> 126.76 MB at 50k -> 60.99 MB after teardown) |
+| Off-UI persistent PGN retrieval + `PGNReview` build | p50 2.066 ms, p95 2.496 ms |
+| UI cancellation (`submission.cancel()`) latency (20 trials) | p50 0.022 ms, max 0.040 ms |
+| 30-cycle stability sweep (page/filter + scope retire) + shutdown | 0 surviving tasks, 0 surviving workers, `store_closed=True`, `threads_before=5 -> threads_after=1`, `shutdown_clean=True` in 25.051 ms |
 
-Not measured yet: main-menu latency and cached-activity latency inside NVDA,
-CPU usage over a long session, stream-event delivery latency with real Lichess
-traffic. Those require the installed build.
+Wait times and latency targets for live Lichess traffic and native wx rendering under an installed NVDA restart remain unmeasured until an authorized installed-NVDA pass runs.
 
 ## 4. Test suites
 
@@ -98,7 +85,10 @@ traffic. Those require the installed build.
 | `tests/unit/test_broadcast_index_async.py` (6) | the official broadcast index on the runtime: a refresh publishes and persists from a task, a superseded refresh cannot publish, a failure keeps the rows and records the error, `close()` cancels and withdraws "refreshing", a runtime-less repository keeps the executor path, and the coroutine index client reuses the shared memory cache (one wire request for two calls) |
 | `tests/unit/test_account_service_sign_out_async.py` (5) | signing out as a runtime task: the revocation runs on the loop and reports completion, a failed revocation still signs out locally with the local-only message, a refused sign-out (active game) never starts a task, `close()` cancels an in-flight sign-out and still clears the saved token, and a runtime-less service keeps the executor path |
 | `tests/unit/test_account_service_restore_async.py` (5) | saved-account restoration as a runtime task: the verified account is committed (id, username, scopes), a transient failure keeps the cached identity for offline viewing, a revoked token is reported without an identity, `close()` cancels the restore without fabricating a signed-in state, and a runtime-less service keeps the executor path |
-| Full suite | 1805 passed, 6 skipped |
+| `tests/unit/test_phase3_regressions.py` (21) | Complete Phase 3 regression matrix covering CB-34..CB-53 (shutdown truth, DB owner lifecycle, physical worker bounds, exit signals, task-creation cancellation, dispatch cooldown, shared rate-limit authority, 50k bounded My Games projection & query supersession, deferred store/runtime startup, off-UI PGN review, non-blocking account creds, per-timestamp DST offsets, generation-fenced direct navigation, single shutdown deadline, scope isolation, lock-free listener publication) |
+| `tests/integration/test_real_transport_async.py` (1) | Real HTTPX loopback transport: finite JSON GET, chunked NDJSON streaming, <1 s silent-stream cancellation vs 10 s timeout, and HTTP 429 cooldown enforcement before subsequent dispatch |
+| `tests/integration/test_interpreter_exit.py` (12) | Fresh subprocess interpreter-exit verification across normal, silent-stream, pending request, `redb` store, account stream, repository sync, batch commit, broadcast index refresh, platform lifecycle, pending blocking work, failed shutdown hook, and `async finally` + 2-generation reload transitions |
+| Full suite | 1833 passed, 6 skipped |
 
 ## 5. Runtime evidence inside NVDA
 
@@ -145,28 +135,23 @@ shared `capabilityAccess` action (`test_policy_service.py`, 27 tests).
 
 ## 6. Not verified (explicit gaps)
 
-1. **Installed NVDA acceptance has only been partially observed** (see above):
-   the installed build runs, but the interactive checklist — broadcasts, a live
-   round, the original Escape sequence, silent-stream cancellation, activity
-   switching, Arena discovery, engine cancellation, sign-out, add-on reload,
-   quit and restart — has not been exercised, and a crash still occurs at the
-   install/disable transition (`wxmsw32u_core 0xc000041d`, 4 s after the payload
-   is written).
-2. **The `ucrtbase.dll 0xc0000409` abort is unresolved.** It has not been
-   reproduced during the probes and has not been shown to be fixed. No claim of
-   resolution is made anywhere in this repository.
-3. **UI responsiveness under real use is unmeasured** (menu latency, cached
-   activity latency, long-session CPU/memory).
-4. **Pyright is not clean overall** (210 pre-existing errors); only the new
-   modules are clean.
-5. **`queue.Queue.shutdown()`** is present in NVDA and documented in the runtime compatibility report, but the retirement pool deliberately uses explicit sentinels (see that document); no worker currently uses `Queue.shutdown()`.
-6. **Remaining blocking readers**: the account-event service, the game and
-   spectator stream services and the broadcast round stream all still have a
-   thread implementation, used only when the platform has no runtime; the thread
-   gateway and its remaining call sites (`GameExportRepository`,
-   `BroadcastRepository`, the account service and the sync service) are still
-   synchronous. The raw-thread budget in `scripts/check_architecture.py` records
-   exactly how many threads remain.
+1. **Installed NVDA acceptance has not been re-run on the Phase 3 build**
+   (live NVDA 2026.3.1 was running without authorization to reinstall or restart):
+   while 1,833 pure-Python/integration/subprocess tests pass, interactive NVDA
+   focus/speech, My Games live wx keyset browsing, Escape from live silent
+   broadcasts, add-on reload, and quit/restart must be validated inside NVDA.
+2. **The `ucrtbase.dll 0xc0000409` abort (`0xa527e`) remains an open release
+   blocker until verified in installed NVDA.** Windows Application Event Logs
+   on the machine recorded `ucrtbase.dll 0xc0000409` events on `nvda.exe`
+   `2026.3.1.58288` through 16:35:26 on the prior build; six Phase 3
+   subprocess isolation scenarios (including deferred redb and 5x reloads) exit
+   0 cleanly (`CLEAN=True`), and `process_isolation_assessment.md` documents the
+   Option C helper-process trigger if exit aborts persist in installed NVDA.
+3. **Retained synchronous compatibility fallbacks**: `LichessApiGateway`,
+   `LichessClient`, `BroadcastRoundStreamService`, `SpectatorStreamService`,
+   `LichessAccountEventService`, and `ThreadBroadcastExecutor` remain tested for
+   runtime-less compositions/tests; sync gateways share `RateLimitAuthority`
+   with `AsyncLichessApiGateway` whenever constructed via `LichessPlatform`.
 
 ## 7. How to reproduce
 

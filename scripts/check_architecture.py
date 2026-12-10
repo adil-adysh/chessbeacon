@@ -167,7 +167,7 @@ _RAW_THREAD_BUDGET: dict[str, int] = {
 	"accessible_lichess/ui/main_thread_watchdog.py": 1,
 	"accessible_lichess/ui/sound_player.py": 1,
 	"accessible_lichess/ui/spectator_dialogs.py": 5,
-	"accessible_lichess/ui/workspace_dialog.py": 9,
+	"accessible_lichess/ui/workspace_dialog.py": 8,
 
 }
 
@@ -911,6 +911,111 @@ def _runtime_sources(repo_root: Path) -> dict[str, str]:
 	}
 
 
+def check_process_safety_contracts(sources: Mapping[str, str]) -> list[ArchitectureViolation]:
+	"""Enforce Phase 3 NVDA process-safety and ownership invariants statically."""
+	violations: list[ArchitectureViolation] = []
+	for path, source in sorted(sources.items()):
+		normalized = _normalize_path(path)
+		if not normalized.startswith("addon/globalPlugins/accessibleLichess/"):
+			continue
+		is_ui = _is_ui_path(normalized) or normalized.endswith("/nvda_integration.py")
+		if is_ui:
+			for lineno, target in _import_targets(source, _module_name_for_path(normalized) or "", runtime_only=True):
+				if _is_under(target, ("redb", "sqlite3", "zoneinfo")) or (
+					target.endswith("PersistentLichessStore")
+					and not normalized.endswith("/nvda_integration.py")
+				):
+					violations.append(ArchitectureViolation(
+						"ui-native-db", normalized,
+						f"UI module must not import native database module {target!r}.",
+						lineno,
+					))
+			try:
+				tree = ast.parse(source)
+			except SyntaxError:
+				continue
+			for node in ast.walk(tree):
+				# Never synchronously wait on Futures / Tasks in UI handlers
+				if (
+					isinstance(node, ast.Call)
+					and isinstance(node.func, ast.Attribute)
+					and node.func.attr == "result"
+					and isinstance(node.func.value, ast.Name)
+					and ("future" in node.func.value.id.lower() or "submission" in node.func.value.id.lower())
+				):
+					violations.append(ArchitectureViolation(
+						"ui-blocking-future-wait", normalized,
+						"UI modules must not synchronously block on Future/Submission .result().",
+						node.lineno,
+					))
+
+	# Verify nvda_integration passes defer_store_open=True to LichessPlatform
+	nvda_path = "addon/globalPlugins/accessibleLichess/nvda_integration.py"
+	nvda_source = sources.get(nvda_path, "")
+	if nvda_source:
+		nvda_tree = ast.parse(nvda_source)
+		found_deferred = any(
+			isinstance(node, ast.Call)
+			and isinstance(node.func, ast.Name)
+			and node.func.id == "LichessPlatform"
+			and any(
+				kw.arg == "defer_store_open"
+				and isinstance(kw.value, ast.Constant)
+				and kw.value.value is True
+				for kw in node.keywords
+			)
+			for node in ast.walk(nvda_tree)
+		)
+		if not found_deferred:
+			violations.append(ArchitectureViolation(
+				"ui-deferred-store-open", nvda_path,
+				"GlobalPlugin must construct LichessPlatform with defer_store_open=True so redb initializes off NVDA's UI thread.",
+			))
+
+	# Verify repositories and MyGamesController never call listener(...) directly inside self._lock
+	for rel_path in (
+		"addon/globalPlugins/accessibleLichess/accessible_lichess/lichess/repositories.py",
+		"addon/globalPlugins/accessibleLichess/accessible_lichess/application/my_games.py",
+	):
+		src = sources.get(rel_path, "")
+		if not src:
+			continue
+		tree = ast.parse(src)
+		for node in ast.walk(tree):
+			if isinstance(node, ast.With) and node.items:
+				lock_src = ast.unparse(node.items[0].context_expr)
+				if "_lock" in lock_src:
+					for sub in ast.walk(node):
+						if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name) and sub.func.id == "listener":
+							violations.append(ArchitectureViolation(
+								"lock-held-listener", rel_path,
+								"Repository/controller must not invoke subscribers inside self._lock.",
+								sub.lineno,
+							))
+
+	# Verify OfficialBroadcastsDialog does not unconditionally poll refresh_account() on its 250ms timer
+	bcast_ui = "addon/globalPlugins/accessibleLichess/accessible_lichess/ui/broadcast_dialog.py"
+	bcast_src = sources.get(bcast_ui, "")
+	if bcast_src:
+		tree = ast.parse(bcast_src)
+		for node in ast.walk(tree):
+			if isinstance(node, ast.FunctionDef) and node.name == "_poll_round_stream":
+				for stmt in node.body:
+					for sub in ast.walk(stmt):
+						if (
+							isinstance(sub, ast.Call)
+							and isinstance(sub.func, ast.Attribute)
+							and sub.func.attr == "refresh_account"
+							and isinstance(stmt, ast.Assign)
+						):
+							violations.append(ArchitectureViolation(
+								"broadcast-account-polling", bcast_ui,
+								"_poll_round_stream must not unconditionally poll refresh_account() on the 250ms timer.",
+								sub.lineno,
+							))
+	return violations
+
+
 def main(argv: list[str] | None = None) -> int:
 	parser = argparse.ArgumentParser(description="Check ChessBeacon's enforced architecture boundaries.")
 	parser.add_argument("--base-ref", help="Compare vendored chess changes against this Git ref.")
@@ -920,6 +1025,7 @@ def main(argv: list[str] | None = None) -> int:
 	sources = _runtime_sources(repo_root)
 	violations = check_source_boundaries(sources)
 	violations.extend(check_concurrency_boundaries(sources))
+	violations.extend(check_process_safety_contracts(sources))
 	violations.extend(check_workspace_contracts(sources))
 	violations.extend(check_package_identity(repo_root))
 	try:

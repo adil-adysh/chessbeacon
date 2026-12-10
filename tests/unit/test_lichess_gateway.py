@@ -157,7 +157,8 @@ def test_gateway_shares_429_cooldown_across_public_and_authenticated_requests() 
 				RequestIdentity("GET", "/api/broadcast", auth_partition="public"),
 				raise_429,
 			)
-		assert gateway.cooldown_remaining_seconds() == pytest.approx(30.0)
+		# Official Lichess API rule: wait a full 60 seconds minimum on HTTP 429.
+		assert gateway.cooldown_remaining_seconds() == pytest.approx(60.0)
 
 		called = False
 
@@ -173,7 +174,7 @@ def test_gateway_shares_429_cooldown_across_public_and_authenticated_requests() 
 			)
 		assert called is False
 
-		now[0] += 31.0
+		now[0] += 61.0
 		assert gateway.cooldown_remaining_seconds() == 0.0
 		assert (
 			gateway.execute(
