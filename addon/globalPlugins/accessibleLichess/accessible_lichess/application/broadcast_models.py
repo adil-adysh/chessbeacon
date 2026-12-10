@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass
 from enum import Enum
@@ -172,7 +173,29 @@ class BroadcastGameSummary:
 	white_clock_centiseconds: int | None = None
 	black_clock_centiseconds: int | None = None
 	think_time_raw: int | float | str | None = None
+	last_move: str | None = None
 	metadata_completeness: MetadataCompleteness = MetadataCompleteness.PREVIEW
+
+	@property
+	def think_time_seconds(self) -> int | None:
+		"""The server's elapsed thinking time for the side to move, in whole seconds.
+
+		The round-detail JSON publishes ``thinkTime`` as the time the side to move has
+		spent on the current move; it advances once per second while the clocks in the
+		same response stay at their post-move values. Subtracting it from the side to
+		move's clock gives the live remaining time without guessing from arrival time.
+		"""
+		value = self.think_time_raw
+		if value is None or isinstance(value, bool):
+			return None
+		if isinstance(value, str):
+			try:
+				value = float(value)
+			except ValueError:
+				return None
+		if not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+			return None
+		return int(value)
 
 
 @dataclass(frozen=True)

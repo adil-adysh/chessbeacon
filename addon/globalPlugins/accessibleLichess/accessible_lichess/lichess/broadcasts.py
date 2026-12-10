@@ -176,6 +176,7 @@ def _parse_broadcast_game_summary(data: Any) -> BroadcastGameSummary:
 			and not isinstance(data.get("thinkTime"), bool)
 			else None
 		),
+		last_move=_optional_text(data.get("lastMove")),
 	)
 
 

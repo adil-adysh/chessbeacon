@@ -21,13 +21,13 @@ concurrency and Phase 3 stabilization work, and — just as importantly — what
 
 | Command | Result |
 | --- | --- |
-| `python -m pytest` | **1934 passed, 7 skipped** (28.07 s; includes 21 `test_phase3_regressions.py` + `test_real_transport_async.py` + 12 `test_interpreter_exit.py`; skipped are opt-in live Lichess tests + 1 in `test_board_workspace.py`) |
+| `python -m pytest` | **1936 passed, 7 skipped** (25.37 s; includes 21 `test_phase3_regressions.py` + `test_real_transport_async.py` + 12 `test_interpreter_exit.py`; skipped are opt-in live Lichess tests + 1 in `test_board_workspace.py`) |
 | `python -m ruff check addon/globalPlugins/accessibleLichess tests scripts` | All checks passed (0 errors) |
 | `python -m pyright addon/globalPlugins/accessibleLichess/accessible_lichess/application` | **0 errors, 0 warnings, 0 informations** (CI type-check gate) |
 | `python -m pyright addon/globalPlugins/accessibleLichess` | 254 errors, 3 warnings (missing NVDA/wx modules outside NVDA and pre-existing UI/core typing issues) |
 | `python scripts/check_architecture.py` | Architecture boundaries passed (includes Phase 3 UI/process-safety contracts) |
 | `python scripts/check_nvda_runtime_compatibility.py` | NVDA runtime compatibility check passed (`redb.pyd` x86_64 vs `C:\Program Files\NVDA`) |
-| `scons` | Built `accessibleLichess-0.1.0.nvda-addon` (3,692,391 bytes / 3.52 MiB) |
+| `scons` | Built `accessibleLichess-0.1.0.nvda-addon` (3,693,746 bytes / 3.52 MiB) |
 | `python scripts/validate_addon_package.py` | Validated `accessibleLichess-0.1.0.nvda-addon` |
 | Phase 3 scale benchmark + 30-cycle stability + 6 subprocess isolation experiments | Passed cleanly (see §3 and §4a) |
 | Live installed NVDA acceptance | Not run in this session (NVDA 2026.3.1 was running without authorization to reinstall/restart user's primary screen reader) |
@@ -88,7 +88,7 @@ Wait times and latency targets for live Lichess traffic and native wx rendering 
 | `tests/unit/test_phase3_regressions.py` (21) | Complete Phase 3 regression matrix covering CB-34..CB-53 (shutdown truth, DB owner lifecycle, physical worker bounds, exit signals, task-creation cancellation, dispatch cooldown, shared rate-limit authority, 50k bounded My Games projection & query supersession, deferred store/runtime startup, off-UI PGN review, non-blocking account creds, per-timestamp DST offsets, generation-fenced direct navigation, single shutdown deadline, scope isolation, lock-free listener publication) |
 | `tests/integration/test_real_transport_async.py` (1) | Real HTTPX loopback transport: finite JSON GET, chunked NDJSON streaming, <1 s silent-stream cancellation vs 10 s timeout, and HTTP 429 cooldown enforcement before subsequent dispatch |
 | `tests/integration/test_interpreter_exit.py` (12) | Fresh subprocess interpreter-exit verification across normal, silent-stream, pending request, `redb` store, account stream, repository sync, batch commit, broadcast index refresh, platform lifecycle, pending blocking work, failed shutdown hook, and `async finally` + 2-generation reload transitions |
-| Full suite | 1934 passed, 7 skipped |
+| Full suite | 1936 passed, 7 skipped |
 
 ## 5. Runtime evidence inside NVDA
 
@@ -466,10 +466,38 @@ tests (`test_the_live_clock_label_ticks_even_when_the_view_is_pinned_at_the_late
 position. Specs updated in `clock_synchronization.md` and
 `lichess_streaming_behavior.md`.
 
+### The clock must use the event's own time, not arrival time (2026-12-10, 22:10 session)
+
+The user rejected anchoring the broadcast countdown on when the PGN update arrived.
+The primary clock event is the round-detail payload, and it carries the server's
+own timing:
+
+| Field | Observed behaviour |
+| --- | --- |
+| `players[*].clock` (centiseconds) | The post-move remaining time; unchanged while the side to move thinks (White 2,633,000 ms, Black 2,060,000 ms) |
+| `thinkTime` | The side-to-move's elapsed thinking time in seconds; advanced 27 → 33 → 39 → 44 → 49 → 55 over 28 s while the clocks and position stayed fixed |
+| `lastMove` | The move the payload describes, used to reject a stale response |
+
+So the live remaining time is `clock - thinkTime`, and the app now refreshes the
+round-detail payload about every 15 s while a watched round has a live game. The
+PGN annotation stays the anchor on each move, and a detail payload whose last move
+is older than the confirmed position is ignored so it cannot roll the clock back.
+
+Verified live in-process against round `S4C6oJ1k` while the game was at 55 plies,
+Black to move, with `thinkTime=281`: applying the real round-detail payload moved
+White from 2,633,000 ms to 2,352,000 ms, exactly `clock - thinkTime`, and five
+seconds later the local reading was 2,347,000 ms; Black stayed at 2,060,000 ms.
+
+Tests: `test_round_detail_think_time_anchors_the_live_clock` and
+`test_a_stale_round_detail_summary_does_not_roll_the_clock_back` in
+`test_broadcast_round_session.py`; the summary model gained `last_move` and a typed
+`think_time_seconds`, with the persistent-store round-trip updated. `1936 passed,
+7 skipped`, Ruff clean, architecture check passed, package rebuilt (3,693,746 bytes) and validated.
+
 ## 6. Not verified (explicit gaps)
 1. **Installed NVDA acceptance has not been re-run on the Phase 3 build**
    (live NVDA 2026.3.1 was running without authorization to reinstall or restart):
-   while 1,934 pure-Python/integration/subprocess tests pass, interactive NVDA
+   while 1,936 pure-Python/integration/subprocess tests pass, interactive NVDA
    focus/speech, My Games live wx keyset browsing, Escape from live silent
    broadcasts, add-on reload, and quit/restart must be validated inside NVDA.
 2. **The `ucrtbase.dll 0xc0000409` abort (`0xa527e`) remains an open release

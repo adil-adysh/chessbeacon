@@ -3,6 +3,11 @@ from __future__ import annotations
 from dataclasses import dataclass, field, replace
 from types import SimpleNamespace
 
+from globalPlugins.accessibleLichess.accessible_lichess.application.broadcast_models import (
+	BroadcastGameSummary,
+	BroadcastRound,
+	BroadcastRoundDetails,
+)
 from globalPlugins.accessibleLichess.accessible_lichess.application.clock_models import (
 	ClockFreshness,
 	ClockSource,
@@ -203,6 +208,101 @@ def test_a_paused_side_clock_change_does_not_restart_the_running_countdown() -> 
 	assert reading.white_ms == 990_000
 	assert reading.black_ms == 490_000
 
+
+
+def test_round_detail_think_time_anchors_the_live_clock() -> None:
+	now = [10.0]
+	services: list[FakeService] = []
+	executor = FakeExecutor()
+	scheduler = FakeScheduler()
+	requested: list[str] = []
+
+	def details_loader(_client, _account_id, round_id):
+		requested.append(round_id)
+		return BroadcastRoundDetails(
+			BroadcastRound("round001", "Round", "round001", "https://lichess.org/broadcast/x", True),
+			(
+				BroadcastGameSummary(
+					"game0001",
+					white_clock_centiseconds=100_000,
+					black_clock_centiseconds=50_000,
+					think_time_raw=120,
+					last_move="e2e4",
+				),
+			),
+		)
+
+	session = BroadcastRoundSession(
+		lambda client, round_id: _new_service(services, client, round_id),
+		details_loader=details_loader,
+		executor=executor,
+		scheduler=scheduler,
+		clock=lambda: now[0],
+	)
+	session.open_round(object(), "round001")
+	game = replace(
+		make_game("game0001", ("e2e4",)),
+		white_clock_centiseconds=100_000,
+		black_clock_centiseconds=50_000,
+	)
+	session.apply_stream_events((SimpleNamespace(kind="game", game=game),), generation=1)
+	assert session.clock_reading("game0001").black_ms == 500_000
+
+	scheduler.fire()
+	executor.run_next()
+
+	assert requested == ["round001"]
+	reading = session.clock_reading("game0001")
+	assert reading.active_color == "black"
+	# Black's clock is the post-move value minus the server's elapsed think time,
+	# not minus the local time since the PGN update arrived.
+	assert reading.white_ms == 1_000_000
+	assert reading.black_ms == 380_000
+	assert reading.freshness is ClockFreshness.ESTIMATED
+
+
+def test_a_stale_round_detail_summary_does_not_roll_the_clock_back() -> None:
+	now = [10.0]
+	services: list[FakeService] = []
+	executor = FakeExecutor()
+	scheduler = FakeScheduler()
+
+	def details_loader(_client, _account_id, _round_id):
+		return BroadcastRoundDetails(
+			BroadcastRound("round001", "Round", "round001", "https://lichess.org/broadcast/x", True),
+			(
+				BroadcastGameSummary(
+					"game0001",
+					white_clock_centiseconds=99_000,
+					black_clock_centiseconds=48_000,
+					think_time_raw=30,
+					last_move="e2e4",
+				),
+			),
+		)
+
+	session = BroadcastRoundSession(
+		lambda client, round_id: _new_service(services, client, round_id),
+		details_loader=details_loader,
+		executor=executor,
+		scheduler=scheduler,
+		clock=lambda: now[0],
+	)
+	session.open_round(object(), "round001")
+	game = replace(
+		make_game("game0001", ("e2e4", "e7e5")),
+		white_clock_centiseconds=99_000,
+		black_clock_centiseconds=48_000,
+	)
+	session.apply_stream_events((SimpleNamespace(kind="game", game=game),), generation=1)
+
+	scheduler.fire()
+	executor.run_next()
+
+	# The detail payload still describes ply 1 while the stream already has ply 2.
+	reading = session.clock_reading("game0001")
+	assert reading.active_color == "black"
+	assert reading.black_ms == 480_000
 
 
 def test_other_broadcast_game_update_does_not_reset_selected_clock() -> None:

@@ -833,9 +833,17 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 				discovery = authenticated_discovery_factory(client, account_id)
 				return discovery.get_round_pgn(round_id, force_refresh=True)
 
+			def load_round_details(client, account_id, round_id):
+				# The round-detail payload carries the server's own elapsed think time
+				# for the side to move, which anchors the broadcast clock without
+				# guessing from the local arrival time of a PGN update.
+				discovery = authenticated_discovery_factory(client, account_id)
+				return discovery.get_round(round_id, force_refresh=True)
+
 			round_session = BroadcastRoundSession(
 				_broadcast_stream_factory(platform),
 				pgn_loader=load_confirmed_round,
+				details_loader=load_round_details,
 				executor=executor,
 			)
 			account_port = _BroadcastAccountPortAdapter(platform.account_service)

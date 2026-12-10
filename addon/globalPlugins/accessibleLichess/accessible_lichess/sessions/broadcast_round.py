@@ -10,7 +10,12 @@ from time import monotonic
 from types import MappingProxyType
 from typing import Protocol
 
-from ..application.broadcast_models import BroadcastGame, classify_broadcast_update
+from ..application.broadcast_models import (
+	BroadcastGame,
+	BroadcastGameSummary,
+	BroadcastRoundDetails,
+	classify_broadcast_update,
+)
 from ..application.clock_models import ClockFreshness, ClockMeasurement, ClockSource
 from ..application.synchronized_clock import SynchronizedClock
 
@@ -63,6 +68,8 @@ class BroadcastRoundSession:
 		service_factory: Callable[[object, str], RoundStreamService],
 		*,
 		pgn_loader: Callable[[object, str | None, str], tuple[BroadcastGame, ...]] | None = None,
+		details_loader: Callable[[object, str | None, str], BroadcastRoundDetails] | None = None,
+		details_interval: float = 15.0,
 		executor: BroadcastExecutor | None = None,
 		scheduler: Callable[[float, Callable[[], None]], ScheduledCall] | None = None,
 		clock: Callable[[], float] = monotonic,
@@ -70,6 +77,10 @@ class BroadcastRoundSession:
 	):
 		self._service_factory = service_factory
 		self._pgn_loader = pgn_loader
+		self._details_loader = details_loader
+		self._details_interval = max(1.0, details_interval)
+		self._detail_timer: ScheduledCall | None = None
+		self._detail_in_flight = False
 		self._executor = executor
 		self._scheduler = scheduler or _schedule_timer
 		self._clock = clock
@@ -149,6 +160,7 @@ class BroadcastRoundSession:
 			self._revision = 0
 			self._games.clear()
 			self._clocks.clear()
+			self._cancel_detail_refresh_locked()
 			self._reset_corrections_locked()
 			self._clear_correction_lineage_locked()
 			self._state = BroadcastRoundConnectionState.CONNECTING
@@ -159,6 +171,8 @@ class BroadcastRoundSession:
 		if previous is not None:
 			previous.close(join_timeout=0)
 		self._start_service(client, round_id, generation)
+		with self._lock:
+			self._arm_detail_refresh_locked(0.0)
 		return generation
 
 	def retry(self, client: object | None = None) -> bool:
@@ -181,6 +195,7 @@ class BroadcastRoundSession:
 			pending_by_id.update(self._pending_corrections)
 			pending = tuple(pending_by_id.values())
 			last_resync_at = self._last_resync_at
+			self._cancel_detail_refresh_locked()
 			self._reset_corrections_locked()
 			self._pending_corrections = {game.game_id: (serial, game) for serial, game in pending}
 			self._last_resync_at = last_resync_at
@@ -243,6 +258,7 @@ class BroadcastRoundSession:
 			self._revision = 0
 			self._games.clear()
 			self._clocks.clear()
+			self._cancel_detail_refresh_locked()
 			self._reset_corrections_locked()
 			self._clear_correction_lineage_locked()
 			self._state = BroadcastRoundConnectionState.INACTIVE
@@ -350,6 +366,7 @@ class BroadcastRoundSession:
 			self._client = None
 			self._account_id = None
 			self._generation += 1
+			self._cancel_detail_refresh_locked()
 			self._reset_corrections_locked()
 			self._clear_correction_lineage_locked()
 			self._state = BroadcastRoundConnectionState.CLOSED
@@ -518,6 +535,152 @@ class BroadcastRoundSession:
 		for clock in self._clocks.values():
 			clock.close()
 
+	def _cancel_detail_refresh_locked(self) -> None:
+		timer = self._detail_timer
+		self._detail_timer = None
+		self._detail_in_flight = False
+		if timer is None:
+			return
+		cancel = getattr(timer, "cancel", None)
+		if cancel is not None:
+			cancel()
+			return
+		cancel_scheduled = getattr(self._scheduler, "cancel", None)
+		if cancel_scheduled is not None:
+			cancel_scheduled(timer)
+
+	def _has_live_clock_games_locked(self) -> bool:
+		for game in self._games.values():
+			if getattr(game, "result", None) not in (None, "*"):
+				continue
+			if getattr(game, "white_clock_centiseconds", None) is None and getattr(
+				game, "black_clock_centiseconds", None
+			) is None:
+				continue
+			return True
+		return False
+
+	def _arm_detail_refresh_locked(self, delay: float) -> None:
+		"""Schedule the next round-detail clock read, which supplies server think time."""
+		if (
+			self._details_loader is None
+			or self._executor is None
+			or self._detail_in_flight
+			or self._detail_timer is not None
+			or self._state in {BroadcastRoundConnectionState.CLOSED, BroadcastRoundConnectionState.INACTIVE}
+			or not self._has_live_clock_games_locked()
+		):
+			return
+		generation = self._generation
+		schedule = getattr(self._scheduler, "schedule", self._scheduler)
+		self._detail_timer = schedule(max(0.0, delay), lambda: self._begin_detail_refresh(generation))
+
+	def _begin_detail_refresh(self, generation: int) -> None:
+		with self._lock:
+			self._detail_timer = None
+			if (
+				generation != self._generation
+				or self._detail_in_flight
+				or self._state in {BroadcastRoundConnectionState.CLOSED, BroadcastRoundConnectionState.INACTIVE}
+				or not self._has_live_clock_games_locked()
+				or self._client is None
+				or self._round_id is None
+				or self._executor is None
+				or self._details_loader is None
+			):
+				return
+			client, account_id, round_id = self._client, self._account_id, self._round_id
+			loader, executor = self._details_loader, self._executor
+			self._detail_in_flight = True
+
+		def load_details() -> object:
+			return loader(client, account_id, round_id)
+
+		executor.submit(
+			load_details,
+			lambda details, error: self._finish_detail_refresh(generation, details, error),
+		)
+
+	def _finish_detail_refresh(self, generation: int, details: object, error: Exception | None) -> None:
+		with self._lock:
+			if generation != self._generation or self._state in {
+				BroadcastRoundConnectionState.CLOSED,
+				BroadcastRoundConnectionState.INACTIVE,
+			}:
+				return
+			self._detail_in_flight = False
+			changed = False
+			if error is None and isinstance(details, BroadcastRoundDetails):
+				changed = self._apply_round_details_locked(details)
+			self._arm_detail_refresh_locked(self._details_interval)
+			snapshot = self._publish_locked() if changed else None
+		if snapshot is not None:
+			self._notify(snapshot)
+
+	def _apply_round_details_locked(self, details: BroadcastRoundDetails) -> bool:
+		"""Re-anchor live broadcast clocks from the server's own elapsed think time."""
+		changed = False
+		for summary in details.games:
+			if not isinstance(summary, BroadcastGameSummary):
+				continue
+			game = self._games.get(summary.game_id)
+			if not isinstance(game, BroadcastGame) or game.result not in (None, "*"):
+				continue
+			think = summary.think_time_seconds
+			if think is None:
+				continue
+			# A stale detail response must never roll the clock back to an earlier move.
+			if game.uci_moves and summary.last_move != game.uci_moves[-1]:
+				continue
+			white_ms = (
+				summary.white_clock_centiseconds * 10
+				if summary.white_clock_centiseconds is not None
+				else None
+			)
+			black_ms = (
+				summary.black_clock_centiseconds * 10
+				if summary.black_clock_centiseconds is not None
+				else None
+			)
+			turn = getattr(game, "fen", "").split()[1:2]
+			active_color = "white" if turn == ["w"] else "black" if turn == ["b"] else None
+			if active_color is None:
+				continue
+			active_ms = white_ms if active_color == "white" else black_ms
+			if active_ms is None:
+				continue
+			elapsed_ms = think * 1000
+			if active_color == "white":
+				white_ms = max(0, active_ms - elapsed_ms)
+			else:
+				black_ms = max(0, active_ms - elapsed_ms)
+			clock = self._clocks.get(summary.game_id)
+			if clock is None:
+				clock = self._clocks[summary.game_id] = SynchronizedClock(monotonic=self._clock)
+			measurement_id = (
+				f"{summary.game_id}:details:"
+				f"{game.uci_moves[-1] if game.uci_moves else '-'}:"
+				f"{summary.white_clock_centiseconds}:{summary.black_clock_centiseconds}:{think}"
+			)
+			if clock.synchronize(
+				ClockMeasurement(
+					game_id=summary.game_id,
+					white_ms=white_ms,
+					black_ms=black_ms,
+					active_color=active_color,
+					revision=self._revision,
+					measurement_id=measurement_id,
+					received_at=self._clock(),
+					running=True,
+					source=ClockSource.OFFICIAL_BROADCAST,
+					freshness=ClockFreshness.ESTIMATED,
+					history_ply=len(game.uci_moves),
+					precision_ms=10,
+				)
+			):
+				changed = True
+		return changed
+
 	def _record_correction_locked(self, game: BroadcastGame) -> None:
 		self._correction_serial += 1
 		self._pending_corrections[game.game_id] = (self._correction_serial, game)
@@ -653,6 +816,7 @@ class BroadcastRoundSession:
 				self._notify(snapshot)
 
 	def _publish_locked(self) -> BroadcastRoundSnapshot:
+		self._arm_detail_refresh_locked(self._details_interval)
 		return BroadcastRoundSnapshot(
 			self._round_id,
 			self._generation,
