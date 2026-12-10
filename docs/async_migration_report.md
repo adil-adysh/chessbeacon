@@ -144,7 +144,7 @@ Still to migrate (see §3 for the per-site table):
   `account_service.py`, `games.py`, `challenges.py`, `broadcasts.py`): each is a
   synchronous method whose caller is still an executor worker, so they move to
   `AsyncLichessApiGateway.execute` together with their repository/sync scopes;
-* `lichess/sync_service.py` orchestration, and the session close paths;
+* the session close paths;
 * `GameExportRepository` for the remaining consumer: *save PGN* still calls the
   synchronous method from the dialog's generic `_run_online_action` worker, where
   the download and the local file write are one bounded action. The
@@ -226,6 +226,34 @@ wx.CallAfter(apply_snapshot) <--publish-- immutable snapshot / event
   `application.lifecycle` and logs a degraded outcome, with stacks, if anything
   survives.
 
+### 2.1 Where `TaskGroup` is used, and where a scope is a different shape
+
+`asyncio.TaskGroup` is used where children share one lifetime and one failure
+domain: `AsyncLichessApiGateway._supervise` owns the sender queue and its
+`max_concurrent_finite` worker coroutines as named children of one group, so a
+scheduler failure cancels its workers and the group's exit awaits them (§19).
+
+The synchronization coordinator deliberately does **not** wrap its fan-out in a
+`TaskGroup`. `warm_up_startup()` and `schedule_account_sync()` start three
+independent, idempotent refreshes (authoritative active games, challenges,
+recent completed games). Each one is already a scope of its own: a generation
+and account fence, an in-flight flag that refuses a re-entrant pass, its own
+cancellation handle and its own completion path. A `TaskGroup` would make an
+*unexpected* failure in one repository cancel the other two, which is exactly
+what §12 of the brief forbids for account-event monitoring and ongoing-game
+tracking: a temporary broadcast or challenge failure must not stop the
+authoritative active-game reconciliation that fair play depends on. The
+coordinator therefore keeps that isolation explicit and documents it rather than
+borrowing a scope that would tighten coupling between unrelated services.
+
+What the coordinator *does* own is its own work: clearing the downloaded cache
+used to run a `redb` transaction inside a menu command on NVDA's UI thread.
+`clear_downloaded_data_async()` performs only the store call on the owned
+database context and then invalidates the in-memory caches on the loop, and
+`submit_clear_downloaded_data()` runs it as a named runtime task whose
+completion carries the count or the error. The synchronous method remains the
+no-runtime fallback.
+
 ## 3. Inventory
 
 ### Migrated to the runtime or tracked by the lifecycle registry
@@ -264,18 +292,20 @@ genuinely open is the short list at the end of this section.
 | `lichess/broadcast_stream.py::BroadcastRoundStreamService` | official broadcast round PGN stream (the original Escape freeze) | daemon thread + blocking PGN read + retirement of the response close | `lichess/async_streams.AsyncBroadcastRoundStreamService`: one runtime task, `AsyncStreamRunner`, shared `BroadcastPgnFramer`; the plugin uses it whenever a runtime and async transport exist | `task.cancel()` from `close(join_timeout=0)` | cancelled within the runtime deadline; the response closes inside the coroutine |
 | `lichess/spectator_stream.py` | public spectator game stream | daemon thread + blocking read | `lichess/async_streams.AsyncSpectatorStreamService`: the platform creates it when a runtime and async transport exist (`platform.spectator_stream`), and `WatchLiveDialog` injects that factory into the game viewer; the thread service remains as the no-runtime fallback | `task.cancel()` from a non-blocking `close()` | cancelled within the runtime deadline; the response closes inside the coroutine |
 | `lichess/gateway.py` call sites: `repositories.py`, `account_service.py`, `game_history.py`, `games.py`, `challenges.py`, `broadcasts.py`, `tournament_watch.py` | finite API reads and mutations | synchronous methods executed on executor worker threads calling `LichessApiGateway.execute` | async methods on runtime tasks calling `AsyncLichessApiGateway.execute`; cache-first snapshots and dataset policies stay unchanged. Every repository (challenges, active games, Arena, completed games, PGN export, broadcast index), both account operations (restore, sign-out) and the five broadcast discovery reads are migrated; the sync-service orchestration follows the same pattern |
-| `lichess/sync_service.py` | warm-up and account sync orchestration | callbacks + worker threads | task scopes: public-data scope, account scope |
+| `lichess/sync_service.py` | warm-up and account sync orchestration, cache clearing | callbacks + worker threads; the cache clear ran a `redb` transaction on the UI thread | the fan-out starts three independent repository scopes on purpose (see §2.1: a `TaskGroup` would let one transient failure cancel the authoritative active-game reconciliation); each target is a runtime task with its own fence and cancellation. The cache clear is a named runtime task whose store call runs on the owned database context (`clear_downloaded_data_async`, `submit_clear_downloaded_data`) | `submission.cancel()` / the runtime's root scope; the cache clear also closes admission with the rest |
 | `sessions/broadcast_round.py`, `sessions/spectator.py` | round/spectator lifetime | close-on-thread | activity task scope |
 | `ui/*` (~20 `threading.Thread` sites) | dialog-local jobs | one thread per job | `runtime.submit` where the work is network/IO; keep synchronous only for short local work |
 | `ui/sound_player.py` | audio scheduling | daemon thread + queue | retained dedicated worker (native audio ownership) |
 | `engine/service.py`, `engine/exploration.py` | UCI I/O, analysis timers | `ThreadPoolExecutor(1)` + `threading.Timer` | retained: the engine is a subprocess with blocking pipes, and an asyncio rewrite would move a third-party library (`python-chess` ``SimpleEngine``) onto our loop for no responsiveness gain (see §5) |
 | `lichess/auth.py` callback server | OAuth callback | local HTTP server thread | retained by decision (see §5): a synchronous loopback server with a bounded timeout, already off the UI thread |
 
-Still genuinely open: `sync_service` task scopes, the retirement pool (it
-disappears once every reader is a coroutine), *save PGN*'s remaining
-download-and-write action, and the installed-NVDA acceptance pass. The broadcast
-browser's discovery reads are no longer on this list: all five now run as runtime
-tasks through the coroutine client (see §3 and §7).
+Still genuinely open: the retirement pool (it disappears once every reader is a
+coroutine), *save PGN*'s remaining download-and-write action, and the
+installed-NVDA acceptance pass. The broadcast browser's discovery reads are no
+longer on this list: all five now run as runtime tasks through the coroutine
+client (see §3 and §7). The synchronization coordinator's shape is now settled
+and documented in §2.1: its account fan-out stays independent by design, and its
+cache clear moved off the UI thread.
 
 ## 4. Shutdown guarantees
 
@@ -454,6 +484,13 @@ the concurrency migration, and it must not be reported as clean.
   cancels pending reads, a completed-round PGN load returns its games, the export
   writes its file and refuses to write on an empty round, and both fallback
   reasons (no runtime, no credential) report that the browser cannot submit.
+* `tests/unit/test_sync_service_clear_cache_async.py` (5) — clearing the
+  downloaded cache as a runtime task: the `redb` call runs on the owned
+  `ChessBeacon database` thread (never the loop or the caller), the in-memory
+  caches are invalidated on the loop afterwards, a game-library clear also
+  invalidates the history, a store failure reaches the completion without
+  discarding usable memory, the synchronous fallback still answers inline, and a
+  submission refused by shutdown reports that the caller must fall back.
 * `tests/unit/test_stream_interrupt.py` (4), `tests/unit/test_main_thread_watchdog.py`
   (5) — the original freeze and the watchdog regressions.
 
@@ -479,7 +516,7 @@ property were removed; it never means "the code looks right".
 | 2 | Selected runtime works inside the supported NVDA environment | **partially met** | the probe ran inside the NVDA process (`docs/nvda_runtime_compatibility.md` §3: module availability, TaskGroup, timeout, loopback HTTP, chunked NDJSON, 0.6 ms silent-stream cancel, clean loop exit). The *add-on* has not been reinstalled and re-verified inside NVDA |
 | 3 | Most network operations use genuinely asynchronous I/O | **met** | transport, clients, scheduler, four long-lived streams, Arena discovery, every repository, account restore/sign-out, and all five broadcast discovery reads (details, PGN, search, index); the thread gateway, urllib and the browser's thread executor remain only as no-runtime fallbacks |
 | 4 | Long-lived streaming needs no managed blocking reader threads | **met in production** | every stream service is created as a runtime task by `LichessPlatform`; the thread implementations are reachable only without a runtime |
-| 5 | Application, account and activity tasks have structured ownership | **met** | `ApplicationRuntime` admission/ownership/generations, `Submission.cancel`, activity closes (`close()` on each service), account session generations |
+| 5 | Application, account and activity tasks have structured ownership | **met** | `ApplicationRuntime` admission/ownership/generations, `Submission.cancel`, per-service cancellation (`close()` on every repository, stream, controller and the sync coordinator), and `asyncio.TaskGroup` where children share one lifetime (the request scheduler's workers). §2.1 records where a scope is deliberately a fan-out of independent fences instead |
 | 6 | Stream cancellation stays responsive | **met** | 0.4–0.9 ms measured cancellation of a silent stream (loopback); 0.6 ms measured inside NVDA |
 | 7 | Resource cleanup is context-managed where appropriate | **met** | `aclosing` around every stream, async shutdown hooks in reverse dependency order, `AsyncExitStack`-style ordering documented in `docs/async_runtime_architecture.md` |
 | 8 | Background retry operations terminate correctly | **met** | retry lives inside `AsyncStreamRunner` as `asyncio.sleep`; cancelling the task cancels the delay (test + exit test) |

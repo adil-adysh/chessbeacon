@@ -3208,8 +3208,18 @@ class ChessDialog(wx.Dialog):
 				return
 		finally:
 			dialog.Destroy()
-		removed = self._platform_for_cache.sync_service.clear_downloaded_data(include_game_library=False)
-		self._announce(f"Cleared {removed} cached Lichess entries.")
+		sync_service = self._platform_for_cache.sync_service
+
+		def complete(removed: int | None, error: Exception | None) -> None:
+			if error is not None:
+				self._announce(f"The cached Lichess data could not be cleared: {error}")
+				return
+			self._announce(f"Cleared {removed} cached Lichess entries.")
+
+		# The clear is one redb transaction, so it runs as a runtime task on the
+		# owned database context; the inline call is the no-runtime fallback.
+		if sync_service.submit_clear_downloaded_data(complete) is None:
+			complete(sync_service.clear_downloaded_data(include_game_library=False), None)
 
 	def _refresh_engine_controls_from_store(self) -> None:
 		if not hasattr(self, "engine_path"):

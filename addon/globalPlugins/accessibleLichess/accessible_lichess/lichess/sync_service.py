@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import threading
 from collections.abc import Callable
@@ -16,7 +17,7 @@ from ..application.lichess_platform import (
 	PlatformMetricsSnapshot,
 	RequestPriority,
 )
-from ..application.runtime import ApplicationRuntime
+from ..application.runtime import ApplicationRuntime, Submission
 from ..policies.service import PolicyService
 from .account_service import LichessAccountService
 from .async_client import AsyncAuthenticatedLichessClient, AsyncLichessClient
@@ -75,6 +76,9 @@ class LichessSynchronizationService:
 		game_exports: GameExportRepository,
 		arena: ArenaRepository,
 		broadcasts: BroadcastRepository,
+		runtime: ApplicationRuntime | None = None,
+		dispatch: Callable[[Callable[[], None]], None] | None = None,
+		blocking: BlockingContexts = EMPTY_CONTEXTS,
 	) -> None:
 		self._account = account_service
 		self._store = store
@@ -86,6 +90,9 @@ class LichessSynchronizationService:
 		self._game_exports = game_exports
 		self._arena = arena
 		self._broadcasts = broadcasts
+		self._runtime = runtime
+		self._dispatch = dispatch
+		self._blocking = blocking
 		self._lock = threading.RLock()
 		self._closed = False
 		self._warmed_up = False
@@ -128,13 +135,60 @@ class LichessSynchronizationService:
 	def clear_downloaded_data(self, *, include_game_library: bool = False) -> int:
 		"""Clear disposable API cache (and optionally downloaded game history) without relaxing policy."""
 		removed = self._store.clear_downloaded_data(include_game_library=include_game_library)
+		self._invalidate_after_clear(include_game_library)
+		return removed
+
+	async def clear_downloaded_data_async(self, *, include_game_library: bool = False) -> int:
+		"""Clear the same data without a native transaction on the caller's thread.
+
+		The store call is one bounded redb transaction, so it runs on the owned
+		database context; the in-memory invalidation is cheap state work and stays
+		on the loop, where the repository snapshots are published.
+		"""
+		removed = await self._blocking.run_database(
+			self._store.clear_downloaded_data,
+			include_game_library=include_game_library,
+		)
+		self._invalidate_after_clear(include_game_library)
+		return removed
+
+	def submit_clear_downloaded_data(
+		self,
+		complete: Callable[[int | None, Exception | None], None],
+		*,
+		include_game_library: bool = False,
+	) -> Submission | None:
+		"""Clear the cache as a runtime task; None means the caller must do it inline."""
+		runtime = self._runtime
+		dispatch = self._dispatch
+		if runtime is None or dispatch is None:
+			return None
+
+		async def run() -> None:
+			try:
+				removed = await self.clear_downloaded_data_async(
+					include_game_library=include_game_library
+				)
+			except asyncio.CancelledError:
+				raise
+			except Exception as error:  # noqa: BLE001 - the completion reports it
+				dispatch(lambda error=error: complete(None, error))
+				return
+			dispatch(lambda removed=removed: complete(removed, None))
+
+		return runtime.submit_quietly(
+			run,
+			name="ChessBeaconClearDownloadedData",
+			owner="lichess.sync_service",
+		)
+
+	def _invalidate_after_clear(self, include_game_library: bool) -> None:
 		self._memory.clear()
 		self._game_exports.invalidate_memory()
 		self._arena.invalidate_after_clear()
 		self._broadcasts.invalidate_after_clear()
 		if include_game_library:
 			self._completed_games.invalidate()
-		return removed
 
 	def metrics(self) -> PlatformMetricsSnapshot:
 		hits, misses, stale_hits = self._memory.stats()
@@ -437,6 +491,9 @@ class LichessPlatform:
 			game_exports=self.game_exports,
 			arena=self.arena,
 			broadcasts=self.broadcasts,
+			runtime=runtime,
+			dispatch=dispatch,
+			blocking=self.blocking,
 		)
 
 	def async_broadcast_discovery(
