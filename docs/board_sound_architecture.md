@@ -4,7 +4,7 @@
 
 Validated `MoveRecord` facts feed one pure planner. It selects one cue using capture, check, promotion, castling, then ordinary-move precedence. This uses python-chess-backed move facts, including en passant, and never parses speech strings. Origins distinguish live confirmed moves, offline moves, engine moves, hypothetical moves, history, variations, catch-up, results and alerts.
 
-`SoundFeedbackService` applies the shared `SoundPreferencesStore`, maps stable move identities to events, and routes them through `SoundCoordinator`. The coordinator keeps a bounded 512-event deduplication window scoped by workspace. Reconnection catch-up plays at most the newest move; opening a position does not replay its history. A pinned spectator view suppresses live move sounds. Result and low-time cues each honor their own preference. Speech and sound settings are independent.
+`SoundFeedbackService` applies the shared `SoundPreferencesStore`, maps stable move identities to events, and routes them through `SoundCoordinator`. The coordinator keeps a bounded 512-event deduplication window scoped by workspace. Reconnection catch-up plays at most the newest move; opening a position does not replay its history. In View, plain history review is quiet. An open engine preview still plays the normal cue for a confirmed live move, including the latest cue from a catch-up batch. The separate engine-line sound setting applies to stepping through the hypothetical line. Result and low-time cues each honor their own preference. Speech and sound settings are independent.
 
 ## Audio backend and assets
 

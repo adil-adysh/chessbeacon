@@ -4,12 +4,17 @@ from __future__ import annotations
 
 import sys
 
-from globalPlugins.accessibleLichess.accessible_lichess.lichess.broadcasts import parse_broadcast_pgn
+import pytest
+from globalPlugins.accessibleLichess.accessible_lichess.lichess.broadcasts import (
+	parse_broadcast_pgn,
+	parse_broadcast_round_details,
+)
 from globalPlugins.accessibleLichess.accessible_lichess.lichess.spectator_stream import SpectatorSession
 from globalPlugins.accessibleLichess.accessible_lichess.sessions.broadcast_round import BroadcastRoundSession
 from globalPlugins.accessibleLichess.accessible_lichess.sessions.spectator import SpectatorCursor
 
 from tests.unit.test_broadcast_retry import _ensure_fake_wx_and_nvda
+from tests.unit.test_broadcast_round_session import FakeExecutor, FakeScheduler, _championship_game
 
 _ensure_fake_wx_and_nvda()
 
@@ -140,3 +145,138 @@ def test_reconciliation_does_nothing_when_the_dialog_already_has_the_latest(monk
 	assert dialog._last_snapshot.revision == game.revision
 	assert renders == []
 	assert dialog.spoken == []
+
+
+@pytest.mark.parametrize("reviewing_history", [False, True])
+def test_recovered_broadcast_moves_and_server_clock_reach_the_viewer(monkeypatch, reviewing_history):
+	monkeypatch.setitem(sys.modules, "config", type("Config", (), {"conf": {}})())
+	first = _game("1. e4 {[%clk 0:05:00]} e5 {[%clk 0:04:30]}", revision=1)
+	latest = _game("1. e4 {[%clk 0:05:00]} e5 {[%clk 0:04:30]} 2. Nf3 {[%clk 0:04:55]}", revision=2)
+	details = parse_broadcast_round_details({
+		"round": {"id": "round001", "name": "Round", "url": URL},
+		"games": [{
+			"id": "game0001", "status": "*", "fen": latest.fen, "lastMove": "g1f3",
+			"players": [{"clock": 29_500}, {"clock": 25_000}], "thinkTime": 22,
+		}],
+	})
+	now = [10.0]
+	executor, scheduler = FakeExecutor(), FakeScheduler()
+	session = BroadcastRoundSession(
+		lambda *_: _Service(), details_loader=lambda *_: details, pgn_loader=lambda *_: (latest,),
+		executor=executor, scheduler=scheduler, clock=lambda: now[0],
+	)
+	session.open_round(object(), "round001")
+	dialog = _dialog(session)
+	dialog._is_displaying_live_source = lambda: dialog.cursor.view.following_live
+	dialog.apply_broadcast_game(session.apply_confirmed_game(first))
+	if reviewing_history:
+		assert dialog.cursor.previous_move()
+	dialog.spoken.clear()
+
+	# No stream event or pushed dialog callback arrives. The same timer path used
+	# by the viewer must pick up the recovered session snapshot and its clock.
+	scheduler.fire()
+	executor.run_next()
+	dialog._poll_stream(None)
+
+	assert dialog.cursor.validated_history().moves == ("e2e4", "e7e5", "g1f3")
+	assert dialog.cursor.view.ply == (1 if reviewing_history else 3)
+	assert dialog.cursor.view.following_live is not reviewing_history
+	assert dialog.spoken == ([] if reviewing_history else ["White played Nf3."])
+	if reviewing_history:
+		assert "Historical clocks at move 1: White 5:00" in dialog._clock_text(dialog._last_snapshot)
+		assert dialog.cursor.return_to_live()
+	assert "White 4:55, Black 3:48" in dialog._clock_text(dialog._last_snapshot)
+
+	announcements = tuple(dialog.spoken)
+	now[0] += 5
+	dialog._poll_stream(None)
+	assert dialog.cursor.view.ply == 3
+	assert "White 4:55, Black 3:43" in dialog._clock_text(dialog._last_snapshot)
+	assert tuple(dialog.spoken) == announcements
+
+
+@pytest.mark.parametrize("reviewing_history", [False, True])
+def test_leaving_engine_preview_restores_the_source_cursor_after_live_moves(monkeypatch, reviewing_history):
+	from types import SimpleNamespace
+
+	from globalPlugins.accessibleLichess.accessible_lichess.application.engine_line_viewer import (
+		EngineLineViewer,
+	)
+	from globalPlugins.accessibleLichess.accessible_lichess.application.sound_coordinator import (
+		SoundCoordinator,
+	)
+	from globalPlugins.accessibleLichess.accessible_lichess.application.sound_events import (
+		SoundCue,
+		SoundPreferences,
+	)
+	from globalPlugins.accessibleLichess.accessible_lichess.controller.controller import ChessController
+	from globalPlugins.accessibleLichess.accessible_lichess.engine.models import Variation
+	from globalPlugins.accessibleLichess.accessible_lichess.presentation.sound_feedback_service import (
+		SoundFeedbackService,
+	)
+	from globalPlugins.accessibleLichess.accessible_lichess.sessions.spectator import (
+		SpectatorAnalysisPositionSource,
+	)
+
+	from tests.support.headless_workspace import RecordingSoundSink
+
+	monkeypatch.setitem(sys.modules, "config", SimpleNamespace(conf={}))
+	session = _round_session()
+	dialog = _dialog(session)
+	dialog.position_source = None
+	dialog.analysis_source = SpectatorAnalysisPositionSource(dialog.cursor, ChessController())
+	dialog._focused_square = "e4"
+	dialog._white_at_bottom = True
+	dialog._view_snapshot_override = None
+	dialog._variation_navigator = None
+	dialog._can_analyze_mode = lambda: True
+	dialog._focus_square = lambda _square: None
+	dialog.engine_results = SimpleNamespace(Clear=lambda: None)
+	dialog.engine_controller = SimpleNamespace(auto_analysis_enabled=False)
+	dialog.analysis_status = sys.modules["wx"].StaticText()
+	dialog.analysis_modes = SimpleNamespace(engine_line_origin_branch=None, clear_exploration_lines=lambda: None)
+	sounds = RecordingSoundSink()
+	dialog._sound_feedback = SoundFeedbackService(SoundCoordinator(sounds), SimpleNamespace(current=SoundPreferences))
+	dialog.apply_broadcast_game(session.apply_confirmed_game(_game("1. e4 e5", revision=1)))
+	if reviewing_history:
+		assert dialog.cursor.previous_move()
+	root = dialog.cursor.view
+	uci = "b8c6" if reviewing_history else "f1c4"
+	preview = EngineLineViewer(root.fen, (Variation(1, 0, None, (uci,), (), 12),), root.position_id)
+	dialog._show_engine_line(preview)
+	assert preview.move_forward()
+	dialog._show_engine_line(preview)
+	dialog._is_displaying_live_source = lambda: False
+	dialog.spoken.clear()
+	dialog.apply_broadcast_game(session.apply_confirmed_game(_game("1. e4 e5 2. Nf3", revision=2)))
+	assert dialog._derive_display_position().position.fen == preview.board.fen()
+	assert dialog.spoken == ["Live game. White played Nf3."]
+	assert [event.cue for event, _ in sounds.events] == [SoundCue.MOVE]
+	dialog.apply_broadcast_game(session.apply_confirmed_game(_game("1. e4 e5 2. Nf3", revision=3)))
+	assert dialog.spoken == ["Live game. White played Nf3."]
+	dialog.apply_broadcast_game(session.apply_confirmed_game(_game("1. e4 e5 2. Nf3 Nc6 3. Bb5 a6 4. Bxc6", revision=4)))
+	assert [event.cue for event, _ in sounds.events] == [SoundCue.MOVE, SoundCue.CAPTURE]
+
+	assert dialog._return_from_line_preview()
+	assert dialog._derive_display_position().position.fen == dialog.cursor.view.fen
+	assert dialog.analysis_source.position_id == dialog.cursor.position_id
+	assert dialog.cursor.view.ply == (1 if reviewing_history else 7)
+
+
+def test_championship_clock_status_and_history_use_the_game_format(monkeypatch) -> None:
+	monkeypatch.setitem(sys.modules, "config", type("Config", (), {"conf": {}})())
+	session = _round_session()
+	dialog = _dialog(session)
+	dialog.game_info = sys.modules["wx"].StaticText()
+	game = _championship_game("40. Ng1 {[%clk 0:30:58]} Ng8 {[%clk 0:30:55]} 41. e4 {[%clk 0:31:12]}")
+	dialog.apply_broadcast_game(session.apply_confirmed_game(game))
+	assert dialog.cursor.previous_move()
+	type(dialog)._update_game_info(dialog, dialog._last_snapshot)
+	assert "120 minutes for 40 moves, then 30 minutes + 30 seconds per move" in dialog.game_info.GetLabel()
+	assert "Historical clocks at move 40: White 30:58, Black 30:55" in dialog.game_info.GetLabel()
+
+	dialog._announce_clock(historical=True)
+	assert "Clocks after move 40, Black's move" in dialog.spoken[-1]
+	dialog._announce_clock(detailed=True)
+	assert "Time control. 120 minutes for 40 moves, then 30 minutes + 30 seconds per move." in dialog.spoken[-1]

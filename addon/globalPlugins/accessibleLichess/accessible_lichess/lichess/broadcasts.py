@@ -26,8 +26,8 @@ from ..application.broadcast_models import (
 	classify_broadcast_update,  # noqa: F401 - compatibility re-export
 	parse_broadcast_url,  # noqa: F401 - compatibility re-export
 )
-from ..application.clock_models import ClockHistoryEntry
 from ..application.lichess_platform import RequestPriority
+from ..application.pgn_clocks import read_pgn_clocks
 from .async_gateway import AsyncLichessApiGateway
 from .cache import LichessDataCache
 from .client import AuthenticatedLichessClient, LichessClient
@@ -177,6 +177,7 @@ def _parse_broadcast_game_summary(data: Any) -> BroadcastGameSummary:
 			else None
 		),
 		last_move=_optional_text(data.get("lastMove")),
+		fen=_optional_text(data.get("fen")),
 	)
 
 
@@ -226,33 +227,15 @@ def parse_broadcast_pgn(text: str) -> BroadcastGame:
 		fens = [initial_fen]
 		moves = []
 		last_move = None
-		white_clock = None
-		black_clock = None
-		clock_history = [ClockHistoryEntry(0, None, None)]
 		for node in game.mainline():
 			move = node.move
-			moving_color = board.turn
 			last_move = board.san(move)
 			moves.append(move.uci())
 			board.push(move)
 			fens.append(board.fen())
-			clock_seconds = node.clock()
-			if clock_seconds is not None:
-				clock_centiseconds = max(0, round(clock_seconds * 100))
-				if moving_color:
-					white_clock = clock_centiseconds
-				else:
-					black_clock = clock_centiseconds
-			elapsed = node.emt()
-			clock_history.append(
-				ClockHistoryEntry(
-					len(moves),
-					white_clock * 10 if white_clock is not None else None,
-					black_clock * 10 if black_clock is not None else None,
-					round(elapsed * 1000) if elapsed is not None else None,
-				)
-			)
 		fen = board.fen()
+		clocks = read_pgn_clocks(game, precision_ms=10)
+		last_clock = clocks.entries[-1]
 	except (ValueError, AssertionError) as error:
 		raise ValueError("Lichess broadcast PGN contains an invalid position") from error
 	white = _optional_player_name(game.headers.get("White")) or "White"
@@ -280,9 +263,11 @@ def parse_broadcast_pgn(text: str) -> BroadcastGame:
 		black_fide_id=_optional_positive_int(game.headers.get("BlackFideId")),
 		white_federation=_optional_text(game.headers.get("WhiteFederation") or game.headers.get("WhiteCountry")),
 		black_federation=_optional_text(game.headers.get("BlackFederation") or game.headers.get("BlackCountry")),
-		white_clock_centiseconds=white_clock,
-		black_clock_centiseconds=black_clock,
-		clock_history=tuple(clock_history),
+		white_clock_centiseconds=last_clock.white_ms // 10 if last_clock.white_ms is not None else None,
+		black_clock_centiseconds=last_clock.black_ms // 10 if last_clock.black_ms is not None else None,
+		clock_history=clocks.entries,
+		time_control=_optional_text(game.headers.get("TimeControl")),
+		clock_annotation_plies=clocks.annotation_plies,
 		board_number=(
 			_optional_positive_int(game.headers.get("Board"))
 			or _board_number_from_round_header(game.headers.get("Round"))

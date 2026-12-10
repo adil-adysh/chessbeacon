@@ -11,6 +11,7 @@ import chess.pgn
 
 from ..application.broadcast_models import BroadcastGame
 from ..application.clock_models import ClockHistoryEntry
+from ..application.pgn_clocks import read_pgn_clocks
 from ..chess_core.board import BoardState, MoveRecord
 from ..chess_core.pgn import PGNReview
 from ..lichess.spectator_stream import SpectatorSnapshot
@@ -184,28 +185,9 @@ def parse_spectator_history(text: str) -> SpectatorHistory:
 		fens.append(review.fen)
 	moves = tuple(record.uci for record in review.move_history)
 	game = chess.pgn.read_game(io.StringIO(text))
-	clock_history = [ClockHistoryEntry(0, None, None)]
-	white_ms = black_ms = None
-	if game is not None:
-		for ply, node in enumerate(game.mainline(), 1):
-			seconds = node.clock()
-			if seconds is not None:
-				milliseconds = max(0, round(seconds * 1000))
-				if node.parent.board().turn:
-					white_ms = milliseconds
-				else:
-					black_ms = milliseconds
-			elapsed = node.emt()
-			clock_history.append(
-				ClockHistoryEntry(
-					ply,
-					white_ms,
-					black_ms,
-					round(elapsed * 1000) if elapsed is not None else None,
-				)
-			)
+	clock_history = read_pgn_clocks(game).entries if game is not None else (ClockHistoryEntry(0, None, None),)
 	return SpectatorHistory(
-		tuple(fens), moves, review.headers.get("TimeControl"), tuple(clock_history)
+		tuple(fens), moves, review.headers.get("TimeControl"), clock_history
 	)
 
 
@@ -250,7 +232,7 @@ def spectator_history_from_broadcast(game: BroadcastGame) -> SpectatorHistory:
 	):
 		raise ValueError("Broadcast clock observations do not align with history plies")
 	return SpectatorHistory(
-		tuple(game.fens), tuple(game.uci_moves), None, tuple(game.clock_history)
+		tuple(game.fens), tuple(game.uci_moves), game.time_control, tuple(game.clock_history)
 	)
 
 

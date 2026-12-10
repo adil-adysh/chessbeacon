@@ -220,7 +220,10 @@ def test_persistent_store_normalizes_broadcast_entities_and_search(tmp_path: Pat
 
 		details = BroadcastRoundDetails(
 			r1,
-			(BroadcastGameSummary("gm000001", BroadcastPlayer("A"), BroadcastPlayer("B"), BroadcastGameStatus.UNFINISHED),),
+			(BroadcastGameSummary(
+				"gm000001", BroadcastPlayer("A"), BroadcastPlayer("B"), BroadcastGameStatus.UNFINISHED,
+				fen="rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1",
+			),),
 		)
 		store.upsert_broadcast_round_details(details, event_id="evt00001")
 		assert store.get_broadcast_round_details("rnd00001") == details

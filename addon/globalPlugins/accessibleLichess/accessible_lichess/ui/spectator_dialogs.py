@@ -41,6 +41,7 @@ from ..application.workspace import (
 	display_kind_for,
 )
 from ..chess_core.board import BoardState, MoveRecord
+from ..chess_core.time_control import parse_pgn_time_control
 from ..controller.controller import ChessController
 from ..controller.keyboard import map_board_gesture
 from ..engine.branch import AnalysisBranch, AnalysisNode
@@ -111,7 +112,7 @@ from ..presentation.engine_feedback import (
 	describe_feedback_error,
 	variation_by_rank,
 )
-from ..presentation.game_clock import project_clock_reading
+from ..presentation.game_clock import format_time_control, project_clock_reading
 from ..presentation.history_controls import project_history_controls
 from ..presentation.inspection import describe_inspection
 from ..presentation.move_speech import (
@@ -122,7 +123,7 @@ from ..presentation.move_speech import (
 )
 from ..presentation.position_subject import describe_position_without_move, last_move_of_display
 from ..presentation.sound_feedback_service import SoundFeedbackService
-from ..presentation.spectator_live import plan_spectator_live_announcement
+from ..presentation.spectator_live import SpectatorLiveView, plan_spectator_live_announcement
 from ..presentation.speech import (
 	AnnouncementCategory,
 	AnnouncementPriority,
@@ -1149,10 +1150,7 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 			return
 		snapshot = broadcast_game_snapshot(game)
 		previous = self._last_snapshot
-		was_displaying_live = previous is not None and self._is_displaying_live_source()
-		analysis_mode = getattr(
-			getattr(self, "_analysis_mode_state", None), "mode", InteractionMode.VIEW
-		) is InteractionMode.ANALYZE
+		feedback_view = self._live_feedback_view(previous is not None and self._is_displaying_live_source())
 		try:
 			displayed_before = self.cursor.view.position_id
 		except RuntimeError:
@@ -1201,6 +1199,7 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 		self.session.mark_synchronized()
 		self._ensure_position_source()
 		self._spectator_history = history
+		self._time_control = history.time_control
 		self._pgn_text = game.pgn
 		self._last_snapshot = snapshot
 		if (
@@ -1210,19 +1209,13 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 			and game.uci_moves[: len(previous.history_moves)] == previous.history_moves
 		):
 			moves = game.uci_moves[len(previous.history_moves):]
-			if moves:
+			if (origin := feedback_view.sound_origin(len(moves))) is not None:
 				board = BoardState(previous.fen)
 				records = tuple(board.push_uci(uci) for uci in moves)
 				self._sound_feedback.moves(
 					self._speech_session_id,
 					records,
-					origin=(
-						FeedbackOrigin.CATCH_UP
-						if analysis_mode and len(moves) > 1
-						else FeedbackOrigin.LIVE
-					),
-					confirmed=True,
-					pinned=not was_displaying_live and not analysis_mode,
+					origin=origin,
 					move_ids=_move_sound_event_ids(
 						"broadcast", game.game_id, previous.turns, previous.fen, records
 					),
@@ -1248,27 +1241,12 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 				revision=game.revision,
 			)
 		elif not authoritative_correction:
-			announcement = plan_spectator_live_announcement(
-				game_id=game.game_id,
-				revision=game.revision,
-				previous_turns=previous.turns,
-				previous_fen=previous.fen,
-				current_turns=snapshot.turns,
-				current_fen=snapshot.fen,
-				current_move_number=snapshot.move_number,
-				following_live=was_displaying_live and self._is_displaying_live_source(),
-				analysis_mode=analysis_mode,
+			self._announce_live_update(
+				previous, snapshot, feedback_view,
 				move_text=game.last_move_san or None,
 				source_prefix="broadcast",
 				starting_turn=game.starting_turn or "white",
 			)
-			if announcement is not None:
-				self._announce(
-					announcement.text,
-					category=announcement.category,
-					event_id=announcement.event_id,
-					revision=game.revision,
-				)
 		if adopted_stream_position:
 			self._announce(
 				"The broadcast stream corrected this game. "
@@ -1379,9 +1357,7 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 				latest = accepted_batch[-1]
 				self._last_snapshot = latest
 		if batch:
-			analysis_mode = getattr(
-				getattr(self, "_analysis_mode_state", None), "mode", InteractionMode.VIEW
-			) is InteractionMode.ANALYZE
+			feedback_view = self._live_feedback_view(was_displaying_live)
 			updates = _public_spectator_move_updates(previous, accepted_batch) if previous is not None else ()
 			if (
 				not updates
@@ -1390,17 +1366,12 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 			):
 				updates = ()
 			records = tuple(update[0] for update in updates)
-			if self._sound_feedback is not None and previous is not None and records:
+			origin = feedback_view.sound_origin(len(records), reconnected=reconnected)
+			if self._sound_feedback is not None and origin is not None:
 				self._sound_feedback.moves(
 					self._speech_session_id,
 					records,
-					origin=(
-						FeedbackOrigin.CATCH_UP
-						if reconnected or (analysis_mode and len(records) > 1)
-						else FeedbackOrigin.LIVE
-					),
-					confirmed=True,
-					pinned=not was_displaying_live and not analysis_mode,
+					origin=origin,
 					move_ids=tuple(
 						_move_sound_event_id("spectator", latest.game_id, ply, fen_before, move)
 						for move, ply, fen_before, _fen_after in updates
@@ -1436,39 +1407,22 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 					revision=latest.revision,
 				)
 			else:
-				move = self._display_last_move()
-				if analysis_mode:
-					move_text = records[-1].san if records and updates[-1][1] == latest.turns else None
+				if feedback_view.reports_while_detached:
+					move_text = records[-1].san if records else None
 				else:
+					move = self._display_last_move()
 					move_text = describe_move(move) if move is not None else (latest.last_move or None)
-				announcement = plan_spectator_live_announcement(
-					game_id=latest.game_id,
-					revision=latest.revision,
-					previous_turns=previous.turns,
-					previous_fen=previous.fen,
-					current_turns=latest.turns,
-					current_fen=latest.fen,
-					current_move_number=latest.move_number,
-					following_live=was_displaying_live and self._is_displaying_live_source(),
-					analysis_mode=analysis_mode,
+				announced_move = self._announce_live_update(
+					previous, latest, feedback_view,
 					reconnected=reconnected,
 					move_text=move_text,
-					source_prefix="spectator",
 					starting_turn=(
 						"black"
 						if latest.initial_fen is not None and latest.initial_fen.split()[1:2] == ["b"]
 						else "white"
 					),
 				)
-				if announcement is not None:
-					if reconnected:
-						announced_sync = True
-					self._announce(
-						announcement.text,
-						category=announcement.category,
-						event_id=announcement.event_id,
-						revision=latest.revision,
-					)
+				announced_sync = reconnected and announced_move
 		connection = self.session.connection_state
 		if connection is not self._last_connection:
 			self._connection_revision += 1
@@ -1660,6 +1614,50 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 	def _describe_line_details(self, line) -> str:
 		return self._engine_presenter.line_details(line, self._analysis_root_fen())
 
+	def _live_feedback_view(self, was_displaying_live: bool) -> SpectatorLiveView:
+		if getattr(self, "_variation_navigator", None) is not None:
+			return SpectatorLiveView.ENGINE_PREVIEW
+		if getattr(getattr(self, "_analysis_mode_state", None), "mode", None) is InteractionMode.ANALYZE:
+			return SpectatorLiveView.ANALYSIS
+		return SpectatorLiveView.LIVE_BOARD if was_displaying_live else SpectatorLiveView.HISTORY
+
+	def _announce_live_update(
+		self,
+		previous: SpectatorSnapshot,
+		current: SpectatorSnapshot,
+		view: SpectatorLiveView,
+		*,
+		move_text: str | None,
+		starting_turn: str,
+		source_prefix: str = "spectator",
+		reconnected: bool = False,
+	) -> bool:
+		if view is SpectatorLiveView.LIVE_BOARD and not self._is_displaying_live_source():
+			view = SpectatorLiveView.HISTORY
+		announcement = plan_spectator_live_announcement(
+			game_id=current.game_id,
+			revision=current.revision,
+			previous_turns=previous.turns,
+			previous_fen=previous.fen,
+			current_turns=current.turns,
+			current_fen=current.fen,
+			current_move_number=current.move_number,
+			view=view,
+			reconnected=reconnected,
+			move_text=move_text,
+			source_prefix=source_prefix,
+			starting_turn=starting_turn,
+		)
+		if announcement is None:
+			return False
+		self._announce(
+			announcement.text,
+			category=announcement.category,
+			event_id=announcement.event_id,
+			revision=current.revision,
+		)
+		return True
+
 	def _is_displaying_live_source(self) -> bool:
 		if not self.cursor.position_available:
 			return False
@@ -1730,11 +1728,14 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 			status_label = "Finished"
 		else:
 			status_label = format_online_result(snapshot.status, snapshot.winner)
-		tc_label = (
-			f"Official broadcast game {snapshot.game_id}"
-			if self._broadcast_mode
-			else (self._time_control or snapshot.speed or "Time control unavailable")
-		)
+		time_control = getattr(self, "_time_control", None)
+		timing = format_time_control(time_control) or (time_control if time_control != "?" else None)
+		if self._broadcast_mode:
+			tc_label = f"Official broadcast game {snapshot.game_id}"
+			if timing:
+				tc_label += f" | {timing}"
+		else:
+			tc_label = timing or snapshot.speed or "Time control unavailable"
 		self.game_info.SetLabel(
 			f"{self._player_label(snapshot.white, 'White')} versus {self._player_label(snapshot.black, 'Black')}"
 			f" | {tc_label}"
@@ -1931,29 +1932,37 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 			and view.fen == snapshot.fen
 		)
 		if view is not None and not at_latest_confirmed:
-			entry = self.cursor.clock_at(view.ply)
-			if entry is None or (entry.white_ms is None and entry.black_ms is None):
+			reading = self._historical_clock_reading(snapshot.game_id, view.ply, view.fen)
+			if reading is None:
 				return f" | No clock recorded at ply {view.ply}"
-			reading = ClockReading(
-				game_id=snapshot.game_id,
-				white_ms=entry.white_ms,
-				black_ms=entry.black_ms,
-				active_color=None,
-				state=ClockState.PAUSED,
-				freshness=ClockFreshness.HISTORICAL,
-				source=ClockSource.OFFICIAL_BROADCAST if self._broadcast_mode else ClockSource.PUBLIC_SPECTATOR,
-				measurement_id=f"history:{snapshot.game_id}:{entry.ply}",
-				received_at=0,
-				precision_ms=10,
-				history_ply=entry.ply,
-			)
-			projection = project_clock_reading(reading, historical_move=entry.ply)
+			projection = project_clock_reading(reading, historical_move=reading.history_ply)
 		else:
 			reading = self._clock_reading(snapshot)
 			projection = project_clock_reading(reading)
 		return "" if projection.display_text == "Clock unavailable" else f" | {projection.display_text}"
 
-	def _clock_reading(self, snapshot: SpectatorSnapshot | None = None):
+	def _historical_clock_reading(self, game_id: str, ply: int, fen: str) -> ClockReading | None:
+		entry = self.cursor.clock_at(ply)
+		if entry is None or (entry.white_ms is None and entry.black_ms is None):
+			return None
+		board = chess.Board(fen)
+		return ClockReading(
+			game_id=game_id,
+			white_ms=entry.white_ms,
+			black_ms=entry.black_ms,
+			active_color=None,
+			state=ClockState.PAUSED,
+			freshness=ClockFreshness.HISTORICAL,
+			source=ClockSource.OFFICIAL_BROADCAST if self._broadcast_mode else ClockSource.PUBLIC_SPECTATOR,
+			measurement_id=f"history:{game_id}:{entry.ply}",
+			received_at=0,
+			precision_ms=10,
+			history_ply=entry.ply,
+			move_number=board.fullmove_number - int(board.turn) if ply else None,
+			move_color=("black" if board.turn else "white") if ply else None,
+		)
+
+	def _clock_reading(self, snapshot: SpectatorSnapshot | None = None) -> ClockReading | None:
 		current = snapshot or self._last_snapshot
 		if current is None:
 			return None
@@ -2896,31 +2905,23 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 			except RuntimeError:
 				self._announce("No clock was recorded at this position.", kind=FeedbackKind.USER_QUERY)
 				return
-			entry = self.cursor.clock_at(view.ply)
-			if entry is None or (entry.white_ms is None and entry.black_ms is None):
+			reading = self._historical_clock_reading(snapshot.game_id, view.ply, view.fen)
+			if reading is None:
 				self._announce("No clock was recorded at this position.", kind=FeedbackKind.USER_QUERY)
 				return
-			reading = ClockReading(
-				game_id=snapshot.game_id,
-				white_ms=entry.white_ms,
-				black_ms=entry.black_ms,
-				active_color=None,
-				state=ClockState.PAUSED,
-				freshness=ClockFreshness.HISTORICAL,
-				source=ClockSource.OFFICIAL_BROADCAST if self._broadcast_mode else ClockSource.PUBLIC_SPECTATOR,
-				measurement_id=f"history:{snapshot.game_id}:{entry.ply}",
-				received_at=0,
-				precision_ms=10,
-				history_ply=entry.ply,
-			)
-			historical_move: int | None = entry.ply
+			historical_move = reading.history_ply
 		else:
 			reading = self._clock_reading(snapshot)
 			historical_move = None
-		self._announce(
-			project_clock_reading(reading, historical_move=historical_move, detailed=detailed).spoken_text,
-			kind=FeedbackKind.USER_QUERY,
-		)
+		tag = getattr(self, "_time_control", None)
+		control = parse_pgn_time_control(tag) if reading is None else None
+		if control is not None and control.untimed:
+			text = "This game has no clock."
+		else:
+			text = project_clock_reading(reading, historical_move=historical_move, detailed=detailed).spoken_text
+		if detailed and (timing := format_time_control(tag)):
+			text += f" Time control. {timing}."
+		self._announce(text, kind=FeedbackKind.USER_QUERY)
 
 	def _announce_live_position_status(self) -> None:
 		if self._last_snapshot is None or not self.cursor.position_available:
@@ -3323,30 +3324,45 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 		viewer = self._variation_navigator
 		if viewer is None:
 			return False
+		view = self.cursor.view
+		root_position_id = (
+			self._analysis_branch.source_position_id
+			if self._variation_from_branch and self._analysis_branch is not None
+			else self._variation_root_position_id
+		)
+		live_advanced = (
+			view.following_live
+			and self._view_snapshot_override is None
+			and root_position_id != view.position_id
+		)
 		viewer.return_to_root()
-		self._leave_variation()
+		self._leave_variation(render=not live_advanced)
+		if live_advanced:
+			# Incoming moves kept the preview pinned. Reconcile the visible position
+			# and analysis branch now that the preview no longer owns the display.
+			self._on_view_position_changed()
 		self._focus_square(self._focused_square)
-		self._announce("Returned to the position where the line began.")
+		self._announce(
+			"Returned to the latest confirmed game position."
+			if live_advanced else "Returned to the position where the line began."
+		)
 		return True
 
-	def _leave_variation(self) -> None:
+	def _leave_variation(self, *, render: bool = True) -> None:
 		if self._variation_navigator is not None:
-			variation_from_branch = self._variation_from_branch
 			self._variation_navigator = None
 			self._focused_square = self._selection_before_variation
-			if variation_from_branch:
+			if self._variation_from_branch:
 				self._analysis_square = self._focused_square
-			if variation_from_branch:
 				self._variation_from_branch = False
-			elif self._variation_root_position_id == self.cursor.position_id:
+			else:
+				# The preview borrows the analysis source. The game cursor owns the
+				# position after exit, including explicit history selections.
 				self.analysis_source.set_analysis_position(None, None)
-			elif self._variation_root_fen is not None and self._variation_root_position_id is not None:
-				self.analysis_source.set_analysis_position(
-					self._variation_root_fen, self._variation_root_position_id
-				)
 			self._variation_root_fen = None
 			self._variation_root_position_id = None
-			self._render_position()
+			if render:
+				self._render_position()
 
 	def _cycle_engine_variation(self, forward: bool) -> bool:
 		if self._analysis_mode_state.mode is InteractionMode.ANALYZE and not self._guard_analysis_mode():

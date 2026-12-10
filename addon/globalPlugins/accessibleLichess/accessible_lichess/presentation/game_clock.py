@@ -10,11 +10,13 @@ from ..application.clock_models import (
 	ClockSource,
 	ClockState,
 )
+from ..chess_core.time_control import parse_pgn_time_control
 
 __all__ = [
 	"ClockProjection",
 	"format_clock_centiseconds",
 	"format_clock_seconds",
+	"format_time_control",
 	"project_clock_reading",
 ]
 
@@ -42,6 +44,32 @@ def format_clock_centiseconds(centiseconds: int | None) -> str | None:
 	if centiseconds is None:
 		return None
 	return format_clock_seconds(centiseconds / 100)
+
+
+def format_time_control(tag: str | None) -> str | None:
+	control = parse_pgn_time_control(tag)
+	if control is None:
+		return None
+	if control.hourglass_seconds is not None:
+		seconds = control.hourglass_seconds
+		return f"{seconds // 60}-minute hourglass" if seconds % 60 == 0 else f"{seconds}-second hourglass"
+	if not control.stages:
+		return "No time limit"
+	labels = []
+	for stage in control.stages:
+		minutes, seconds = divmod(stage.seconds, 60)
+		if minutes and seconds == 0:
+			label = f"{minutes} minute{'s' if minutes != 1 else ''}"
+		else:
+			label = _spoken_duration(stage.seconds * 1000) or "0 seconds"
+		if stage.moves:
+			label += f" for {stage.moves} moves"
+		if stage.increment:
+			label += f" + {stage.increment:g} seconds per move"
+		elif stage.delay:
+			label += f" with a {stage.delay:g} second delay"
+		labels.append(label)
+	return ", then ".join(labels)
 
 
 def _historical_spoken_label(reading: ClockReading | None, historical_move: int | None) -> str:
@@ -94,7 +122,8 @@ def project_clock_reading(
 	is_stale = reading.freshness is ClockFreshness.STALE or reading.state in {ClockState.STALE, ClockState.RECONNECTING}
 
 	if is_historical:
-		move = f" at move {historical_move}" if historical_move is not None else ""
+		move_number = reading.move_number if reading.move_number is not None else historical_move
+		move = f" at move {move_number}" if move_number is not None else ""
 		display = f"Historical clocks{move}: {display_pair}"
 		spoken = f"{_historical_spoken_label(reading, historical_move)}. {spoken_pair}"
 	elif reading.state is ClockState.COMPLETED:
@@ -103,6 +132,9 @@ def project_clock_reading(
 	elif is_stale:
 		display = f"Stale clock readings: {display_pair}"
 		spoken = f"Connection lost. Last confirmed clocks. {spoken_pair}"
+	elif reading.source is ClockSource.OFFICIAL_BROADCAST and reading.freshness is ClockFreshness.RETAINED:
+		display = f"Last reported clocks: {display_pair}"
+		spoken = f"Last reported clocks. {spoken_pair}"
 	elif reading.source is ClockSource.OFFICIAL_BROADCAST:
 		display = f"Estimated clocks: {display_pair}"
 		spoken = f"Estimated clocks. {spoken_pair}"

@@ -175,6 +175,7 @@ class BroadcastGameSummary:
 	think_time_raw: int | float | str | None = None
 	last_move: str | None = None
 	metadata_completeness: MetadataCompleteness = MetadataCompleteness.PREVIEW
+	fen: str | None = None
 
 	@property
 	def think_time_seconds(self) -> int | None:
@@ -232,6 +233,8 @@ class BroadcastGame:
 	board_number: int | None = None
 	updated_at: int | None = None
 	clock_history: tuple[ClockHistoryEntry, ...] = ()
+	time_control: str | None = None
+	clock_annotation_plies: tuple[int | None, int | None] | None = None  # White and Black, in FEN ply numbering.
 
 	@property
 	def status(self) -> BroadcastGameStatus:

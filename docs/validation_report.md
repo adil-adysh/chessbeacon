@@ -494,6 +494,40 @@ Tests: `test_round_detail_think_time_anchors_the_live_clock` and
 `think_time_seconds`, with the persistent-store round-trip updated. `1936 passed,
 7 skipped`, Ruff clean, architecture check passed, package rebuilt (3,693,746 bytes) and validated.
 
+### Broadcast clock and move recovery follow-up
+
+An NVDA 2026.3.1 test opened the newly packaged watcher from an isolated
+extraction. With the stream deliberately quiet, the round-detail endpoint
+reported that the real game had advanced. The session recovered from confirmed
+ply 58 to 59 using Lichess's round PGN. The label switched to Black's countdown
+and read White 31:41 / Black 26:08, then White 31:41 / Black 26:06. A separate
+native keyboard test used Shift+A to pin a reviewed ply, verified that an
+incoming confirmed move advanced the source while the label stayed historical,
+and used Home to resume following at the latest ply.
+
+The packaged build was tested inside the running NVDA process. The installed
+add-on was not replaced. The navigation run did not verify synthesized audio.
+The full suite passed with 1,943 tests and 7 skips. Ruff, architecture, SCons,
+and archive validation passed. Pyright reported the same seven pre-existing
+errors in `application/engine_manager.py` on the branch and its unchanged base.
+
+### Returning from a spectator engine line
+
+The NVDA log recorded Alt+1 at 22:38:59, followed by a connected broadcast
+dialog displaying a temporary engine variation. A read-only bridge snapshot
+later showed that both the round session and watcher had confirmed ply 68.
+The regression was reproduced when leaving a preview after an incoming move.
+The old preview root overrode the advanced cursor. The fix releases the preview
+position and reconciles to the game cursor, including the current Analyze branch.
+
+In NVDA 2026.3.1, the updated package was exercised in a separate viewer with
+a fixture engine line and confirmed move snapshots. Alt+1 and Ctrl+Page Down
+opened and advanced the line. Escape returned to the confirmed third ply, and
+the next snapshot advanced the board to the fourth ply with keyboard focus
+remaining on the board. The installed add-on was left in place. The full suite
+passed with 1,948 tests and 7 skips. Ruff, architecture checks, the build, and
+package validation passed.
+
 ## 6. Not verified (explicit gaps)
 1. **Installed NVDA acceptance has not been re-run on the Phase 3 build**
    (live NVDA 2026.3.1 was running without authorization to reinstall or restart):

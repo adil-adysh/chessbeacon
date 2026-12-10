@@ -21,7 +21,7 @@ The spectator cursor receives and stores live positions. In Analyze mode, its po
 - Each newly confirmed move may emit its normal move/capture/check/castling/promotion sound through the shared sound service, including during Analyze. Sound preferences and stable move identities continue to control playback and deduplication.
 - Analyze mode speaks the latest new confirmed move for ordinary updates and catch-up batches, without narrating every skipped move. View mode retains its existing live-only single-move speech and concise catch-up announcement behavior.
 - An authoritative history correction updates the source and analysis anchor but does not emit an ordinary move-arrival sound for corrected history.
-- Catch-up batches preserve the existing one-latest-cue behavior. Explicit history review and temporary engine-line previews keep their displayed position pinned; Analyze still speaks and sounds newly confirmed arrivals while those views are open.
+- Catch-up batches announce only the latest confirmed move. Temporary engine-line previews stay pinned and speak “Live game” followed by the confirmed move and play its normal cue when sound is enabled in both View and Analyze. Plain history review stays pinned and continues to report live arrivals in Analyze.
 - View mode, explicit history navigation, engine-line navigation, engine policy, and move-submission restrictions keep their existing ownership and authorization boundaries.
 
 ## Verification

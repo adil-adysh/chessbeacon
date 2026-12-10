@@ -16,6 +16,7 @@ from globalPlugins.accessibleLichess.accessible_lichess.lichess.broadcasts impor
 	parse_broadcast_pgn,
 )
 from globalPlugins.accessibleLichess.accessible_lichess.presentation.spectator_live import (
+	SpectatorLiveView,
 	plan_spectator_live_announcement,
 )
 from globalPlugins.accessibleLichess.accessible_lichess.sessions.broadcast_round import (
@@ -123,8 +124,7 @@ def test_broadcast_correction_and_delayed_workspace_consumer_stays_coherent() ->
 			current_turns=len(accepted_correction.uci_moves),
 			current_fen=accepted_correction.fen,
 			current_move_number=2,
-			following_live=True,
-			analysis_mode=True,
+			view=SpectatorLiveView.ANALYSIS,
 			move_text=accepted_correction.last_move_san,
 			source_prefix="broadcast",
 		) is None
@@ -174,8 +174,7 @@ def test_broadcast_correction_and_delayed_workspace_consumer_stays_coherent() ->
 			current_turns=latest_snapshot.turns,
 			current_fen=latest_snapshot.fen,
 			current_move_number=latest_snapshot.move_number,
-			following_live=True,
-			analysis_mode=True,
+			view=SpectatorLiveView.ANALYSIS,
 			move_text=accepted_continued.last_move_san,
 			source_prefix="broadcast",
 		)

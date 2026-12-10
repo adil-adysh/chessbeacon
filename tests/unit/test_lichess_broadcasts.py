@@ -362,7 +362,7 @@ def test_authenticated_tournament_and_round_detail_endpoints_parse_summaries() -
 	assert round_details.games[0].white.fide_id == 123
 	assert round_details.games[0].white_clock_centiseconds == 12000
 	assert round_details.games[0].think_time_raw == 2112
-	assert not hasattr(round_details.games[0], "fen")
+	assert round_details.games[0].fen == "invalid but summary-only"
 	assert calls == [
 		("/api/broadcast/tour0001", "Bearer secret"),
 		("/api/broadcast/-/-/round001", "Bearer secret"),

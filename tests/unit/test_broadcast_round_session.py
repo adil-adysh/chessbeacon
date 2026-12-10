@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field, replace
 from types import SimpleNamespace
 
+import pytest
 from globalPlugins.accessibleLichess.accessible_lichess.application.broadcast_models import (
 	BroadcastGameSummary,
 	BroadcastRound,
@@ -13,7 +14,11 @@ from globalPlugins.accessibleLichess.accessible_lichess.application.clock_models
 	ClockSource,
 	ClockState,
 )
-from globalPlugins.accessibleLichess.accessible_lichess.lichess.broadcasts import BroadcastGame
+from globalPlugins.accessibleLichess.accessible_lichess.lichess.broadcasts import (
+	BroadcastGame,
+	parse_broadcast_pgn,
+	parse_broadcast_round_details,
+)
 from globalPlugins.accessibleLichess.accessible_lichess.sessions.broadcast_round import (
 	BroadcastRoundConnectionState,
 	BroadcastRoundSession,
@@ -210,7 +215,8 @@ def test_a_paused_side_clock_change_does_not_restart_the_running_countdown() -> 
 
 
 
-def test_round_detail_think_time_anchors_the_live_clock() -> None:
+@pytest.mark.parametrize("pgn_has_clocks", [True, False])
+def test_round_detail_think_time_anchors_the_live_clock(pgn_has_clocks: bool) -> None:
 	now = [10.0]
 	services: list[FakeService] = []
 	executor = FakeExecutor()
@@ -228,6 +234,7 @@ def test_round_detail_think_time_anchors_the_live_clock() -> None:
 					black_clock_centiseconds=50_000,
 					think_time_raw=120,
 					last_move="e2e4",
+					fen=make_game("game0001").fen,
 				),
 			),
 		)
@@ -242,14 +249,16 @@ def test_round_detail_think_time_anchors_the_live_clock() -> None:
 	session.open_round(object(), "round001")
 	game = replace(
 		make_game("game0001", ("e2e4",)),
-		white_clock_centiseconds=100_000,
-		black_clock_centiseconds=50_000,
+		white_clock_centiseconds=100_000 if pgn_has_clocks else None,
+		black_clock_centiseconds=50_000 if pgn_has_clocks else None,
 	)
 	session.apply_stream_events((SimpleNamespace(kind="game", game=game),), generation=1)
-	assert session.clock_reading("game0001").black_ms == 500_000
+	if pgn_has_clocks:
+		assert session.clock_reading("game0001").black_ms == 500_000
 
-	scheduler.fire()
-	executor.run_next()
+	if scheduler.jobs:
+		scheduler.fire()
+		executor.run_next()
 
 	assert requested == ["round001"]
 	reading = session.clock_reading("game0001")
@@ -303,6 +312,222 @@ def test_a_stale_round_detail_summary_does_not_roll_the_clock_back() -> None:
 	reading = session.clock_reading("game0001")
 	assert reading.active_color == "black"
 	assert reading.black_ms == 480_000
+
+
+def _live_game(movetext: str) -> BroadcastGame:
+	return parse_broadcast_pgn(
+		'[Event "Round"]\n[GameURL "https://lichess.org/broadcast/event/round001/game0001"]'
+		f'\n[White "A"]\n[Black "B"]\n[Result "*"]\n\n{movetext} *\n'
+	)
+
+
+def _live_details(game: BroadcastGame) -> BroadcastRoundDetails:
+	return parse_broadcast_round_details({
+		"round": {"id": "round001", "name": "Round", "url": "https://lichess.org/broadcast/x"},
+		"games": [{
+			"id": game.game_id, "status": "*", "fen": game.fen, "lastMove": game.uci_moves[-1],
+			"players": [{"clock": 30_000}, {"clock": 25_000}], "thinkTime": 30,
+		}],
+	})
+
+
+def test_stale_round_details_cannot_anchor_a_repeated_last_move() -> None:
+	older = _live_game("1. Nf3")
+	live = _live_game("1. Nf3 Nf6 2. Ng1 Ng8 3. Nf3 {[%clk 0:04:50]}")
+	details = _live_details(older)
+	executor, scheduler = FakeExecutor(), FakeScheduler()
+	session = BroadcastRoundSession(
+		FakeService, details_loader=lambda *_: details, executor=executor,
+		scheduler=scheduler, clock=lambda: 10.0,
+	)
+	session.open_round(object(), "round001")
+	session.apply_confirmed_game(live)
+	scheduler.fire()
+	executor.run_next()
+
+	reading = session.clock_reading("game0001")
+	assert reading.white_ms == 290_000
+	assert reading.black_ms is None
+
+
+def test_broadcast_clocks_apply_server_timing_only_to_the_confirmed_position() -> None:
+	from globalPlugins.accessibleLichess.accessible_lichess.sessions.broadcast_clocks import (
+		BroadcastRoundClocks,
+	)
+
+	game = _live_game("1. Nf3")
+	clocks = BroadcastRoundClocks(lambda: 15.0)
+	summary = _live_details(game).games[0]
+	assert not clocks.apply_details(game, replace(summary, fen=game.fens[0]), revision=1, received_at=10.0)
+	assert clocks.reading(game.game_id) is None
+
+	assert clocks.apply_details(game, summary, revision=1, received_at=10.0)
+	reading = clocks.reading(game.game_id)
+	assert reading is not None
+	assert (reading.white_ms, reading.black_ms, reading.active_color) == (300_000, 215_000, "black")
+	assert not clocks.apply_details(game, summary, revision=1, received_at=15.0)
+	assert clocks.reading(game.game_id) == reading
+
+
+def _championship_game(movetext: str) -> BroadcastGame:
+	return parse_broadcast_pgn(
+		'[Event "Championship"]\n[GameURL "https://lichess.org/broadcast/event/round001/game0001"]\n'
+		'[TimeControl "120\'/40m + 30\'/end, 30/move from move 41"]\n'
+		'[FEN "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 39"]\n'
+		f'[Result "*"]\n\n39. Nf3 {{[%clk 0:01:10]}} Nf6 {{[%clk 0:01:20]}} {movetext} *\n'
+	)
+
+
+def test_broadcast_stage_and_increment_use_recorded_time_for_each_side() -> None:
+	from globalPlugins.accessibleLichess.accessible_lichess.sessions.spectator import (
+		spectator_history_from_broadcast,
+	)
+
+	game = _championship_game("40. Ng1 {[%clk 0:30:58]} Ng8 {[%clk 0:30:55]} 41. e4 {[%clk 0:31:12]}")
+	history = spectator_history_from_broadcast(game)
+	assert history.time_control == "120'/40m + 30'/end, 30/move from move 41"
+	assert [(c.white_ms, c.black_ms) for c in history.clock_history[3:]] == [
+		(1_858_000, 80_000), (1_858_000, 1_855_000), (1_872_000, 1_855_000),
+	]
+	now = [10.0]
+	session = BroadcastRoundSession(FakeService, clock=lambda: now[0])
+	session.open_round(object(), "round001")
+	session.apply_confirmed_game(game)
+	now[0] = 15.0
+	reading = session.clock_reading(game.game_id)
+	assert (reading.white_ms, reading.black_ms, reading.active_color) == (1_872_000, 1_850_000, "black")
+
+
+def test_missing_pgn_clock_at_stage_boundary_waits_for_matching_server_values() -> None:
+	from globalPlugins.accessibleLichess.accessible_lichess.sessions.broadcast_clocks import (
+		BroadcastRoundClocks,
+	)
+
+	game = _championship_game("40. Ng1")
+	now = [10.0]
+	clocks = BroadcastRoundClocks(lambda: now[0])
+	clocks.apply_pgn(game, None)
+	now[0] = 15.0
+	reading = clocks.reading(game.game_id)
+	assert (reading.white_ms, reading.black_ms, reading.active_color) == (70_000, 80_000, None)
+	assert reading.freshness is ClockFreshness.RETAINED
+	details = replace(
+		_live_details(game).games[0], white_clock_centiseconds=185_800, black_clock_centiseconds=8_000,
+		think_time_raw=5,
+	)
+	assert clocks.apply_details(game, details, revision=1, received_at=15.0)
+	clocks.apply_pgn(game, game)
+	reading = clocks.reading(game.game_id)
+	assert (reading.white_ms, reading.black_ms, reading.active_color) == (1_858_000, 75_000, "black")
+
+
+@pytest.mark.parametrize("tag", ["300+5d", "*300"])
+def test_delay_and_hourglass_use_reported_clock_balances_without_an_inferred_countdown(tag: str) -> None:
+	from globalPlugins.accessibleLichess.accessible_lichess.sessions.broadcast_clocks import (
+		BroadcastRoundClocks,
+	)
+
+	game = replace(_live_game("1. e4 {[%clk 0:04:59]}"), time_control=tag)
+	now = [10.0]
+	clocks = BroadcastRoundClocks(lambda: now[0])
+	clocks.apply_pgn(game, None)
+	assert clocks.reading(game.game_id).active_color is None
+	details = replace(_live_details(game).games[0], think_time_raw=None)
+	assert clocks.apply_details(game, details, revision=1, received_at=10.0)
+	now[0] = 15.0
+	reading = clocks.reading(game.game_id)
+	assert (reading.white_ms, reading.black_ms, reading.active_color) == (300_000, 250_000, None)
+
+
+def test_same_position_pgn_metadata_keeps_server_clock_anchor() -> None:
+	game = _live_game("1. e4 {[%clk 0:05:00]} e5 {[%clk 0:04:10]} 2. Nf3 {[%clk 0:05:00]}")
+	now = [10.0]
+	executor, scheduler = FakeExecutor(), FakeScheduler()
+	session = BroadcastRoundSession(
+		FakeService, details_loader=lambda *_: _live_details(game), executor=executor,
+		scheduler=scheduler, clock=lambda: now[0],
+	)
+	session.open_round(object(), "round001")
+	session.apply_confirmed_game(game)
+	scheduler.fire()
+	executor.run_next()
+	assert session.clock_reading("game0001").black_ms == 220_000
+
+	now[0] = 15.0
+	session.apply_confirmed_game(replace(game, white="Updated White"))
+
+	assert session.clock_reading("game0001").black_ms == 215_000
+
+
+@pytest.mark.parametrize("pgn_extends_current", [True, False])
+def test_round_details_ahead_of_stream_recovers_only_confirmed_pgn_continuation(
+	pgn_extends_current: bool,
+) -> None:
+	first = _live_game("1. e4 {[%clk 0:05:00]}")
+	latest = _live_game("1. e4 e5 2. Nf3")
+	export = latest if pgn_extends_current else _live_game("1. d4 d5 2. Nf3")
+	details = _live_details(latest)
+	executor, scheduler = FakeExecutor(), FakeScheduler()
+	loads = []
+	session = BroadcastRoundSession(
+		FakeService, details_loader=lambda *_: details, pgn_loader=lambda *args: loads.append(args[-1]) or (export,),
+		executor=executor, scheduler=scheduler, clock=lambda: 10.0,
+	)
+	session.open_round(object(), "round001")
+	session.apply_confirmed_game(first)
+	scheduler.fire()
+	executor.run_next()
+
+	assert loads == ["round001"]
+	accepted = session.snapshot().games["game0001"]
+	assert accepted.uci_moves == (("e2e4", "e7e5", "g1f3") if pgn_extends_current else ("e2e4",))
+	if pgn_extends_current:
+		assert session.clock_reading("game0001").black_ms == 220_000
+
+
+def test_round_catch_up_uses_the_clock_observation_before_loading_pgn() -> None:
+	first = _live_game("1. e4 {[%clk 0:05:00]}")
+	latest = _live_game("1. e4 e5 2. Nf3")
+	now = [10.0]
+
+	def load_pgn(*_args):
+		now[0] = 15.0
+		return (latest,)
+
+	executor, scheduler = FakeExecutor(), FakeScheduler()
+	session = BroadcastRoundSession(
+		FakeService, details_loader=lambda *_: _live_details(latest), pgn_loader=load_pgn,
+		executor=executor, scheduler=scheduler, clock=lambda: now[0],
+	)
+	session.open_round(object(), "round001")
+	session.apply_confirmed_game(first)
+	scheduler.fire()
+	executor.run_next()
+
+	assert session.clock_reading("game0001").black_ms == 215_000
+
+
+def test_round_catch_up_does_not_roll_back_a_stream_move_arriving_during_export() -> None:
+	first = _live_game("1. e4 {[%clk 0:05:00]}")
+	exported = _live_game("1. e4 e5 2. Nf3")
+	latest = _live_game("1. e4 e5 2. Nf3 Nc6")
+
+	def load_pgn(*_args):
+		session.apply_stream_events((SimpleNamespace(kind="game", game=latest),), generation=1)
+		return (exported,)
+
+	executor, scheduler = FakeExecutor(), FakeScheduler()
+	session = BroadcastRoundSession(
+		FakeService, details_loader=lambda *_: _live_details(exported), pgn_loader=load_pgn,
+		executor=executor, scheduler=scheduler, clock=lambda: 10.0,
+	)
+	session.open_round(object(), "round001")
+	session.apply_confirmed_game(first)
+	scheduler.fire()
+	executor.run_next()
+
+	assert session.snapshot().games["game0001"].uci_moves == ("e2e4", "e7e5", "g1f3", "b8c6")
+	assert session.snapshot().revision == 2
 
 
 def test_other_broadcast_game_update_does_not_reset_selected_clock() -> None:

@@ -260,6 +260,7 @@ def _serialize_round_details(details: BroadcastRoundDetails) -> dict[str, object
 				"black_clock_centiseconds": game.black_clock_centiseconds,
 				"think_time_raw": game.think_time_raw,
 				"last_move": game.last_move,
+				"fen": game.fen,
 				"metadata_completeness": game.metadata_completeness.value,
 			}
 			for game in details.games
@@ -286,6 +287,7 @@ def _deserialize_round_details(data: dict[str, object]) -> BroadcastRoundDetails
 				black_clock_centiseconds=int(item["black_clock_centiseconds"]) if item.get("black_clock_centiseconds") is not None else None,
 				think_time_raw=item.get("think_time_raw"),  # type: ignore[arg-type]
 				last_move=item.get("last_move") if isinstance(item.get("last_move"), str) else None,
+				fen=item.get("fen") if isinstance(item.get("fen"), str) else None,
 				metadata_completeness=MetadataCompleteness(str(item.get("metadata_completeness") or MetadataCompleteness.PREVIEW.value)),
 			)
 		)

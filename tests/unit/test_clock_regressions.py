@@ -554,7 +554,7 @@ def test_cb57_and_cb58_dialog_clock_queries_decoupled_from_history_cursor(monkey
 	spec_spoken: list[str] = []
 	sdlg._announce = lambda msg, **_kw: spec_spoken.append(msg)
 	sdlg._announce_clock()
-	assert "Estimated clocks." in spec_spoken[0]
+	assert "Last reported clocks." in spec_spoken[0]
 	assert "White, 45 minutes 12 seconds." in spec_spoken[0]
 
 	# Explicit historical query with uninitialized cursor does not raise RuntimeError

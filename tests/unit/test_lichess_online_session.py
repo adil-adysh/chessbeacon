@@ -84,11 +84,28 @@ def game_full(variant: str = "standard") -> dict:
 		"id": "game-1",
 		"rated": True,
 		"variant": {"key": variant},
-		"clock": {"initial": 300, "increment": 2},
+		"clock": {"initial": 300_000, "increment": 2_000},
 		"white": {"id": "me", "name": "Local"},
 		"black": {"id": "opponent", "name": "Other"},
 		"state": {"moves": "", "wtime": 300000, "btime": 300000, "status": "started"},
 	}
+
+
+def test_board_api_uses_increment_as_metadata_without_adding_it_to_server_time() -> None:
+	now = [10.0]
+	session = OnlineGameSession(FakeAPI(), "me", monotonic=lambda: now[0])
+	event = game_full()
+	event["clock"] = {"initial": 1_800_000, "increment": 30_000}
+	event["state"].update(wtime=1_800_000, btime=1_800_000)
+	session.apply_event(event)
+	session.apply_event({
+		"type": "gameState", "moves": "e2e4", "status": "started", "wtime": 1_825_000, "btime": 1_800_000,
+		"winc": 30_000, "binc": 30_000,
+	})
+	now[0] = 15.0
+	reading = session.clock.current_reading()
+	assert session.snapshot.increment_seconds == 30
+	assert (reading.white_ms, reading.black_ms, reading.active_color) == (1_825_000, 1_795_000, "black")
 
 
 def test_server_game_events_rebuild_authoritative_position_and_confirm_pending_move() -> None:

@@ -768,10 +768,13 @@ def test_broadcast_viewer_preserves_other_game_analysis_anchor_across_correction
 	assert dlg._last_snapshot.fen == before_stale.fen
 
 
-def test_live_spectator_arrival_advances_analysis_branch_and_preserves_previous_branch():
+@pytest.mark.parametrize("exploring_engine_line", [False, True])
+def test_live_spectator_arrival_advances_analysis_branch_and_preserves_previous_branch(exploring_engine_line):
 	from accessible_lichess.application.analysis_modes import AnalysisModeCoordinator, ViewSnapshot
+	from accessible_lichess.application.engine_line_viewer import EngineLineViewer
 	from accessible_lichess.application.interaction_mode import InteractionMode, InteractionModeState
 	from accessible_lichess.chess_core.board import BoardState
+	from accessible_lichess.engine.models import Variation
 	from accessible_lichess.lichess.spectator_stream import SpectatorPlayer, SpectatorSnapshot
 	from accessible_lichess.sessions.spectator import SpectatorCursor
 	from accessible_lichess.ui import spectator_dialogs
@@ -834,6 +837,7 @@ def test_live_spectator_arrival_advances_analysis_branch_and_preserves_previous_
 	dlg._view_snapshot_override = None
 	dlg._analysis_branch = old_branch
 	dlg._focused_square = "e2"
+	dlg._focus_square = lambda _square: None
 	dlg._branch_analysis_auto = False
 	dlg._analysis_mode_state = mode
 	dlg.analysis_modes = coordinator
@@ -857,12 +861,26 @@ def test_live_spectator_arrival_advances_analysis_branch_and_preserves_previous_
 	cursor.subscribe_position_changes(
 		lambda: spectator_dialogs.WatchGameDialog._on_view_position_changed(dlg)
 	)
+	if exploring_engine_line:
+		viewer = EngineLineViewer(
+			old_branch.current_fen, (Variation(1, 0, None, ("d7d5",), ("d5",), 12),),
+			old_branch.current_node.position_id,
+		)
+		coordinator.set_engine_line_viewer(viewer, origin_branch=old_branch)
+		dlg._show_engine_line(viewer)
+		assert viewer.move_forward()
+		renders.clear()
 	updated = SpectatorSnapshot(
 		"spectator-branch", after_e4.fen, start_fen, 1, "started", "e2e4", False,
 		SpectatorPlayer(), SpectatorPlayer(), "standard", "blitz", False, None, None, 2,
 		history_fens=(start_fen, after_e4.fen), history_moves=("e2e4",),
 	)
 	assert cursor.update_live(updated)
+	if exploring_engine_line:
+		assert dlg._variation_navigator is viewer
+		assert dlg._analysis_branch is old_branch
+		dlg._announce = lambda _message: None
+		assert dlg._return_from_line_preview()
 
 	assert coordinator.active_branch is next_branch
 	assert dlg._analysis_branch is next_branch
@@ -2857,11 +2875,17 @@ def test_official_broadcasts_dialog_reconnected_restores_connected_status_withou
 	assert dlg._round_retry_available is False
 
 
-def test_watch_dialog_batches_midgame_stream_burst_into_single_announcement() -> None:
+@pytest.mark.parametrize("engine_preview_open", [False, True])
+def test_watch_dialog_batches_midgame_stream_burst_into_single_announcement(engine_preview_open: bool) -> None:
 	import json
 
+	from accessible_lichess.application.sound_coordinator import SoundCoordinator
+	from accessible_lichess.application.sound_events import SoundCue, SoundPreferences
 	from accessible_lichess.lichess.spectator_stream import SpectatorSession
+	from accessible_lichess.presentation.sound_feedback_service import SoundFeedbackService
 	from accessible_lichess.sessions.spectator import SpectatorCursor
+
+	from tests.support.headless_workspace import RecordingSoundSink
 
 	_ensure_fake_wx_and_nvda()
 	fixture = (
@@ -2892,7 +2916,7 @@ def test_watch_dialog_batches_midgame_stream_burst_into_single_announcement() ->
 	dlg._sound_feedback = None
 	dlg.session = session
 	dlg.cursor = SpectatorCursor("24WZaDdO")
-	dlg.stream = FakeStream(snapshots)
+	dlg.stream = FakeStream(snapshots[:1] if engine_preview_open else snapshots)
 	dlg.position_source = object()
 	dlg._last_snapshot = None
 	dlg._last_connection = None
@@ -2905,6 +2929,8 @@ def test_watch_dialog_batches_midgame_stream_burst_into_single_announcement() ->
 	dlg._view_snapshot_override = None
 	dlg._ensure_position_source = lambda: None
 	dlg._reconcile_export_history = lambda: True
+	dlg._is_displaying_live_source = lambda: False
+	dlg._display_last_move = lambda: None
 	renders = []
 	dlg._render_position = lambda: renders.append(True)
 	spoken = []
@@ -2917,6 +2943,18 @@ def test_watch_dialog_batches_midgame_stream_burst_into_single_announcement() ->
 	assert len(renders) == 1
 	assert len(spoken) == 1
 	assert "Game loaded." in spoken[0]
+	if engine_preview_open:
+		preview = object()
+		dlg._variation_navigator = preview
+		dlg._speech_session_id = "public-preview"
+		sounds = RecordingSoundSink()
+		dlg._sound_feedback = SoundFeedbackService(SoundCoordinator(sounds), SimpleNamespace(current=SoundPreferences))
+		dlg.stream = FakeStream(snapshots[1:])
+		spoken.clear()
+		dlg._poll_stream(None)
+		assert dlg._variation_navigator is preview
+		assert spoken == ["Live game. White played dxe5."]
+		assert [event.cue for event, _ in sounds.events] == [SoundCue.CAPTURE]
 	assert dlg.cursor.view.history_available is True
 	assert dlg.cursor.view.ply == 23
 

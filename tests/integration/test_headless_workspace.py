@@ -15,6 +15,7 @@ from globalPlugins.accessibleLichess.accessible_lichess.controller.keyboard impo
 from globalPlugins.accessibleLichess.accessible_lichess.lichess.spectator import SpectatorPlayer
 from globalPlugins.accessibleLichess.accessible_lichess.lichess.spectator_stream import SpectatorSnapshot
 from globalPlugins.accessibleLichess.accessible_lichess.presentation.spectator_live import (
+	SpectatorLiveView,
 	plan_spectator_live_announcement,
 )
 from globalPlugins.accessibleLichess.accessible_lichess.sessions.spectator import SpectatorCursor
@@ -117,8 +118,7 @@ def test_headless_harness_records_production_engine_speech_and_sound_effects() -
 			current_turns=2,
 			current_fen=AFTER_E5,
 			current_move_number=1,
-			following_live=True,
-			analysis_mode=True,
+			view=SpectatorLiveView.ANALYSIS,
 			move_text="e5",
 		)
 		assert announcement is not None

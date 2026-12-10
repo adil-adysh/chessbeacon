@@ -73,6 +73,12 @@ Some documentation may lag the code (for example the architecture prose refers t
 - Respect Lichess rate limits and error responses, including cooldown after HTTP 429. Do not busy-loop or spam retries.
 - OAuth secrets belong in appropriately protected user configuration, never in repository files, logs, URLs, or add-on installation folders.
 
+### Live clock and move regression checks
+
+- Keep clock authority source-specific. The authenticated Board API supplies online clocks in milliseconds. Public Arena clocks stay fixed at Lichess's delayed readings. Official broadcast clocks use the round detail's post-move times and elapsed `thinkTime`, even without PGN clock annotations. Require the matching game, full FEN and last move before applying the clock, and preserve the receipt timestamp across PGN recovery. Repeated PGN annotations for the same position preserve the newer clock anchor.
+- Keep the broadcast PGN stream as the routine move feed. If round details show a later ply, recover only through a PGN continuation of the history confirmed at application time. A stale round response or divergent PGN must leave the current history intact. Keep explicit history and open engine previews pinned. Open engine previews announce confirmed live moves and honor the normal move sound preference in View and Analyze, using the newest move in a catch-up batch. Escaping a preview restores the source cursor, so live following resumes when it was active and history review stays pinned. Home or `live` explicitly resumes following. `T` and `clock live` read current clocks, and `clock history` reads the reviewed ply.
+- Before refactoring these paths, read [clock synchronization](docs/clock_synchronization.md) and [live board synchronization](docs/live_board_synchronization.md). Run `python -m pytest -q tests/unit/test_broadcast_round_session.py tests/unit/test_broadcast_freshness.py tests/unit/test_broadcast_retry.py tests/unit/test_clock_regressions.py tests/unit/test_lichess_online_session.py tests/unit/test_spectator_stream.py`. Keep test coverage of clock math, pinned cursors, and duplicate feedback when reorganizing the tests.
+
 ## Engine and fair-play boundary
 
 - The local UCI integration uses `chess.engine` from python-chess, an external user-configured executable, worker execution, bounded engine lifecycle, cancellation, stale-result protection, and temporary boards for MultiPV exploration. Preserve these boundaries. Do not ship or silently download Stockfish by default.
