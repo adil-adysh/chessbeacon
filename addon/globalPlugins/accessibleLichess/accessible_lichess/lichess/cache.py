@@ -31,6 +31,9 @@ class LichessDataCache:
 		self._entries: OrderedDict[CacheKey, tuple[object, float, float]] = OrderedDict()
 		self._refresh_generations: OrderedDict[CacheKey, int] = OrderedDict()
 		self._next_refresh_generation = 0
+		self._hits = 0
+		self._misses = 0
+		self._stale_hits = 0
 
 	def get(self, key: CacheKey) -> CacheEntry | None:
 		self._validate_key(key)
@@ -38,10 +41,27 @@ class LichessDataCache:
 		with self._lock:
 			entry = self._entries.get(key)
 			if entry is None:
+				self._misses += 1
 				return None
 			value, fetched_at, expires_at = entry
 			self._entries.move_to_end(key)
-			return CacheEntry(value, fetched_at, expires_at, now < expires_at)
+			is_fresh = now < expires_at
+			if is_fresh:
+				self._hits += 1
+			else:
+				self._stale_hits += 1
+			return CacheEntry(value, fetched_at, expires_at, is_fresh)
+
+	def stats(self) -> tuple[int, int, int]:
+		"""Return (fresh_hits, misses, stale_hits) recorded by this memory cache."""
+		with self._lock:
+			return (self._hits, self._misses, self._stale_hits)
+
+	def clear(self) -> None:
+		with self._lock:
+			self._entries.clear()
+			self._refresh_generations.clear()
+			self._next_refresh_generation += 1
 
 	def get_fresh(self, key: CacheKey) -> CacheEntry | None:
 		entry = self.get(key)
