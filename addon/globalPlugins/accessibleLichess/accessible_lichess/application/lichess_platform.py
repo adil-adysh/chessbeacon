@@ -377,7 +377,9 @@ class PlatformSyncPort(Protocol):
 def validate_completed_game_id(game_id: str) -> str:
 	"""Validate an 8-character alphanumeric Lichess game identifier."""
 	cleaned = game_id.strip()
-	if len(cleaned) != 8 or not cleaned.isalnum():
+	# ASCII only, like the NDJSON parser and the API itself: ``isalnum`` alone also
+	# accepts accented letters, which would build a URL the parser refuses later.
+	if len(cleaned) != 8 or not cleaned.isascii() or not cleaned.isalnum():
 		raise ValueError("Game ID must be an 8-character alphanumeric Lichess identifier.")
 	return cleaned
 

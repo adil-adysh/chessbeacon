@@ -29,7 +29,7 @@ from .auth import LichessOAuth
 from .cache import LichessDataCache
 from .challenges import AsyncLichessChallenges
 from .credentials import WindowsCredentialStore
-from .game_history import AsyncLichessGameHistory
+from .game_history import AsyncLichessGameExport, AsyncLichessGameHistory
 from .games import AsyncLichessGames
 from .gateway import LichessApiGateway
 from .persistent_store import PersistentLichessStore
@@ -242,6 +242,7 @@ class LichessPlatform:
 		games_async_factory = None
 		arena_async_factory = None
 		history_async_factory = None
+		export_async_factory = None
 		if self.async_transport is not None and self.async_gateway is not None:
 			transport = self.async_transport
 			async_gateway = self.async_gateway
@@ -268,6 +269,21 @@ class LichessPlatform:
 					account_id=account_id,
 				)
 
+			def make_export(token: str | None, account_id: str | None) -> AsyncLichessGameExport:
+				# A PGN export needs no credential, so a signed-out fetch uses the
+				# transport's unauthenticated client instead of borrowing a token.
+				api = (
+					AsyncAuthenticatedLichessClient(transport, token)
+					if token
+					else AsyncLichessClient(transport)
+				)
+				return AsyncLichessGameExport(
+					api,
+					gateway=async_gateway,
+					account_id=account_id,
+					credentialed=bool(token),
+				)
+
 			def make_arena() -> AsyncLichessTournamentClient:
 				return AsyncLichessTournamentClient(
 					AsyncLichessClient(transport),
@@ -278,6 +294,7 @@ class LichessPlatform:
 			challenges_async_factory = make_challenges
 			games_async_factory = make_games
 			history_async_factory = make_history
+			export_async_factory = make_export
 			arena_async_factory = make_arena
 
 		self.account_service = LichessAccountService(
@@ -328,6 +345,8 @@ class LichessPlatform:
 			self.store,
 			self.gateway,
 			clock=clock,
+			runtime=runtime,
+			async_client_factory=export_async_factory,
 		)
 		self.arena = ArenaRepository(
 			self.store,

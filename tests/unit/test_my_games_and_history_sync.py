@@ -8,6 +8,7 @@ from urllib.parse import parse_qs, urlsplit
 from globalPlugins.accessibleLichess.accessible_lichess.application.lichess_platform import (
 	CompletedGameFilter,
 	CompletedGameSort,
+	validate_completed_game_id,
 )
 from globalPlugins.accessibleLichess.accessible_lichess.application.my_games import MyGamesController
 from globalPlugins.accessibleLichess.accessible_lichess.application.operations import OperationCoordinator
@@ -68,6 +69,19 @@ def _ndjson_line(
 	if winner:
 		obj["winner"] = winner
 	return json.dumps(obj)
+
+
+def test_completed_game_id_validation_matches_the_wire_format() -> None:
+	# The parser and the API accept exactly eight ASCII alphanumerics, so the
+	# domain validator must not be laxer than they are.
+	assert validate_completed_game_id(" abcd1234 ") == "abcd1234"
+	accented = "abcdefg" + chr(0xE9)
+	for invalid in ("short", accented, "abcdefg!", "abcd" + chr(0xE9) + "123"):
+		try:
+			validate_completed_game_id(invalid)
+		except ValueError:
+			continue
+		raise AssertionError(f"{invalid!r} must be rejected")
 
 
 def test_parse_user_game_ndjson_summary_and_concise_formatting() -> None:

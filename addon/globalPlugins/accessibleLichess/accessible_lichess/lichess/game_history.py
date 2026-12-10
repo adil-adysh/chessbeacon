@@ -357,6 +357,66 @@ class AsyncLichessGameHistory:
 		)
 
 
+class AsyncLichessGameExport:
+	"""Coroutine fetch of one completed-game PGN export.
+
+	The text is returned *unvalidated*: the repository parses and persists it off
+	the loop, so parsing a long game cannot delay other tasks. That keeps the
+	coroutine to one cancellable request, which is the whole point of moving the
+	download off a blocked worker thread.
+	"""
+
+	def __init__(
+		self,
+		api,
+		*,
+		gateway: AsyncLichessApiGateway | None = None,
+		account_id: str | None = None,
+		credentialed: bool | None = None,
+	):
+		self._api = api
+		self._gateway = gateway
+		self._account_id = account_id
+		# The dedupe identity must describe the credential that will be sent, not
+		# the account the caller was signed in as: an account-scoped request whose
+		# client has gone away is a public request and must not share a
+		# single-flight entry with an authenticated one.
+		self._credentialed = account_id is not None if credentialed is None else credentialed
+
+	async def fetch_pgn(
+		self,
+		game_id: str,
+		*,
+		priority: RequestPriority = RequestPriority.FOREGROUND,
+	) -> str:
+		"""Download one game export as PGN text."""
+		if not isinstance(game_id, str) or re.fullmatch(r"[A-Za-z0-9]{8}", game_id) is None:
+			raise ValueError("Lichess game ID must be 8 alphanumeric characters")
+		path = f"/game/export/{game_id}"
+
+		async def fetch() -> str:
+			text = await self._api.get_text(path, accept=PGN_ACCEPT)
+			if not text.strip():
+				raise ValueError("Lichess returned an empty game export")
+			return text
+
+		if self._gateway is None:
+			return await fetch()
+		return await self._gateway.execute(
+			RequestIdentity(
+				method="GET",
+				endpoint=f"/game/export/{game_id}",
+				accept=PGN_ACCEPT,
+				account_partition=self._account_id or "public",
+				auth_partition="authenticated" if self._credentialed else "public",
+				semantics="read",
+			),
+			fetch,
+			priority=priority,
+			deduplicable=True,
+		)
+
+
 def _validate_summary_request(username: str, limit: int) -> str:
 	"""Validate the shared completed-games request inputs; return the clean username."""
 	if not username or not username.strip():

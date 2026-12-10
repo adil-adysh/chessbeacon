@@ -29,6 +29,7 @@ from ..application.interaction_mode import (
 	InteractionMode,
 	historical_position_blocks_real_move,
 )
+from ..application.lichess_platform import validate_completed_game_id
 from ..application.line_document import LineHistory, branch_line_history
 from ..application.operations import OperationCoordinator, OperationKind
 from ..application.position_sources import (
@@ -37,6 +38,7 @@ from ..application.position_sources import (
 	OnlineGamePositionSource,
 	PGNReviewPositionSource,
 )
+from ..application.runtime import Submission
 from ..application.sound_events import (
 	FeedbackOrigin,
 	SoundCue,
@@ -390,6 +392,7 @@ class ChessDialog(wx.Dialog):
 		self._online_worker_slots = threading.BoundedSemaphore(4)
 		self._online_workers_lock = threading.Lock()
 		self._online_workers: set[threading.Thread] = set()
+		self._online_submissions: set[Submission] = set()
 		self._account_refresh_fence = AccountRefreshFence()
 		self._account_list_refresh_coordinator = AccountListRefreshCoordinator()
 		self._account_status_notice: str | None = None
@@ -4150,12 +4153,14 @@ class ChessDialog(wx.Dialog):
 		self._start_online_game(game_id, announce=announce)
 
 	def _history_id(self) -> str | None:
-		game_id = self.history_game_id.GetValue().strip()
-		if len(game_id) != 8 or not game_id.isalnum():
+		try:
+			# The domain validator is the one authority for this identifier shape,
+			# so the field cannot accept an ID the repository would reject later.
+			return validate_completed_game_id(self.history_game_id.GetValue().strip())
+		except ValueError:
 			self._announce("Enter the eight character ID of a completed Lichess game.")
 			self.history_game_id.SetFocus()
 			return None
-		return game_id
 
 	def _import_history_game(self) -> None:
 		game_id = self._history_id()
@@ -4170,16 +4175,21 @@ class ChessDialog(wx.Dialog):
 				self._load_history_pgn(ticket, cached)
 				return
 			self._announce("Importing completed game.")
+			exports = self._platform.game_exports
+			if exports.supports_async and self._start_history_import_task(ticket, exports, game_id, account_id):
+				return
 
 			def fetch_via_repo() -> None:
 				try:
-					pgn = self._platform.game_exports.fetch_pgn(game_id, account_id=account_id)
+					pgn = exports.fetch_pgn(game_id, account_id=account_id)
 				except (LichessAPIError, OSError, ValueError) as error:
 					wx.CallAfter(self._on_history_import_failed, ticket, str(error))
 					return
 				wx.CallAfter(self._load_history_pgn, ticket, pgn)
 
-			self._start_online_worker(fetch_via_repo, "ChessBeaconHistoryImport")
+			if not self._start_online_worker(fetch_via_repo, "ChessBeaconHistoryImport"):
+				# The operation would otherwise stay in flight forever.
+				self._operations.fail(ticket)
 			return
 		if self._history is None:
 			return
@@ -4196,7 +4206,8 @@ class ChessDialog(wx.Dialog):
 				return
 			wx.CallAfter(self._load_history_pgn, ticket, pgn)
 
-		self._start_online_worker(fetch, "ChessBeaconHistoryImport")
+		if not self._start_online_worker(fetch, "ChessBeaconHistoryImport"):
+			self._operations.fail(ticket)
 
 	def _on_history_import_failed(self, ticket, message: str) -> None:
 		if self._online_closed or self._engine_shutdown:
@@ -4230,7 +4241,11 @@ class ChessDialog(wx.Dialog):
 
 	def _save_history_game(self) -> None:
 		game_id = self._history_id()
-		if game_id is None or self._history is None:
+		if game_id is None:
+			return
+		# A platform export works without a signed-in account (public games), so
+		# only the legacy path requires the dialog's own history client.
+		if self._platform is None and self._history is None:
 			return
 		dialog = wx.FileDialog(
 			self,
@@ -4749,6 +4764,64 @@ class ChessDialog(wx.Dialog):
 				self._online_workers.discard(worker)
 			self._online_worker_slots.release()
 			raise
+		return True
+
+	def _start_history_import_task(
+		self,
+		ticket,
+		exports,
+		game_id: str,
+		account_id: str | None,
+	) -> bool:
+		"""Import one completed game as a runtime task instead of a worker thread.
+
+		Returns False when no task could be started, so the caller can fall back to
+		the blocking worker path. The PGN is applied on the UI thread through
+		``wx.CallAfter``, and the admission slot is released from the task's own
+		``finally`` so a cancelled import releases it too. ``_shutdown_online``
+		cancels whatever is still tracked here, which is the activity scope for
+		this dialog's exports.
+		"""
+		runtime = self._platform.runtime if self._platform is not None else None
+		if runtime is None or self._online_closed:
+			return False
+		if not self._online_worker_slots.acquire(blocking=False):
+			self._operations.fail(ticket)
+			self._announce("Online requests are busy. Wait for one to finish, then retry.")
+			return True
+		holder: list[Submission] = []
+
+		async def run() -> None:
+			try:
+				pgn = await exports.fetch_pgn_async(game_id, account_id=account_id)
+			except (LichessAPIError, OSError, ValueError) as error:
+				wx.CallAfter(self._on_history_import_failed, ticket, str(error))
+			except Exception:
+				# UI boundary: log the unexpected failure, then fail the operation so
+				# the user is told instead of the import silently disappearing.
+				log.exception("Unexpected failure importing a completed game")
+				wx.CallAfter(self._on_history_import_failed, ticket, "Unexpected error.")
+			else:
+				wx.CallAfter(self._load_history_pgn, ticket, pgn)
+			finally:
+				if holder:
+					with self._online_workers_lock:
+						self._online_submissions.discard(holder[0])
+				self._online_worker_slots.release()
+
+		submission = runtime.submit_quietly(
+			run,
+			name="ChessBeaconHistoryImport",
+			owner="ui.workspace_dialog",
+		)
+		if submission is None:
+			self._online_worker_slots.release()
+			return False
+		holder.append(submission)
+		with self._online_workers_lock:
+			# Drop finished imports so the tracked set stays bounded by the slots.
+			self._online_submissions = {item for item in self._online_submissions if not item.done}
+			self._online_submissions.add(submission)
 		return True
 
 	def _announce_online_action(self, message: str) -> None:
@@ -5319,7 +5392,16 @@ class ChessDialog(wx.Dialog):
 		self._prepare_account_activity_for_shutdown()
 		self._online_closed = True
 		self._online_timer.Stop()
+		self._cancel_online_submissions()
 		self._close_online_connections()
+
+	def _cancel_online_submissions(self) -> None:
+		"""Cancel this dialog's runtime tasks: closing the activity ends their scope."""
+		with self._online_workers_lock:
+			pending = tuple(self._online_submissions)
+			self._online_submissions.clear()
+		for submission in pending:
+			submission.cancel()
 
 	def _prepare_account_activity_for_shutdown(self) -> None:
 		if self._account_events is None or self._account_events.state is AccountConnectionState.CLOSED:

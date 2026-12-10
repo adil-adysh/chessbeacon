@@ -441,6 +441,47 @@ def test_a_failed_game_finish_falls_back_to_a_recent_refresh(runtime, store):
 	repository.close()
 
 
+def test_a_forced_refresh_during_a_batch_runs_after_it_completes(runtime, store):
+	hold = threading.Event()
+	api = FakeAsyncHistory(
+		batches=[
+			(_summary("game0002", ts=_NEWEST_TS), _summary("game0001", ts=_NEWEST_TS - 1000)),
+			(_summary("game0003", ts=_NEWEST_TS + 60_000),),
+		],
+		hold=hold,
+	)
+	repository = _repository(runtime, store, FakeAccountService(), lambda token, account_id: api)
+	repository.refresh_recent(force=True)
+	assert api.entered.wait(5.0)
+
+	# A forced refresh that arrives mid-batch is remembered, not silently dropped.
+	repository.refresh_recent(force=True)
+	hold.set()
+
+	assert _wait_for(lambda: len(api.calls) == 2)
+	assert _wait_for(
+		lambda: [game.game_id for game in repository.query()] == ["game0003", "game0002", "game0001"]
+	)
+	assert repository._pending_refresh is False
+	repository.close()
+
+
+def test_a_cancelled_batch_drops_its_deferred_refresh(runtime, store):
+	hold = threading.Event()
+	api = FakeAsyncHistory(batches=[(_summary("game0001", ts=_NEWEST_TS),)], hold=hold)
+	repository = _repository(runtime, store, FakeAccountService(), lambda token, account_id: api)
+	repository.refresh_recent(force=True)
+	assert api.entered.wait(5.0)
+	repository.refresh_recent(force=True)
+	assert repository._pending_refresh is True
+
+	repository.close()
+	assert _wait_for(lambda: repository._sync_in_flight is False)
+	assert repository._pending_refresh is False
+	assert repository.query() == ()
+	hold.set()
+
+
 def test_a_repository_without_a_runtime_keeps_the_thread_path(store):
 	account = FakeAccountService()
 	calls: list[str] = []

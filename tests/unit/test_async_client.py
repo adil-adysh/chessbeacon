@@ -24,6 +24,7 @@ from globalPlugins.accessibleLichess.accessible_lichess.lichess.client import (
 	LichessTimeoutError,
 )
 from globalPlugins.accessibleLichess.accessible_lichess.lichess.game_history import (
+	AsyncLichessGameExport,
 	AsyncLichessGameHistory,
 )
 
@@ -324,3 +325,77 @@ def test_async_history_fetch_summary_rejects_an_invalid_game_id():
 	history = AsyncLichessGameHistory(FakeGameHistoryClient(), account_id="me")
 	with pytest.raises(ValueError):
 		run(history.fetch_game_summary("short"))
+
+
+class FakePgnClient:
+	"""Stand-in for the coroutine client a PGN export is read through."""
+
+	def __init__(self, text: str = "[Event \"T\"]\n[Site \"https://lichess.org/game0001\"]\n\n1. e4 *\n") -> None:
+		self.text = text
+		self.calls: list[tuple[str, str]] = []
+
+	async def get_text(self, path, *, accept="text/plain"):
+		self.calls.append((path, accept))
+		return self.text
+
+
+def test_async_export_reads_the_pgn_export_path():
+	client = FakePgnClient()
+	export = AsyncLichessGameExport(client, account_id="me")
+
+	text = run(export.fetch_pgn("game0001"))
+
+	assert text.startswith("[Event")
+	assert client.calls == [("/game/export/game0001", "application/x-chess-pgn")]
+
+
+def test_async_export_rejects_an_empty_body_and_a_bad_game_id():
+	export = AsyncLichessGameExport(FakePgnClient("   \n"), account_id="me")
+	with pytest.raises(ValueError):
+		run(export.fetch_pgn("game0001"))
+
+	with pytest.raises(ValueError):
+		run(AsyncLichessGameExport(FakePgnClient()).fetch_pgn("short"))
+
+
+def test_async_export_keeps_a_public_fetch_unauthenticated():
+	client = FakePgnClient()
+	export = AsyncLichessGameExport(client, account_id=None)
+
+	run(export.fetch_pgn("game0001"))
+
+	# A public export never carries an account partition, so the gateway cannot
+	# share its single-flight entry with an authenticated read.
+	assert client.calls == [("/game/export/game0001", "application/x-chess-pgn")]
+
+
+class RecordingAsyncGateway:
+	"""Minimal coroutine gateway: records the identity, then runs the work."""
+
+	def __init__(self) -> None:
+		self.identities: list[object] = []
+
+	async def execute(self, identity, work, *, priority=None, deduplicable=True):
+		self.identities.append((identity, deduplicable))
+		return await work()
+
+
+def test_async_export_identity_describes_the_credential_actually_sent():
+	client = FakePgnClient()
+	gateway = RecordingAsyncGateway()
+	export = AsyncLichessGameExport(client, gateway=gateway, account_id="me", credentialed=True)
+
+	run(export.fetch_pgn("game0001"))
+	identity, deduplicable = gateway.identities[0]
+	assert identity.auth_partition == "authenticated"
+	assert identity.account_partition == "me"
+	assert deduplicable is True
+
+	# The same account with no live credential is a public request: its identity
+	# must not be shared with an authenticated single-flight entry.
+	gateway.identities.clear()
+	public = AsyncLichessGameExport(client, gateway=gateway, account_id="me", credentialed=False)
+	run(public.fetch_pgn("game0001"))
+	identity, _deduplicable = gateway.identities[0]
+	assert identity.auth_partition == "public"
+	assert identity.account_partition == "me"

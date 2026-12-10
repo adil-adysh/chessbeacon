@@ -822,6 +822,7 @@ class CompletedGamesRepository:
 		self._lock = threading.RLock()
 		self._generation = 0
 		self._sync_in_flight = False
+		self._pending_refresh = False
 		self._listeners: list[Callable[[DataSnapshot[tuple[CompletedGameSummary, ...]]], None]] = []
 		self._snapshot = DataSnapshot[tuple[CompletedGameSummary, ...]](
 			items=(),
@@ -881,6 +882,7 @@ class CompletedGamesRepository:
 	def invalidate(self) -> None:
 		with self._lock:
 			self._generation += 1
+			self._pending_refresh = False
 			self._restore_for_account(self._account.state(), stale=True)
 
 	def refresh_recent(
@@ -895,6 +897,10 @@ class CompletedGamesRepository:
 			return
 		with self._lock:
 			if self._sync_in_flight:
+				# A forced refresh that arrives mid-batch is remembered, not lost:
+				# this is what a GAME_FINISH fallback or the Refresh button asks for.
+				if force:
+					self._pending_refresh = True
 				return
 			cursor = self._store.get_game_sync_cursor(state.account_id)
 			if (
@@ -1071,7 +1077,7 @@ class CompletedGamesRepository:
 			error_msg = str(error)
 			offline = _is_network_unavailable(error)
 
-		self._apply_batch(
+		if self._apply_batch(
 			cursor=cursor,
 			account_id=account_id,
 			session_gen=session_gen,
@@ -1081,7 +1087,8 @@ class CompletedGamesRepository:
 			batch=batch,
 			error_msg=error_msg,
 			offline=offline,
-		)
+		):
+			self.refresh_recent(force=True, priority=priority)
 
 	async def _execute_batch_async(
 		self,
@@ -1126,7 +1133,7 @@ class CompletedGamesRepository:
 		except (LichessAPIError, OSError, TimeoutError, ValueError) as error:
 			error_msg = str(error)
 			offline = _is_network_unavailable(error)
-		await asyncio.to_thread(
+		run_again = await asyncio.to_thread(
 			self._apply_batch,
 			cursor=cursor,
 			account_id=account_id,
@@ -1138,6 +1145,9 @@ class CompletedGamesRepository:
 			error_msg=error_msg,
 			offline=offline,
 		)
+		if run_again:
+			# The follow-up starts a new task rather than re-entering this one.
+			self.refresh_recent(force=True, priority=priority)
 
 	def _left_account(self, account_id: str, session_gen: int) -> Callable[[], bool]:
 		"""Fence predicate the asynchronous batch checks between streamed rows."""
@@ -1200,8 +1210,13 @@ class CompletedGamesRepository:
 		batch: Sequence[CompletedGameSummary],
 		error_msg: str | None,
 		offline: bool,
-	) -> None:
-		"""Persist one batch outcome and publish it under the fence."""
+	) -> bool:
+		"""Persist one batch outcome and publish it under the fence.
+
+		Returns whether a forced refresh arrived while this batch was in flight and
+		must run next; the caller starts it so neither execution model re-enters
+		the batch from inside its own completion.
+		"""
 		with self._lock:
 			self._sync_in_flight = False
 			current = self._account.state()
@@ -1210,7 +1225,9 @@ class CompletedGamesRepository:
 				or current.account_id != account_id
 				or current.session_generation != session_gen
 			):
-				return
+				return False
+			run_again = self._pending_refresh
+			self._pending_refresh = False
 
 			if error_msg is None:
 				existing_before = self._store.count_completed_games(account_id)
@@ -1284,6 +1301,7 @@ class CompletedGamesRepository:
 					source="persistent" if has_val else self._snapshot.source,
 				)
 			self._publish_locked()
+			return run_again
 
 	def _abandon_batch(self, generation: int, account_id: str, session_gen: int) -> None:
 		"""Clear an abandoned batch without persisting anything it had not applied.
@@ -1294,6 +1312,9 @@ class CompletedGamesRepository:
 		"""
 		with self._lock:
 			self._sync_in_flight = False
+			# A cancelled batch must not start its deferred refresh: the work was
+			# abandoned because the account, session or runtime went away.
+			self._pending_refresh = False
 			current = self._account.state()
 			if (
 				generation != self._generation
@@ -1518,6 +1539,7 @@ class CompletedGamesRepository:
 			if target_id != self._snapshot.account_identity:
 				self._generation += 1
 				self._sync_in_flight = False
+				self._pending_refresh = False
 				self._restore_for_account(state)
 
 	def _on_account_event(self, event: AccountEvent) -> None:
@@ -1545,6 +1567,17 @@ class CompletedGamesRepository:
 			submission.cancel()
 
 
+class _AsyncPgnSource(Protocol):
+	"""Minimal coroutine PGN-export API the repository needs."""
+
+	async def fetch_pgn(
+		self,
+		game_id: str,
+		*,
+		priority: RequestPriority = RequestPriority.FOREGROUND,
+	) -> str: ...
+
+
 class GameExportRepository:
 	"""Validated persistent + memory repository for individual completed-game PGN exports."""
 
@@ -1555,12 +1588,21 @@ class GameExportRepository:
 		gateway: LichessApiGateway,
 		*,
 		clock: Callable[[], float] = monotonic,
+		runtime: ApplicationRuntime | None = None,
+		async_client_factory: Callable[[str | None, str | None], _AsyncPgnSource] | None = None,
 	) -> None:
 		self._account = account_service
 		self._store = store
 		self._gateway = gateway
+		self._runtime = runtime
+		self._async_client_factory = async_client_factory
 		self._memory = LichessDataCache(capacity=64, clock=clock)
 		self._policy = DEFAULT_DATASET_POLICIES["game_export_pgn"]
+
+	@property
+	def supports_async(self) -> bool:
+		"""True when a download can run as a task on the application runtime."""
+		return self._runtime is not None and self._async_client_factory is not None
 
 	def get_cached_pgn(self, game_id: str, *, account_id: str | None = None) -> str | None:
 		cleaned = validate_completed_game_id(game_id)
@@ -1624,6 +1666,50 @@ class GameExportRepository:
 		if self._memory.put_if_current(key, gen, pgn, ttl_seconds=self._policy.fresh_ttl_seconds):
 			self._store.save_game_pgn(cleaned, pgn, account_id=account_id)
 		return pgn
+
+	async def fetch_pgn_async(
+		self,
+		game_id: str,
+		*,
+		account_id: str | None = None,
+		force_refresh: bool = False,
+		priority: RequestPriority = RequestPriority.FOREGROUND,
+	) -> str:
+		"""Coroutine twin of :meth:`fetch_pgn`, for a runtime task.
+
+		The cache-first check is the same short, bounded single-key read the UI
+		already performs on this repository, so it stays on the caller's thread;
+		validation and the persistent write move to the default executor, because
+		parsing a long PGN and a redb write must not run on the loop.
+		"""
+		cleaned = validate_completed_game_id(game_id)
+		if not force_refresh:
+			cached = self.get_cached_pgn(cleaned, account_id=account_id)
+			if cached is not None:
+				return cached
+
+		namespace = _account_namespace(account_id)
+		key = (namespace, "game-pgn", cleaned)
+		gen = self._memory.begin_refresh(key)
+		client = self._account.authenticated_client() if account_id else None
+		token = getattr(client, "token", None)
+		api = self._async_client_factory(token if account_id else None, account_id)  # type: ignore[misc]
+		pgn = await api.fetch_pgn(cleaned, priority=priority)
+		await asyncio.to_thread(self._commit_download, cleaned, account_id, key, gen, pgn)
+		return pgn
+
+	def _commit_download(
+		self,
+		cleaned: str,
+		account_id: str | None,
+		key: tuple[str, str, str],
+		gen: int,
+		pgn: str,
+	) -> None:
+		"""Validate one download and persist it if its refresh generation is current."""
+		PGNReview.from_text(pgn)
+		if self._memory.put_if_current(key, gen, pgn, ttl_seconds=self._policy.fresh_ttl_seconds):
+			self._store.save_game_pgn(cleaned, pgn, account_id=account_id)
 
 	def invalidate_memory(self) -> None:
 		self._memory.clear()
