@@ -452,3 +452,34 @@ def test_broadcast_stream_survives_one_unparseable_update(runtime):
 		assert not service.finished, "the stream must stay open, not terminate"
 	finally:
 		service.close()
+
+
+def test_broadcast_stream_parses_a_repeated_snapshot_with_an_indented_header(runtime):
+	"""A repeated full snapshot must not merge into the previous one.
+
+	The live reader hands the framer non-empty lines only, so the blank line a
+	PGN uses between games never arrives. Lichess was observed sending the
+	repeated snapshot's first tag line with leading whitespace; the merged
+	snapshot then parsed as one game whose move list restarted at move 1, which
+	python-chess reports as "illegal san" for a legal move.
+	"""
+	earlier = BROADCAST_PGN
+	later = " " + BROADCAST_UPDATED
+	batch = [line for line in (earlier + later).splitlines(keepends=True) if line.strip()]
+	client = FakePgnClient([batch])
+	service = AsyncBroadcastRoundStreamService(client, "round001", runtime, retry_delay_seconds=0.01)
+	service.start()
+	events = []
+	try:
+		deadline = time.monotonic() + 5.0
+		while time.monotonic() < deadline:
+			events.extend(service.drain_events())
+			if len([event for event in events if event.kind == "game"]) >= 2:
+				break
+			time.sleep(0.01)
+		assert not service.finished, "a repeated snapshot must not end the stream"
+	finally:
+		service.close()
+	games = [event for event in events if event.kind == "game"]
+	assert [event.game.revision for event in games] == [1, 2]
+	assert len(games[-1].game.uci_moves) == 3

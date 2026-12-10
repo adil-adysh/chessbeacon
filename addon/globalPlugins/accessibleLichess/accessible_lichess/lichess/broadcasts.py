@@ -346,11 +346,17 @@ class BroadcastPgnFramer:
 
 	def feed(self, raw_line: str) -> tuple[BroadcastGame, ...]:
 		"""Feed one raw line; return the games completed by it."""
-		line = raw_line.rstrip("\r\n")
+		# Lichess has been observed sending a repeated snapshot whose first tag
+		# line starts with a space, and the live readers drop the blank lines a
+		# PGN uses between games. So a block boundary is any tag line once
+		# movetext has begun, not the exact ``[Event`` prefix: a missed boundary
+		# merges two snapshots and python-chess then reports a legal move as
+		# "illegal san" because the move list restarts mid-game.
+		line = raw_line.strip()
 		completed: list[BroadcastGame] = []
-		if line.startswith("[Event ") and self._buffer:
+		if line.startswith("[") and self._has_moves and self._buffer:
 			completed.extend(self._flush())
-		if line.strip():
+		if line:
 			self._buffer.append(line)
 			if not line.startswith("[") and not line.startswith("{"):
 				self._has_moves = True

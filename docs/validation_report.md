@@ -21,13 +21,13 @@ concurrency and Phase 3 stabilization work, and — just as importantly — what
 
 | Command | Result |
 | --- | --- |
-| `python -m pytest` | **1839 passed, 6 skipped** (25.41 s; includes 21 `test_phase3_regressions.py` + `test_real_transport_async.py` + 12 `test_interpreter_exit.py`; 5 skipped are opt-in live Lichess tests + 1 in `test_board_workspace.py`) |
+| `python -m pytest` | **1875 passed, 7 skipped** (24.78 s; includes 21 `test_phase3_regressions.py` + `test_real_transport_async.py` + 12 `test_interpreter_exit.py`; skipped are opt-in live Lichess tests + 1 in `test_board_workspace.py`) |
 | `python -m ruff check addon/globalPlugins/accessibleLichess tests scripts` | All checks passed (0 errors) |
 | `python -m pyright addon/globalPlugins/accessibleLichess/accessible_lichess/application` | **0 errors, 0 warnings, 0 informations** (CI type-check gate) |
 | `python -m pyright addon/globalPlugins/accessibleLichess` | 254 errors, 3 warnings (missing NVDA/wx modules outside NVDA and pre-existing UI/core typing issues) |
 | `python scripts/check_architecture.py` | Architecture boundaries passed (includes Phase 3 UI/process-safety contracts) |
 | `python scripts/check_nvda_runtime_compatibility.py` | NVDA runtime compatibility check passed (`redb.pyd` x86_64 vs `C:\Program Files\NVDA`) |
-| `scons` | Built `accessibleLichess-0.1.0.nvda-addon` (3,707,958 bytes / 3.54 MiB) |
+| `scons` | Built `accessibleLichess-0.1.0.nvda-addon` (3,682,936 bytes / 3.51 MiB) |
 | `python scripts/validate_addon_package.py` | Validated `accessibleLichess-0.1.0.nvda-addon` |
 | Phase 3 scale benchmark + 30-cycle stability + 6 subprocess isolation experiments | Passed cleanly (see §3 and §4a) |
 | Live installed NVDA acceptance | Not run in this session (NVDA 2026.3.1 was running without authorization to reinstall/restart user's primary screen reader) |
@@ -88,7 +88,7 @@ Wait times and latency targets for live Lichess traffic and native wx rendering 
 | `tests/unit/test_phase3_regressions.py` (21) | Complete Phase 3 regression matrix covering CB-34..CB-53 (shutdown truth, DB owner lifecycle, physical worker bounds, exit signals, task-creation cancellation, dispatch cooldown, shared rate-limit authority, 50k bounded My Games projection & query supersession, deferred store/runtime startup, off-UI PGN review, non-blocking account creds, per-timestamp DST offsets, generation-fenced direct navigation, single shutdown deadline, scope isolation, lock-free listener publication) |
 | `tests/integration/test_real_transport_async.py` (1) | Real HTTPX loopback transport: finite JSON GET, chunked NDJSON streaming, <1 s silent-stream cancellation vs 10 s timeout, and HTTP 429 cooldown enforcement before subsequent dispatch |
 | `tests/integration/test_interpreter_exit.py` (12) | Fresh subprocess interpreter-exit verification across normal, silent-stream, pending request, `redb` store, account stream, repository sync, batch commit, broadcast index refresh, platform lifecycle, pending blocking work, failed shutdown hook, and `async finally` + 2-generation reload transitions |
-| Full suite | 1839 passed, 6 skipped |
+| Full suite | 1875 passed, 7 skipped |
 
 ## 5. Runtime evidence inside NVDA
 
@@ -159,11 +159,43 @@ terminal stop with the stream's identity. The next occurrence will name its caus
 in `nvda.log`. This is a code-supported diagnosis, not a reproduction: the
 installed build still predates the fix until the package is reinstalled.
 
+### Broadcast stream inspected in the running NVDA (2026-12-10, 19:33–19:45 session)
+
+The next live session was inspected through the NVDA bridge with the previous
+fix already installed. The stream stayed up, and the remaining defect showed
+itself in the log and on the wire:
+
+| Time | Evidence |
+| --- | --- |
+| 19:33:37 | `HTTP Request: GET https://lichess.org/api/stream/broadcast/round/S4C6oJ1k.pgn "HTTP/1.1 200 OK"`; dialog connection status `Connected.` |
+| 19:35:16 | add-on WARNING `Skipping an unparseable Lichess broadcast PGN update; the round stream stays open`; python-chess `ERROR … illegal san: 'e4' in r1bqkb1r/pp2pppp/2np4/2pnP3/3P4/2P2N2/PP3PPP/RNBQKB1R w KQkq - 0 6` |
+| 19:35:48 → 19:45 | still `Connected.`, one stream request total (no reconnect): the strict-framer fix held |
+
+The parse failure was not a bad move. A raw capture of the same endpoint showed
+every update is a *complete* game PGN, and that Lichess sometimes repeats the
+snapshot with the first tag line indented: `b' [Event "FIDE World Chess
+Championship Match"]'`. The async reader hands the framer non-empty lines only,
+so the blank line between games never arrives and `[Event ` was the only
+boundary; an indented header did not match, so the repeated snapshot was
+appended to the previous one, its move list restarted at move 1, and python-chess
+correctly rejected a legal move at ply 10. The block was then skipped, so the
+app's confirmed position fell behind the live game until the next snapshot.
+
+The framer now starts a new game block on **any tag line** once movetext has
+begun, and strips each line first, so leading whitespace cannot hide a boundary.
+Regression tests: `test_broadcast_pgn_framer_splits_a_repeated_snapshot_with_an_indented_header`,
+`test_broadcast_pgn_framer_splits_blocks_that_start_with_another_tag`,
+`test_broadcast_stream_parses_a_repeated_snapshot_with_an_indented_header`.
+Mutation check: restoring the old `[Event ` rule reproduces the same two
+signatures — `illegal san: 'e4'` and `Stream broadcast-round round001 stopped:
+reason=protocol failure=protocol`. The installed build predates this second fix
+until the package is reinstalled.
+
 ## 6. Not verified (explicit gaps)
 
 1. **Installed NVDA acceptance has not been re-run on the Phase 3 build**
    (live NVDA 2026.3.1 was running without authorization to reinstall or restart):
-   while 1,833 pure-Python/integration/subprocess tests pass, interactive NVDA
+   while 1,875 pure-Python/integration/subprocess tests pass, interactive NVDA
    focus/speech, My Games live wx keyset browsing, Escape from live silent
    broadcasts, add-on reload, and quit/restart must be validated inside NVDA.
 2. **The `ucrtbase.dll 0xc0000409` abort (`0xa527e`) remains an open release

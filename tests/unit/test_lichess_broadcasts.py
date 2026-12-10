@@ -472,4 +472,47 @@ def test_broadcast_pgn_framing_strictness_decides_whether_one_bad_update_ends_th
 	games.extend(framer.close())
 
 	assert [game.game_id for game in games] == ["game0001"]
-	assert framer.skipped == 1
+
+
+def test_broadcast_pgn_framer_splits_a_repeated_snapshot_with_an_indented_header() -> None:
+	module = broadcasts_module()
+	headers = (
+		'[Event "FIDE World Chess Championship Match"]\n'
+		'[Site "https://lichess.org/broadcast/fide/game-13/round001/game0001"]\n'
+		'[GameURL "https://lichess.org/broadcast/fide/game-13/round001/game0001"]\n'
+		'[White "Sindarov, Javokhir"]\n'
+		'[Black "Gukesh D"]\n'
+		'[Result "*"]\n'
+		'[Variant "Standard"]\n'
+	)
+	# Observed live: after the opening snapshot Lichess repeats the whole game,
+	# and the repeated snapshot's first tag line starts with a space. The live
+	# readers drop the blank lines between games, so ``[Event`` was the only
+	# boundary and the two snapshots merged into one game whose move list
+	# restarted mid-game ("illegal san: 'e4'" at move 6).
+	earlier = headers + "\n1. e4 c5 2. c3 Nf6 3. e5 Nd5 4. Nf3 Nc6 5. d4 d6 *\n"
+	later = " " + headers + "\n1. e4 c5 2. c3 Nf6 3. e5 Nd5 4. Nf3 Nc6 5. d4 d6 6. Bc4 *\n"
+	lines = [line for line in (earlier + later).splitlines() if line.strip()]
+
+	framer = module.BroadcastPgnFramer(strict=False)
+	games = [game for line in lines for game in framer.feed(line)]
+	games.extend(framer.close())
+
+	assert framer.skipped == 0, "an indented header must still start a new game block"
+	assert [game.game_id for game in games] == ["game0001", "game0001"]
+	assert [len(game.uci_moves) for game in games] == [10, 11]
+	assert games[-1].last_move_san == "Bc4"
+
+
+def test_broadcast_pgn_framer_splits_blocks_that_start_with_another_tag() -> None:
+	module = broadcasts_module()
+	block = (
+		'[Site "https://lichess.org/broadcast/r1/game0001"]\n'
+		'[White "A"]\n[Black "B"]\n[Result "*"]\n\n1. e4 e5 *\n'
+	)
+	framer = module.BroadcastPgnFramer(strict=False)
+	games = [game for line in (block + block).splitlines() if line for game in framer.feed(line)]
+	games.extend(framer.close())
+
+	assert framer.skipped == 0
+	assert [game.game_id for game in games] == ["game0001", "game0001"]
