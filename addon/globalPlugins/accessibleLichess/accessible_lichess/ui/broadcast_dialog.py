@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import threading
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
 
@@ -64,6 +65,17 @@ BroadcastViewerFactory = Callable[
 ]
 
 
+@dataclass(frozen=True)
+class DirectNavigationIntent:
+	"""Generation-fenced target captured for deferred direct broadcast navigation."""
+
+	navigation_generation: int
+	account_id: str | None
+	round_id: str
+	game_id: str
+	request_id: int
+
+
 class OfficialBroadcastsDialog(wx.Dialog):
 	"""Discover official Lichess broadcasts and follow one round's live PGN updates."""
 
@@ -108,7 +120,9 @@ class OfficialBroadcastsDialog(wx.Dialog):
 		self._completed_round_generation = 0
 		self._round_export_generation = 0
 		self._direct_url_generation = 0
+		self._nav_generation = 0
 		self._direct_game_id: str | None = None
+		self._pending_navigation_intent: DirectNavigationIntent | None = None
 		self._round_connection_status = "Waiting for live updates."
 		self._round_retry_available = False
 		self._round_retry_connecting = False
@@ -383,7 +397,47 @@ class OfficialBroadcastsDialog(wx.Dialog):
 		return column
 
 	def _auth_client(self) -> object | None:
+		if getattr(self._controller, "has_account_subscription", False):
+			return self._controller.account.client
 		return self._controller.refresh_account().client
+
+	def _invalidate_navigation_intent(self) -> None:
+		self._nav_generation = getattr(self, "_nav_generation", 0) + 1
+		self._pending_navigation_intent = None
+		self._direct_game_id = None
+
+	def _sync_account_projection(self) -> None:
+		account = self._controller.account
+		state = self._controller.account_control_state
+		account_id = account.account_id
+		account_changed = account_id != self._last_account_id
+		if account_changed:
+			was_round_active = self._active_round_id is not None
+			self._last_account_id = account_id
+			self._invalidate_account_bound_work()
+		else:
+			was_round_active = False
+		if state != self._last_account_control_state:
+			self._cancel_filter_announcement()
+			self._last_account_control_state = state
+			if state is not None:
+				if hasattr(self, "account_status"):
+					self.account_status.SetLabel(account_control_presentation(state).status)
+				_announce_browser_status(
+					self._speech,
+					f"Lichess account: {account_control_presentation(state).status}.",
+					source="official-broadcast-account",
+					session_id=self._speech_session_id,
+				)
+		if account_changed and was_round_active:
+			self._set_status(
+				"The Lichess account changed. The previous round stream was closed; open a round again to continue.",
+				announce=True,
+			)
+		pending = getattr(self, "_pending_after_auth", None)
+		if account.client is not None and pending is not None:
+			self._pending_after_auth = None
+			pending()
 
 	def _request_auth_and_resume(self, description: str, continuation: Callable[[], None]) -> None:
 		self._pending_after_auth = continuation
@@ -397,6 +451,7 @@ class OfficialBroadcastsDialog(wx.Dialog):
 	def _on_browser_controller_changed(self, state) -> None:
 		if self._closing:
 			return
+		self._sync_account_projection()
 		self._all_tournaments = state.all_events
 		self._tournaments = state.events
 		self._all_rounds = state.all_rounds
@@ -712,7 +767,7 @@ class OfficialBroadcastsDialog(wx.Dialog):
 			return
 		account_id = self._controller.account.account_id
 		self._direct_url_generation += 1
-		self._direct_game_id = None
+		self._invalidate_navigation_intent()
 		generation = self._direct_url_generation
 		self._set_status("Loading the linked broadcast round in the background…", announce=True)
 
@@ -760,11 +815,21 @@ class OfficialBroadcastsDialog(wx.Dialog):
 		self.game_filter_input.SetValue("")
 		self._game_filter = GameFilter()
 		self._controller.set_game_filter(self._game_filter)
+		self._invalidate_navigation_intent()
 		self._direct_game_id = game_id
-		self._load_selected_round()
+		if game_id is not None:
+			self._pending_navigation_intent = DirectNavigationIntent(
+				navigation_generation=self._nav_generation,
+				account_id=account_id,
+				round_id=round_id,
+				game_id=game_id,
+				request_id=generation,
+			)
+		self._load_selected_round(preserve_direct_intent=True)
 
 	def _request_search(self, query: str, page: int) -> None:
-		self._controller.refresh_account()
+		if not getattr(self._controller, "has_account_subscription", False):
+			self._controller.refresh_account()
 		if self._controller.account.client is None:
 			self._request_auth_and_resume(
 				"Remote broadcast search",
@@ -1059,13 +1124,14 @@ class OfficialBroadcastsDialog(wx.Dialog):
 		self._game_rows.render(tuple(
 			AccessibleListItem(game.game_id, format_broadcast_game(game)) for game in self._visible_games
 		))
-		if self._direct_game_id is not None:
-			if self._game_rows.select(self._direct_game_id):
-				self._direct_game_id = None
-				self._watch_selected_game()
+		pending_intent = getattr(self, "_pending_navigation_intent", None)
+		target_game_id = pending_intent.game_id if pending_intent is not None else self._direct_game_id
+		if target_game_id is not None:
+			self._invalidate_navigation_intent()
+			if self._game_rows.select(target_game_id):
+				self._watch_selected_game(game_id=target_game_id)
 			else:
 				self._set_status("The linked game is not present in the completed round PGN.", announce=True)
-				self._direct_game_id = None
 		self._game_rows.select(selected_id)
 		if self.game_list.GetSelection() == wx.NOT_FOUND and len(self._visible_games) == 1:
 			self.game_list.SetSelection(0)
@@ -1076,6 +1142,7 @@ class OfficialBroadcastsDialog(wx.Dialog):
 
 	def _on_game_selected(self, _event: wx.CommandEvent) -> None:
 		self._cancel_filter_announcement()
+		self._invalidate_navigation_intent()
 		self._controller.highlight_game(self._game_id_at(self.game_list.GetSelection()))
 		selected = self.game_list.GetSelection() != wx.NOT_FOUND
 		self.watch_button.Enable(selected)
@@ -1104,7 +1171,7 @@ class OfficialBroadcastsDialog(wx.Dialog):
 			return
 		self._set_status(describe_broadcast_game_details(game), announce=True)
 
-	def _load_selected_round(self) -> None:
+	def _load_selected_round(self, *, preserve_direct_intent: bool = False) -> None:
 		index = self.round_list.GetSelection()
 		if index == wx.NOT_FOUND or index >= len(self._rounds):
 			self._set_status("Choose a broadcast round first.", announce=True)
@@ -1116,6 +1183,8 @@ class OfficialBroadcastsDialog(wx.Dialog):
 				self._load_selected_round,
 			)
 			return
+		if not preserve_direct_intent:
+			self._invalidate_navigation_intent()
 		round_item = self._rounds[index]
 		initiating_control = wx.Window.FindFocus()
 		if round_item.status.value == "completed":
@@ -1266,37 +1335,9 @@ class OfficialBroadcastsDialog(wx.Dialog):
 		self._set_status("Reconnecting to the official broadcast round stream…", announce=True)
 
 	def _poll_round_stream(self, _event: wx.TimerEvent) -> None:
-		account = self._controller.refresh_account()
-		state = self._controller.account_control_state
-		account_id = account.account_id
-		account_changed = account_id != self._last_account_id
-		if account_changed:
-			was_round_active = self._active_round_id is not None
-			self._last_account_id = account_id
-			self._invalidate_account_bound_work()
-		else:
-			was_round_active = False
-		if state != self._last_account_control_state:
-			self._cancel_filter_announcement()
-			self._last_account_control_state = state
-			if state is not None:
-				if hasattr(self, "account_status"):
-					self.account_status.SetLabel(account_control_presentation(state).status)
-				_announce_browser_status(
-					self._speech,
-					f"Lichess account: {account_control_presentation(state).status}.",
-					source="official-broadcast-account",
-					session_id=self._speech_session_id,
-				)
-		if account_changed and was_round_active:
-			self._set_status(
-				"The Lichess account changed. The previous round stream was closed; open a round again to continue.",
-				announce=True,
-			)
-		pending = getattr(self, "_pending_after_auth", None)
-		if account.client is not None and pending is not None:
-			self._pending_after_auth = None
-			pending()
+		if not getattr(self._controller, "has_account_subscription", False):
+			self._controller.refresh_account()
+			self._sync_account_projection()
 		service = self._round_session.active_service
 		if service is None:
 			return
@@ -1373,7 +1414,7 @@ class OfficialBroadcastsDialog(wx.Dialog):
 		self._completed_round_generation += 1
 		self._round_export_generation += 1
 		self._direct_url_generation += 1
-		self._direct_game_id = None
+		self._invalidate_navigation_intent()
 		self._list_cancel.set()
 		self._list_cancel = threading.Event()
 		self._loading = False
@@ -1408,12 +1449,31 @@ class OfficialBroadcastsDialog(wx.Dialog):
 		self.watch_button.Enable(self.game_list.GetSelection() != wx.NOT_FOUND)
 		self.game_details_button.Enable(self.game_list.GetSelection() != wx.NOT_FOUND)
 		self._update_game_navigation_buttons()
-		if self._direct_game_id is not None and self._direct_game_id in visible_ids:
+		intent = getattr(self, "_pending_navigation_intent", None)
+		if intent is not None:
+			if (
+				intent.navigation_generation == getattr(self, "_nav_generation", 0)
+				and intent.round_id == self._active_round_id
+				and intent.account_id == self._controller.account.account_id
+				and intent.game_id in visible_ids
+			):
+				self._game_rows.select(intent.game_id)
+				self._pending_navigation_intent = None
+				self._direct_game_id = None
+				wx.CallAfter(self._open_direct_game_intent, intent)
+		elif self._direct_game_id is not None and self._direct_game_id in visible_ids:
+			legacy_intent = DirectNavigationIntent(
+				navigation_generation=getattr(self, "_nav_generation", 0),
+				account_id=self._controller.account.account_id,
+				round_id=self._active_round_id or "",
+				game_id=self._direct_game_id,
+				request_id=self._direct_url_generation,
+			)
 			self._game_rows.select(self._direct_game_id)
 			self._direct_game_id = None
 			# Never open a modal viewer from a timer/snapshot callback: finish this
 			# dispatch first, then run the modal loop from a fresh UI event.
-			wx.CallAfter(self._open_direct_game_if_open)
+			wx.CallAfter(self._open_direct_game_intent, legacy_intent)
 		if snapshot.state.value == "connected":
 			self._set_round_connection_status("Connected.", retry_available=False, retry_connecting=False)
 
@@ -1444,12 +1504,33 @@ class OfficialBroadcastsDialog(wx.Dialog):
 		return self._visible_games[index].game_id if 0 <= index < len(self._visible_games) else None
 
 	def _open_direct_game_if_open(self) -> None:
-		if not self._closing:
+		intent = getattr(self, "_pending_navigation_intent", None)
+		if intent is not None:
+			self._open_direct_game_intent(intent)
+			return
+		if not self._closing and self._browser_page == "games" and self._watcher is None:
 			self._watch_selected_game()
 
-	def _watch_selected_game(self) -> None:
-		game_id = self._game_id_at(self.game_list.GetSelection())
-		game = self._games.get(game_id) if game_id is not None else None
+	def _open_direct_game_intent(self, intent: DirectNavigationIntent) -> None:
+		if (
+			self._closing
+			or self._controller.state.closed
+			or intent.navigation_generation != getattr(self, "_nav_generation", 0)
+			or self._browser_page != "games"
+			or self._active_round_id != intent.round_id
+			or self._controller.account.account_id != intent.account_id
+			or self._watcher is not None
+		):
+			return
+		if intent.game_id not in self._games:
+			return
+		self._game_rows.select(intent.game_id)
+		self._watch_selected_game(game_id=intent.game_id)
+
+	def _watch_selected_game(self, *, game_id: str | None = None) -> None:
+		self._invalidate_navigation_intent()
+		resolved_game_id = self._game_id_at(self.game_list.GetSelection()) if game_id is None else game_id
+		game = self._games.get(resolved_game_id) if resolved_game_id is not None else None
 		if game is None:
 			self._set_status("Choose a game from the selected broadcast round.", announce=True)
 			return
@@ -1511,6 +1592,7 @@ class OfficialBroadcastsDialog(wx.Dialog):
 		if self._closing:
 			return
 		self._closing = True
+		self._invalidate_navigation_intent()
 		invalidate = getattr(self._speech, "invalidate_session", None)
 		if invalidate is not None:
 			invalidate(self._speech_session_id)
@@ -1646,6 +1728,7 @@ class OfficialBroadcastsDialog(wx.Dialog):
 		self.render(project_broadcast_browser(self._controller.state))
 
 	def _navigate_back(self) -> None:
+		self._invalidate_navigation_intent()
 		if not self._controller.state.navigation.can_go_back:
 			self._dismiss()
 			return

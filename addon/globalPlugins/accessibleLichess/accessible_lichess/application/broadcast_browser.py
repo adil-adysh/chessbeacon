@@ -8,7 +8,7 @@ from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path
 from threading import Event
-from typing import TypeVar
+from typing import TypeVar, cast
 
 from ..offline.persistence import write_pgn_atomically
 from .broadcast_filters import (
@@ -122,6 +122,32 @@ class BroadcastBrowserController:
 		self._dispatch = dispatch
 		self._async_discovery_factory = async_discovery_factory
 		self._pending: dict[str, Submission] = {}
+		subscribe_fn = getattr(account_port, "subscribe", None)
+		if callable(subscribe_fn):
+			self._unsub_account: Callable[[], None] | None = cast(
+				"Callable[[Callable[[], None]], Callable[[], None]]", subscribe_fn
+			)(self._on_account_port_changed)
+		else:
+			self._unsub_account = None
+
+	@property
+	def has_account_subscription(self) -> bool:
+		"""True when account state updates arrive via push subscription rather than polling."""
+		return self._unsub_account is not None
+
+	def _on_account_port_changed(self) -> None:
+		if self._state.closed:
+			return
+		if self._dispatch is not None:
+			try:
+				self._dispatch(self._refresh_account_no_return)
+			except RuntimeError:
+				pass
+		else:
+			self.refresh_account()
+
+	def _refresh_account_no_return(self) -> None:
+		self.refresh_account()
 
 	@property
 	def state(self) -> BroadcastBrowserState:
@@ -539,6 +565,10 @@ class BroadcastBrowserController:
 	def close(self) -> None:
 		if self._state.closed:
 			return
+		unsub = self._unsub_account
+		self._unsub_account = None
+		if unsub is not None:
+			unsub()
 		self._cancel.set()
 		self._cancel_pending()
 		self._operations.close()
