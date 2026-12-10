@@ -444,4 +444,4 @@ class OnlineGameStreamService:
 
 
 def _rate_limit_delay(error: LichessRateLimitError, fallback: float) -> float:
-	return rate_limit_cooldown(error.retry_after, floor=max(fallback, 1.0))
+	return rate_limit_cooldown(error.retry_after, floor=max(fallback, 60.0))

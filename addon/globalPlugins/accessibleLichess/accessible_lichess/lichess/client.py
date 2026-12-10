@@ -507,7 +507,7 @@ class AuthenticatedLichessClient:
 	def _raise_http_error(self, response: HTTPResponse) -> None:
 		if response.status_code == 429:
 			retry_after = next((v for k, v in response.headers.items() if k.lower() == "retry-after"), None)
-			self._cooldown_until = self._clock() + rate_limit_cooldown(retry_after, floor=1.0)
+			self._cooldown_until = self._clock() + rate_limit_cooldown(retry_after, floor=60.0)
 		LichessClient._raise_http_error(response)
 
 	def _raise_if_cooling_down(self) -> None:

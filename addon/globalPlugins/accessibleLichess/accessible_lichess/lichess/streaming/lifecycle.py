@@ -7,7 +7,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from enum import Enum
 from time import monotonic
-from typing import Generic, TypeVar
+from typing import Any, Generic, TypeVar
 
 from .retry_policy import (
 	TERMINAL_FAILURES,
@@ -159,6 +159,7 @@ class AsyncStreamRunner(Generic[StreamT]):
 		on_terminal: Callable[[StreamTerminal], None],
 		sleep: Callable[[float], Awaitable[None]],
 		clock: Callable[[], float] = monotonic,
+		rate_limit_authority: Any = None,
 	):
 		self._policy = policy
 		self._open_stream = open_stream
@@ -169,10 +170,15 @@ class AsyncStreamRunner(Generic[StreamT]):
 		self._on_terminal = on_terminal
 		self._sleep = sleep
 		self._clock = clock
+		self._authority = rate_limit_authority
 
 	async def run(self) -> None:
 		budget = ConsecutiveFailureBudget()
 		while True:
+			if self._authority is not None:
+				cooldown = float(self._authority.cooldown_remaining_seconds())
+				if cooldown > 0:
+					await self._sleep(cooldown)
 			stream: StreamT | None = None
 			opened_at: float | None = None
 			failure = StreamFailure.END_OF_STREAM
@@ -209,10 +215,13 @@ class AsyncStreamRunner(Generic[StreamT]):
 			if budget.exhausted(self._policy):
 				self._on_terminal(StreamTerminal(StreamTerminalReason.RETRIES_EXHAUSTED, failure, error))
 				return
+			retry_after = getattr(error, "retry_after", None)
 			delay = self._policy.failure_delay(
 				failure,
 				attempt=attempt,
-				retry_after=getattr(error, "retry_after", None),
+				retry_after=retry_after,
 			)
+			if failure is StreamFailure.RATE_LIMIT and self._authority is not None:
+				delay = max(delay, float(self._authority.record_rate_limit(retry_after)))
 			self._on_retrying(attempt, delay, failure)
 			await self._sleep(delay)

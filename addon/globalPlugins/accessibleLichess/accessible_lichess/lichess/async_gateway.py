@@ -1,31 +1,18 @@
 """Coroutine request scheduler for finite Lichess requests.
 
-``LichessApiGateway`` coordinates finite requests with a worker thread, a
-condition variable and per-waiter events. This module keeps the same observable
-behaviour — single-flight reads, priority order, one coordinated 429 cooldown
-and the same metrics — but the scheduler is one supervisor task on the
-application runtime:
+``AsyncLichessApiGateway`` coordinates finite requests as one supervisor task on
+the application runtime:
 
-    execute() -> priority entry -> worker coroutine -> await work() -> future
+    execute() -> priority entry -> worker coroutine -> dispatch cooldown check -> await work() -> future
 
-Everything below runs on the runtime loop, so there is no worker thread, no
-blocking hand-off, and cancelling the caller's task is the only coordination
-needed. Only ``close()``, ``metrics()`` and ``cooldown_remaining_seconds()`` are
-callable from other threads; they read plain counters and never touch an asyncio
-object except through ``loop.call_soon_threadsafe``.
-
-A 429 still fails the current request fast (``LichessRateLimitError``) and opens
-the cooldown, exactly as the thread gateway does: callers keep their cache-first
-behaviour instead of being parked for seconds inside a request. Deliberate retry
-delays stay with the callers that own them (``AsyncStreamRunner``), where they
-are cancellation-aware.
-
-The gateway schedules work; it does not own HTTP clients. A caller passes the
-coroutine that performs the request, so public and authenticated traffic keep
-their existing client ownership and credential partitioning.
-
-The thread gateway remains the no-runtime fallback until every call site is a
-coroutine; the composition root chooses between them, never the UI.
+Key invariants:
+* Both admission and dispatch check the shared :class:`RateLimitAuthority`, so
+  requests queued before an HTTP 429 response cannot bypass the active 60-second
+  Lichess cooldown.
+* Every admitted call reaches exactly one terminal outcome (completed, failed,
+  cancelled, abandoned, rejected, superseded), releasing background queue
+  accounting and deduplication entries exactly once.
+* Priority upgrades never duplicate queue accounting.
 """
 
 from __future__ import annotations
@@ -36,6 +23,7 @@ import math
 import threading
 from collections.abc import Callable, Coroutine
 from dataclasses import dataclass, field
+from enum import Enum
 from time import monotonic
 from typing import Any, TypeVar
 
@@ -43,15 +31,26 @@ from ..application.lichess_platform import RequestPriority
 from ..application.runtime import ApplicationRuntime, Submission
 from .client import LichessRateLimitError
 from .gateway import LichessRequestCancelledError, RequestIdentity
-from .streaming.rate_limit import rate_limit_cooldown
+from .streaming.rate_limit import RateLimitAuthority
 
-__all__ = ["AsyncLichessApiGateway"]
+__all__ = ["AsyncLichessApiGateway", "TerminalOutcome"]
 
 _T = TypeVar("_T")
 _BACKGROUND_PRIORITY = int(RequestPriority.WARMUP)
 _READINESS_YIELDS = 100
 
 log = logging.getLogger(__name__)
+
+
+class TerminalOutcome(str, Enum):
+	"""Terminal resolution outcome for one admitted finite request."""
+
+	COMPLETED = "completed"
+	FAILED = "failed"
+	CANCELLED = "cancelled"
+	ABANDONED = "abandoned"
+	REJECTED = "rejected"
+	SUPERSEDED = "superseded"
 
 
 @dataclass(eq=False)
@@ -70,6 +69,10 @@ class _FiniteCall:
 	started: bool = False
 	finished: bool = False
 	aborted: bool = False
+	terminated: bool = False
+	terminal_outcome: TerminalOutcome | None = None
+	background_counted: bool = False
+	queued_entry: bool = False
 
 
 class AsyncLichessApiGateway:
@@ -83,6 +86,7 @@ class AsyncLichessApiGateway:
 		max_concurrent_finite: int = 1,
 		queue_limit: int = 64,
 		task_name: str = "ChessBeaconAsyncGateway",
+		rate_limit_authority: RateLimitAuthority | None = None,
 	) -> None:
 		if max_concurrent_finite < 1:
 			raise ValueError("max_concurrent_finite must be at least 1")
@@ -90,11 +94,11 @@ class AsyncLichessApiGateway:
 			raise ValueError("queue_limit must be at least 1")
 		self._runtime = runtime
 		self._clock = clock
+		self._authority = rate_limit_authority or RateLimitAuthority(clock=clock)
 		self._max_concurrent_finite = max_concurrent_finite
 		self._queue_limit = queue_limit
 		self._task_name = task_name
 		self._lock = threading.Lock()
-		self._cooldown_until: float | None = None
 		self._closed = False
 		self._loop: asyncio.AbstractEventLoop | None = None
 		self._queue: asyncio.PriorityQueue[tuple[int, int, _FiniteCall]] | None = None
@@ -105,22 +109,19 @@ class AsyncLichessApiGateway:
 		self._in_flight_by_key: dict[RequestIdentity, _FiniteCall] = {}
 		self._next_seq = 0
 		self._pending_background = 0
+		self._active_operations = 0
+		self._queued_entries = 0
+		self._abandoned_requests = 0
+		self._cancelled_requests = 0
 
-		# Sanitized metrics, matching ``LichessApiGateway.metrics()``.
-		self._network_requests = 0
-		self._deduplicated_requests = 0
-		self._rate_limit_events = 0
-		self._failed_requests = 0
-		self._last_request_duration_ms: float | None = None
+	@property
+	def rate_limit_authority(self) -> RateLimitAuthority:
+		return self._authority
 
 	# -- lifecycle -------------------------------------------------------
 
 	def start(self) -> None:
-		"""Start the scheduler on the runtime loop. Idempotent.
-
-		Raises ``RuntimeClosed`` when the runtime refuses new work, which happens
-		only when the application is already shutting down.
-		"""
+		"""Start the scheduler on the runtime loop. Idempotent."""
 		if self._closed or self._submission is not None:
 			return
 		self._submission = self._runtime.submit(
@@ -153,34 +154,33 @@ class AsyncLichessApiGateway:
 			except (TimeoutError, asyncio.CancelledError):
 				log.warning("Async gateway workers did not stop within the shutdown budget")
 
-	# -- public surface (parity with LichessApiGateway) -------------------
+	# -- public surface --------------------------------------------------
 
 	def cooldown_remaining_seconds(self) -> float:
-		with self._lock:
-			return self._cooldown_remaining_locked()
+		return self._authority.cooldown_remaining_seconds()
 
 	def record_rate_limit(self, retry_after: str | None) -> float:
 		"""Open (or extend) the shared 429 cooldown and return its duration."""
-		delay = rate_limit_cooldown(retry_after, floor=1.0)
-		with self._lock:
-			until = self._clock() + delay
-			if self._cooldown_until is None or until > self._cooldown_until:
-				self._cooldown_until = until
-			self._rate_limit_events += 1
-		return delay
+		return self._authority.record_rate_limit(retry_after)
 
 	def metrics(self) -> dict[str, object]:
+		base = self._authority.metrics_snapshot()
 		with self._lock:
-			return {
-				"network_requests": self._network_requests,
-				"deduplicated_requests": self._deduplicated_requests,
-				"rate_limit_events": self._rate_limit_events,
-				"failed_requests": self._failed_requests,
-				"background_queue_length": self._pending_background,
-				"last_request_duration_ms": self._last_request_duration_ms,
-				"cooldown_remaining_seconds": self._cooldown_remaining_locked(),
-				"pending_calls": len(self._live),
-			}
+			pending_calls = len(self._live)
+			active_ops = self._active_operations
+			queued_calls = self._queued_entries
+			background_len = self._pending_background
+			abandoned = self._abandoned_requests
+			cancelled = self._cancelled_requests
+		return {
+			**base,
+			"background_queue_length": background_len,
+			"pending_calls": pending_calls,
+			"active_network_operations": active_ops,
+			"queued_calls": queued_calls,
+			"abandoned_requests": abandoned,
+			"cancelled_requests": cancelled,
+		}
 
 	async def execute(
 		self,
@@ -195,10 +195,6 @@ class AsyncLichessApiGateway:
 		if self._closed:
 			raise LichessRequestCancelledError("The Lichess API gateway is not running.")
 		if self._queue is None:
-			# ``start()`` submits the supervisor; if the caller runs before the loop
-			# has reached it, yield until the scheduler exists instead of dropping
-			# the request. The loop is bounded so a gateway that was never started
-			# fails instead of waiting forever.
 			for _ in range(_READINESS_YIELDS):
 				if self._queue is not None or self._closed:
 					break
@@ -215,30 +211,35 @@ class AsyncLichessApiGateway:
 			else bool(deduplicable)
 		)
 		call = self._in_flight_by_key.get(identity) if can_dedupe else None
-		if call is not None and (call.finished or call.aborted or call.waiter_count <= 0):
+		if call is not None and (call.terminated or call.finished or call.aborted or call.waiter_count <= 0):
 			call = None
 		if call is not None:
-			self._deduplicated_requests += 1
+			self._authority.record_deduplicated_request()
 			call.waiter_count += 1
 			if int(priority) < call.priority and not call.started:
 				self._upgrade(call, int(priority))
 		else:
-			self._next_seq += 1
-			call = _FiniteCall(
-				identity=identity,
-				priority=int(priority),
-				seq=self._next_seq,
-				work=work,
-				deduplicable=can_dedupe,
-				background=int(priority) >= _BACKGROUND_PRIORITY,
-			)
-			call.waiter_count = 1
-			call.future = loop.create_future()
-			self._live.add(call)
-			if call.background:
-				self._pending_background += 1
-			if can_dedupe:
-				self._in_flight_by_key[identity] = call
+			with self._lock:
+				if self._queued_entries >= self._queue_limit:
+					raise LichessRequestCancelledError("The Lichess API gateway queue is full.")
+				self._next_seq += 1
+				is_background = int(priority) >= _BACKGROUND_PRIORITY
+				call = _FiniteCall(
+					identity=identity,
+					priority=int(priority),
+					seq=self._next_seq,
+					work=work,
+					deduplicable=can_dedupe,
+					background=is_background,
+					background_counted=is_background,
+				)
+				call.waiter_count = 1
+				call.future = loop.create_future()
+				self._live.add(call)
+				if is_background:
+					self._pending_background += 1
+				if can_dedupe:
+					self._in_flight_by_key[identity] = call
 			self._enqueue(call)
 		future = call.future
 		assert future is not None
@@ -246,7 +247,7 @@ class AsyncLichessApiGateway:
 			return await asyncio.shield(future)  # type: ignore[return-value]
 		finally:
 			call.waiter_count -= 1
-			if call.waiter_count <= 0 and not call.finished:
+			if call.waiter_count <= 0 and not call.terminated:
 				self._abandon(call)
 
 	# -- scheduler -------------------------------------------------------
@@ -254,7 +255,9 @@ class AsyncLichessApiGateway:
 	async def _supervise(self) -> None:
 		"""Own the queue and the worker coroutines for the runtime's lifetime."""
 		self._loop = asyncio.get_running_loop()
-		self._queue = asyncio.PriorityQueue(maxsize=self._queue_limit)
+		# Capacity is enforced deterministically on ``len(self._live)`` so priority
+		# upgrades never fail spuriously because of superseded heap tuples.
+		self._queue = asyncio.PriorityQueue()
 		self._stopped = self._loop.create_future()
 		try:
 			async with asyncio.TaskGroup() as group:
@@ -282,103 +285,132 @@ class AsyncLichessApiGateway:
 		assert queue is not None
 		while True:
 			priority, seq, call = await queue.get()
-			if call.aborted or call.finished or call.started:
+			if call.terminated or call.aborted or call.finished or call.started:
 				continue
 			if (priority, seq) != (call.priority, call.seq):
 				# Stale heap entry left behind by a priority upgrade.
 				continue
 			if call.waiter_count <= 0:
 				call.aborted = True
-				self._forget(call)
+				self._terminate_call(
+					call,
+					TerminalOutcome.ABANDONED,
+					error=LichessRequestCancelledError("The Lichess request was cancelled."),
+					started_at=self._clock(),
+				)
 				continue
+
+			# Authoritative dispatch-time cooldown check: requests queued before a
+			# 429 occurred must never dispatch to the network during cooldown.
+			remaining = self.cooldown_remaining_seconds()
+			if remaining > 0:
+				self._terminate_call(
+					call,
+					TerminalOutcome.REJECTED,
+					error=LichessRateLimitError(str(max(1, math.ceil(remaining)))),
+					started_at=self._clock(),
+				)
+				continue
+
 			call.started = True
-			self._dequeue_background(call)
+			with self._lock:
+				if call.queued_entry:
+					call.queued_entry = False
+					self._queued_entries = max(0, self._queued_entries - 1)
+				self._dequeue_background_locked(call)
+				self._active_operations += 1
+
 			started_at = self._clock()
-			self._network_requests += 1
+			self._authority.record_network_request()
 			call.task = asyncio.create_task(
 				call.work(),
 				name=f"{self._task_name}Call-{call.seq}",
 			)
-			# ``asyncio.wait`` never propagates the inner task's failure, and a
-			# cancellation here is unambiguously the *worker* being cancelled, so
-			# the scheduler can never swallow its own cancellation by mistake.
 			try:
 				await asyncio.wait({call.task})
 			except asyncio.CancelledError:
 				call.task.cancel()
-				self._resolve(
+				with self._lock:
+					self._active_operations = max(0, self._active_operations - 1)
+				self._terminate_call(
 					call,
+					TerminalOutcome.CANCELLED,
 					error=LichessRequestCancelledError("The Lichess API gateway was closed."),
 					started_at=started_at,
 				)
 				raise
+
+			with self._lock:
+				self._active_operations = max(0, self._active_operations - 1)
+
 			if call.task.cancelled():
-				# Every waiter stopped caring, so the work itself was cancelled.
 				call.aborted = True
-				self._resolve(
+				self._terminate_call(
 					call,
+					TerminalOutcome.CANCELLED,
 					error=LichessRequestCancelledError("The Lichess request was cancelled."),
 					started_at=started_at,
 				)
 				continue
 			error = call.task.exception()
 			if error is None:
-				self._resolve(call, result=call.task.result(), started_at=started_at)
+				self._terminate_call(
+					call,
+					TerminalOutcome.COMPLETED,
+					result=call.task.result(),
+					started_at=started_at,
+				)
 				continue
 			if not isinstance(error, Exception):
-				# KeyboardInterrupt-level failures must not be hidden in a Future.
 				call.aborted = True
-				self._resolve(
+				self._terminate_call(
 					call,
+					TerminalOutcome.FAILED,
 					error=LichessRequestCancelledError("The Lichess request failed."),
 					started_at=started_at,
 				)
 				raise error
-			self._failed_requests += 1
+			self._authority.record_failed_request()
 			if isinstance(error, LichessRateLimitError):
 				self.record_rate_limit(error.retry_after)
-			self._resolve(call, error=error, started_at=started_at)
+			self._terminate_call(
+				call,
+				TerminalOutcome.FAILED,
+				error=error,
+				started_at=started_at,
+			)
 
 	def _enqueue(self, call: _FiniteCall) -> None:
 		queue = self._queue
 		if queue is None:
-			self._resolve(
+			self._terminate_call(
 				call,
+				TerminalOutcome.REJECTED,
 				error=LichessRequestCancelledError("The Lichess API gateway is closed."),
 				started_at=self._clock(),
 			)
 			return
-		try:
-			queue.put_nowait((call.priority, call.seq, call))
-		except asyncio.QueueFull:
-			# The bounded queue is the admission limit: refuse rather than grow
-			# without bound or park the caller.
-			self._resolve(
-				call,
-				error=LichessRequestCancelledError("The Lichess API gateway queue is full."),
-				started_at=self._clock(),
-			)
+		with self._lock:
+			call.queued_entry = True
+			self._queued_entries += 1
+		queue.put_nowait((call.priority, call.seq, call))
 
 	def _upgrade(self, call: _FiniteCall, priority: int) -> None:
-		"""Re-queue a not-yet-started call at a more urgent priority."""
+		"""Re-queue a not-yet-started call at a more urgent priority without duplicating accounting."""
 		queue = self._queue
-		if queue is None or priority >= call.priority:
+		if queue is None or priority >= call.priority or call.terminated:
 			return
-		previous_priority, previous_seq = call.priority, call.seq
-		call.priority = priority
-		self._next_seq += 1
-		call.seq = self._next_seq
-		try:
-			queue.put_nowait((call.priority, call.seq, call))
-		except asyncio.QueueFull:
-			call.priority, call.seq = previous_priority, previous_seq
-			return
-		if call.priority < _BACKGROUND_PRIORITY:
-			self._dequeue_background(call)
+		with self._lock:
+			call.priority = priority
+			self._next_seq += 1
+			call.seq = self._next_seq
+			if call.priority < _BACKGROUND_PRIORITY:
+				self._dequeue_background_locked(call)
+		queue.put_nowait((call.priority, call.seq, call))
 
 	def _abandon(self, call: _FiniteCall) -> None:
 		"""Drop a call that no waiter wants any more."""
-		if call.finished:
+		if call.terminated or call.finished:
 			return
 		if call.started:
 			task = call.task
@@ -386,20 +418,42 @@ class AsyncLichessApiGateway:
 				task.cancel()
 			return
 		call.aborted = True
-		self._forget(call)
+		self._terminate_call(
+			call,
+			TerminalOutcome.ABANDONED,
+			error=LichessRequestCancelledError("The Lichess request was cancelled."),
+			started_at=None,
+		)
 
-	def _resolve(
+	def _terminate_call(
 		self,
 		call: _FiniteCall,
+		outcome: TerminalOutcome,
 		*,
 		result: object = None,
 		error: Exception | None = None,
-		started_at: float,
+		started_at: float | None = None,
 	) -> None:
-		call.finished = True
-		self._last_request_duration_ms = max(0.0, (self._clock() - started_at) * 1000.0)
-		self._dequeue_background(call)
-		self._forget(call)
+		"""Centralized terminal accounting: every admitted call resolves here exactly once."""
+		with self._lock:
+			if call.terminated:
+				return
+			call.terminated = True
+			call.finished = True
+			call.terminal_outcome = outcome
+			if call.queued_entry:
+				call.queued_entry = False
+				self._queued_entries = max(0, self._queued_entries - 1)
+			self._dequeue_background_locked(call)
+			self._live.discard(call)
+			if call.deduplicable and self._in_flight_by_key.get(call.identity) is call:
+				self._in_flight_by_key.pop(call.identity, None)
+			if outcome is TerminalOutcome.ABANDONED:
+				self._abandoned_requests += 1
+			elif outcome is TerminalOutcome.CANCELLED:
+				self._cancelled_requests += 1
+		if started_at is not None:
+			self._authority.record_duration_ms(max(0.0, (self._clock() - started_at) * 1000.0))
 		future = call.future
 		if future is None or future.done():
 			return
@@ -410,36 +464,30 @@ class AsyncLichessApiGateway:
 		else:
 			future.set_result(result)
 
-	def _forget(self, call: _FiniteCall) -> None:
-		self._live.discard(call)
-		if call.deduplicable and self._in_flight_by_key.get(call.identity) is call:
-			self._in_flight_by_key.pop(call.identity, None)
-
-	def _dequeue_background(self, call: _FiniteCall) -> None:
-		if call.background:
+	def _dequeue_background_locked(self, call: _FiniteCall) -> None:
+		if call.background_counted:
+			call.background_counted = False
 			call.background = False
 			self._pending_background = max(0, self._pending_background - 1)
 
 	def _fail_live(self, error: Exception) -> None:
-		for call in tuple(self._live):
-			if call.finished:
+		with self._lock:
+			live = tuple(self._live)
+		for call in live:
+			if call.terminated:
 				continue
 			task = call.task
 			if task is not None and not task.done():
 				task.cancel()
-			self._resolve(call, error=error, started_at=self._clock())
+			self._terminate_call(
+				call,
+				TerminalOutcome.CANCELLED,
+				error=error,
+				started_at=self._clock(),
+			)
 
 	def _cancel_all(self) -> None:
 		self._closed = True
 		self._fail_live(LichessRequestCancelledError("The Lichess API gateway was closed."))
 		for worker in self._workers:
 			worker.cancel()
-
-	def _cooldown_remaining_locked(self) -> float:
-		if self._cooldown_until is None:
-			return 0.0
-		remaining = self._cooldown_until - self._clock()
-		if remaining <= 0:
-			self._cooldown_until = None
-			return 0.0
-		return remaining
