@@ -21,16 +21,16 @@ on Windows 11 (`feat/redb-persistent-storage`).
 
 | Command | Result |
 | --- | --- |
-| `python -m pytest` | **1758 passed, 6 skipped** (3 skipped are opt-in live network tests) |
+| `python -m pytest` | **1773 passed, 6 skipped** (3 skipped are opt-in live network tests) |
 | `$env:CHESSBEACON_LIVE_LICHESS_TESTS="1"; python -m pytest tests/integration/test_async_lichess_live.py` | **3 passed** against lichess.org over TLS |
 | `python -m ruff check addon/globalPlugins/accessibleLichess tests scripts` | clean |
 | `python -m pyright <new async modules>` | 0 errors, 0 warnings |
-| `python -m pyright addon/globalPlugins/accessibleLichess` | 209 errors — pre-existing baseline, dominated by NVDA/wx modules unresolvable outside NVDA; not caused by this work (see §4) |
+| `python -m pyright addon/globalPlugins/accessibleLichess` | 217 errors — pre-existing baseline, dominated by NVDA/wx modules unresolvable outside NVDA; the same count on the parent commit in a clean worktree, so this change adds none (see §4) |
 | `python scripts/check_architecture.py` | passed |
 | `python scripts/check_nvda_runtime_compatibility.py` | passed (native extension x86_64, no missing DLLs, no missing imports, asyncio modules present, vendored async packages present in tree and archive) |
 | `python scripts/vendor_async_dependencies.py` | verified anyio 4.16.0, h11 0.16.0, httpcore 1.0.9, httpx 0.29.0, sniffio 1.3.1 (121 files, 1160 KiB) |
 | `python scripts/vendor_dependencies.py` | verified redb 0.6.0, pytz 2026.6 (11 files) |
-| `scons` | built `accessibleLichess-0.1.0.nvda-addon` (3.65 MB) |
+| `scons` | built `accessibleLichess-0.1.0.nvda-addon` (3.43 MB) |
 | `python scripts/validate_addon_package.py` | validated archive |
 | `python scripts/benchmark_async_runtime.py` | see §3 |
 | `python scripts/nvda_asyncio_probe.py` | passed outside NVDA; passed **inside** NVDA via the Python console (see §5) |
@@ -41,19 +41,21 @@ on Windows 11 (`feat/redb-persistent-storage`).
 | --- | --- |
 | Runtime start | 1.7 ms, 1 loop thread |
 | Dispatch latency (100 tasks) | p50 0.04 ms, p95 0.16 ms, max 0.33 ms |
+| Native call through the owned database context (100 calls) | p50 0.034 ms, p95 0.059 ms, max 0.131 ms |
+| Close the database context (drain + thread exit) | 0.16 ms |
 | 200 concurrent 5 ms tasks | 16.7 ms |
 | Loopback HTTP request | p50 1.6 ms, p95 4.3 ms |
 | Silent-stream cancellation | p50 0.54 ms, max 0.85 ms |
 | Arena index refresh through the discovery service | p50 1.45 ms, max 6.65 ms |
 | Quiet Arena games stream cancelled through the service | p50 0.71 ms, max 0.92 ms |
 | Scheduled finite request through the coroutine gateway | p50 1.21 ms, p95 6.56 ms |
-| PGN export through `GameExportRepository.fetch_pgn_async` (download + PGN parse + store write off the loop) | p50 1.5–2.9 ms, max 14 ms |
-| Broadcast index refresh to the published snapshot | p50 1.3–2.6 ms, max 2.7 ms |
+| PGN export through `GameExportRepository.fetch_pgn_async` (download + PGN parse + store write on the owned database context) | p50 1.6 ms, max 5.9 ms |
+| Broadcast index refresh to the published snapshot | p50 1.4 ms, max 1.6 ms |
 | Ten identical concurrent reads through the gateway | 1 wire request, 9 deduplicated |
-| Shutdown with 4 live tasks | 1.16 ms, clean, 0 survivors |
+| Shutdown with 4 live tasks | 0.77 ms, clean, 0 survivors |
 | Threads before / after | 1 / 1 |
-| RSS growth (imports + loop) | ~7.8 MB |
-| Package size | 3.67 MB (vendored async stack ≈ +0.18 MB compressed) |
+| RSS growth (imports + loop) | ~9.4 MB |
+| Package size | 3.43 MB (vendored async stack ≈ +0.18 MB compressed) |
 
 Not measured yet: main-menu latency and cached-activity latency inside NVDA,
 CPU usage over a long session, stream-event delivery latency with real Lichess
@@ -68,12 +70,13 @@ traffic. Those require the installed build.
 | `tests/unit/test_async_client.py` (22) | payload parsing, error vocabulary mapping, 429/Retry-After, reconnect policy, cancellation cleanup, the coroutine completed-game client (the incremental window query string, the `should_stop` fence ending collection after one row, invalid batch requests rejected, the single-game JSON export path), and the coroutine PGN export (path plus accept header, empty body rejected, bad id rejected, a public export left unauthenticated) |
 | `tests/integration/test_async_lichess_live.py` (3, opt-in) | the production async stack against the real Lichess API: TLS user lookup, broadcast index JSON, and cancelling a live game stream in under 2 s |
 | `tests/unit/test_async_streams.py` (16) | account events ordering/dedupe/terminal auth, retry-then-success, non-blocking close, game snapshots and game-id rejection, broadcast completion/dedupe/cancel/404 |
-| `tests/unit/test_platform_runtime.py` (7) | platform creates the async transport only with a runtime, registers it as a shutdown hook, builds the async event service from the token, chooses the async tournament-discovery implementation (with the shared memory cache) only when a runtime exists, and keeps the persistent store open until `close_store()` so a cancelled completion cannot write to a closed store |
+| `tests/unit/test_platform_runtime.py` (9) | platform creates the async transport only with a runtime, registers it as a shutdown hook, builds the async event service from the token, chooses the async tournament-discovery implementation (with the shared memory cache) only when a runtime exists, creates both blocking contexts and hands the bundle to every store-backed and account service, retires them at shutdown, has no contexts without a runtime, and keeps the persistent store open until `close_store()` so a cancelled completion cannot write to a closed store |
 | `tests/unit/test_retirement_pool.py` (6) | pool registration, off-thread close, join on shutdown, dropped work after shutdown, idempotent and bounded shutdown |
 | `tests/integration/test_async_stream_stability.py` (1) | 15 cycles x 3 stream kinds against a loopback server: every close returns the runtime to idle, thread count stays flat, 45 tasks finished, median close-to-idle 14 ms (includes the idle-poll granularity; raw cancellation is 0.5 ms in the transport tests) |
-| `tests/integration/test_interpreter_exit.py` (9) | **subprocess** exit: runtime only, cancelled silent stream, a pending request inside the coroutine gateway scheduler, a platform lifecycle (which owns the scheduler), a `redb` store opened/written/closed, account-event monitoring connected to a silent stream, an active challenges refresh pending when shutdown begins, an active completed-games batch pending when shutdown begins, and an active broadcast index refresh pending when shutdown begins — every case exit 0, clean, 0 survivors |
+| `tests/integration/test_interpreter_exit.py` (10) | **subprocess** exit: runtime only, cancelled silent stream, a pending request inside the coroutine gateway scheduler, a platform lifecycle (which owns the scheduler and both blocking contexts), a `redb` store opened/written/closed, account-event monitoring connected to a silent stream, an active challenges refresh pending when shutdown begins, an active completed-games batch pending when shutdown begins, an active broadcast index refresh pending when shutdown begins, and three native calls queued on a blocking worker — every case exit 0, clean, 0 survivors, and no runtime or worker thread left in the process |
 | `tests/integration/test_repository_sync_stability.py` (1) | 25 consecutive challenges refreshes on a real runtime: every cycle publishes fresh state, `wait_for_idle` succeeds, `active_count()` is 0, the thread count does not grow, the bounded submission history stays under its limit, and the final shutdown is clean with no survivors |
-| `tests/unit/test_architecture_boundaries.py` (21) | import boundaries, event-loop ownership, raw-thread budget ratchet, the to_thread budget and the thread-pool budget |
+| `tests/unit/test_blocking_worker.py` (12) | the owned synchronous contexts: execution on the worker's own thread with its counters, serialization (one call at a time, peak concurrency 1), bounded admission (a second call waits for the window), exception delivery to the awaiting coroutine, cancellation that skips a call still queued (and the durable variant that runs anyway), a close that drains accepted work in order and then refuses new work, a close that reports an uninterruptible call instead of claiming success, idempotent start/close, the no-runtime default-executor fallback, per-domain routing, and a runtime that creates a worker, runs work on it and retires it at shutdown |
+| `tests/unit/test_architecture_boundaries.py` (21) | import boundaries, event-loop ownership, raw-thread budget ratchet, the to_thread budget (now allowing only the `application/blocking.py` fallback, so a repository that regresses to the default executor is rejected) and the thread-pool budget |
 | `tests/unit/test_stream_interrupt.py` (4), `test_main_thread_watchdog.py` (5) | the original freeze and the watchdog regressions |
 | `tests/unit/test_async_gateway.py` (14) | coroutine scheduler: result delivery, single-flight reads (one wire call for two waiters), mutations never deduplicated, priority order with a blocked worker, priority upgrade when a reader joins a queued call, bounded concurrency, fail-fast 429 from a cooldown and from the work, cancelling the last waiter cancels the work while cancelling one waiter does not, bounded queue refusal, cross-thread `close()` cancels in-flight work and refuses new requests, clean runtime shutdown with no surviving task |
 | `tests/unit/test_async_tournament_watch.py` (13) | Arena discovery as runtime tasks: cache-first index (one request, shared 15 s freshness), the index read scheduled through the gateway, superseding a refresh (only the newest result is published), deduplicated game events and 50-event progress, quiet-stream cancel in < 0.5 s with the response closed, non-blocking close, one error event per failure, no events after `cancel_games()`, invalid tournament id rejected without a submission, drop-oldest publishing that never blocks the loop, and rollback when the runtime refuses the submission |
@@ -88,7 +91,7 @@ traffic. Those require the installed build.
 | `tests/unit/test_broadcast_index_async.py` (6) | the official broadcast index on the runtime: a refresh publishes and persists from a task, a superseded refresh cannot publish, a failure keeps the rows and records the error, `close()` cancels and withdraws "refreshing", a runtime-less repository keeps the executor path, and the coroutine index client reuses the shared memory cache (one wire request for two calls) |
 | `tests/unit/test_account_service_sign_out_async.py` (5) | signing out as a runtime task: the revocation runs on the loop and reports completion, a failed revocation still signs out locally with the local-only message, a refused sign-out (active game) never starts a task, `close()` cancels an in-flight sign-out and still clears the saved token, and a runtime-less service keeps the executor path |
 | `tests/unit/test_account_service_restore_async.py` (5) | saved-account restoration as a runtime task: the verified account is committed (id, username, scopes), a transient failure keeps the cached identity for offline viewing, a revoked token is reported without an identity, `close()` cancels the restore without fabricating a signed-in state, and a runtime-less service keeps the executor path |
-| Full suite | 1758 passed, 6 skipped |
+| Full suite | 1773 passed, 6 skipped |
 
 ## 5. Runtime evidence inside NVDA
 

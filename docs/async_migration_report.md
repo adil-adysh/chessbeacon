@@ -159,23 +159,30 @@ Still to migrate (see §3 for the per-site table):
 * the rest of the account lifecycle: browser sign-in (the OAuth callback server
   and the code exchange) still runs on the tracked worker. It is a local HTTP
   server plus one POST, so it needs its own decision rather than the restore
-  pattern;
-* the database execution model (§26 of the brief): `redb` calls are still made
-  on whichever thread invokes the store.
+  pattern.
 
 Not verified yet: installed-NVDA acceptance (the installed add-on is still the
 previous build) and the `ucrtbase` exit abort (unresolved, unclassified).
 
-Store-closure order is now explicit. `LichessPlatform.close()` cancels every
+Store-closure order is explicit. `LichessPlatform.close()` cancels every
 repository submission and stops the gateway, but it no longer closes the `redb`
-store when an application runtime exists: a cancelled completion can still be
-inside `asyncio.to_thread`, and cancellation cannot interrupt a native call. The
-composition root calls `LichessPlatform.close_store()` **after**
-`runtime.shutdown()` has drained, and the plugin's teardown does exactly that
-(platform → retirement pool → runtime → store). A composition without a runtime
-has no owned tasks, so `close()` still closes the store itself. The remaining
-work is the database *execution* model (§26 of the brief): routing the calls
-through one owned worker instead of the default executor.
+store when an application runtime exists. The composition root calls
+`LichessPlatform.close_store()` **after** `runtime.shutdown()` has drained *and*
+after the owned database context has exited, and the plugin's teardown does
+exactly that (platform → retirement pool → runtime → store). A composition
+without a runtime has no owned tasks, so `close()` still closes the store
+itself.
+
+The database execution model (§26 of the brief) is implemented. Every `redb` or
+Credential Manager call made from a coroutine now runs on one of two owned
+threads — `ChessBeacon database` and `ChessBeacon credentials` — created by
+`ApplicationRuntime.blocking_worker` and described in §5 and
+`docs/async_runtime_architecture.md` §7a. `asyncio.to_thread` no longer appears
+anywhere in the product code except as that module's no-runtime fallback, and
+`scripts/check_architecture.py` allows exactly that one call. The earlier phase
+notes below still say "awaited through `asyncio.to_thread`" in places: that is
+the state each phase ended in, and every one of those awaits was moved onto the
+owned contexts in the final phase.
 
 ## 1. Decision
 
@@ -238,7 +245,12 @@ wx.CallAfter(apply_snapshot) <--publish-- immutable snapshot / event
 | `lichess/repositories.py::BroadcastRepository` | official broadcast index (persistent, public) | daemon worker per refresh with a `threading.Event` cancel token | runtime task via `BroadcastRepository(runtime=..., async_index_factory=...)`: `AsyncLichessBroadcastClient.list_official` reads `/api/broadcast` through the coroutine gateway with the shared memory cache, and `_complete_index_refresh` (shared with the thread path) writes the dataset through `asyncio.to_thread` under the index-generation fence. `close()` cancels the submission | `submission.cancel()` from `close()` | a cancelled read withdraws "refreshing" and persists nothing; the dataset write is short and bounded by the default executor's shutdown wait |
 | `lichess/gateway.py::LichessApiGateway` | finite-request scheduler: priorities, single-flight reads, 429 cooldown | one scheduler thread + `threading.Condition` + per-waiter events | `lichess/async_gateway.AsyncLichessApiGateway`: one supervisor runtime task owning a bounded `asyncio.PriorityQueue` and `max_concurrent_finite` worker coroutines; same metrics, priority upgrade when a reader joins a queued call, fail-fast 429, and cancelling the last waiter cancels the work. Created by `LichessPlatform` with the runtime and registered as a shutdown hook after the HTTP clients, so it stops first. The Arena index is the first caller; the remaining thread-gateway call sites are listed in §0 | task cancel through `close()`/`aclose()` | queued work fails fast; the scheduler task is awaited within the runtime deadline |
 
-### Still to migrate (tracked)
+### Still to migrate (phase-5 snapshot, kept as the audit trail)
+
+The rows below are the state when phase 5 closed. Everything with an async
+"target" column has since been implemented and is in production; the thread
+implementations in those rows are now no-runtime fallbacks only. What is still
+genuinely open is the short list at the end of this section.
 
 | Creation site | Purpose | Current model | Target |
 | --- | --- | --- | --- |
@@ -254,6 +266,12 @@ wx.CallAfter(apply_snapshot) <--publish-- immutable snapshot / event
 | `engine/service.py`, `engine/exploration.py` | UCI I/O, analysis timers | `ThreadPoolExecutor(1)` + `threading.Timer` | retained: the engine is a subprocess with blocking pipes, and an asyncio rewrite would move a third-party library (`python-chess` ``SimpleEngine``) onto our loop for no responsiveness gain (see §5) |
 | `lichess/auth.py` callback server | OAuth callback | local HTTP server thread | retained by decision (see §5): a synchronous loopback server with a bounded timeout, already off the UI thread |
 
+Still genuinely open: the broadcast browser's authenticated discovery port
+(`list_official`/`get_tournament`/`get_round`/`get_round_pgn`/`search` need an
+async port contract and an event-driven browser), `sync_service` task scopes, the
+retirement pool (it disappears once every reader is a coroutine), and the
+installed-NVDA acceptance pass.
+
 ## 4. Shutdown guarantees
 
 | Trigger | Guarantee |
@@ -262,7 +280,8 @@ wx.CallAfter(apply_snapshot) <--publish-- immutable snapshot / event
 | Return to the main menu | activity scope cancelled; account and public scopes stay alive |
 | Sign-out | account generation retired; account tasks cancelled; HTTP client for that token closed |
 | Add-on reload | admission closed, tasks cancelled, runtime re-armed with a new loop; old worker records remain visible to diagnostics |
-| NVDA quit/restart | admission closed, tasks cancelled and awaited within the deadline, HTTP clients closed, loop thread joined, the persistent store closed only after the drain, remaining OS threads joined with stacks logged if they survive |
+| NVDA quit/restart | admission closed, tasks cancelled and awaited within the deadline, HTTP clients closed, the two blocking contexts drained and their threads exited, loop thread joined, the persistent store closed only after all of that, remaining OS threads joined with stacks logged if they survive |
+| A blocking context cannot exit | reported, never assumed: `blocking_worker_shutdown_incomplete` names the context and its in-flight count; the thread is a daemon, so it cannot hold interpreter exit, and the teardown log distinguishes this from a clean stop |
 
 ## 5. Remaining synchronous workers and why
 
@@ -272,9 +291,17 @@ wx.CallAfter(apply_snapshot) <--publish-- immutable snapshot / event
 * **Sound sink** — owns native audio playback; must not run on the loop.
 * **Engine workers** — a UCI engine is a subprocess with synchronous pipes;
   moving it to asyncio subprocesses needs a separate decision and test pass.
-* **Credential Manager** — Win32 calls are synchronous by nature; they are short
-  and run on a bounded worker, never on the UI thread.
-* **Default executor (`asyncio.to_thread`)** — used by the migrated repository completions for the protected fair-play marker write, the Arena dataset write, the completed-game cursor read / rows+cursor write / game-finish insert (redb is a synchronous native binding), the PGN export's parse+persist step, the broadcast index dataset write, and the coroutine sign-out's two Win32 Credential Manager calls plus its completion; bounded by the runtime's default-executor shutdown and enforced with a per-module budget. See §3 and `docs/async_runtime_architecture.md`.
+* **Two owned blocking contexts** — `application/blocking.py` owns one
+  `ChessBeacon database` thread (serialized redb work) and one
+  `ChessBeacon credentials` thread (Win32 Credential Manager work, including the
+  protected fair-play marker). Each has a bounded admission window (8 and 4
+  calls), a serialized execution order, cancellation that stops queued work
+  before it starts native work, and a deterministic close that drains, exits and
+  reports. They are created through `ApplicationRuntime.blocking_worker`, so the
+  runtime retires them last and the store closes only afterwards. This replaced
+  every `asyncio.to_thread` call in the migrated paths; the only remaining
+  `to_thread` is that module's no-runtime fallback, and the checker now allows
+  exactly that one call. See §3, §9 and `docs/async_runtime_architecture.md` §7a.
 * **Not-yet-migrated stream readers** — the thread implementations are now
   no-runtime fallbacks only: in production every stream, the scheduler, every
   repository and both account operations run on the runtime.
@@ -306,8 +333,9 @@ wx.CallAfter(apply_snapshot) <--publish-- immutable snapshot / event
 | Close a quiet Arena tournament-games stream | blocking read until the read timeout; the close itself handed to a second daemon thread | 0.79 ms median through the service (`cancel_games()` → `pending_requests == 0`), and the response closes inside the cancelled coroutine |
 | Arena tournament index refresh | daemon thread per refresh, no cancellation | runtime task: 1.43 ms median end to end over loopback (fetch → published event) |
 | Finite request through the coroutine scheduler (loopback) | one scheduler thread plus a blocking hand-off per request | 1.22 ms median end to end (schedule → HTTP → result); 10 concurrent identical reads collapse to 1 wire request |
-| PGN export through the repository coroutine (loopback) | daemon worker thread per download, no cancellation | 1.5–2.9 ms median from call to validated PGN (download → parse → store write, the last two on the default executor) |
-| Broadcast index refresh to the published snapshot (loopback) | daemon worker per refresh, no cancellation | 1.3–2.6 ms median from `refresh_official_index()` to the settled snapshot, measured through the repository's own subscription |
+| PGN export through the repository coroutine (loopback) | daemon worker thread per download, no cancellation | 1.56 ms median from call to validated PGN (download → loop, parse + store write → owned database context) |
+| Broadcast index refresh to the published snapshot (loopback) | daemon worker per refresh, no cancellation | 1.37 ms median from `refresh_official_index()` to the settled snapshot, measured through the repository's own subscription |
+| One native call through an owned blocking context | default executor: a thread per burst of work, no bounded admission, no cancellation of queued work | 0.034 ms median round trip (call → `ChessBeacon database` thread → result delivered to the loop), p95 0.059 ms, max 0.131 ms over 100 calls; close (drain + thread exit) 0.162 ms |
 | Process exit after runtime shutdown (subprocess) | n/a | exit 0, `clean=True`, 0 survivors, no `Task was destroyed` warning |
 | Process exit after cancelling a silent stream (subprocess) | n/a | exit 0, cancellation < 1 s, 0 survivors |
 | Process exit for a platform lifecycle with warm-up + close (subprocess) | n/a | exit 0, `clean=True`, 0 survivors |
@@ -324,6 +352,8 @@ wx.CallAfter(apply_snapshot) <--publish-- immutable snapshot / event
 | Runtime startup (loop thread ready) | 1.7 ms |
 | Runtime threads alive | 1 (the loop thread) |
 | Submission dispatch latency (100 tasks) | p50 0.04 ms, p95 0.16 ms, max 0.33 ms |
+| Native call through the owned database context (100 calls) | p50 0.034 ms, p95 0.059 ms, max 0.131 ms |
+| Close that context (drain + thread exit) | 0.162 ms |
 | 200 concurrent 5 ms tasks | 16.7 ms wall |
 | Loopback HTTP request (20 requests) | p50 1.6 ms, p95 4.3 ms |
 | Loopback silent-stream cancellation (5 runs) | p50 0.49 ms, max 0.69 ms |
@@ -331,10 +361,10 @@ wx.CallAfter(apply_snapshot) <--publish-- immutable snapshot / event
 | Quiet Arena games stream cancelled through the service (5 runs) | p50 0.79 ms, max 1.05 ms, 0 events dropped |
 | Scheduled finite request through the coroutine gateway (10 runs) | p50 1.22 ms, p95 5.92 ms |
 | Ten identical concurrent reads through the gateway | 1 wire request, 9 deduplicated |
-| Shutdown with 4 live tasks | 1.5 ms, `clean=True`, 0 survivors |
-| Threads before / after the whole run | 1 / 1 (0 runtime threads after) |
-| RSS growth for runtime + HTTPX imports | ~8 MB |
-| Packaged add-on | 3.65 MB (vendored async stack adds ~0.18 MB compressed) |
+| Shutdown with 4 live tasks | 0.77 ms, `clean=True`, 0 survivors |
+| Threads before / after the whole run | 1 / 1 (0 runtime threads after; the two benchmark workers were closed by their own contexts) |
+| RSS growth for runtime + HTTPX imports | ~9.4 MB |
+| Packaged add-on | 3.43 MB (vendored async stack adds ~0.18 MB compressed) |
 
 The point of these numbers is not raw speed: they show dispatch, cancellation
 and shutdown are all sub-millisecond to low-millisecond operations that never
@@ -379,12 +409,23 @@ the concurrency migration, and it must not be reported as clean.
   authentication failure, retry-then-success, non-blocking close, game-stream
   snapshots and game-id rejection.
 * `tests/unit/test_platform_runtime.py` — composition: the platform creates the
-  async transport only with a runtime, registers it as a shutdown hook, and
-  builds the async account-event service from the sync client's token.
+  async transport only with a runtime, registers it as a shutdown hook, builds
+  the async account-event service from the sync client's token, creates both
+  blocking contexts and hands them to every store-backed service, and leaves the
+  store open until the runtime — including the database context — has stopped.
+* `tests/unit/test_blocking_worker.py` (12) — the owned synchronous contexts:
+  execution on the worker's own thread, serialization, bounded admission,
+  exception delivery, cancellation that skips queued native work, the durable
+  (fair-play) variant that still runs, a close that drains accepted work, a close
+  that *reports* an uninterruptible call instead of claiming success, idempotent
+  start/close, the no-runtime fallback, per-domain routing, and a runtime that
+  creates a worker, runs work on it and retires it at shutdown.
 * `tests/integration/test_interpreter_exit.py` — **subprocess** exit tests:
-  runtime only, cancelled silent stream against a real loopback server, and a
-  platform lifecycle; each asserts exit status, cleanliness, survivors and that
-  no runtime thread survives the process.
+  runtime only, cancelled silent stream against a real loopback server, a
+  platform lifecycle (now including both blocking contexts), pending blocking
+  work behind a native wait, and the repository/stream cases; each asserts exit
+  status, cleanliness, survivors and that no runtime or worker thread survives
+  the process.
 * `tests/unit/test_stream_interrupt.py`, `tests/unit/test_main_thread_watchdog.py`
   — the freeze and watchdog regressions.
 
@@ -417,7 +458,7 @@ property were removed; it never means "the code looks right".
 | 9 | New work cannot start after shutdown admission closes | **met** | `RuntimePhase` admission, `submit_quietly`, `RuntimeClosed` tests, submission-during-shutdown test |
 | 10 | Unnecessary custom thread management removed | **met within scope** | `lichess/workers.py` is gone; six repositories, the scheduler, four streams, Arena discovery and two account operations moved off workers; the remaining workers are the documented decisions in §5 |
 | 11 | Remaining synchronous workers have explicit ownership | **met** | §5 lists each one with its reason; `scripts/check_architecture.py` enforces the raw-thread, `to_thread` and thread-pool budgets |
-| 12 | Database operations safe and non-blocking for the UI | **partially met** | native calls run through `asyncio.to_thread` off the loop and the store now closes only after the drain; the dedicated database worker (§26) is still open |
+| 12 | Database operations safe and non-blocking for the UI | **met** | one owned `ChessBeacon database` thread serializes every redb call from the coroutine paths (`application.blocking`, `ApplicationRuntime.blocking_worker`); the store closes only after that thread has drained and exited (`close_store`), and a worker that cannot exit is reported as `blocking_worker_shutdown_incomplete`. `test_blocking_worker.py` (12), `test_platform_runtime.py::test_a_platform_with_a_runtime_owns_both_blocking_contexts` and the subprocess exit case `test_pending_blocking_work_does_not_delay_process_exit` fail if the ownership, the drain or the ordering regresses |
 | 13 | Native resources deterministically released where supported | **met for owned resources** | HTTP clients close via shutdown hooks, streams close in their own coroutine, the engine process is joined, the store closes last; the `ucrtbase` abort is not explained by these paths |
 | 14 | Account restoration and repository synchronization work | **met** | restore/sign-out have coroutine paths with tests; every repository refresh has a runtime test and a 25-cycle stability test |
 | 15 | Cache-first activity loading intact | **met** | repository snapshots are published before any refresh completes; each async test asserts the cache-first behaviour |

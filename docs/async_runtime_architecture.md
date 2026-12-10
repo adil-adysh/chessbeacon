@@ -110,14 +110,17 @@ behaviour; the in-NVDA probe verifies that it works there.
    a. cancel every task, await with one monotonic deadline (`asyncio.wait`, so a
       task that swallows cancellation cannot extend it),
    b. run shutdown hooks in reverse registration order (the request scheduler,
-      then the HTTP clients), with at most half of the remaining time reserved
-      for them, so the finalisation below still fits inside the caller's
-      deadline,
+      then the HTTP clients, then the `credentials` and `database` blocking
+      contexts — registered first, so retired last), with at most half of the
+      remaining time reserved for them, so the finalisation below still fits
+      inside the caller's deadline,
    c. shut down async generators and the default executor,
    d. stop and close the loop; the thread exits and records it;
-8. `lifecycle.join_all(deadline)` — join remaining OS threads;
-9. log "teardown complete" only if both reports are clean; otherwise log the
-   degraded summary and the surviving task/worker stacks.
+8. `platform.close_store()` — the store closes only now, when no database thread
+   can still be inside a transaction;
+9. `lifecycle.join_all(deadline)` — join remaining OS threads;
+10. log "teardown complete" only if both reports are clean; otherwise log the
+    degraded summary and the surviving task/worker stacks.
 
 ## 6. Resource ownership
 
@@ -125,6 +128,7 @@ behaviour; the in-NVDA probe verifies that it works there.
 | --- | --- | --- |
 | `httpx.AsyncClient` per credential | `AsyncLichessTransport` | runtime shutdown hook (`aclose`), or `retire_token` on account switch |
 | Scheduler task and queued finite requests | `AsyncLichessApiGateway` | `aclose()` shutdown hook (registered after the clients, so it runs first) |
+| Database / credential worker thread | `ApplicationRuntime.blocking_worker` | its own `aclose()` shutdown hook (registered first, so it runs last) |
 | Stream response | the coroutine iterating it | `contextlib.aclosing` / `async with` inside the coroutine |
 | asyncio task | the service that submitted it | `submission.cancel()` or runtime shutdown |
 | OS thread | `application.lifecycle` record | the thread itself on exit; joined by `join_all` |
@@ -161,6 +165,56 @@ cannot hide behind a coroutine), a per-module `ThreadPoolExecutor` budget (the
 engine's single UCI worker is the only retained pool), and no UI imports in
 network/application layers.
 
+## 7a. Synchronous execution contexts
+
+Two kinds of work cannot become coroutines: `redb` transactions and Win32
+Credential Manager calls are synchronous native APIs. They must not run on
+NVDA's thread, and they must not run on the loop either. `application/blocking.py`
+owns them in *named contexts*:
+
+```text
+coroutine on the runtime loop
+    await contexts.run_database(_apply_batch, ...)
+    -----------------------------> ChessBeacon database thread (one, serialized)
+    <----------------------------- result delivered to the loop thread
+```
+
+| Context | Thread | Work it owns | Bound |
+| --- | --- | --- | --- |
+| `database` | `ChessBeacon database` | every redb read/write the coroutine paths perform: the completed-game cursor read, rows+cursor write and game-finish insert, the PGN export's validate-and-persist step, the Arena dataset write, the broadcast index write, the terminal account-state publication | 8 calls in flight |
+| `credentials` | `ChessBeacon credentials` | the saved-token read, token clearing, and the protected fair-play marker write | 4 calls in flight |
+
+Both are created through `ApplicationRuntime.blocking_worker`, which registers
+the close as a shutdown hook *at creation time*. Hooks run in reverse
+registration order, so the request scheduler and the HTTP clients are retired
+first and the native contexts are the last thing the runtime stops; the
+persistent store is closed after that (`LichessPlatform.close_store`), which is
+what makes the store's close ordering an observed property instead of a hope.
+
+`BlockingWorker` guarantees:
+
+* **One thread per domain.** Native state is never entered by two threads, and
+  writes commit in submission order.
+* **Bounded admission.** A coroutine waits for a slot before its call is queued,
+  so a burst of refreshes cannot queue unbounded native work.
+* **Honest cancellation.** Cancelling the awaiting coroutine stops a call that
+  has not started yet (`skip_if_cancelled`, on by default) and never pretends a
+  call already running was interrupted. The fair-play marker write passes
+  `skip_if_cancelled=False`: a restarted add-on must not forget that
+  competitive games were active.
+* **Deterministic close.** `aclose()` refuses new work, queues the exit sentinel
+  *behind* everything already accepted, waits for the thread to signal its own
+  exit, and returns whether it did. On timeout it logs and records
+  `blocking_worker_shutdown_incomplete` rather than reporting success — the
+  thread is a daemon, so it cannot block interpreter exit, but nothing claims it
+  is gone.
+
+Because both contexts exist only when the composition has an application
+runtime, `asyncio.to_thread` survives in exactly one place: the fallback inside
+`application/blocking.py` for a composition without a runtime. The checker's
+`to-thread-budget` now allows that single call and nothing else, so a repository
+that regresses to the default executor fails CI.
+
 ## 8. Diagnostics
 
 The runtime can be given the application diagnostic sink
@@ -178,6 +232,9 @@ by the code that submits the task; no account, game or move data is included:
 | `task_cancelled` | a submitted task finished cancelled (`reason_code` = `requested` or `external`) |
 | `task_failed` | a task finished with an exception (operation = task name, reason_code = exception class) |
 | `runtime_shutdown` | shutdown finished, outcome `completed` or `incomplete`; an incomplete outcome names the surviving task names (bounded) so a crash investigation can tell which service was still alive |
+| `blocking_worker_started` | a synchronous execution context started (`reason_code` = capacity) |
+| `blocking_worker_terminated` | the context drained and its thread exited before the loop stopped |
+| `blocking_worker_shutdown_incomplete` | the context could not exit inside the shutdown window; the outcome is reported, never assumed |
 
 A missing or failing sink cannot change behaviour: the runtime wraps the call in
 `record_diagnostic`, which contains sink failures and logs one warning.
@@ -189,19 +246,16 @@ A missing or failing sink cannot change behaviour: the runtime wraps the call in
   single UCI worker (`engine/service.py`) is the only retained pool — it owns a
   subprocess with blocking pipes — and the thread-pool budget enforces that.
 * No `asyncio.to_thread` around blocking stream reads.
-* `asyncio.to_thread` is used only for *short, bounded* native calls that must
-  not run on the loop (today: the protected fair-play marker write, the Arena
-  dataset write, the completed-game cursor read, rows+cursor write and
-  game-finish insert — `redb` is a synchronous native binding — the PGN
-  export's parse-plus-persist step, the broadcast index dataset write, and the
-  coroutine sign-out's Credential Manager calls). The runtime shuts
-  the default executor down with a bounded wait in `_drain` and reports
-  `default_executor_shutdown` in the shutdown report, so such a call cannot
-  silently outlive the loop. A cancelled `to_thread` await leaves its short call
-  running to completion; that is acceptable only because the call is a small
-  idempotent write. `scripts/check_architecture.py` enforces this with a
-  per-module `to-thread-budget`: a new `asyncio.to_thread` fails CI unless the
-  budget is raised deliberately.
+* `asyncio.to_thread` is no longer used for native store or credential work:
+  `application/blocking.py` owns one thread per domain (see §7a), and the only
+  remaining `to_thread` call in the product code is that module's fallback for a
+  composition without an application runtime. `scripts/check_architecture.py`
+  enforces it with a `to-thread-budget` that allows exactly that one call, so a
+  migrated module that regresses to the default executor fails CI.
+* A worker that cannot stop in time is *reported*, not hidden:
+  `blocking_worker_shutdown_incomplete` names the context and the remaining
+  in-flight count, and the thread is a daemon so it cannot hold interpreter exit.
+
 * No second concurrency framework: AnyIO is present only as HTTPX's internal
   dependency; Trio is not used.
 * No per-request or per-activity event loop.
