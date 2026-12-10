@@ -65,13 +65,16 @@ class BroadcastNavigationState:
 		return bool(self.stack)
 
 	def open_event(self, event_id: str) -> BroadcastNavigationState:
-		return replace(self, page=BroadcastPage.ROUNDS, stack=self.stack + (self.page,), event_id=event_id, round_id=None, game_id=None)
+		stack = self.stack if self.page is BroadcastPage.ROUNDS else self.stack + (self.page,)
+		return replace(self, page=BroadcastPage.ROUNDS, stack=stack, event_id=event_id, round_id=None, game_id=None)
 
 	def open_round(self, round_id: str) -> BroadcastNavigationState:
-		return replace(self, page=BroadcastPage.GAMES, stack=self.stack + (self.page,), round_id=round_id, game_id=None)
+		stack = self.stack if self.page is BroadcastPage.GAMES else self.stack + (self.page,)
+		return replace(self, page=BroadcastPage.GAMES, stack=stack, round_id=round_id, game_id=None)
 
 	def open_game(self, game_id: str) -> BroadcastNavigationState:
-		return replace(self, page=BroadcastPage.SPECTATOR, stack=self.stack + (self.page,), game_id=game_id)
+		stack = self.stack if self.page is BroadcastPage.SPECTATOR else self.stack + (self.page,)
+		return replace(self, page=BroadcastPage.SPECTATOR, stack=stack, game_id=game_id)
 
 	def back(self) -> BroadcastNavigationState:
 		if not self.stack:

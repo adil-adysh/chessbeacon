@@ -607,17 +607,19 @@ class OfficialBroadcastsDialog(wx.Dialog):
 
 	def _format_event_filter_status(self) -> str:
 		source = getattr(self, "_result_source", "public list")
-		if not self._all_tournaments:
+		all_events = getattr(self, "_all_tournaments", ())
+		visible_events = getattr(self, "_tournaments", ())
+		if not all_events:
 			if source == "public list":
 				return "The public list contains no official broadcasts. Refresh the public list or search all broadcasts."
 			return "Lichess returned no broadcasts for this search. Try another event name or search page."
-		if not self._tournaments:
+		if not visible_events:
 			return (
 				f"No events in the {source} match the filter. "
 				"Clear the filter to show the loaded events or search all broadcasts on Lichess."
 			)
-		visible = len(self._tournaments)
-		total = len(self._all_tournaments)
+		visible = len(visible_events)
+		total = len(all_events)
 		count = f"Showing {visible} of {total}" if visible != total else f"Showing {total}"
 		return (
 			f"{count} events from the {source}. "
@@ -625,19 +627,21 @@ class OfficialBroadcastsDialog(wx.Dialog):
 		)
 
 	def _format_round_filter_status(self) -> str:
-		if not self._all_rounds:
+		all_rounds = getattr(self, "_all_rounds", ())
+		visible_rounds = getattr(self, "_rounds", ())
+		if not all_rounds:
 			return "This broadcast event currently has no loaded rounds."
-		if not self._rounds:
+		if not visible_rounds:
 			return "No rounds match the active filter. Clear the filter to show all rounds."
-		visible = len(self._rounds)
-		total = len(self._all_rounds)
+		visible = len(visible_rounds)
+		total = len(all_rounds)
 		if visible != total:
 			return f"Showing {visible} of {total} rounds matching the filter."
 		return f"Showing {total} {'round' if total == 1 else 'rounds'}."
 
 	def _format_game_filter_status(self) -> str:
-		total = len(self._games)
-		visible = len(self._visible_games)
+		total = len(getattr(self, "_games", {}))
+		visible = len(getattr(self, "_visible_games", ()))
 		if total == 0:
 			return "No games loaded in the selected broadcast round yet."
 		if visible == 0:
@@ -1094,20 +1098,9 @@ class OfficialBroadcastsDialog(wx.Dialog):
 			self.round_list.GetSelection() != wx.NOT_FOUND and is_signed_in
 		)
 		self._update_browser_page_layout()
-		if is_signed_in and target_round_id is not None and self.round_list.GetSelection() != wx.NOT_FOUND:
-			self._set_status(f"Opened {tournament.name}. Loading round games…")
-			wx.CallAfter(self._auto_load_default_round, target_round_id)
-		else:
-			self._set_status(f"Opened {tournament.name}. Choose a round, then load its games.")
+		self._set_status(f"Opened {tournament.name}. Choose a round, then load its games.")
 		if focus:
 			self.round_list.SetFocus()
-
-	def _auto_load_default_round(self, expected_round_id: str) -> None:
-		if self._closing or self._browser_page != "rounds":
-			return
-		if self._round_rows.selected_id() != expected_round_id:
-			return
-		self._load_selected_round()
 
 	def _on_tournament_selected(self, _event: wx.CommandEvent) -> None:
 		self._cancel_filter_announcement()
@@ -1933,19 +1926,31 @@ class OfficialBroadcastsDialog(wx.Dialog):
 
 	def _navigate_back(self) -> None:
 		self._invalidate_navigation_intent()
+		self._event_detail_generation = getattr(self, "_event_detail_generation", 0) + 1
+		self._event_details_loading = False
+		self._completed_round_generation = getattr(self, "_completed_round_generation", 0) + 1
+		cancel_pending = getattr(self._controller, "_cancel_pending", None)
+		if callable(cancel_pending):
+			cancel_pending("tournament")
+			cancel_pending("round-pgn")
 		if not self._controller.state.navigation.can_go_back:
 			self._dismiss()
 			return
-		current_page = self._controller.state.navigation.page
+		previous_page = self._controller.state.navigation.page
 		self._controller.back()
-		self._browser_page = self._controller.state.navigation.page.value
-		if current_page is BroadcastPage.GAMES:
+		target_page = self._controller.state.navigation.page
+		self._browser_page = target_page.value
+		if previous_page is BroadcastPage.GAMES:
 			self._retire_round_stream(clear_active_round=True)
-			self._update_back_control()
+		self._update_back_control()
+		if target_page is BroadcastPage.ROUNDS:
 			self.round_list.SetFocus()
-		elif current_page is BroadcastPage.ROUNDS:
-			self._update_back_control()
+			if hasattr(self, "status"):
+				self.status.SetLabel(self._format_round_filter_status())
+		elif target_page is BroadcastPage.EVENTS:
 			self.tournament_list.SetFocus()
+			if hasattr(self, "status"):
+				self.status.SetLabel(self._format_event_filter_status())
 		else:
 			self._dismiss()
 

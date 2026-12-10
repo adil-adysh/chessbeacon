@@ -32,3 +32,15 @@ def test_adjacent_game_navigation_stays_within_visible_filtered_order():
 	assert adjacent_visible_identity(visible, "g1", -1) is None
 	assert adjacent_visible_identity(visible, "g8", 1) is None
 	assert adjacent_visible_identity(visible, "hidden-game", 1) is None
+
+
+def test_reopening_current_level_does_not_duplicate_back_stack_entries():
+	nav = BroadcastNavigationState().open_event("e1").open_event("e1")
+	assert nav.page is BroadcastPage.ROUNDS
+	assert nav.stack == (BroadcastPage.EVENTS,)
+	assert nav.back().page is BroadcastPage.EVENTS
+
+	games = nav.open_round("r1").open_round("r2")
+	assert games.page is BroadcastPage.GAMES
+	assert games.stack == (BroadcastPage.EVENTS, BroadcastPage.ROUNDS)
+	assert games.back().page is BroadcastPage.ROUNDS

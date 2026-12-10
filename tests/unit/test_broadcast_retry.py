@@ -2581,6 +2581,42 @@ def test_round_game_and_command_filtering_update_status_preserve_color_and_clear
 	assert "Filters cleared." in dlg.status.GetLabel()
 
 
+def test_opening_event_stops_on_rounds_and_direct_back_focuses_events(monkeypatch):
+	dlg = _make_bare_broadcast_dialog()
+	wx_mod = sys.modules["wx"]
+	focus_log: list[object] = []
+	dlg.tournament_list.SetFocus = lambda: focus_log.append("events")
+	dlg.round_list.SetFocus = lambda: focus_log.append("rounds")
+	dlg.back_button = wx_mod.Button()
+	auto_calls: list[object] = []
+	monkeypatch.setattr(wx_mod, "CallAfter", lambda fn, *args: auto_calls.append((fn, args)))
+
+	round_item = BroadcastRound("round-1", "Round 1", "round-1", "https://lichess.org/b/e/r1", True)
+	event = broadcast_dialog.BroadcastTournament(
+		"event-1", "Event 1", "event-1", "https://lichess.org/b/e", (round_item,), default_round_id="round-1"
+	)
+	dlg._all_tournaments = (event,)
+	dlg._tournaments = (event,)
+	dlg._controller.set_events((event,), source=DiscoverySource.PUBLIC_INDEX)
+	dlg._show_event_rounds(event, focus=True)
+
+	# Broadcast > Events > Rounds: must stop at rounds and NOT auto-jump into games
+	assert dlg._browser_page == "rounds"
+	assert dlg._controller.state.navigation.page.value == "rounds"
+	assert dlg._round_rows.selected_id() == "round-1"
+	assert auto_calls == []
+	assert focus_log[-1] == "rounds"
+
+	# Direct round open from EVENTS: GAMES -> Back goes to EVENTS and focuses tournament_list, not hidden round_list
+	dlg._controller.back()
+	assert dlg._controller.state.navigation.page.value == "events"
+	dlg._controller.open_round("round-1")
+	dlg._browser_page = "games"
+	dlg._navigate_back()
+	assert dlg._browser_page == "events"
+	assert focus_log[-1] == "events"
+
+
 def test_game_update_replaces_only_its_visible_row(monkeypatch):
 	dlg = _make_bare_broadcast_dialog()
 	services = []
