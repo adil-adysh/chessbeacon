@@ -109,6 +109,7 @@ from ..presentation.speech import (
 	feedback_level,
 	format_interaction_mode,
 )
+from ..presentation.workspace_feedback import present_navigation_result
 from ..sessions.broadcast_round import BroadcastRoundSession, BroadcastRoundSnapshot
 from ..sessions.spectator import (
 	SpectatorAnalysisPositionSource,
@@ -1956,28 +1957,14 @@ class WatchGameDialog(wx.Dialog):
 
 	def _run_workspace_command(self, command: BoardCommand) -> bool:
 		result = self.workspace_session.dispatch(command)
-		navigation_commands = {
-			"analysis_parent", "analysis_undo", "analysis_redo", "analysis_branch",
-			"analysis_prev_line", "analysis_next_line",
-		}
-		if result.accepted and result.move is not None and command.name in navigation_commands:
-			backward = command.name in {"analysis_parent", "analysis_undo", "analysis_prev_line"}
-			text = format_navigation_move(result.move, backward=backward)
-			if result.message:
-				text += f" {result.message}"
-			self._announce(text)
-			if self._sound_feedback is not None:
-				self._sound_feedback.moves(
-					self._speech_session_id,
-					(result.move,),
-					origin=(
-						FeedbackOrigin.VARIATION
-						if command.name in {"analysis_prev_line", "analysis_next_line"}
-						else FeedbackOrigin.HYPOTHETICAL
-					),
-					move_ids=(f"spectator-navigation:{uuid4().hex}",),
-				)
-		else:
+		presented = present_navigation_result(
+			command,
+			result,
+			workspace_id=self._speech_session_id,
+			announce=self._announce,
+			sound_feedback=self._sound_feedback,
+		)
+		if not presented:
 			self._present_command_result(result)
 		return result.accepted
 

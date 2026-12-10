@@ -175,6 +175,7 @@ from ..presentation.speech import (
 	format_interaction_mode,
 	format_line_details,
 )
+from ..presentation.workspace_feedback import present_navigation_result
 from ..sessions.models import MoveRejected, PlayerKind, SessionStatus
 from ..sessions.offline import OfflineGameSession
 from ..ui.account_control_state import AccountControlState
@@ -1559,27 +1560,14 @@ class ChessDialog(wx.Dialog):
 		if message and last is not None and last[0] == message and now - last[1] < 0.2:
 			return result.accepted
 		self._last_command_presentation = (message, now)
-		if result.accepted and result.move is not None and command.name in {
-			"analysis_parent", "analysis_undo", "analysis_redo", "analysis_branch",
-			"analysis_prev_line", "analysis_next_line",
-		}:
-			backward = command.name in {"analysis_parent", "analysis_undo", "analysis_prev_line"}
-			text = format_navigation_move(result.move, backward=backward)
-			if result.message:
-				text += f" {result.message}"
-			self._announce(text)
-			if self._sound_feedback is not None:
-				self._sound_feedback.moves(
-					self._speech_session_id,
-					(result.move,),
-					origin=(
-						FeedbackOrigin.VARIATION
-						if command.name in {"analysis_prev_line", "analysis_next_line"}
-						else FeedbackOrigin.HYPOTHETICAL
-					),
-					move_ids=(f"workspace-navigation:{uuid4().hex}",),
-				)
-		else:
+		presented = present_navigation_result(
+			command,
+			result,
+			workspace_id=self._speech_session_id,
+			announce=self._announce,
+			sound_feedback=self._sound_feedback,
+		)
+		if not presented:
 			self._present_command_result(result)
 		return result.accepted
 
