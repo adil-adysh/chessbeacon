@@ -108,7 +108,9 @@ behaviour; the in-NVDA probe verifies that it works there.
 7. `runtime.shutdown(deadline)`:
    a. cancel every task, await with one monotonic deadline (`asyncio.wait`, so a
       task that swallows cancellation cannot extend it),
-   b. run shutdown hooks in reverse registration order (HTTP clients),
+   b. run shutdown hooks in reverse registration order (HTTP clients), with at
+      most half of the remaining time reserved for them, so the finalisation
+      below still fits inside the caller's deadline,
    c. shut down async generators and the default executor,
    d. stop and close the loop; the thread exits and records it;
 8. `lifecycle.join_all(deadline)` — join remaining OS threads;
