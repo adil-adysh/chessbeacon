@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import http.server
@@ -12,6 +13,10 @@ from time import monotonic
 from typing import Any, Protocol
 from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
 
+from ..application.lichess_platform import RequestPriority
+from .async_client import AsyncAuthenticatedLichessClient
+from .async_gateway import AsyncLichessApiGateway
+from .async_transport import AsyncLichessTransport
 from .client import (
 	AuthenticatedLichessClient,
 	LichessAPIError,
@@ -22,6 +27,7 @@ from .client import (
 	LichessTimeoutError,
 )
 from .credentials import WindowsCredentialStore
+from .gateway import RequestIdentity
 from .transport import RequestTransport, urllib_request_transport
 
 OAUTH_URL = "https://lichess.org/oauth"
@@ -273,6 +279,10 @@ class LichessOAuth:
 		"""Clear local credentials only (without remote revocation)."""
 		self._credentials.clear()
 
+	def saved_token(self) -> str | None:
+		"""Return the saved access token, if any (a short native credential read)."""
+		return self._credentials.load()
+
 	def authenticated_client(self) -> AuthenticatedLichessClient:
 		token = self._credentials.load()
 		if not token:
@@ -395,3 +405,50 @@ class LichessOAuth:
 		if not isinstance(token, str) or not token or len(token) > 512:
 			raise OAuthError("Lichess OAuth token response omitted a valid access token")
 		return token
+
+
+class AsyncLichessOAuthLogout:
+	"""Coroutine credential revocation for the runtime path.
+
+	The credential store is a native Win32 API, so the two credential calls run
+	through ``asyncio.to_thread``; only the revocation request is asynchronous.
+	The token is cleared even when revocation fails, exactly like
+	:meth:`LichessOAuth.logout`: signing out locally must not depend on the
+	network.
+	"""
+
+	def __init__(
+		self,
+		oauth: LichessOAuth,
+		transport: AsyncLichessTransport,
+		*,
+		gateway: AsyncLichessApiGateway | None = None,
+	) -> None:
+		self._oauth = oauth
+		self._transport = transport
+		self._gateway = gateway
+
+	async def logout(self, *, priority: RequestPriority = RequestPriority.RECONCILIATION) -> None:
+		"""Revoke the saved token remotely, then clear it locally."""
+		token = await asyncio.to_thread(self._oauth.saved_token)
+		try:
+			if not token:
+				return
+			api = AsyncAuthenticatedLichessClient(self._transport, token)
+			if self._gateway is None:
+				await api.delete("/api/token")
+				return
+			await self._gateway.execute(
+				RequestIdentity(
+					method="DELETE",
+					endpoint="/api/token",
+					account_partition="saved",
+					auth_partition="saved",
+					semantics="mutation",
+				),
+				lambda: api.delete("/api/token"),
+				priority=priority,
+				deduplicable=False,
+			)
+		finally:
+			await asyncio.to_thread(self._oauth.clear_saved_credentials)

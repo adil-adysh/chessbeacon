@@ -96,6 +96,15 @@ Migrated and verified:
   `_abandon_index_refresh` and persists nothing, and `close()` cancels it. The
   broadcast browser's authenticated detail/search reads still use the
   synchronous discovery port (see §0).
+* the account lifecycle, starting with sign-out: `LichessAccountService.sign_out`
+  now runs as a runtime task when the platform has one (`runtime=`,
+  `async_logout_factory=`). `AsyncLichessOAuthLogout` revokes the token on the
+  loop through the coroutine gateway and clears the saved credential through
+  `asyncio.to_thread` — a cancelled sign-out clears it too, so the session
+  cannot survive a cancellation — and `_complete_sign_out` publishes the
+  signed-out state under the same session-generation fence the thread path uses.
+  Account restoration still runs on the tracked worker (it needs the same async
+  validation machinery before it can move).
 * defects found while migrating those two repositories, fixed in the same
   commits rather than deferred:
   * a forced `refresh_recent` that arrived while a batch was in flight was
@@ -139,6 +148,10 @@ Still to migrate (see §3 for the per-site table):
   event-driven browser before it can move;
 * `engine/service.py`, `engine/exploration.py` (executor + timers) and
   `ui/sound_player.py` — decisions recorded in §5;
+* the rest of the account lifecycle: saved-account restoration and browser
+  sign-in still run on the tracked worker. Both need coroutine credential
+  validation (`/api/token/test` + `/api/account`) before they can move; the
+  sign-out migration is the pattern they will follow;
 * the database execution model (§26 of the brief): `redb` calls are still made
   on whichever thread invokes the store.
 
@@ -191,7 +204,7 @@ wx.CallAfter(apply_snapshot) <--publish-- immutable snapshot / event
 | Creation site | Purpose | Old model | Now | Cancellation | Shutdown guarantee |
 | --- | --- | --- | --- | --- | --- |
 | `lichess/repositories.py::_default_executor` (8 call sites) | background repository refresh | daemon thread per refresh | tracked worker via `application.lifecycle` | token + registry | joined within the teardown deadline; admission refused after close |
-| `lichess/account_service.py::_default_executor` (4 call sites) | restore, sign-in, sign-out, old-stream close | daemon thread | tracked worker | token + registry | as above |
+| `lichess/account_service.py::_default_executor` (4 call sites) | restore, sign-in, sign-out, old-stream close | daemon thread | tracked worker; **sign-out** now runs as a runtime task when the platform has one (`runtime=`, `async_logout_factory=`), revoking through `AsyncLichessOAuthLogout` on the loop and completing through the shared `_complete_sign_out` off the loop. Restore, sign-in and the old-stream close still use the tracked worker | token + registry; sign-out also `submission.cancel()` from `close()` | as above; a cancelled sign-out still clears the saved token, so it cannot leave a usable credential behind |
 | HTTP requests (finite) | Lichess API | `urllib` on a worker thread | `AsyncLichessTransport.request` on the runtime | task cancel | response closed in the coroutine |
 | HTTP streams (new code) | NDJSON / PGN | blocked `recv` in a thread | `AsyncLichessTransport.stream_lines` | task cancel (measured 0.6 ms in NVDA) | response closed by its `async with` |
 | `nvda_integration._run_bounded_teardown` | bounded close of the sound sink and the Lichess platform | untracked daemon thread | tracked worker via `lifecycle.start(..., essential=True)`, so teardown can still start after admission closes and the thread appears in the inventory | joined with the step's own budget | reported by `join_all` if it overruns |
@@ -242,7 +255,7 @@ wx.CallAfter(apply_snapshot) <--publish-- immutable snapshot / event
   moving it to asyncio subprocesses needs a separate decision and test pass.
 * **Credential Manager** — Win32 calls are synchronous by nature; they are short
   and run on a bounded worker, never on the UI thread.
-* **Default executor (`asyncio.to_thread`)** — used by the migrated repository completions for the protected fair-play marker write, the Arena dataset write, and the completed-game cursor read / rows+cursor write / game-finish insert (redb is a synchronous native binding); bounded by the runtime's default-executor shutdown and enforced with a per-module budget. See §3 and `docs/async_runtime_architecture.md`.
+* **Default executor (`asyncio.to_thread`)** — used by the migrated repository completions for the protected fair-play marker write, the Arena dataset write, the completed-game cursor read / rows+cursor write / game-finish insert (redb is a synchronous native binding), the PGN export's parse+persist step, the broadcast index dataset write, and the coroutine sign-out's two Win32 Credential Manager calls plus its completion; bounded by the runtime's default-executor shutdown and enforced with a per-module budget. See §3 and `docs/async_runtime_architecture.md`.
 * **Not-yet-migrated stream readers** — see §3; they are the remaining source of
   long-lived blocking threads.
 

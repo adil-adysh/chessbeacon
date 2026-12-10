@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import threading
 from collections.abc import Callable, Iterable
 from time import monotonic
+from typing import Protocol
 
 from ..application import lifecycle
 from ..application.lichess_platform import (
@@ -15,6 +17,7 @@ from ..application.lichess_platform import (
 	PendingOperationContext,
 	RequestPriority,
 )
+from ..application.runtime import ApplicationRuntime, Submission
 from ..policies.service import (
 	PolicyService,
 	encode_protected_account_marker,
@@ -46,6 +49,12 @@ from .streams import (
 log = logging.getLogger(__name__)
 
 
+class _AsyncLogoutSource(Protocol):
+	"""Minimal coroutine logout the account service needs."""
+
+	async def logout(self, *, priority: RequestPriority = RequestPriority.RECONCILIATION) -> None: ...
+
+
 class LichessAccountService:
 	"""Application-wide owner of Lichess OAuth, restoration, account events, and continuation."""
 
@@ -67,6 +76,8 @@ class LichessAccountService:
 		clock: Callable[[], float] = monotonic,
 		wall_clock: Callable[[], float] | None = None,
 		can_sign_out_check: Callable[[], str | None] | None = None,
+		runtime: ApplicationRuntime | None = None,
+		async_logout_factory: Callable[[LichessOAuth], _AsyncLogoutSource] | None = None,
 	) -> None:
 		self._gateway = gateway or LichessApiGateway(clock=clock)
 		self._oauth = oauth or LichessOAuth(
@@ -88,6 +99,9 @@ class LichessAccountService:
 		self._clock = clock
 		self._wall_clock = wall_clock or (lambda: 0.0)
 		self._can_sign_out_check = can_sign_out_check
+		self._runtime = runtime
+		self._async_logout_factory = async_logout_factory
+		self._submission: Submission | None = None
 
 		self._lock = threading.RLock()
 		self._session_generation = 0
@@ -659,30 +673,67 @@ class LichessAccountService:
 				self._oauth.logout()
 			except (LichessAPIError, OAuthError, OSError) as error:
 				revocation_error = str(error)
-			notify_done: tuple[AccountStateSnapshot, tuple[Callable[[AccountStateSnapshot], None], ...]] | None = None
-			with self._lock:
-				self._sign_out_in_flight = False
-				if self._closed or generation != self._session_generation:
-					return
-				message = (
-					"Signed out on this device; Lichess did not confirm token revocation."
-					if revocation_error
-					else None
-				)
-				notify_done = self._set_state_locked(
-					AccountStateSnapshot(
-						status=AccountAuthStatus.SIGNED_OUT,
-						session_generation=generation,
-						message=message,
-					)
-				)
-			if notify_done is not None:
-				self._emit_state(*notify_done)
-			if on_complete is not None:
-				self._deliver_callback(lambda err=revocation_error, cb=on_complete: cb(True, err))
+			self._complete_sign_out(generation, revocation_error, on_complete)
 
+		if self._runtime is not None and self._async_logout_factory is not None:
+			self._submission = self._runtime.submit(
+				lambda: self._finish_sign_out_async(generation, on_complete, events_service),
+				name="ChessBeaconLichessSignOut",
+				owner="lichess.account_service",
+			)
+			return True
 		self._executor(run, "ChessBeaconLichessSignOut")
 		return True
+
+	async def _finish_sign_out_async(
+		self,
+		generation: int,
+		on_complete: Callable[[bool, str | None], None] | None,
+		events_service: AccountEventStream | None,
+	) -> None:
+		"""Revoke the token on the loop, then complete the sign-out off the loop."""
+		revocation_error: str | None = None
+		try:
+			if events_service is not None:
+				events_service.close()
+			await self._async_logout_factory(self._oauth).logout()  # type: ignore[misc]
+		except asyncio.CancelledError:
+			# The session was already retired above; still clear the saved token so a
+			# cancelled sign-out cannot leave a usable credential behind.
+			await asyncio.to_thread(self._oauth.clear_saved_credentials)
+			raise
+		except (LichessAPIError, OAuthError, OSError) as error:
+			revocation_error = str(error)
+		await asyncio.to_thread(self._complete_sign_out, generation, revocation_error, on_complete)
+
+	def _complete_sign_out(
+		self,
+		generation: int,
+		revocation_error: str | None,
+		on_complete: Callable[[bool, str | None], None] | None,
+	) -> None:
+		"""Publish the signed-out state under the session-generation fence."""
+		notify_done: tuple[AccountStateSnapshot, tuple[Callable[[AccountStateSnapshot], None], ...]] | None = None
+		with self._lock:
+			self._sign_out_in_flight = False
+			if self._closed or generation != self._session_generation:
+				return
+			message = (
+				"Signed out on this device; Lichess did not confirm token revocation."
+				if revocation_error
+				else None
+			)
+			notify_done = self._set_state_locked(
+				AccountStateSnapshot(
+					status=AccountAuthStatus.SIGNED_OUT,
+					session_generation=generation,
+					message=message,
+				)
+			)
+		if notify_done is not None:
+			self._emit_state(*notify_done)
+		if on_complete is not None:
+			self._deliver_callback(lambda err=revocation_error, cb=on_complete: cb(True, err))
 
 	def close(self) -> None:
 		with self._lock:
@@ -695,9 +746,13 @@ class LichessAccountService:
 			self._client = None
 			self._pending_continuations.clear()
 			self._restoration_waiters.clear()
+			submission = self._submission
+			self._submission = None
 			self._persist_active_game_marker_locked(require_persisted=False)
 		if events_service is not None:
 			events_service.close()
+		if submission is not None:
+			submission.cancel()
 
 	# --- Internal Helpers ---
 

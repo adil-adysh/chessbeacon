@@ -192,8 +192,9 @@ A missing or failing sink cannot change behaviour: the runtime wraps the call in
 * `asyncio.to_thread` is used only for *short, bounded* native calls that must
   not run on the loop (today: the protected fair-play marker write, the Arena
   dataset write, the completed-game cursor read, rows+cursor write and
-  game-finish insert — `redb` is a synchronous native binding — and the PGN
-  export's parse-plus-persist step). The runtime shuts
+  game-finish insert — `redb` is a synchronous native binding — the PGN
+  export's parse-plus-persist step, the broadcast index dataset write, and the
+  coroutine sign-out's Credential Manager calls). The runtime shuts
   the default executor down with a bounded wait in `_drain` and reports
   `default_executor_shutdown` in the shutdown report, so such a call cannot
   silently outlive the loop. A cancelled `to_thread` await leaves its short call
