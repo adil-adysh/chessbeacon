@@ -24,7 +24,7 @@ from globalPlugins.accessibleLichess.accessible_lichess.application.runtime impo
 @pytest.fixture
 def runtime():
 	instance = ApplicationRuntime(name="ChessBeaconTestRuntime")
-	instance.start()
+	instance.start(wait=True)
 	try:
 		yield instance
 	finally:
@@ -230,7 +230,7 @@ def test_generation_retirement_cancels_only_its_own_tasks(runtime):
 
 def test_runtime_rearms_after_shutdown_for_an_addon_reload():
 	instance = ApplicationRuntime(name="ChessBeaconReloadRuntime")
-	instance.start()
+	instance.start(wait=True)
 	first = instance.shutdown(timeout=1.0)
 	assert first.loop_thread_exited is True
 
@@ -239,7 +239,7 @@ def test_runtime_rearms_after_shutdown_for_an_addon_reload():
 	async def work() -> None:
 		ran.set()
 
-	assert instance.start() is True
+	assert instance.start(wait=True) is True
 	assert instance.running is True
 	instance.submit(work, name="reload", owner="tests")
 	assert ran.wait(5.0), "a reloaded runtime must accept work again"
