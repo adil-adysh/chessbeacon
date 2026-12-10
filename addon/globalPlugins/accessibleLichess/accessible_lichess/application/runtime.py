@@ -886,7 +886,11 @@ class ApplicationRuntime:
 				)
 		# Ownership-ordered cleanup: shared clients (HTTP) close before the
 		# executor and async generators they may use.
-		await self._run_shutdown_hooks(deadline)
+		# Hooks may not consume the whole remaining budget: after them the loop
+		# still has to stop the default executor, finalise async generators and
+		# close. Reserving half keeps the whole shutdown inside the deadline.
+		hook_deadline = monotonic() + max(0.05, remaining() * 0.5)
+		await self._run_shutdown_hooks(hook_deadline)
 		try:
 			async with asyncio.timeout(max(0.02, remaining())):
 				await loop.shutdown_default_executor()

@@ -412,3 +412,20 @@ def test_a_failing_diagnostic_sink_does_not_affect_the_runtime():
     assert instance.wait_for_idle(5.0)
     report = instance.shutdown(timeout=2.0)
     assert report.clean is True
+
+
+def test_a_slow_shutdown_hook_cannot_exceed_the_shutdown_deadline():
+    instance = ApplicationRuntime(name="ChessBeaconSlowHookRuntime")
+    instance.start()
+
+    async def slow_hook():
+        await asyncio.sleep(10)
+
+    assert instance.add_shutdown_hook("slow", slow_hook) is True
+    began = time.monotonic()
+    report = instance.shutdown(timeout=0.6)
+    elapsed = time.monotonic() - began
+
+    assert elapsed < 5.0, f"a slow hook extended shutdown to {elapsed:.2f}s"
+    assert report.loop_thread_exited is True
+    assert report.survivors == ()
