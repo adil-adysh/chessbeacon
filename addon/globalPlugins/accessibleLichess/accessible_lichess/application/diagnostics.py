@@ -21,6 +21,9 @@ class DiagnosticKind(str, Enum):
 	STALE_RESULT_REJECTED = "stale_result_rejected"
 	ANALYSIS_MANAGER_CLOSED = "analysis_manager_closed"
 	ADDON_SHUTDOWN = "addon_shutdown"
+	RUNTIME_STARTED = "runtime_started"
+	RUNTIME_SHUTDOWN = "runtime_shutdown"
+	TASK_FAILED = "task_failed"
 
 
 @dataclass(frozen=True)

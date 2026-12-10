@@ -318,3 +318,97 @@ def test_shutdown_hooks_are_refused_after_the_hook_phase_started():
 		return None
 
 	assert instance.add_shutdown_hook("late", release) is False
+
+
+class RecordingSink:
+    def __init__(self):
+        self.events = []
+        self.lock = threading.Lock()
+
+    def record(self, event):
+        with self.lock:
+            self.events.append(event)
+
+    def kinds(self):
+        with self.lock:
+            return [event.kind.value for event in self.events]
+
+
+class ExplodingSink:
+    def record(self, event):
+        raise RuntimeError("sink failure")
+
+
+def test_runtime_records_start_failure_and_shutdown_events():
+    instance = ApplicationRuntime(name="ChessBeaconDiagnosticRuntime")
+    sink = RecordingSink()
+    instance.set_diagnostic_sink(sink)
+    instance.start()
+
+    boom = threading.Event()
+
+    async def failing():
+        boom.set()
+        raise ValueError("deliberate")
+
+    instance.submit(failing, name="diagnostic-failure", owner="tests")
+    assert boom.wait(5.0)
+    assert instance.wait_for_idle(5.0)
+
+    report = instance.shutdown(timeout=2.0)
+    assert report.clean is True
+
+    kinds = sink.kinds()
+    assert kinds[0] == "runtime_started"
+    assert "task_failed" in kinds
+    assert kinds[-1] == "runtime_shutdown"
+
+    failed = next(event for event in sink.events if event.kind.value == "task_failed")
+    assert failed.operation == "diagnostic-failure"
+    assert failed.reason_code == "ValueError"
+    shutdown = next(event for event in sink.events if event.kind.value == "runtime_shutdown")
+    assert shutdown.outcome == "completed"
+
+
+def test_runtime_marks_a_degraded_shutdown_in_diagnostics():
+    instance = ApplicationRuntime(name="ChessBeaconDegradedRuntime")
+    sink = RecordingSink()
+    instance.set_diagnostic_sink(sink)
+    instance.start()
+
+    release = threading.Event()
+    started = threading.Event()
+
+    async def stubborn():
+        started.set()
+        while not release.is_set():
+            try:
+                await asyncio.sleep(0.02)
+            except asyncio.CancelledError:
+                continue
+
+    instance.submit(stubborn, name="stubborn", owner="tests")
+    assert started.wait(5.0)
+    instance.shutdown(timeout=0.3)
+    release.set()
+
+    shutdown = next(event for event in sink.events if event.kind.value == "runtime_shutdown")
+    assert shutdown.outcome == "incomplete"
+    assert shutdown.reason_code == "survivors=1"
+
+
+def test_a_failing_diagnostic_sink_does_not_affect_the_runtime():
+    instance = ApplicationRuntime(name="ChessBeaconBadSinkRuntime")
+    instance.set_diagnostic_sink(ExplodingSink())
+    instance.start()
+
+    ran = threading.Event()
+
+    async def work():
+        ran.set()
+
+    instance.submit(work, name="survives-bad-sink", owner="tests")
+    assert ran.wait(5.0)
+    assert instance.wait_for_idle(5.0)
+    report = instance.shutdown(timeout=2.0)
+    assert report.clean is True

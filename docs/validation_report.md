@@ -21,7 +21,7 @@ on Windows 11 (`feat/redb-persistent-storage`).
 
 | Command | Result |
 | --- | --- |
-| `python -m pytest` | **1639 passed, 6 skipped** (3 skipped are opt-in live network tests) |
+| `python -m pytest` | **1642 passed, 6 skipped** (3 skipped are opt-in live network tests) |
 | `$env:CHESSBEACON_LIVE_LICHESS_TESTS="1"; python -m pytest tests/integration/test_async_lichess_live.py` | **3 passed** against lichess.org over TLS |
 | `python -m ruff check addon/globalPlugins/accessibleLichess tests scripts` | clean |
 | `python -m pyright <new async modules>` | 0 errors, 0 warnings |
@@ -57,7 +57,7 @@ traffic. Those require the installed build.
 
 | Suite | What it proves |
 | --- | --- |
-| `tests/unit/test_application_runtime.py` (17) | admission, refusal without creating coroutines, essential work, cancellation, stubborn tasks, one deadline, reload re-arm, generation retirement, shutdown hooks, default executor |
+| `tests/unit/test_application_runtime.py` (20) | admission, refusal without creating coroutines, essential work, cancellation, stubborn tasks, one deadline, reload re-arm, generation retirement, shutdown hooks, default executor |
 | `tests/unit/test_async_transport.py` (7) | real loopback HTTP: finite request, 404 passthrough, credential isolation, chunked NDJSON, silent-stream cancellation < 500 ms, read-timeout mapping, client lifecycle |
 | `tests/unit/test_async_client.py` (13) | payload parsing, error vocabulary mapping, 429/Retry-After, reconnect policy, cancellation cleanup |
 | `tests/integration/test_async_lichess_live.py` (3, opt-in) | the production async stack against the real Lichess API: TLS user lookup, broadcast index JSON, and cancelling a live game stream in under 2 s |

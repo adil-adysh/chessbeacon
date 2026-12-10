@@ -148,7 +148,23 @@ process-wide thread or client.
 `scripts/check_architecture.py` enforces the mechanical parts: one event loop,
 a shrinking raw-thread budget, no UI imports in network/application layers.
 
-## 8. What is deliberately not here
+## 8. Diagnostics
+
+The runtime can be given the application diagnostic sink
+(`set_diagnostic_sink`). It records exactly three things, each with the task
+name and, for failures, the exception *category* — never payloads, tokens or
+move data:
+
+| Event | When |
+| --- | --- |
+| `runtime_started` | the loop thread is ready |
+| `task_failed` | a task finished with an exception (operation = task name, reason_code = exception class) |
+| `runtime_shutdown` | shutdown finished, outcome `completed` or `incomplete` (with survivor count) |
+
+A missing or failing sink cannot change behaviour: the runtime wraps the call in
+`record_diagnostic`, which contains sink failures and logs one warning.
+
+## 9. What is deliberately not here
 
 * No `ThreadPoolExecutor` for network work: cancelling a future does not stop a
   running function, and a blocked socket keeps its thread alive.

@@ -257,6 +257,10 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		self._lifecycle_generation = 1
 		self._runtime_generation = 1
 		try:
+			# Runtime diagnostics go through the same privacy-minimised sink as the
+			# rest of the application, so a task failure or a degraded shutdown is
+			# visible in the log with its category, never with credentials.
+			self._runtime.set_diagnostic_sink(self._diagnostics)
 			# One owned event loop for all ChessBeacon background work. An add-on
 			# reload re-arms the same process-wide runtime instead of starting a
 			# second loop, and a new application generation keeps old worker

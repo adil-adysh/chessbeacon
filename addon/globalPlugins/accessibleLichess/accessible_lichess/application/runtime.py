@@ -46,6 +46,8 @@ from dataclasses import dataclass, field
 from enum import Enum
 from time import monotonic
 
+from .diagnostics import DiagnosticEvent, DiagnosticKind, record_diagnostic
+
 log = logging.getLogger(__name__)
 
 __all__ = [
@@ -285,6 +287,7 @@ class ApplicationRuntime:
 		self._hooks_closed = False
 		self._default_executor_stopped = False
 		self._started_at: float | None = None
+		self._diagnostic_sink: object | None = None
 
 	# -- lifecycle ------------------------------------------------------
 
@@ -360,7 +363,34 @@ class ApplicationRuntime:
 			self._phase = RuntimePhase.RUNNING
 			self._started_at = self._clock()
 		log.info("ChessBeacon runtime: started name=%s generation=%d", self._name, self._generation)
+		self._record_diagnostic(DiagnosticKind.RUNTIME_STARTED, operation=self._name, outcome="started")
 		return True
+
+	def set_diagnostic_sink(self, sink: object | None) -> None:
+		"""Attach the application diagnostic sink (``None`` detaches it).
+
+		The runtime never depends on a sink: a missing or failing sink cannot
+		change task behaviour (``record_diagnostic`` already contains failures).
+		"""
+		with self._lock:
+			self._diagnostic_sink = sink
+
+	def _record_diagnostic(
+		self,
+		kind: DiagnosticKind,
+		*,
+		operation: str | None = None,
+		outcome: str | None = None,
+		reason_code: str | None = None,
+	) -> None:
+		with self._lock:
+			sink = self._diagnostic_sink
+		if sink is None:
+			return
+		record_diagnostic(
+			sink,  # type: ignore[arg-type]
+			DiagnosticEvent(kind=kind, operation=operation, outcome=outcome, reason_code=reason_code),
+		)
 
 	def _run_loop(self, loop: asyncio.AbstractEventLoop) -> None:
 		asyncio.set_event_loop(loop)
@@ -558,6 +588,12 @@ class ApplicationRuntime:
 				slot.owner,
 				slot.generation,
 				exc_info=(type(error), error, error.__traceback__),
+			)
+			self._record_diagnostic(
+				DiagnosticKind.TASK_FAILED,
+				operation=slot.name,
+				outcome="failed",
+				reason_code=type(error).__name__,
 			)
 			return
 		self._finish_slot(slot, outcome="completed")
@@ -780,11 +816,22 @@ class ApplicationRuntime:
 		)
 		if report.clean:
 			log.info("ChessBeacon runtime: shutdown complete %s", report.summary())
+			self._record_diagnostic(
+				DiagnosticKind.RUNTIME_SHUTDOWN,
+				operation=self._name,
+				outcome="completed",
+			)
 		else:
 			log.warning("ChessBeacon runtime: shutdown degraded %s", report.summary())
 			detail = report.describe_survivors()
 			if detail:
 				log.warning("%s", detail)
+			self._record_diagnostic(
+				DiagnosticKind.RUNTIME_SHUTDOWN,
+				operation=self._name,
+				outcome="incomplete",
+				reason_code=f"survivors={len(report.survivors)}",
+			)
 		return report
 
 	def _call_drain(self, loop: asyncio.AbstractEventLoop) -> None:
