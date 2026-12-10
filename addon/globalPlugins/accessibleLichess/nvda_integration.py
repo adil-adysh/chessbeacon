@@ -31,6 +31,7 @@ from .accessible_lichess.lichess.async_client import AsyncAuthenticatedLichessCl
 from .accessible_lichess.lichess.async_streams import AsyncBroadcastRoundStreamService
 from .accessible_lichess.lichess.broadcast_stream import BroadcastRoundStreamService
 from .accessible_lichess.lichess.credentials import WindowsCredentialStore
+from .accessible_lichess.lichess.streaming import retirement
 from .accessible_lichess.lichess.sync_service import LichessPlatform
 from .accessible_lichess.policies.capabilities import PolicyError
 from .accessible_lichess.policies.service import PolicyService, decode_protected_account_marker
@@ -908,6 +909,13 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			# exiting process after NVDA has logged "NVDA exit".
 			_run_bounded_teardown("the Lichess platform", platform.close)
 		lifecycle.begin_termination()
+		# Streams retired during window/platform teardown finish here: the pool is
+		# the only place a blocking response close may run. Stopping it before the
+		# runtime and the worker join keeps every thread accounted for.
+		try:
+			retirement.shutdown(0.5)
+		except Exception:
+			log.exception("Could not stop the stream retirement pool during add-on termination")
 		runtime_report = self._runtime.shutdown(1.5)
 		lifecycle_report = lifecycle.join_all(1.5, context="addonTerminate")
 		lifecycle.mark_terminated()

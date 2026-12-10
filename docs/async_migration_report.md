@@ -52,7 +52,7 @@ wx.CallAfter(apply_snapshot) <--publish-- immutable snapshot / event
 | `lichess/account_service.py::_default_executor` (4 call sites) | restore, sign-in, sign-out, old-stream close | daemon thread | tracked worker | token + registry | as above |
 | HTTP requests (finite) | Lichess API | `urllib` on a worker thread | `AsyncLichessTransport.request` on the runtime | task cancel | response closed in the coroutine |
 | HTTP streams (new code) | NDJSON / PGN | blocked `recv` in a thread | `AsyncLichessTransport.stream_lines` | task cancel (measured 0.6 ms in NVDA) | response closed by its `async with` |
-| Stream/response retirement | close after a blocked reader | ad-hoc daemon threads per close | `streaming.retirement` pool, 4 bounded workers | n/a | pool drained before exit (follow-up item) |
+| Stream/response retirement | close after a blocked reader | ad-hoc daemon threads per close | `streaming.retirement` pool, 4 bounded workers registered with the lifecycle registry and stopped by `retirement.shutdown()` during teardown | `retire()` enqueues only | pool joined within its deadline; busy workers reported |
 | UI watchdog | stall detection | daemon thread | `ui.main_thread_watchdog`, registered with the lifecycle registry | stop event | joined in `terminate()` |
 
 ### Still to migrate (tracked)
@@ -85,7 +85,7 @@ wx.CallAfter(apply_snapshot) <--publish-- immutable snapshot / event
 
 ## 5. Remaining synchronous workers and why
 
-* **Retirement pool** — only exists because a reader blocked in `recv` cannot be
+* **Retirement pool** — tracked by the lifecycle registry, bounded to four workers, and stopped by `retirement.shutdown()` during teardown (busy workers are reported). It exists only because a reader blocked in `recv` cannot be
   woken on Windows; it disappears once every stream reader is a coroutine.
 * **UI watchdog** — must not depend on the async runtime it is observing.
 * **Sound sink** — owns native audio playback; must not run on the loop.
