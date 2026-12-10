@@ -32,6 +32,7 @@ from .settings import (
 	resolve_analysis_search,
 	resolve_opponent_search,
 )
+from .validation import capabilities_from_uci_options
 
 log = logging.getLogger(__name__)
 _CACHE_CAPACITY = 128
@@ -80,6 +81,7 @@ class EngineService:
 		self._engine: Any | None = None
 		self._closing_engine: Any | None = None
 		self._engine_path: str | None = None
+		self._engine_identity: tuple[str | None, str | None, str | None] | None = None
 		self._analysis: Any | None = None
 		self._opponent_stop: Callable[[], None] | None = None
 		self._active_search_id: str | None = None
@@ -140,7 +142,7 @@ class EngineService:
 		with self._lock:
 			if only_if_idle and (
 				options is None or self._shutdown or self._active_search_id is not None
-				or self._engine is None or self._engine_path != options.path
+				or self._engine is None or self._engine_identity != (options.path, options.installation_id, options.executable_fingerprint)
 				or self._cache_key(board, options) in self._cache
 			):
 				return None
@@ -342,6 +344,23 @@ class EngineService:
 		with self._lock:
 			return self._active_search_id
 
+	def retire_engine(self, *, installation_id: str | None = None, path: str | None = None) -> Future[None] | None:
+		"""Stop any matching active engine process so a removed or switched engine is retired."""
+		with self._lock:
+			if self._shutdown or self._engine is None:
+				return None
+			if installation_id is not None and self._engine_identity is not None:
+				if self._engine_identity[1] != installation_id and self._engine_path != path:
+					return None
+			elif path is not None and self._engine_path != path:
+				return None
+		self.stop_analysis()
+		with self._lock:
+			if self._shutdown:
+				return None
+			self._status = AnalysisStatus.IDLE
+			return self._executor.submit(self._close_engine)
+
 	def shutdown(self, timeout: float | None = None) -> None:
 		with self._lock:
 			if self._shutdown:
@@ -397,8 +416,9 @@ class EngineService:
 	def _ensure_engine(self, options: EngineOptions, *, opponent: bool = False) -> None:
 		authorize = self._require_opponent_authorized if opponent else self._require_authorized
 		authorize()
+		target_identity = (options.path, options.installation_id, options.executable_fingerprint)
 		with self._lock:
-			if self._engine is not None and self._engine_path == options.path:
+			if self._engine is not None and self._engine_identity == target_identity:
 				engine = self._engine
 			else:
 				engine = None
@@ -431,6 +451,7 @@ class EngineService:
 			if not shutting_down:
 				self._engine = engine
 				self._engine_path = options.path
+				self._engine_identity = target_identity
 				self._options = options
 				if self._active_search_id is None:
 					self._status = AnalysisStatus.IDLE
@@ -459,6 +480,15 @@ class EngineService:
 					f"and {maximum or 'its maximum'}"
 				)
 			configured[name] = value
+		for opt_name, opt_val in options.uci_options:
+			if opt_name in _ENGINE_OPTIONS or opt_name in _STRENGTH_OPTIONS or opt_name == "MultiPV":
+				continue
+			if opt_name not in engine.options:
+				with self._lock:
+					self._unsupported_requested.add(opt_name)
+				log.info("UCI engine does not advertise %s; the preference is not applied", opt_name)
+				continue
+			configured[opt_name] = opt_val
 		if configured:
 			engine.configure(configured)
 
@@ -499,10 +529,9 @@ class EngineService:
 			engine = self._engine
 			if engine is None:
 				return None
-			return EngineCapabilities(
-				advertised_options=frozenset(engine.options),
+			return capabilities_from_uci_options(
+				engine.options,
 				unsupported_requested=frozenset(self._unsupported_requested),
-				multipv_supported="MultiPV" in engine.options,
 			)
 
 	def cache_counts(self) -> tuple[int, int, int]:
@@ -968,6 +997,7 @@ class EngineService:
 			engine = self._engine
 			self._engine = None
 			self._engine_path = None
+			self._engine_identity = None
 			self._cache.clear()
 			self._strength_active = False
 			self._strength_defaults = {}

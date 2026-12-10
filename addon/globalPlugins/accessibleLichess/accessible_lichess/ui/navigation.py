@@ -17,6 +17,7 @@ class Activity(str, Enum):
 	MY_GAMES = "myGames"
 	REVIEW_ANALYZE = "reviewAnalyze"
 	LICHESS_ACCOUNT = "lichessAccount"
+	CHESS_ENGINES = "chessEngines"
 	SETTINGS = "settings"
 	HELP = "help"
 	WATCH_LIVE = "watchLive"
@@ -156,6 +157,7 @@ MAIN_MENU_ENTRIES = (
 	),
 	MenuEntry(Activity.REVIEW_ANALYZE, "Review a game or analyze a position", "Open a PGN or explore a chess position"),
 	MenuEntry(Activity.LICHESS_ACCOUNT, "Lichess account", "Sign in, view account status, or sign out"),
+	MenuEntry(Activity.CHESS_ENGINES, "Chess engines", "Download, configure, and manage chess engines."),
 	MenuEntry(Activity.SETTINGS, "Settings", "Change offline game, engine, sound, and cache preferences"),
 	MenuEntry(Activity.HELP, "Help", "Read keyboard and navigation guidance"),
 )
@@ -211,6 +213,11 @@ def context_help_text(activity: Activity) -> str:
 		Activity.REVIEW_ANALYZE: (
 			"Review and Analyze: open a PGN and navigate its move history, or explore a position on the local "
 			"analysis board. Configure a local UCI engine for evaluation and candidate moves."
+		),
+		Activity.CHESS_ENGINES: (
+			"Chess engines: download official Stockfish releases, add existing UCI engine executables, "
+			"configure per-engine resources and UCI options, choose default analysis and opponent engines, "
+			"test engines, check for updates, and remove engines. Escape or Back returns to the main menu."
 		),
 		Activity.SETTINGS: (
 			"Settings: edit default offline opponent, color, clock, increment, and orientation. Engine preferences "

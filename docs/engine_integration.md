@@ -96,3 +96,26 @@ When you explicitly start automatic analysis, the status field can show one prov
 For an eviction and process-lifetime workload, run `python scripts/benchmark_exploration_resources.py ENGINE` with `psutil` installed in the development environment. It explores 192 deterministic opening positions with one Stockfish process, revisits recent positions, revisits the oldest entry after eviction, and verifies process shutdown. The JSON report includes cache hits and misses, p50 and p95 delivery times, working-set memory and cumulative engine CPU time. These are host-level measurements, separate from live NVDA responsiveness.
 
 Use `python scripts/benchmark_engine_transitions.py ENGINE` to measure cancellation during real UCI searches. It checks independent cancellation for two callers sharing one search, explicit stop, replacement of the source with a PGN position, a competitive-policy change, and cursor invalidation during ranked exploration. The policy scenario uses an isolated controller and asserts that even a previously cached root is denied. These timers measure service and workspace transitions, separate from screen-reader input or speech latency.
+
+
+## Multi-engine manager and automatic Stockfish installation
+
+Choose **Chess engines** from the ChessBeacon main menu (before **Settings**) to open the dedicated engine manager (`ChessBeacon — Chess Engines`).
+
+### Downloading Stockfish
+
+1. Open **Chess engines** and activate **Download an engine…**.
+2. Select **Stockfish**, choose a stable release version (or activate **Refresh releases**), and review the recommended Windows build, download size, licence (`GPL-3.0-only`), and installation directory.
+3. Activate **Download and install**. ChessBeacon streams the archive over HTTPS from official GitHub hosts, verifies the SHA-256 digest when supplied, safely extracts the ZIP archive into an isolated staging directory, validates the UCI handshake (`isready`) and options, and commits the installation into your per-user ChessBeacon data directory (outside the add-on installation folder, so engines persist across add-on updates and NVDA restarts).
+4. Downloads run on the application-owned asynchronous runtime and continue if you return to the main menu; you can reopen **Chess engines** to monitor or cancel progress.
+
+### Adding an existing UCI engine
+
+Activate **Add existing engine…** and choose any local UCI `.exe`. ChessBeacon registers it as a manually registered external engine without moving or deleting your file. Removing an external engine removes only its registration and profile.
+
+### Per-engine configuration and defaults
+
+- **Configure selected engine…** opens per-engine resource presets (**Lightweight**, **Balanced**, **Performance**, **Custom**), **Threads** and **Hash** limits, global analysis limits, and advanced UCI options dynamically generated from the engine's advertised capabilities.
+- **Set as default analysis engine** and **Set as default opponent engine** can point to different installed engines or versions. Every eligible activity (analysis board, PGN review, Watch Live, Official Broadcasts, and New Offline Game) resolves the active engine and profile from the centralized `EngineSelectionService`.
+- **Check for updates** and **Update selected engine** install newer Stockfish versions side by side so you can roll back to an earlier version at any time.
+- **Test selected engine** runs a bounded UCI handshake and capability probe (deferred automatically if an active competitive online game is in progress).

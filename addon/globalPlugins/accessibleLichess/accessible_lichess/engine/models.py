@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 from dataclasses import dataclass
 from enum import Enum
 
@@ -76,6 +78,41 @@ class EngineOptions:
 	verbosity: str = "standard"
 	prefetch: bool = False
 	node_limit: int | None = None
+	installation_id: str | None = None
+	version: str | None = None
+	executable_fingerprint: str | None = None
+	uci_options: tuple[tuple[str, str | int | bool], ...] = ()
+
+	def __post_init__(self) -> None:
+		object.__setattr__(
+			self,
+			"uci_options",
+			tuple(sorted((str(k), v) for k, v in self.uci_options)),
+		)
+
+
+class EngineOptionKind(str, Enum):
+	CHECK = "check"
+	SPIN = "spin"
+	COMBO = "combo"
+	STRING = "string"
+	BUTTON = "button"
+
+
+@dataclass(frozen=True)
+class EngineOptionSpec:
+	"""Metadata for one UCI option advertised by an engine."""
+
+	name: str
+	kind: EngineOptionKind
+	default: str | int | bool | None = None
+	minimum: int | None = None
+	maximum: int | None = None
+	choices: tuple[str, ...] = ()
+	managed_by_app: bool = False
+
+	def __post_init__(self) -> None:
+		object.__setattr__(self, "choices", tuple(str(c) for c in self.choices))
 
 
 @dataclass(frozen=True)
@@ -85,10 +122,18 @@ class EngineCapabilities:
 	advertised_options: frozenset[str]
 	unsupported_requested: frozenset[str]
 	multipv_supported: bool
+	option_specs: tuple[EngineOptionSpec, ...] = ()
 
 	def __post_init__(self) -> None:
 		object.__setattr__(self, "advertised_options", frozenset(self.advertised_options))
 		object.__setattr__(self, "unsupported_requested", frozenset(self.unsupported_requested))
+		object.__setattr__(self, "option_specs", tuple(self.option_specs))
+
+	def option_spec(self, name: str) -> EngineOptionSpec | None:
+		for spec in self.option_specs:
+			if spec.name == name:
+				return spec
+		return None
 
 
 @dataclass(frozen=True)
@@ -200,3 +245,182 @@ class ExplorationResult:
 
 	def __post_init__(self) -> None:
 		object.__setattr__(self, "lines", tuple(self.lines))
+
+
+class EngineHealth(str, Enum):
+	UNKNOWN = "unknown"
+	READY = "ready"
+	MISSING_EXECUTABLE = "missing_executable"
+	VALIDATION_FAILED = "validation_failed"
+	VALIDATION_PENDING = "validation_pending"
+	INCOMPATIBLE = "incompatible"
+
+
+class EnginePreset(str, Enum):
+	LIGHTWEIGHT = "lightweight"
+	BALANCED = "balanced"
+	PERFORMANCE = "performance"
+	CUSTOM = "custom"
+
+
+class EngineRole(str, Enum):
+	ANALYSIS = "analysis"
+	OPPONENT = "opponent"
+
+
+class InstallState(str, Enum):
+	AVAILABLE = "available"
+	RESOLVING_RELEASE = "resolving_release"
+	DOWNLOADING = "downloading"
+	VERIFYING = "verifying"
+	EXTRACTING = "extracting"
+	TESTING = "testing"
+	COMMITTING = "committing"
+	INSTALLED = "installed"
+	CANCELLING = "cancelling"
+	CANCELLED = "cancelled"
+	FAILED = "failed"
+
+	@property
+	def is_active(self) -> bool:
+		return self in {
+			InstallState.RESOLVING_RELEASE,
+			InstallState.DOWNLOADING,
+			InstallState.VERIFYING,
+			InstallState.EXTRACTING,
+			InstallState.TESTING,
+			InstallState.COMMITTING,
+			InstallState.CANCELLING,
+		}
+
+
+@dataclass(frozen=True)
+class EngineInstallation:
+	"""Persistent identity and metadata for one managed or external UCI engine."""
+
+	installation_id: str
+	family_id: str
+	provider_id: str | None
+	display_name: str
+	version: str | None
+	executable_path: str
+	platform: str
+	architecture: str
+	managed: bool
+	artifact_digest: str | None = None
+	uci_name: str | None = None
+	uci_author: str | None = None
+	installed_at: str | None = None
+	release_tag: str | None = None
+	download_url: str | None = None
+	source_url: str | None = None
+	license_name: str | None = None
+	build_variant: str | None = None
+	health: EngineHealth = EngineHealth.UNKNOWN
+	executable_fingerprint: str | None = None
+	capability_status: str = "unprobed"
+	capabilities: EngineCapabilities | None = None
+	install_dir: str | None = None
+
+
+@dataclass(frozen=True)
+class EngineProfile:
+	"""Engine-specific resource and UCI option preferences."""
+
+	installation_id: str
+	threads: int = 1
+	hash_mb: int = 64
+	preset: EnginePreset = EnginePreset.BALANCED
+	uci_options: tuple[tuple[str, str | int | bool], ...] = ()
+
+	def __post_init__(self) -> None:
+		object.__setattr__(
+			self,
+			"uci_options",
+			tuple(sorted((str(k), v) for k, v in self.uci_options)),
+		)
+
+	def uci_options_dict(self) -> dict[str, str | int | bool]:
+		return dict(self.uci_options)
+
+
+@dataclass(frozen=True)
+class AnalysisProfile:
+	"""Global analysis search preferences."""
+
+	multipv: int = 3
+	time_limit: float = 2.0
+	depth_limit: int | None = None
+	node_limit: int | None = None
+	pv_length: int = 12
+
+
+@dataclass(frozen=True)
+class PresentationPreferences:
+	"""Global engine speech and prefetch preferences."""
+
+	verbosity: str = "standard"
+	prefetch: bool = False
+
+
+@dataclass(frozen=True)
+class EngineValidationResult:
+	"""Outcome of a bounded UCI engine handshake and capability probe."""
+
+	ok: bool
+	deferred: bool = False
+	uci_name: str | None = None
+	uci_author: str | None = None
+	capabilities: EngineCapabilities | None = None
+	fingerprint: str | None = None
+	error: str | None = None
+	reason_code: str | None = None
+
+
+@dataclass(frozen=True)
+class HostHardwareInfo:
+	"""Detected host OS and CPU architecture for compatible asset selection."""
+
+	os_name: str
+	native_arch: str
+	process_arch: str
+	is_emulated: bool = False
+	cpu_features: frozenset[str] = frozenset()
+
+	def __post_init__(self) -> None:
+		object.__setattr__(self, "cpu_features", frozenset(self.cpu_features))
+
+
+@dataclass(frozen=True)
+class ReleaseAsset:
+	"""One downloadable archive asset belonging to an engine release."""
+
+	name: str
+	download_url: str
+	size_bytes: int | None
+	sha256_digest: str | None
+	platform: str
+	architecture: str
+	build_variant: str
+	is_universal: bool = False
+	recommended_score: int = 0
+
+
+@dataclass(frozen=True)
+class EngineRelease:
+	"""One discoverable release from an engine provider."""
+
+	provider_id: str
+	version: str
+	release_tag: str
+	display_name: str
+	published_at: str | None
+	is_prerelease: bool
+	is_draft: bool
+	source_url: str | None
+	license_name: str | None
+	release_notes_url: str | None
+	assets: tuple[ReleaseAsset, ...] = ()
+
+	def __post_init__(self) -> None:
+		object.__setattr__(self, "assets", tuple(self.assets))

@@ -338,6 +338,7 @@ def test_main_menu_exposes_a_tournament_watching_destination() -> None:
 		Activity.OFFICIAL_BROADCASTS,
 		Activity.REVIEW_ANALYZE,
 		Activity.LICHESS_ACCOUNT,
+		Activity.CHESS_ENGINES,
 		Activity.SETTINGS,
 		Activity.HELP,
 	]
@@ -354,7 +355,7 @@ def test_menu_list_item_names_include_a_concise_purpose_once() -> None:
 	assert labels[2] == "Play online — Manage active Lichess games and challenges"
 	assert labels[3] == "My games — Browse, filter, and review your Lichess games"
 	assert labels[7] == "Lichess account — Sign in, view account status, or sign out"
-	assert len(labels) == len(set(labels)) == 10
+	assert len(labels) == len(set(labels)) == 11
 
 
 def test_account_status_shows_username_or_signed_out_state_without_secrets() -> None:

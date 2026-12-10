@@ -45,7 +45,8 @@ from ..controller.keyboard import map_board_gesture
 from ..engine.branch import AnalysisBranch, AnalysisNode
 from ..engine.controller import EngineAnalysisController
 from ..engine.exploration import EngineExplorationService
-from ..engine.models import AnalysisResult, AnalysisStatus, ExplorationResult
+from ..engine.models import AnalysisResult, AnalysisStatus, EngineOptions, EngineRole, ExplorationResult
+from ..engine.selection import EngineSelectionService
 from ..engine.service import EngineService
 from ..engine.settings import EngineSettingsStore
 from ..engine.variation import VariationNavigator, legal_variation_moves
@@ -259,10 +260,12 @@ class WatchLiveDialog(wx.Dialog):
 		game_exports: GameExportRepository | None = None,
 		spectator_stream_factory: Callable[[object, str], object] | None = None,
 		tournament_discovery: Callable[[], TournamentDiscoveryPort] | None = None,
+		engine_selection: EngineSelectionService | None = None,
 	):
 		super().__init__(parent, title="ChessBeacon — Watch Live", size=(760, 640))
 		self._account_guard = account_guard
 		self._engine_settings = engine_settings
+		self._engine_selection = engine_selection
 		self._speech = speech or SpeechCoordinator()
 		self._analysis_job_manager = analysis_job_manager or AnalysisJobManager()
 		self._sound_feedback = sound_feedback
@@ -510,6 +513,11 @@ class WatchLiveDialog(wx.Dialog):
 			return None
 		return self._game_ids[index]
 
+	def _current_engine_options(self) -> EngineOptions:
+		if self._engine_selection is not None:
+			return self._engine_selection.resolve_options(EngineRole.ANALYSIS)
+		return self._engine_settings.current().options
+
 	def _create_spectator_stream(self, game_id: str):
 		"""Create the spectator stream through the injected factory when present.
 
@@ -547,6 +555,7 @@ class WatchLiveDialog(wx.Dialog):
 			analysis_job_manager=self._analysis_job_manager,
 			sound_feedback=self._sound_feedback,
 			spectator_stream_factory=self._spectator_stream_factory,
+			engine_selection=self._engine_selection,
 		)
 		self._watcher = watcher
 		try:
@@ -629,13 +638,15 @@ class WatchGameDialog(wx.Dialog):
 		broadcast_session: BroadcastRoundSession | None = None,
 		sound_feedback: SoundFeedbackService | None = None,
 		spectator_stream_factory: Callable[[object, str], object] | None = None,
+		engine_selection: EngineSelectionService | None = None,
 	):
 		title = "Watch Official Broadcast Game" if broadcast_game is not None else "Watch Lichess Game"
 		super().__init__(parent, title=title, size=(1120, 760), style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER)
 		self._account_guard = account_guard
 		self._engine_settings = engine_settings
+		self._engine_selection = engine_selection
 		self._engine_presenter = EngineFeedbackPresenter(
-			lambda: Verbosity(self._engine_settings.current().options.verbosity),
+			lambda: Verbosity(self._current_engine_options().verbosity),
 		)
 		self._speech = speech or SpeechCoordinator()
 		self._broadcast_mode = broadcast_game is not None
@@ -2223,7 +2234,7 @@ class WatchGameDialog(wx.Dialog):
 				self.analysis_orchestrator.start_exploration(
 					root_board,
 					position_id,
-					snapshot.options,
+					self._current_engine_options(),
 					source_identity=source_identity,
 					authorization_context=authorization_context,
 					policy_revision=policy_revision,
@@ -2243,7 +2254,7 @@ class WatchGameDialog(wx.Dialog):
 				self.analysis_orchestrator.start_exploration(
 					root_board,
 					position_id,
-					snapshot.options,
+					self._current_engine_options(),
 					source_identity=source_identity,
 					authorization_context=authorization_context,
 					policy_revision=policy_revision,
@@ -2284,7 +2295,7 @@ class WatchGameDialog(wx.Dialog):
 			self.analysis_orchestrator.start_branch_analysis(
 				root_fen,
 				position_id,
-				self._engine_settings.current().options,
+				self._current_engine_options(),
 				source_identity=source_identity,
 				authorization_context=authorization_context,
 				policy_revision=policy_revision,
@@ -2826,7 +2837,7 @@ class WatchGameDialog(wx.Dialog):
 			self._leave_variation()
 			position_board = chess.Board(self.analysis_source.fen)
 			self.engine_controller.enable_auto_analysis(
-				lambda: self._engine_settings.current().options,
+				self._current_engine_options,
 				callback=lambda result: wx.CallAfter(self._on_engine_result, result),
 			)
 			self.analysis_status.SetLabel("Automatic analysis enabled")

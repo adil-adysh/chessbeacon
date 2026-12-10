@@ -50,3 +50,8 @@ The service has only been exercised with mocked UCI engines in automated tests. 
 6. Navigate the PGN or change the offline board during analysis; confirm cancellation and stale-result rejection.
 7. Exercise an active-competitive `GameContext` through the controller and verify no engine process starts.
 8. Close the dialog and disable/reload the add-on during a search. Confirm the engine process exits and no orphan remains.
+
+
+## Multi-engine manager
+
+Open **Chess engines** from the main menu to download official Stockfish releases, register existing UCI executables, configure per-engine Threads/Hash and advertised UCI options, select separate default engines for analysis and opponent play, test engines, check for updates, and remove engines. Managed engines are stored in your per-user ChessBeacon configuration folder outside the add-on installation directory.

@@ -69,10 +69,12 @@ from ..engine.models import (
 	AnalysisResult,
 	AnalysisStatus,
 	EngineOptions,
+	EngineRole,
 	ExplorationBudgets,
 	ExplorationResult,
 )
 from ..engine.opponent import EngineOpponentController
+from ..engine.selection import EngineSelectionService
 from ..engine.service import EngineService
 from ..engine.settings import EngineSettingsSnapshot, EngineSettingsStore, prefetch_block_reason
 from ..engine.variation import (
@@ -200,6 +202,7 @@ from .board_grid import BoardGrid
 from .command_field import CommandField
 from .command_result_presenter import present_command_result
 from .control_visibility import set_control_visibility
+from .engine_configuration_dialog import EngineConfigurationDialog
 from .engine_line_control_view import EngineLineControlView
 from .focus import focus_if_available, focus_is_within
 from .keyboard_adapter import key_gesture_from_event, wx_special_key_map
@@ -264,6 +267,8 @@ class ChessDialog(wx.Dialog):
 		on_open_my_games: Callable[[], None] | None = None,
 		engine_settings: EngineSettingsStore | None = None,
 		analysis_job_manager: AnalysisJobManager | None = None,
+		engine_selection: EngineSelectionService | None = None,
+		on_manage_engines: Callable[[], None] | None = None,
 	):
 		display = wx.GetDisplaySize()
 		size = (min(1440, max(800, display.width - 48)), min(900, max(560, display.height - 80)))
@@ -305,6 +310,14 @@ class ChessDialog(wx.Dialog):
 			authorize_opponent=self._authorize_engine_opponent,
 		)
 		self.engine_settings = engine_settings or create_engine_settings_store()
+		self._engine_selection = engine_selection
+		self._on_manage_engines = on_manage_engines
+		self._selected_analysis_engine_id: str | None = None
+		self._unsub_engine_selection: Callable[[], None] | None = (
+			engine_selection.subscribe(lambda: wx.CallAfter(self._on_engine_selection_changed))
+			if engine_selection is not None
+			else None
+		)
 		self._engine_presenter = EngineFeedbackPresenter(self._current_engine_verbosity)
 		self.engine_controller = EngineAnalysisController(
 			self.controller,
@@ -2554,6 +2567,21 @@ class ChessDialog(wx.Dialog):
 		difficulty = wx.Choice(panel, choices=["Beginner", "Easy", "Medium", "Hard", "Maximum"])
 		difficulty.SetName("Engine strength")
 		difficulty.SetSelection({"beginner": 0, "easy": 1, "medium": 2, "hard": 3, "maximum": 4}.get(defaults["engineDifficulty"], 2))
+		engine_choices: list[tuple[str, str | None]] = []
+		if self._engine_selection is not None:
+			for inst in self._engine_selection.registry.list_installations():
+				engine_choices.append((inst.display_name, inst.installation_id))
+		engine_selector = wx.Choice(
+			panel,
+			choices=[label for label, _id in engine_choices] if engine_choices else ["No engine installed"],
+		)
+		engine_selector.SetName("Engine")
+		if engine_choices:
+			default_opp = self._engine_selection.registry.default_id(EngineRole.OPPONENT) if self._engine_selection is not None else None
+			sel_idx = next((i for i, (_lbl, eid) in enumerate(engine_choices) if eid == default_opp), 0)
+			engine_selector.SetSelection(sel_idx)
+		else:
+			engine_selector.SetSelection(0)
 		engine_path = wx.TextCtrl(panel, value=self.engine_path.GetValue())
 		engine_path.SetName("Engine executable")
 		white_name = wx.TextCtrl(panel, value=defaults["whiteName"])
@@ -2571,7 +2599,7 @@ class ChessDialog(wx.Dialog):
 			("Opponent", opponent),
 			("Your color", color),
 			("Engine strength", difficulty),
-			("Engine executable", engine_path),
+			("Engine" if self._engine_selection is not None else "Engine executable", engine_selector if self._engine_selection is not None else engine_path),
 			("White name", white_name),
 			("Black name", black_name),
 			("Clock minutes (0 = off)", clock_minutes),
@@ -2585,17 +2613,90 @@ class ChessDialog(wx.Dialog):
 		fields.AddGrowableCol(1, 1)
 		layout.Add(fields, 1, wx.ALL | wx.EXPAND, 12)
 		layout.Add(auto_flip, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 12)
+		if self._engine_selection is not None:
+			engine_path.Hide()
+		else:
+			engine_selector.Hide()
+		engine_btn_row = wx.BoxSizer(wx.HORIZONTAL)
 		browse = wx.Button(panel, label="Browse for engine…")
 		browse.SetName("Browse for game engine executable")
 		browse.Bind(wx.EVT_BUTTON, lambda _event: self._browse_game_engine(dialog, engine_path))
-		layout.Add(browse, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 12)
+		configure_game_engine = wx.Button(panel, label="Configure engine…")
+		manage_game_engines = wx.Button(panel, label="Manage chess engines…")
+
+		def refresh_game_engines() -> None:
+			if self._engine_selection is None:
+				return
+			prev_id = None
+			idx = engine_selector.GetSelection()
+			if engine_choices and idx != wx.NOT_FOUND and idx < len(engine_choices):
+				prev_id = engine_choices[idx][1]
+			engine_choices.clear()
+			for inst in self._engine_selection.registry.list_installations():
+				engine_choices.append((inst.display_name, inst.installation_id))
+			if engine_choices:
+				engine_selector.SetItems([lbl for lbl, _eid in engine_choices])
+				default_opp = prev_id or self._engine_selection.registry.default_id(EngineRole.OPPONENT)
+				sel_idx = next((i for i, (_lbl, eid) in enumerate(engine_choices) if eid == default_opp), 0)
+				engine_selector.SetSelection(sel_idx)
+			else:
+				engine_selector.SetItems(["No engine installed"])
+				engine_selector.SetSelection(0)
+			configure_game_engine.Enable(opponent.GetSelection() == 2 and bool(engine_choices))
+
+		def on_configure_game_engine(_event: wx.CommandEvent) -> None:
+			if self._engine_selection is None or not engine_choices:
+				return
+			idx = engine_selector.GetSelection()
+			if idx == wx.NOT_FOUND or idx >= len(engine_choices):
+				return
+			eid = engine_choices[idx][1]
+			inst = self._engine_selection.registry.get_installation(eid) if eid else None
+			if inst is None:
+				return
+			profile = self._engine_selection.registry.get_profile(inst.installation_id)
+			cfg_dlg = EngineConfigurationDialog(
+				dialog,
+				inst,
+				profile,
+				on_save=self._engine_selection.save_engine_profile,
+				settings_store=self.engine_settings,
+				announce=self._announce,
+			)
+			try:
+				cfg_dlg.ShowModal()
+			finally:
+				cfg_dlg.Destroy()
+
+		def on_manage_game_engines(_event: wx.CommandEvent) -> None:
+			if self._on_manage_engines is not None:
+				self._on_manage_engines()
+				refresh_game_engines()
+
+		configure_game_engine.Bind(wx.EVT_BUTTON, on_configure_game_engine)
+		manage_game_engines.Bind(wx.EVT_BUTTON, on_manage_game_engines)
+		if self._engine_selection is not None:
+			browse.Hide()
+			engine_btn_row.Add(configure_game_engine, 0, wx.RIGHT, 8)
+			if self._on_manage_engines is not None:
+				engine_btn_row.Add(manage_game_engines, 0)
+			else:
+				manage_game_engines.Hide()
+		else:
+			configure_game_engine.Hide()
+			manage_game_engines.Hide()
+			engine_btn_row.Add(browse, 0)
+		layout.Add(engine_btn_row, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 12)
 
 		def update_game_mode(_event=None) -> None:
 			analysis_mode = opponent.GetSelection() == 0
 			engine_mode = opponent.GetSelection() == 2
 			difficulty.Enable(engine_mode)
+			engine_selector.Enable(engine_mode)
 			engine_path.Enable(engine_mode)
 			browse.Enable(engine_mode)
+			configure_game_engine.Enable(engine_mode and bool(engine_choices))
+			manage_game_engines.Enable(engine_mode)
 			clock_minutes.Enable(not analysis_mode)
 			increment.Enable(not analysis_mode)
 		opponent.Bind(wx.EVT_CHOICE, update_game_mode)
@@ -2612,18 +2713,28 @@ class ChessDialog(wx.Dialog):
 				return None
 			analysis_only = opponent.GetSelection() == 0
 			is_engine = opponent.GetSelection() == 2
-			path = engine_path.GetValue().strip()
-			if is_engine and not path:
-				self._announce("Choose an installed UCI engine executable first.")
-				return None
-			self.engine_path.SetValue(path)
-			engine_options = self._engine_options_from_controls() if is_engine else None
-			if engine_options is not None:
-				engine_options = replace(engine_options, path=path)
-				self._publish_engine_settings(EngineSettingsSnapshot(
-					options=engine_options,
-					exploration_budgets=self._exploration_budgets_from_controls(),
-				))
+			if self._engine_selection is not None:
+				if is_engine and not engine_choices:
+					self._announce("An engine is required for a computer opponent. Download Stockfish or add an existing UCI engine.")
+					return None
+				engine_options = None
+				if is_engine:
+					idx = engine_selector.GetSelection()
+					sel_id = engine_choices[idx][1] if idx != wx.NOT_FOUND and idx < len(engine_choices) else None
+					engine_options = self._engine_selection.resolve_options(EngineRole.OPPONENT, installation_id=sel_id)
+			else:
+				path = engine_path.GetValue().strip()
+				if is_engine and not path:
+					self._announce("Choose an installed UCI engine executable first.")
+					return None
+				self.engine_path.SetValue(path)
+				engine_options = self._engine_options_from_controls() if is_engine else None
+				if engine_options is not None:
+					engine_options = replace(engine_options, path=path)
+					self._publish_engine_settings(EngineSettingsSnapshot(
+						options=engine_options,
+						exploration_budgets=self._exploration_budgets_from_controls(),
+					))
 			color_value = (PlayerColor.WHITE, PlayerColor.BLACK, PlayerColor.RANDOM)[color.GetSelection()]
 			difficulty_value = ("beginner", "easy", "medium", "hard", "maximum")[difficulty.GetSelection()]
 			clock_preference = clock_minutes.GetValue()
@@ -2937,7 +3048,12 @@ class ChessDialog(wx.Dialog):
 		self.engine_browse = wx.Button(box, label="Browse for UCI engine…")
 		self.engine_browse.SetName("Browse for UCI engine executable")
 		self.engine_browse.Bind(wx.EVT_BUTTON, self._browse_engine)
-		path_row.Add(self.engine_browse, 0)
+		path_row.Add(self.engine_browse, 0, wx.RIGHT, 6)
+		self.manage_engines_button = wx.Button(box, label="Manage chess engines…")
+		self.manage_engines_button.Bind(wx.EVT_BUTTON, lambda _e: self._on_manage_engines() if self._on_manage_engines else None)
+		if self._on_manage_engines is None:
+			self.manage_engines_button.Hide()
+		path_row.Add(self.manage_engines_button, 0)
 		section.Add(path_row, 0, wx.ALL | wx.EXPAND, 5)
 		settings_row = wx.FlexGridSizer(cols=2, vgap=3, hgap=8)
 		for attribute, label, setting, minimum, maximum in (
@@ -5085,7 +5201,7 @@ class ChessDialog(wx.Dialog):
 	def _engine_options_from_controls(self) -> EngineOptions:
 		depth_limit = self.engine_depth.GetValue() or None
 		verbosity = self._current_engine_verbosity().value
-		return EngineOptions(
+		opts = EngineOptions(
 			path=self.engine_path.GetValue().strip() or None,
 			threads=self.engine_threads.GetValue(),
 			hash_mb=self.engine_hash.GetValue(),
@@ -5097,6 +5213,20 @@ class ChessDialog(wx.Dialog):
 			verbosity=verbosity,
 			prefetch=self.engine_prefetch.GetValue(),
 		)
+		if self._engine_selection is not None:
+			resolved = self._engine_selection.resolve_options(
+				EngineRole.ANALYSIS,
+				installation_id=self._selected_analysis_engine_id,
+				base_options=opts,
+			)
+			return replace(
+				opts,
+				installation_id=resolved.installation_id,
+				version=resolved.version,
+				executable_fingerprint=resolved.executable_fingerprint,
+				uci_options=resolved.uci_options,
+			)
+		return opts
 
 	def _exploration_budgets_from_controls(self) -> ExplorationBudgets:
 		return ExplorationBudgets(
@@ -5418,7 +5548,15 @@ class ChessDialog(wx.Dialog):
 		self._render_all()
 		self._announce("Returned to the position where the line began.")
 
+	def _on_engine_selection_changed(self) -> None:
+		if getattr(self, "_closing", False) or self.IsBeingDeleted():
+			return
+		self._refresh_engine_controls_from_store()
+
 	def _shutdown_engine(self) -> None:
+		if getattr(self, "_unsub_engine_selection", None) is not None:
+			self._unsub_engine_selection()
+			self._unsub_engine_selection = None
 		if self._engine_shutdown:
 			return
 		self.workspace_session.close()

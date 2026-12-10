@@ -13,6 +13,7 @@ from scriptHandler import script
 
 from .accessible_lichess.application import lifecycle
 from .accessible_lichess.application import runtime as runtime_module
+from .accessible_lichess.application.blocking import BlockingWorker
 from .accessible_lichess.application.broadcast_browser import (
 	BroadcastAccountState,
 	BroadcastBrowserController,
@@ -20,12 +21,18 @@ from .accessible_lichess.application.broadcast_browser import (
 )
 from .accessible_lichess.application.broadcast_ports import ThreadBroadcastExecutor
 from .accessible_lichess.application.diagnostics import DiagnosticEvent, DiagnosticKind, record_diagnostic
+from .accessible_lichess.application.engine_manager import EngineManagerController
 from .accessible_lichess.application.my_games import MyGamesController
 from .accessible_lichess.application.operations import OperationCoordinator
 from .accessible_lichess.application.position_sources import PGNReviewPositionSource
 from .accessible_lichess.application.sound_coordinator import SoundCoordinator
 from .accessible_lichess.chess_core.pgn import PGNReview
 from .accessible_lichess.controller.controller import ChessController
+from .accessible_lichess.engine.catalogue import EngineCatalogue
+from .accessible_lichess.engine.download import EngineHttpClient
+from .accessible_lichess.engine.installation import EngineInstaller
+from .accessible_lichess.engine.registry import EngineRegistry
+from .accessible_lichess.engine.selection import EngineSelectionService
 from .accessible_lichess.engine.settings import EngineSettingsStore
 from .accessible_lichess.lichess.async_client import AsyncAuthenticatedLichessClient
 from .accessible_lichess.lichess.async_streams import AsyncBroadcastRoundStreamService
@@ -47,6 +54,7 @@ from .accessible_lichess.sessions.broadcast_round import BroadcastRoundSession
 from .accessible_lichess.ui.account_control_state import account_control_state_from_snapshot
 from .accessible_lichess.ui.account_dialog import LichessAccountDialog
 from .accessible_lichess.ui.broadcast_dialog import OfficialBroadcastsDialog
+from .accessible_lichess.ui.engine_manager_dialog import EngineManagerDialog
 from .accessible_lichess.ui.main_menu import MainMenuDialog
 from .accessible_lichess.ui.main_thread_watchdog import MainThreadWatchdog
 from .accessible_lichess.ui.my_games_dialog import MyGamesDialog
@@ -93,6 +101,20 @@ log = logHandler.log
 # Diagnostic isolation switch: True keeps the add-on fully functional but uses
 # the in-memory cache so the native redb module is never imported.
 _FORCE_MEMORY_STORE = False
+
+
+def _engines_data_dir() -> Path:
+	"""Resolve per-user engine storage outside the add-on installation folder."""
+	try:
+		import globalVars  # type: ignore[import-not-found]
+
+		config_path = getattr(getattr(globalVars, "appArgs", None), "configPath", None)
+		if config_path:
+			return Path(config_path) / "chessbeacon" / "engines"
+	except ImportError:
+		pass
+	base = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA") or str(Path.home())
+	return Path(base) / "ChessBeacon" / "engines"
 
 
 def _persistent_cache_db_path() -> Path | None:
@@ -270,6 +292,13 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		self._policy_initial_unknown_rev: int | None = None
 		self._policy_marker_loaded = False
 		self._engine_settings: EngineSettingsStore | None = None
+		self._engine_registry: EngineRegistry | None = None
+		self._engine_selection: EngineSelectionService | None = None
+		self._engine_catalogue: EngineCatalogue | None = None
+		self._engine_http_client: EngineHttpClient | None = None
+		self._engine_worker: BlockingWorker | None = None
+		self._engine_manager: EngineManagerController | None = None
+		self._engine_manager_window: EngineManagerDialog | None = None
 		self._analysis_job_manager = None
 		self._spectator_guard: ChessController | None = None
 		self._platform: LichessPlatform | None = None
@@ -330,6 +359,66 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		if self._engine_settings is None:
 			self._engine_settings = create_engine_settings_store()
 		return self._engine_settings
+
+	def _shared_engine_registry(self) -> EngineRegistry:
+		if self._engine_registry is None:
+			registry = EngineRegistry(_engines_data_dir())
+			registry.reconcile()
+			self._engine_registry = registry
+		return self._engine_registry
+
+	def _shared_engine_selection(self) -> EngineSelectionService:
+		if self._engine_selection is None:
+			selection = EngineSelectionService(
+				self._shared_engine_registry(),
+				self._shared_engine_settings(),
+			)
+			selection.migrate_legacy_settings()
+			self._engine_selection = selection
+		return self._engine_selection
+
+	def _authorize_engine_probe(self) -> None:
+		policy = self._account_policy()
+		if policy.active_competitive_game_ids():
+			raise PolicyError("Engine probing is deferred while an active competitive game is in progress.")
+
+	def _retire_engine_across_dialogs(self, installation_id: str, executable_path: str) -> None:
+		for dialog in (self._dialog, self._review_dialog, self._offline_dialog):
+			if dialog is not None:
+				try:
+					dialog.engine_service.retire_engine(
+						installation_id=installation_id,
+						path=executable_path,
+					)
+				except Exception:
+					log.debug("Could not retire engine from dialog", exc_info=True)
+
+	def _ensure_engine_manager(self) -> EngineManagerController:
+		if self._engine_manager is None:
+			registry = self._shared_engine_registry()
+			selection = self._shared_engine_selection()
+			catalogue = EngineCatalogue(_engines_data_dir() / "catalogue_cache.json")
+			http_client = EngineHttpClient()
+			worker = BlockingWorker("ChessBeacon engines", capacity=8)
+			worker.start()
+			installer = EngineInstaller(registry)
+			self._engine_catalogue = catalogue
+			self._engine_http_client = http_client
+			self._engine_worker = worker
+			self._runtime.add_shutdown_hook("engine_http_client", http_client.aclose)
+			self._runtime.add_shutdown_hook("engine_worker", worker.aclose)
+			self._engine_manager = EngineManagerController(
+				registry=registry,
+				selection=selection,
+				catalogue=catalogue,
+				installer=installer,
+				http_client=http_client,
+				runtime=self._runtime,
+				blocking_worker=worker,
+				authorize_probe=self._authorize_engine_probe,
+				on_retire_engine=self._retire_engine_across_dialogs,
+			)
+		return self._engine_manager
 
 	def _shared_analysis_job_manager(self):
 		if self._analysis_job_manager is None:
@@ -497,6 +586,8 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			self._watch_live()
 		elif activity is Activity.OFFICIAL_BROADCASTS:
 			self._browse_official_broadcasts()
+		elif activity is Activity.CHESS_ENGINES:
+			self._open_chess_engines()
 		elif activity is Activity.HELP:
 			self._show_context_help(Activity.MAIN_MENU)
 		else:
@@ -510,6 +601,69 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			self._policy_initial_unknown_rev = policy.revision
 			self._account_policy_service = policy
 		return self._account_policy_service
+
+	def _active_analysis_engine_ids(self) -> tuple[str, ...]:
+		ids: list[str] = []
+		for dialog in (self._dialog, self._review_dialog, self._offline_dialog):
+			if dialog is not None and dialog.engine_service.active_search_id is not None:
+				opts = dialog._engine_options_from_controls()
+				if opts.installation_id:
+					ids.append(opts.installation_id)
+		return tuple(ids)
+
+	def _active_opponent_engine_ids(self) -> tuple[str, ...]:
+		ids: list[str] = []
+		for dialog in (self._dialog, self._offline_dialog):
+			if dialog is not None and dialog.engine_opponent_controller is not None:
+				opts = dialog.session.settings.engine_options
+				if opts is not None and opts.installation_id:
+					ids.append(opts.installation_id)
+		return tuple(ids)
+
+	def _cancel_active_analyses(self) -> None:
+		for dialog in (self._dialog, self._review_dialog, self._offline_dialog):
+			if dialog is not None:
+				dialog.engine_controller.stop_analysis()
+				dialog.engine_service.stop_analysis()
+
+	def _open_chess_engines_modal(self, parent: wx.Window) -> None:
+		if self._terminated:
+			return
+		manager = self._ensure_engine_manager()
+		dialog = EngineManagerDialog(
+			parent,
+			manager,
+			on_back=lambda: dialog.EndModal(wx.ID_CANCEL) if dialog.IsModal() else dialog.Hide(),
+			announce=self._announce_application,
+			active_analysis_ids=self._active_analysis_engine_ids,
+			active_opponent_ids=self._active_opponent_engine_ids,
+			cancel_active_analysis=self._cancel_active_analyses,
+		)
+		self._engine_manager_window = dialog
+		try:
+			dialog.ShowModal()
+		finally:
+			_destroy_window_quietly(dialog)
+			self._engine_manager_window = None
+
+	def _open_chess_engines(self) -> None:
+		if self._terminated or self._menu is None:
+			return
+		try:
+			self._navigation.open(Activity.CHESS_ENGINES)
+			self._menu.hide()
+			self._open_chess_engines_modal(gui.mainFrame)
+		except Exception:
+			log.exception("Could not open Chess Engines")
+			if not self._terminated:
+				self._announce_application("Unable to open Chess Engines.")
+		finally:
+			if self._navigation.current_activity is Activity.CHESS_ENGINES:
+				self._navigation.close_current_dialog()
+			if self._menu is not None and not self._terminated:
+				self._menu.set_return_action(self._navigation.can_return_to_previous_activity)
+				self._menu.show()
+				self._menu.focus()
 
 	def _open_lichess_account(self) -> None:
 		if self._terminated or self._menu is None:
@@ -634,6 +788,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 				game_exports=platform.game_exports,
 				spectator_stream_factory=platform.spectator_stream,
 				tournament_discovery=platform.tournament_discovery,
+				engine_selection=self._shared_engine_selection(),
 			)
 			self._watch_live_window = browser
 			try:
@@ -722,6 +877,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 					analysis_job_manager=job_manager,
 					on_retry_broadcast=on_retry,
 					sound_feedback=self._sound_feedback,
+					engine_selection=self._shared_engine_selection(),
 				),
 			)
 			self._broadcast_window = browser
@@ -771,6 +927,8 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 					on_open_my_games=self._open_my_games,
 					engine_settings=self._shared_engine_settings(),
 					analysis_job_manager=self._shared_analysis_job_manager(),
+					engine_selection=self._shared_engine_selection(),
+					on_manage_engines=lambda: self._open_chess_engines_modal(workspace),
 				)
 				if offline_only:
 					self._offline_dialog = workspace
@@ -1009,7 +1167,13 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			budget_seconds=_remaining_budget(deadline, cap=0.5),
 		)
 		self._navigation.close_chessbeacon()
-		for attribute in ("_account_window", "_my_games_window", "_watch_live_window", "_broadcast_window"):
+		engine_manager = getattr(self, "_engine_manager", None)
+		if engine_manager is not None:
+			try:
+				engine_manager.shutdown()
+			except Exception:
+				log.exception("Could not stop the engine manager during add-on termination")
+		for attribute in ("_account_window", "_my_games_window", "_watch_live_window", "_broadcast_window", "_engine_manager_window"):
 			window = getattr(self, attribute, None)
 			if window is None:
 				continue
