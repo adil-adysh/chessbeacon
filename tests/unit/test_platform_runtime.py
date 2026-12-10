@@ -64,6 +64,36 @@ def test_platform_chooses_the_game_stream_implementation():
 		runtime.shutdown(timeout=2.0)
 
 
+def test_platform_chooses_the_spectator_stream_implementation():
+	from globalPlugins.accessibleLichess.accessible_lichess.lichess.async_streams import (
+		AsyncSpectatorStreamService,
+	)
+	from globalPlugins.accessibleLichess.accessible_lichess.lichess.spectator_stream import (
+		SpectatorStreamService,
+	)
+
+	class _Session:
+		def close(self) -> None:
+			pass
+
+	sync_platform = LichessPlatform(db_path=None)
+	try:
+		assert isinstance(sync_platform.spectator_stream(_Session(), "game0001"), SpectatorStreamService)
+	finally:
+		sync_platform.close()
+
+	runtime = ApplicationRuntime(name="ChessBeaconSpectatorTestRuntime")
+	runtime.start()
+	async_platform = LichessPlatform(db_path=None, runtime=runtime)
+	try:
+		stream = async_platform.spectator_stream(_Session(), "game0001")
+		assert isinstance(stream, AsyncSpectatorStreamService)
+		stream.close()
+	finally:
+		async_platform.close()
+		runtime.shutdown(timeout=2.0)
+
+
 def test_platform_with_a_runtime_owns_the_async_transport_and_event_service():
 	runtime = ApplicationRuntime(name="ChessBeaconPlatformTestRuntime")
 	runtime.start()

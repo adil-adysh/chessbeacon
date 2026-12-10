@@ -16,8 +16,12 @@ from ..application.lichess_platform import (
 from ..application.runtime import ApplicationRuntime
 from ..policies.service import PolicyService
 from .account_service import LichessAccountService
-from .async_client import AsyncAuthenticatedLichessClient
-from .async_streams import AsyncAccountEventService, AsyncOnlineGameStreamService
+from .async_client import AsyncAuthenticatedLichessClient, AsyncLichessClient
+from .async_streams import (
+	AsyncAccountEventService,
+	AsyncOnlineGameStreamService,
+	AsyncSpectatorStreamService,
+)
 from .async_transport import AsyncLichessTransport
 from .auth import LichessOAuth
 from .cache import LichessDataCache
@@ -317,6 +321,24 @@ class LichessPlatform:
 		from .streams import OnlineGameStreamService
 
 		return OnlineGameStreamService(api, session, game_id)
+
+	def spectator_stream(self, session, game_id):
+		"""Create the spectator stream for one public game.
+
+		Public requests never carry an account token, so the coroutine service uses
+		the transport's unauthenticated client.
+		"""
+		if self.runtime is not None and self.async_transport is not None:
+			return AsyncSpectatorStreamService(
+				AsyncLichessClient(self.async_transport),
+				session,
+				game_id,
+				self.runtime,
+			)
+		from .spectator import LichessSpectator
+		from .spectator_stream import SpectatorStreamService
+
+		return SpectatorStreamService(LichessSpectator(), session, game_id)
 
 	def close(self) -> None:
 		self.sync_service.close()

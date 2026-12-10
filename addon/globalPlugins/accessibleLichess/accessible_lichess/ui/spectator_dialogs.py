@@ -252,6 +252,7 @@ class WatchLiveDialog(wx.Dialog):
 		sound_feedback: SoundFeedbackService | None = None,
 		arena_repository: ArenaRepository | None = None,
 		game_exports: GameExportRepository | None = None,
+		spectator_stream_factory: Callable[[object, str], object] | None = None,
 	):
 		super().__init__(parent, title="ChessBeacon — Watch Live", size=(760, 640))
 		self._account_guard = account_guard
@@ -261,6 +262,7 @@ class WatchLiveDialog(wx.Dialog):
 		self._sound_feedback = sound_feedback
 		self._arena_repository = arena_repository
 		self._game_exports = game_exports
+		self._spectator_stream_factory = spectator_stream_factory
 		client = arena_repository.client if arena_repository is not None else LichessTournamentClient(cache=cache)
 		self._service = TournamentDiscoveryService(client)
 		self._tournaments = []
@@ -493,6 +495,17 @@ class WatchLiveDialog(wx.Dialog):
 			return None
 		return self._game_ids[index]
 
+	def _create_spectator_stream(self, game_id: str):
+		"""Create the spectator stream through the injected factory when present.
+
+		The factory comes from the Lichess platform, which knows whether to run the
+		stream as a coroutine task or on a worker thread. Without it the dialog
+		falls back to the thread implementation.
+		"""
+		if self._spectator_stream_factory is not None:
+			return self._spectator_stream_factory(self.session, game_id)
+		return SpectatorStreamService(self._client, self.session, game_id)
+
 	def _watch_selected_game(self) -> None:
 		game_id = self._selected_game_id()
 		if game_id is None:
@@ -518,6 +531,7 @@ class WatchLiveDialog(wx.Dialog):
 			self._speech,
 			analysis_job_manager=self._analysis_job_manager,
 			sound_feedback=self._sound_feedback,
+			spectator_stream_factory=self._spectator_stream_factory,
 		)
 		self._watcher = watcher
 		try:
@@ -589,6 +603,7 @@ class WatchGameDialog(wx.Dialog):
 		on_retry_broadcast: Callable[[], None] | None = None,
 		broadcast_session: BroadcastRoundSession | None = None,
 		sound_feedback: SoundFeedbackService | None = None,
+		spectator_stream_factory: Callable[[object, str], object] | None = None,
 	):
 		title = "Watch Official Broadcast Game" if broadcast_game is not None else "Watch Lichess Game"
 		super().__init__(parent, title=title, size=(1120, 760), style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER)
@@ -605,6 +620,7 @@ class WatchGameDialog(wx.Dialog):
 		self._unsubscribe_broadcast_session: Callable[[], None] = lambda: None
 		self._on_retry_broadcast = on_retry_broadcast
 		self._speech_session_id = f"spectator-{game_id}-{uuid4().hex}"
+		self._spectator_stream_factory = spectator_stream_factory
 		self._analysis_job_workspace_id = self._speech_session_id
 		self.analysis_job_manager = analysis_job_manager or AnalysisJobManager()
 		self._client = None if self._broadcast_mode else LichessSpectator()
@@ -615,7 +631,7 @@ class WatchGameDialog(wx.Dialog):
 		self.stream = (
 			None
 			if self._broadcast_mode
-			else SpectatorStreamService(self._client, self.session, game_id)
+			else self._create_spectator_stream(game_id)
 		)
 		self.analysis_source = SpectatorAnalysisPositionSource(self.cursor, account_guard)
 		self._engine_service = EngineService(

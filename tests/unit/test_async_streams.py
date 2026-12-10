@@ -17,6 +17,7 @@ from globalPlugins.accessibleLichess.accessible_lichess.lichess.async_streams im
 	AsyncAccountEventService,
 	AsyncBroadcastRoundStreamService,
 	AsyncOnlineGameStreamService,
+	AsyncSpectatorStreamService,
 )
 from globalPlugins.accessibleLichess.accessible_lichess.lichess.client import (
 	LichessHTTPError,
@@ -346,3 +347,83 @@ def test_broadcast_stream_reports_a_missing_round(runtime):
     events = service.drain_events()
     assert any(event.kind == "error" for event in events)
     service.close()
+
+
+class FakeSpectatorSession:
+    def __init__(self):
+        self.snapshots = 0
+        self.connecting = 0
+        self.connected = 0
+        self.reconnecting = 0
+        self.failed = 0
+        self.ended = 0
+        self.closed = 0
+        self.game_status = "started"
+        self.snapshot = object()
+
+    def mark_connecting(self):
+        self.connecting += 1
+
+    def mark_connected(self):
+        self.connected += 1
+
+    def mark_reconnecting(self):
+        self.reconnecting += 1
+
+    def mark_failed(self):
+        self.failed += 1
+
+    def mark_ended(self):
+        self.ended += 1
+
+    def close(self):
+        self.closed += 1
+
+    def apply_event(self, event):
+        if event.get("status"):
+            self.game_status = event["status"]
+        self.snapshots += 1
+        return True
+
+
+def test_spectator_stream_publishes_snapshots_and_stops_when_the_game_ends(runtime):
+    client = FakeAsyncClient(
+        [
+            [
+                {"type": "gameFull", "id": "game0001"},
+                {"type": "gameState", "status": "started"},
+                {"type": "gameState", "status": "mate"},
+            ]
+        ]
+    )
+    session = FakeSpectatorSession()
+    service = AsyncSpectatorStreamService(client, session, "game0001", runtime)
+    service.start()
+
+    assert _wait_for(lambda: service.wait(0.05)), "the spectator stream should end"
+    snapshot = service.get_snapshot(0.1)
+    assert snapshot is not None
+    assert session.connected == 1
+    assert session.ended == 1
+    assert client.paths[-1] == "/api/stream/game/game0001"
+    service.close()
+    assert session.closed >= 1
+
+
+def test_spectator_stream_close_cancels_the_task(runtime):
+    client = FakeAsyncClient([[{"type": "gameFull", "id": "game0001"}]])
+    session = FakeSpectatorSession()
+    service = AsyncSpectatorStreamService(client, session, "game0001", runtime)
+    service.start()
+    assert _wait_for(lambda: session.connected == 1)
+
+    service.close()
+
+    assert runtime.wait_for_idle(5.0)
+    assert client.closed >= 1
+    assert session.closed == 1
+
+
+def test_spectator_stream_rejects_an_invalid_game_id(runtime):
+    with pytest.raises(ValueError):
+        AsyncSpectatorStreamService(FakeAsyncClient([]), FakeSpectatorSession(), "bad id!", runtime)

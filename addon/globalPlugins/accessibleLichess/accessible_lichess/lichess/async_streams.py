@@ -43,6 +43,7 @@ from .broadcasts import (
 )
 from .models import OnlineGameSnapshot
 from .online_session import OnlineGameSession
+from .spectator import parse_game_id
 from .streaming.lifecycle import (
 	AsyncStreamRunner,
 	StreamTerminal,
@@ -63,6 +64,7 @@ __all__ = [
 	"AsyncAccountEventService",
 	"AsyncBroadcastRoundStreamService",
 	"AsyncOnlineGameStreamService",
+	"AsyncSpectatorStreamService",
 ]
 
 EVENT_STREAM_PATH = "/api/stream/event"
@@ -632,3 +634,137 @@ class AsyncBroadcastRoundStreamService:
 				)
 			)
 			return False
+
+
+class AsyncSpectatorStreamService:
+	"""Owns one public spectator stream as a runtime task.
+
+	Public surface matches ``lichess.spectator_stream.SpectatorStreamService``:
+	``start``, ``close``, ``get_snapshot``, ``wait``, ``terminal_reason``, plus
+	the `session` it publishes into. Closing cancels the task and returns.
+	"""
+
+	def __init__(
+		self,
+		client,
+		session,
+		game_id: str,
+		runtime: ApplicationRuntime,
+		*,
+		queue_limit: int = 64,
+		reconnect_delay: float = 1.0,
+		max_reconnects: int | None = None,
+		task_name: str = "ChessBeaconSpectatorStream",
+	) -> None:
+		if queue_limit < 1 or reconnect_delay < 0:
+			raise ValueError("invalid spectator stream settings")
+		if max_reconnects is not None and max_reconnects < 0:
+			raise ValueError("max_reconnects cannot be negative")
+		self._client = client
+		self.session = session
+		self._game_id = parse_game_id(game_id)
+		self._runtime = runtime
+		self._queue: queue.Queue[Any] = queue.Queue(maxsize=queue_limit)
+		self._reconnect_delay = reconnect_delay
+		self._max_reconnects = max_reconnects
+		self._task_name = task_name
+		self._lock = threading.Lock()
+		self._terminal_reason: StreamTerminalReason | None = None
+		self._submission: Submission | None = None
+		self._closed = False
+		self._done = threading.Event()
+
+	@property
+	def terminal_reason(self) -> StreamTerminalReason | None:
+		with self._lock:
+			return self._terminal_reason
+
+	def start(self) -> None:
+		with self._lock:
+			if self._submission is not None or self._closed:
+				return
+			self.session.mark_connecting()
+		submission = self._runtime.submit(
+			self._run,
+			name=self._task_name,
+			owner="lichess.async_streams",
+		)
+		with self._lock:
+			self._submission = submission
+
+	def get_snapshot(self, timeout: float | None = None):
+		try:
+			return self._queue.get(timeout=timeout)
+		except queue.Empty:
+			return None
+
+	def wait(self, timeout: float | None = None) -> bool:
+		return self._done.wait(timeout)
+
+	def close(self) -> None:
+		"""Request cancellation and retire the session; never joins a thread."""
+		with self._lock:
+			if self._closed:
+				return
+			self._closed = True
+			submission = self._submission
+			self._submission = None
+		if submission is not None:
+			submission.cancel()
+		self.session.close()
+
+	async def _run(self) -> None:
+		policy = RetryPolicy(
+			max_consecutive_failures=self._max_reconnects,
+			base_delay=self._reconnect_delay,
+			max_delay=max(30.0, self._reconnect_delay),
+			backoff=Backoff.EXPONENTIAL,
+			rate_limit_floor=60.0,
+		)
+		runner = AsyncStreamRunner(
+			policy=policy,
+			open_stream=self._open_stream,
+			consume=self._consume,
+			close_stream=lambda stream: stream.aclose(),
+			on_opened=self.session.mark_connected,
+			on_retrying=lambda _attempt, _delay, _failure: self.session.mark_reconnecting(),
+			on_terminal=self._on_terminal,
+			sleep=asyncio.sleep,
+		)
+		try:
+			await runner.run()
+		finally:
+			self._done.set()
+
+	async def _open_stream(self) -> AsyncEventStream:
+		iterator = self._client.iter_ndjson(f"/api/stream/game/{self._game_id}").__aiter__()
+		return AsyncEventStream(iterator)
+
+	async def _consume(self, stream: AsyncEventStream) -> bool:
+		async for event in stream.iterator:
+			if not isinstance(event, dict):
+				raise ValueError("Spectator stream event must be an object")
+			if self.session.apply_event(event):
+				snapshot = self.session.snapshot
+				if snapshot is not None:
+					self._publish(snapshot)
+				if self.session.game_status not in (None, "started", "created"):
+					self.session.mark_ended()
+					return True
+		return False
+
+	def _on_terminal(self, terminal: StreamTerminal) -> None:
+		with self._lock:
+			self._terminal_reason = terminal.reason
+		self.session.mark_failed()
+
+	def _publish(self, snapshot) -> None:
+		while True:
+			try:
+				self._queue.put_nowait(snapshot)
+				return
+			except queue.Full:
+				try:
+					self._queue.get_nowait()
+				except queue.Empty:
+					return
