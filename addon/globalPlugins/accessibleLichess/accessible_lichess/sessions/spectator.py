@@ -629,7 +629,18 @@ class SpectatorCursor:
 			if current is None or current >= len(self._fens) - 1:
 				return False
 			before = self._current_position_id_locked()
-			self._viewed_ply = current + 1
+			target = current + 1
+			if (
+				target >= len(self._fens) - 1
+				and self._snapshot is not None
+				and self._fens[-1] == self._snapshot.fen
+			):
+				# Stepping onto the newest move resumes following live. Otherwise a
+				# reviewer who walked back and then forward to the end would stay
+				# pinned there and watch the board go stale as moves are played.
+				self._viewed_ply = None
+			else:
+				self._viewed_ply = target
 			listeners = tuple(self._listeners) if before != self._current_position_id_locked() else ()
 			navigation_listeners = tuple(self._navigation_listeners)
 		self._notify(listeners)
@@ -654,7 +665,11 @@ class SpectatorCursor:
 				return False
 			ply = min(self._snapshot.turns, len(self._fens) - 1)
 			before = self._current_position_id_locked()
-			self._viewed_ply = ply
+			if ply == self._snapshot.turns and self._fens[ply] == self._snapshot.fen:
+				# The latest known position is the live end, so keep following it.
+				self._viewed_ply = None
+			else:
+				self._viewed_ply = ply
 			listeners = tuple(self._listeners) if before != self._current_position_id_locked() else ()
 			navigation_listeners = tuple(self._navigation_listeners)
 		self._notify(listeners)

@@ -180,6 +180,81 @@ def test_live_updates_notify_viewed_source_only_while_following_or_on_return_to_
 	source.close()
 
 
+def test_stepping_forward_onto_the_newest_move_resumes_following_live() -> None:
+	from globalPlugins.accessibleLichess.accessible_lichess.sessions.spectator import SpectatorHistory
+
+	after_nf3 = "rnbqkbnr/pppp1ppp/8/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R b KQkq - 1 2"
+	cursor = SpectatorCursor("abcd1234")
+	history = SpectatorHistory((START, AFTER_E4, AFTER_E5), ("e2e4", "e7e5"), None)
+	assert cursor.install_snapshot_with_history(_snapshot(AFTER_E5, 2, revision=1), history) is True
+
+	assert cursor.previous_move() is True
+	assert cursor.view.following_live is False
+
+	# Walking forward again to the newest move must not leave the viewer pinned
+	# there: moves played from now on have to update the board.
+	assert cursor.next_move() is True
+	assert cursor.view.ply == 2
+	assert cursor.view.following_live is True
+
+	next_history = SpectatorHistory(
+		(START, AFTER_E4, AFTER_E5, after_nf3), ("e2e4", "e7e5", "g1f3"), None
+	)
+	assert cursor.install_snapshot_with_history(_snapshot(after_nf3, 3, revision=2), next_history) is True
+	assert cursor.view.ply == 3
+	assert cursor.view.fen == after_nf3
+	assert cursor.view.following_live is True
+
+
+def test_jumping_to_the_latest_known_position_keeps_following_live() -> None:
+	cursor = SpectatorCursor("abcd1234")
+	cursor.load_pgn(PGN, expected_fen=AFTER_E5)
+	cursor.update_live(_snapshot(AFTER_E5, 2))
+	assert cursor.first_position() is True
+	assert cursor.view.following_live is False
+
+	assert cursor.latest_position() is True
+	assert cursor.view.ply == 2
+	assert cursor.view.following_live is True
+
+
+def test_the_latest_known_position_stays_pinned_when_history_is_incomplete() -> None:
+	cursor = SpectatorCursor("abcd1234")
+	cursor.update_live(_snapshot(AFTER_E5, 2))
+	assert cursor.load_pgn(PGN, expected_fen=AFTER_E4) is True
+	assert cursor.first_position() is True
+
+	assert cursor.latest_position() is True
+	assert cursor.view.ply == 1
+	assert cursor.view.following_live is False
+
+
+def test_navigation_backwards_keeps_the_viewer_pinned() -> None:
+	from globalPlugins.accessibleLichess.accessible_lichess.sessions.spectator import SpectatorHistory
+
+	cursor = SpectatorCursor("abcd1234")
+	history = SpectatorHistory((START, AFTER_E4, AFTER_E5), ("e2e4", "e7e5"), None)
+	assert cursor.install_snapshot_with_history(_snapshot(AFTER_E5, 2, revision=1), history) is True
+	assert cursor.previous_move() is True
+	assert cursor.view.following_live is False
+	assert cursor.view.ply == 1
+
+
+def test_rolling_back_from_the_end_then_forward_again_refollows_live() -> None:
+	from globalPlugins.accessibleLichess.accessible_lichess.sessions.spectator import SpectatorHistory
+
+	cursor = SpectatorCursor("abcd1234")
+	history = SpectatorHistory((START, AFTER_E4, AFTER_E5), ("e2e4", "e7e5"), None)
+	assert cursor.install_snapshot_with_history(_snapshot(AFTER_E5, 2, revision=1), history) is True
+	# Step back twice from live, then forward to the end and one step beyond.
+	assert cursor.previous_move() is True
+	assert cursor.previous_move() is True
+	assert cursor.next_move() is True
+	assert cursor.view.following_live is False
+	assert cursor.next_move() is True
+	assert cursor.view.following_live is True
+
+
 def test_spectator_cursor_install_snapshot_with_history_is_atomic_and_preserves_cursor():
 	from globalPlugins.accessibleLichess.accessible_lichess.sessions.spectator import (
 		SpectatorCursor,

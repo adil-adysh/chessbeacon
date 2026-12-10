@@ -1065,6 +1065,34 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 			),
 		)
 
+	def _reconcile_broadcast_snapshot(self) -> None:
+		"""Apply the round session's latest game when the push was missed.
+
+		Broadcast moves arrive as pushed snapshots, marshalled to this dialog with
+		``wx.CallAfter``. A dropped or rejected push used to leave the board frozen
+		until the next move; this runs on the timer and compares the session's
+		authoritative game with what is displayed, so the board always converges.
+		"""
+		session = self._broadcast_session
+		if session is None or self._closing:
+			return
+		snapshot_provider = getattr(session, "snapshot", None)
+		if not callable(snapshot_provider):
+			return
+		snapshot = snapshot_provider()
+		game = snapshot.games.get(self.session.game_id)
+		if not isinstance(game, BroadcastGame):
+			return
+		applied = self._last_snapshot
+		if applied is not None and game.revision <= applied.revision:
+			return
+		self._apply_broadcast_round_snapshot(
+			snapshot.generation,
+			game,
+			snapshot.correction_games.get(game.game_id),
+			snapshot.correction_revisions.get(game.game_id),
+		)
+
 	def _load_export(self, generation: int) -> None:
 		try:
 			pgn = self._client.export_pgn(self.session.game_id)
@@ -1135,6 +1163,38 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 			if authoritative_correction
 			else self.cursor.install_snapshot_with_history(snapshot, history)
 		)
+		adopted_stream_position = False
+		if not installed:
+			if authoritative_correction:
+				log.warning(
+					"Broadcast correction could not be applied: game=%s revision=%s plies=%s",
+					game.game_id,
+					game.revision,
+					len(game.uci_moves),
+				)
+				return
+			# The round PGN stream is the authority for a watched broadcast. If the
+			# local history can no longer extend into the new snapshot (a
+			# server-side correction the session has not classified yet, or a
+			# rejected push), adopt the stream position instead of freezing the
+			# board until another update happens to fit.
+			installed = self.cursor.replace_snapshot_with_history(snapshot, history)
+			if not installed:
+				log.warning(
+					"Broadcast snapshot could not be applied: game=%s revision=%s plies=%s",
+					game.game_id,
+					game.revision,
+					len(game.uci_moves),
+				)
+				return
+			authoritative_correction = True
+			adopted_stream_position = True
+			log.warning(
+				"Broadcast snapshot adopted over the local history: game=%s revision=%s plies=%s",
+				game.game_id,
+				game.revision,
+				len(game.uci_moves),
+			)
 		if not installed:
 			return
 		self.session.mark_connected()
@@ -1209,6 +1269,14 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 					event_id=announcement.event_id,
 					revision=game.revision,
 				)
+		if adopted_stream_position:
+			self._announce(
+				"The broadcast stream corrected this game. "
+				f"The board is at move {snapshot.move_number}.",
+				category=AnnouncementCategory.APPLICATION_STATE,
+				event_id=f"broadcast-correction:{game.game_id}:{game.revision}",
+				revision=game.revision,
+			)
 
 	def _on_retry_broadcast_clicked(self, _event: wx.CommandEvent) -> None:
 		if self._closing or self._on_retry_broadcast is None:
@@ -1278,6 +1346,10 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 	def _poll_stream(self, _event: wx.TimerEvent) -> None:
 		if self._closing:
 			return
+		if self._broadcast_mode and getattr(self, "_broadcast_session", None) is not None:
+			# Broadcast moves are pushed from the round session; reconcile first so
+			# a lost push cannot leave the board behind, then keep projecting state.
+			self._reconcile_broadcast_snapshot()
 		connection = self.session.connection_state
 		reconnected = (
 			self._last_connection is SpectatorConnectionState.RECONNECTING
@@ -2695,6 +2767,7 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 
 	def _next_move(self) -> bool:
 		self._view_snapshot_override = None
+		was_following = self.cursor.view.following_live
 		if not self.cursor.next_move():
 			self._announce("No later position is available in the exported game history.")
 			return False
@@ -2703,6 +2776,8 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 		self._play_history_navigation_sound()
 		self._render_position()
 		self._announce_view()
+		if not was_following and self.cursor.view.following_live:
+			self._announce("Following the latest position.", kind=FeedbackKind.STATE_CHANGE)
 		return True
 
 	def _first_position(self) -> bool:
@@ -2718,10 +2793,13 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 
 	def _latest_position(self) -> bool:
 		self._view_snapshot_override = None
+		was_following = self.cursor.view.following_live
 		if self.cursor.latest_position():
 			self._leave_variation()
 			self._render_position()
 			self._announce_view()
+			if not was_following and self.cursor.view.following_live:
+				self._announce("Following the latest position.", kind=FeedbackKind.STATE_CHANGE)
 			return True
 		else:
 			self._announce("Full move history is unavailable.")

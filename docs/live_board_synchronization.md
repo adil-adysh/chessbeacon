@@ -16,6 +16,10 @@ Following-live view mode advances with confirmed moves. A continuously following
 
 Historical review, temporary engine lines and hypothetical branches remain independent of the newest live cursor. Incoming snapshots update their source history but do not relocate those displays. Return to live is explicit. Authoritative history correction changes cursor identity and invalidates an affected target.
 
+Stepping forward onto the newest available move, or jumping to the latest known position when that position is the live end, resumes following live instead of leaving the viewer pinned there. Without that rule a reviewer who walked back and then forward to the end would stay pinned on the newest move they reached while later moves silently failed to update the board; Escape/Home still return to live explicitly, and stepping back or onto an older history position keeps the viewer pinned as before.
+
+A watched broadcast also converges without relying on every pushed snapshot arriving. Broadcast moves reach the dialog as pushed session snapshots; the dialog timer additionally compares the round session's authoritative game with the displayed one and applies it when it is newer, so a lost or rejected push cannot leave the board frozen. When the session's snapshot cannot extend the local history (for example a server-side correction that has not been classified yet), the stream's position is adopted and the catch-up is announced instead of the update being dropped silently.
+
 ## Rendering and thread ownership
 
 Streams and parsing remain on workers. Bounded queues feed UI timers; wx controls are changed on the UI thread. The online board skips complete rendering for clock-only updates. Spectator dialogs compare the displayed cursor before and after a batch, render the board only when that cursor changes, and update game metadata/history controls separately. Rendering uses the existing board projection and does not request focus.
