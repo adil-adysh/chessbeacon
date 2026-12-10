@@ -166,6 +166,17 @@ Still to migrate (see §3 for the per-site table):
 Not verified yet: installed-NVDA acceptance (the installed add-on is still the
 previous build) and the `ucrtbase` exit abort (unresolved, unclassified).
 
+One ordering question is recorded rather than fixed: `LichessPlatform.close()`
+cancels each repository's submission and then closes the `redb` store, while a
+completion that is already inside `asyncio.to_thread` keeps running in the
+default executor. Cancellation is requested first, but it cannot interrupt a
+native call in progress, so a write could in principle reach the store after it
+is closed (it would surface as a task failure, not a native fault, because the
+bindings raise). The structural answer is the database execution model in §0:
+one owned database worker whose closure is the last step of the shutdown
+sequence, after the runtime has drained. It is the next item after the account
+lifecycle.
+
 ## 1. Decision
 
 | Option | Verdict | Reason |
