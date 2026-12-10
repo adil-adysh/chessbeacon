@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import threading
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from time import monotonic
 from uuid import uuid4
@@ -45,7 +46,16 @@ from ..controller.keyboard import map_board_gesture
 from ..engine.branch import AnalysisBranch, AnalysisNode
 from ..engine.controller import EngineAnalysisController
 from ..engine.exploration import EngineExplorationService
-from ..engine.models import AnalysisResult, AnalysisStatus, EngineOptions, EngineRole, ExplorationResult
+from ..engine.models import (
+	AnalysisResult,
+	AnalysisStatus,
+	EngineAnnouncementMode,
+	EngineAnnouncementPolicy,
+	EngineAnnouncementTrigger,
+	EngineOptions,
+	EngineRole,
+	ExplorationResult,
+)
 from ..engine.selection import EngineSelectionService
 from ..engine.service import EngineService
 from ..engine.settings import EngineSettingsStore
@@ -89,6 +99,12 @@ from ..presentation.connection_status import (
 	plan_spectator_connection_announcement,
 )
 from ..presentation.engine_analysis_controls import project_engine_analysis_controls
+from ..presentation.engine_announcements import (
+	ANNOUNCEMENT_MODE_LABELS,
+	ANNOUNCEMENT_TRIGGER_LABELS,
+	EngineAnnouncementPlanner,
+	describe_announcement_policy,
+)
 from ..presentation.engine_feedback import (
 	EngineFeedbackPresenter,
 	describe_engine_error,
@@ -647,6 +663,7 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 		self._engine_presenter = EngineFeedbackPresenter(
 			lambda: Verbosity(self._current_engine_options().verbosity),
 		)
+		self._engine_announcements = EngineAnnouncementPlanner()
 		self._speech = speech or SpeechCoordinator()
 		self._broadcast_mode = broadcast_game is not None
 		self._sound_feedback = sound_feedback
@@ -836,6 +853,49 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 				self.stop_analysis_button = button
 			analysis_buttons.Add(button, 0, wx.RIGHT | wx.BOTTOM, 4)
 		analysis.Add(analysis_buttons, 0, wx.ALL, 5)
+		announcement_row = wx.BoxSizer(wx.HORIZONTAL)
+		announcement_label = "Automatic engine announcements"
+		announcement_row.Add(
+			wx.StaticText(analysis.GetStaticBox(), label=announcement_label),
+			0,
+			wx.ALIGN_CENTER_VERTICAL | wx.RIGHT,
+			4,
+		)
+		self.announcement_mode = wx.Choice(
+			analysis.GetStaticBox(),
+			choices=[label for _mode, label in ANNOUNCEMENT_MODE_LABELS],
+			name=announcement_label,
+		)
+		self.announcement_mode.SetName(announcement_label)
+		announcement_row.Add(self.announcement_mode, 0, wx.RIGHT, 8)
+		trigger_label = "Repeat engine announcements"
+		announcement_row.Add(
+			wx.StaticText(analysis.GetStaticBox(), label=trigger_label),
+			0,
+			wx.ALIGN_CENTER_VERTICAL | wx.RIGHT,
+			4,
+		)
+		self.announcement_trigger = wx.Choice(
+			analysis.GetStaticBox(),
+			choices=[label for _trigger, label in ANNOUNCEMENT_TRIGGER_LABELS],
+			name=trigger_label,
+		)
+		self.announcement_trigger.SetName(trigger_label)
+		announcement_row.Add(self.announcement_trigger, 0)
+		analysis.Add(announcement_row, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 5)
+		policy = self._engine_settings.current().announcements
+		self.announcement_mode.SetSelection(
+			{member.value: index for index, (member, _label) in enumerate(ANNOUNCEMENT_MODE_LABELS)}.get(
+				policy.mode.value, len(ANNOUNCEMENT_MODE_LABELS) - 1
+			)
+		)
+		self.announcement_trigger.SetSelection(
+			{member.value: index for index, (member, _label) in enumerate(ANNOUNCEMENT_TRIGGER_LABELS)}.get(
+				policy.trigger.value, 0
+			)
+		)
+		self.announcement_mode.Bind(wx.EVT_CHOICE, lambda _event: self._save_announcement_policy())
+		self.announcement_trigger.Bind(wx.EVT_CHOICE, lambda _event: self._save_announcement_policy())
 		self.analysis_status = wx.StaticText(analysis.GetStaticBox(), label="Engine analysis is not running")
 		self.analysis_status.SetName("Spectator engine analysis status")
 		analysis.Add(self.analysis_status, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 5)
@@ -2849,6 +2909,26 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 				return
 		self._announce(f"No {symbol} piece is on the board.")
 
+	def _save_announcement_policy(self) -> None:
+		"""Persist the announcement choices made in this window for every workspace."""
+		mode_index = self.announcement_mode.GetSelection()
+		trigger_index = self.announcement_trigger.GetSelection()
+		mode = (
+			ANNOUNCEMENT_MODE_LABELS[mode_index][0]
+			if 0 <= mode_index < len(ANNOUNCEMENT_MODE_LABELS)
+			else EngineAnnouncementMode.LINE
+		)
+		trigger = (
+			ANNOUNCEMENT_TRIGGER_LABELS[trigger_index][0]
+			if 0 <= trigger_index < len(ANNOUNCEMENT_TRIGGER_LABELS)
+			else EngineAnnouncementTrigger.EVERY_RESULT
+		)
+		policy = EngineAnnouncementPolicy(mode, trigger)
+		snapshot = self._engine_settings.current()
+		self._engine_settings.save(replace(snapshot, announcements=policy))
+		self._engine_announcements.update_policy(policy)
+		self._announce(describe_announcement_policy(policy))
+
 	def _start_analysis(self, _event: wx.CommandEvent | None = None) -> None:
 		try:
 			options = self._current_engine_options()
@@ -3001,9 +3081,16 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 				self._announce_best_move(int(pending_action.split(":", 1)[1]))
 				return
 			if not getattr(self, "_suppress_auto_engine_speech", False):
-				self._announce(f"Analysis complete. {self._engine_presenter.variation(result.variations[0], result.fen)}")
+				self._announce_engine_result(result)
 		elif not getattr(self, "_suppress_auto_engine_speech", False):
-			self._announce("Engine analysis returned no candidate lines.")
+			self._announce_engine_result(result)
+
+	def _announce_engine_result(self, result: AnalysisResult) -> None:
+		"""Speak this result only if the saved announcement policy allows it."""
+		self._engine_announcements.update_policy(self._engine_settings.current().announcements)
+		announcement = self._engine_announcements.announcement(result, self._engine_presenter)
+		if announcement:
+			self._announce(announcement)
 
 	def _select_variation(self, _event: wx.CommandEvent) -> None:
 		if not self._guard_analysis_mode():

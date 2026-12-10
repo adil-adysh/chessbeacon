@@ -21,13 +21,13 @@ concurrency and Phase 3 stabilization work, and — just as importantly — what
 
 | Command | Result |
 | --- | --- |
-| `python -m pytest` | **1885 passed, 7 skipped** (26.27 s; includes 21 `test_phase3_regressions.py` + `test_real_transport_async.py` + 12 `test_interpreter_exit.py`; skipped are opt-in live Lichess tests + 1 in `test_board_workspace.py`) |
+| `python -m pytest` | **1904 passed, 7 skipped** (27.65 s; includes 21 `test_phase3_regressions.py` + `test_real_transport_async.py` + 12 `test_interpreter_exit.py`; skipped are opt-in live Lichess tests + 1 in `test_board_workspace.py`) |
 | `python -m ruff check addon/globalPlugins/accessibleLichess tests scripts` | All checks passed (0 errors) |
 | `python -m pyright addon/globalPlugins/accessibleLichess/accessible_lichess/application` | **0 errors, 0 warnings, 0 informations** (CI type-check gate) |
 | `python -m pyright addon/globalPlugins/accessibleLichess` | 254 errors, 3 warnings (missing NVDA/wx modules outside NVDA and pre-existing UI/core typing issues) |
 | `python scripts/check_architecture.py` | Architecture boundaries passed (includes Phase 3 UI/process-safety contracts) |
 | `python scripts/check_nvda_runtime_compatibility.py` | NVDA runtime compatibility check passed (`redb.pyd` x86_64 vs `C:\Program Files\NVDA`) |
-| `scons` | Built `accessibleLichess-0.1.0.nvda-addon` (3,683,540 bytes / 3.51 MiB) |
+| `scons` | Built `accessibleLichess-0.1.0.nvda-addon` (3,688,574 bytes / 3.52 MiB) |
 | `python scripts/validate_addon_package.py` | Validated `accessibleLichess-0.1.0.nvda-addon` |
 | Phase 3 scale benchmark + 30-cycle stability + 6 subprocess isolation experiments | Passed cleanly (see §3 and §4a) |
 | Live installed NVDA acceptance | Not run in this session (NVDA 2026.3.1 was running without authorization to reinstall/restart user's primary screen reader) |
@@ -88,7 +88,7 @@ Wait times and latency targets for live Lichess traffic and native wx rendering 
 | `tests/unit/test_phase3_regressions.py` (21) | Complete Phase 3 regression matrix covering CB-34..CB-53 (shutdown truth, DB owner lifecycle, physical worker bounds, exit signals, task-creation cancellation, dispatch cooldown, shared rate-limit authority, 50k bounded My Games projection & query supersession, deferred store/runtime startup, off-UI PGN review, non-blocking account creds, per-timestamp DST offsets, generation-fenced direct navigation, single shutdown deadline, scope isolation, lock-free listener publication) |
 | `tests/integration/test_real_transport_async.py` (1) | Real HTTPX loopback transport: finite JSON GET, chunked NDJSON streaming, <1 s silent-stream cancellation vs 10 s timeout, and HTTP 429 cooldown enforcement before subsequent dispatch |
 | `tests/integration/test_interpreter_exit.py` (12) | Fresh subprocess interpreter-exit verification across normal, silent-stream, pending request, `redb` store, account stream, repository sync, batch commit, broadcast index refresh, platform lifecycle, pending blocking work, failed shutdown hook, and `async finally` + 2-generation reload transitions |
-| Full suite | 1885 passed, 7 skipped |
+| Full suite | 1904 passed, 7 skipped |
 
 ## 5. Runtime evidence inside NVDA
 
@@ -261,11 +261,58 @@ move 1. Regression tests: `test_spectator_dialog_engine_options.py` (4) and
 `test_spectator_dialog_wiring.py` (3); dropping the mixin reproduces the exact
 live `AttributeError`. The installed build predates this fix until reinstalled.
 
-## 6. Not verified (explicit gaps)
+### Automatic engine speech is now a saved policy (2026-12-10, evening session)
 
+Automatic announcements used to be hard-coded in each handler (`"Analysis
+complete. …"` on every result, always full detail, with only a
+navigation-time suppression flag), so a user who wanted less chatter had no
+control short of turning analysis off. The policy is now one saved value:
+
+| Setting | Values |
+| --- | --- |
+| Automatic engine announcements | Off, Best move only, Evaluation and best move, Full line |
+| Repeat engine announcements | Every completed analysis, only when the position changes |
+
+- Model and persistence: `EngineAnnouncementPolicy` in `engine/models.py`, two
+  `option(...)` keys in `chessbeaconEngine`, loaded and saved with the rest of
+  the engine settings, and defaulting safely when an older configuration lacks
+  them.
+- Presentation: `presentation/engine_announcements.py` owns the mode wording,
+  the planner and the read-back sentence; the presenter gained `best_move_only`
+  and `evaluation_summary`.
+- Wiring: the main Engine analysis section and the Watch Game engine box both
+  edit it, and both save every change immediately. Both board workspaces and
+  both spectator windows read the *saved* policy when a result arrives, so a
+  change made in a watched game applies to the offline board on its next
+  result and an older dialog cannot write a stale value back.
+- Explicit requests (`V`, `G`, `eval`/`best`, candidate selection) and
+  error/cancellation feedback ignore the policy.
+
+Verified live inside the running NVDA (repository modules loaded in-process,
+real result `Be7`, position `KZhwFyVX:33`):
+
+```
+off         -> null
+bestMove    -> Analysis complete. Best move: Black bishop to e7.
+evaluation  -> Analysis complete. Best move: Black bishop to e7. The position is equal.
+line        -> Analysis complete. First choice: Black bishop from f8 to e7. The position is equal.
+once, 1st   -> Analysis complete. First choice: Black bishop from f8 to e7. The position is equal.
+once, 2nd   -> null
+saved       -> announceMode=bestMove, announceTrigger=positionChange
+reloaded    -> Engine announcements: best move only, once per position.
+```
+
+Tests: `test_engine_announcements.py` (15) covers modes, triggers, the
+no-lines message, validation, label mapping, read-back and the settings
+round-trip including an older configuration; `test_history_navigation_engine_speech.py`
+gained four tests for the workspace and spectator result paths plus the Watch
+Game save handler. The new wx choices themselves need one NVDA restart with the
+rebuilt package before they can be exercised through the UI.
+
+## 6. Not verified (explicit gaps)
 1. **Installed NVDA acceptance has not been re-run on the Phase 3 build**
    (live NVDA 2026.3.1 was running without authorization to reinstall or restart):
-   while 1,885 pure-Python/integration/subprocess tests pass, interactive NVDA
+   while 1,904 pure-Python/integration/subprocess tests pass, interactive NVDA
    focus/speech, My Games live wx keyset browsing, Escape from live silent
    broadcasts, add-on reload, and quit/restart must be validated inside NVDA.
 2. **The `ucrtbase.dll 0xc0000409` abort (`0xa527e`) remains an open release

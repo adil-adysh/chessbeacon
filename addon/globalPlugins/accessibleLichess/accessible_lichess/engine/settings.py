@@ -15,10 +15,17 @@ from dataclasses import dataclass, field, replace
 from .configuration import (
 	ConfigSection,
 	EngineConfigurationError,
+	load_engine_announcement_policy,
 	load_engine_options,
+	save_engine_announcement_policy,
 	save_engine_options,
 )
-from .models import EngineDifficulty, EngineOptions, ExplorationBudgets
+from .models import (
+	EngineAnnouncementPolicy,
+	EngineDifficulty,
+	EngineOptions,
+	ExplorationBudgets,
+)
 
 PREFETCH_MAX_SECONDS = 2.0
 EXPLORATION_STAGE_MIN_SECONDS = 1.0
@@ -48,6 +55,7 @@ class EngineSettingsSnapshot:
 
 	options: EngineOptions
 	exploration_budgets: ExplorationBudgets = field(default_factory=ExplorationBudgets)
+	announcements: EngineAnnouncementPolicy = field(default_factory=EngineAnnouncementPolicy)
 
 
 def resolve_analysis_search(
@@ -170,6 +178,7 @@ def load_engine_settings(section: ConfigSection) -> EngineSettingsSnapshot:
 			per_stage_seconds=_section_number(section, "explorationStageSeconds", _DEFAULT_STAGE_SECONDS),
 			overall_seconds=_section_number(section, "explorationOverallSeconds", _DEFAULT_OVERALL_SECONDS),
 		),
+		announcements=load_engine_announcement_policy(section),
 	)
 
 
@@ -190,6 +199,7 @@ class EngineSettingsStore:
 	def save(self, snapshot: EngineSettingsSnapshot) -> None:
 		validate_exploration_budgets(snapshot.exploration_budgets)
 		save_engine_options(self._section, snapshot.options)
+		save_engine_announcement_policy(self._section, snapshot.announcements)
 		self._section["explorationStageSeconds"] = round(snapshot.exploration_budgets.per_stage_seconds)
 		self._section["explorationOverallSeconds"] = round(snapshot.exploration_budgets.overall_seconds)
 

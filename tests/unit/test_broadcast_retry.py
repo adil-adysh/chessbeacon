@@ -2976,7 +2976,11 @@ def test_engine_controls_accept_the_float_durations_the_model_stores(monkeypatch
 	like wx does, so this fails if the conversion is dropped again.
 	"""
 	monkeypatch.setitem(sys.modules, "config", SimpleNamespace(conf={}))
-	from accessible_lichess.engine.models import EngineOptions, ExplorationBudgets
+	from accessible_lichess.engine.models import (
+		EngineAnnouncementPolicy,
+		EngineOptions,
+		ExplorationBudgets,
+	)
 	from accessible_lichess.ui import workspace_dialog
 
 	class StrictSpin:
@@ -3030,9 +3034,15 @@ def test_engine_controls_accept_the_float_durations_the_model_stores(monkeypatch
 	dlg = SimpleNamespace(
 		engine_path=StrictText(),
 		engine_verbosity=StrictChoice(),
+		engine_announcements=StrictChoice(),
+		engine_announcement_trigger=StrictChoice(),
 		engine_prefetch=StrictCheck(),
 		engine_settings=SimpleNamespace(
-			current=lambda: SimpleNamespace(options=options, exploration_budgets=budgets)
+			current=lambda: SimpleNamespace(
+				options=options,
+				exploration_budgets=budgets,
+				announcements=EngineAnnouncementPolicy(),
+			)
 		),
 		**spins,
 	)

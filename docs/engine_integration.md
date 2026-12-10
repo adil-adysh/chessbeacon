@@ -25,6 +25,8 @@ Engine-opponent strength uses advertised `UCI_LimitStrength` with `UCI_Elo`, or 
 - Set a time in seconds, or set Depth and/or Nodes above zero to use those limits. Depth and node limits replace the time limit for that search: the time value is not sent to the engine, and the readback says so. The ten-minute service safety bound still applies. When both depth and nodes are set, the engine may stop at either.
 - Exploration has separate per-calculation and total time budgets; defaults are 10 seconds and 60 seconds. They are configured in the same Engine analysis section and do not change ordinary analysis time.
 - Threads, Hash MB, PV display length and speech verbosity are configurable.
+- **Automatic engine announcements** decides what is spoken unasked: Off (only when you ask), Best move only, Evaluation and best move, or Full line. **Repeat engine announcements** decides when: after every completed analysis, or only when the position changes. Both are saved preferences shown in the main Engine analysis section and in the Watch Game engine box; the saved value is the authority for every workspace, so changing it in a watched game applies to the offline board as well.
+- Explicit requests — `V`, `G`, the `eval`/`best` commands and selecting a candidate — always speak, whatever the announcement policy says. Automatic errors, cancellations and policy denials are also always announced, because they are not analysed moves.
 - Preferences are saved in NVDA's user configuration, outside the add-on installation directory.
 - MultiPV ranks alternative first moves from one search. The list contains only engine-provided principal variations; it does not generate substitute moves.
 - Centipawn scores are stored from White's perspective and spoken as a White or Black advantage. Mate scores are kept as mate values and are never converted to pawns.
@@ -37,6 +39,8 @@ Minimal speech gives the move and score. Standard speech identifies the candidat
 Engine preferences have one resolution point per operation. Ordinary analysis and automatic analysis use the visible Engine analysis controls; enabling automatic analysis keeps reading those controls, so a changed thread count, hash, time, depth, node limit, MultiPV or verbosity applies to the next search without stopping and restarting analysis. Exploration captures one options snapshot plus its budgets when the job starts and keeps them for every stage. An in-flight search is never reconfigured mid-calculation.
 
 Saved settings are the authority for consumers that have no editor: a newly opened spectator or broadcast workspace resolves the saved snapshot for each analysis request instead of retaining a copy from construction, and a resumed or newly created engine game uses the saved executable and resources. Changing the executable retires the old process on the next search. Changing analysis settings can never change an engine-opponent game's strength or thinking time: opponent play is governed only by the selected difficulty (Beginner to Maximum) and its difficulty-specific search time.
+
+The announcement policy follows the same rule: both board workspaces and both spectator windows read it from the saved snapshot when a result arrives, so a policy changed in any of them takes effect everywhere on the next result, and a dialog whose controls are older than the store cannot write a stale value back.
 
 When an engine is reused after an engine-opponent move, ChessBeacon restores unrestricted strength (`UCI_LimitStrength` off and the advertised Skill Level/Elo defaults) before ordinary analysis. This prevents a reduced-strength game setting from affecting later analysis or its cached results.
 
@@ -75,7 +79,7 @@ Automated tests use mocked UCI engines. NVDA/wx focus and speech behavior, a rea
 
 1. Configure Stockfish using only the keyboard; verify labels, tab order, Browse, numeric controls and speech verbosity.
 2. Start a timed search and a depth-limited search. Confirm the board remains responsive and speech does not repeat each engine update.
-3. Enable automatic analysis, make a move, and navigate a PGN position. Confirm each position starts a fresh search, stale results are ignored, and Stop disables automatic restarts.
+3. Enable automatic analysis, make a move, and navigate a PGN position. Confirm each position starts a fresh search, stale results are ignored, and Stop disables automatic restarts. Then set **Automatic engine announcements** to Off and confirm a completed search is silent until `V`/`G`; set it to Best move only and confirm the evaluation and line are not spoken; set **Repeat engine announcements** to only when the position changes and confirm a re-search of the same position stays silent.
 4. Press Z on a board square to toggle local analysis. Press L with an engine control focused to toggle it, then press L on a board square to confirm it still reads the last move. Confirm L and Z in the command edit field remain text.
 5. Press V/G/Shift+G while analysis is running and verify each request is fulfilled for the same current position when it completes. Test `best 1`, `best 2`, and a rank above returned MultiPV; confirm Shift+G is blocked on archived PGNs and watched games.
 6. Confirm MultiPV candidates and accessible SAN speech. Try an engine without MultiPV if available.

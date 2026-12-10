@@ -68,6 +68,9 @@ from ..engine.exploration import EngineExplorationService
 from ..engine.models import (
 	AnalysisResult,
 	AnalysisStatus,
+	EngineAnnouncementMode,
+	EngineAnnouncementPolicy,
+	EngineAnnouncementTrigger,
 	EngineOptions,
 	EngineRole,
 	ExplorationBudgets,
@@ -147,6 +150,12 @@ from ..presentation.connection_status import (
 	plan_pgn_export_message,
 )
 from ..presentation.engine_analysis_controls import project_engine_analysis_controls
+from ..presentation.engine_announcements import (
+	ANNOUNCEMENT_MODE_LABELS,
+	ANNOUNCEMENT_TRIGGER_LABELS,
+	EngineAnnouncementPlanner,
+	describe_announcement_policy,
+)
 from ..presentation.engine_feedback import (
 	EngineFeedbackPresenter,
 	describe_engine_error,
@@ -216,6 +225,45 @@ from .settings_adapter import (
 from .settings_adapter import create_engine_settings_store
 
 log = logHandler.log
+
+
+def _label_index(labels, member, default: int) -> int:
+	"""Index of ``member`` among the labelled choices, or a safe default."""
+	for index, (candidate, _label) in enumerate(labels):
+		if candidate is member:
+			return index
+	return default
+
+
+def _apply_announcement_policy(dialog, policy: EngineAnnouncementPolicy) -> None:
+	"""Show a saved policy in the two announcement choices, when they exist."""
+	mode_control = getattr(dialog, "engine_announcement_mode", None)
+	if mode_control is not None:
+		mode_control.SetSelection(
+			_label_index(ANNOUNCEMENT_MODE_LABELS, policy.mode, len(ANNOUNCEMENT_MODE_LABELS) - 1)
+		)
+	trigger_control = getattr(dialog, "engine_announcement_trigger", None)
+	if trigger_control is not None:
+		trigger_control.SetSelection(
+			_label_index(ANNOUNCEMENT_TRIGGER_LABELS, policy.trigger, 0)
+		)
+
+
+def _choice_member(dialog, attribute: str, labels, default):
+	"""Map a wx.Choice selection back to its enum member, defaulting safely.
+
+	The controls do not exist until the dialog is built, and reading a destroyed
+	control raises, so both cases fall back to the caller's default instead of
+	failing the whole settings save.
+	"""
+	control = getattr(dialog, attribute, None)
+	try:
+		selection = control.GetSelection() if control is not None else -1
+	except (RuntimeError, AttributeError):
+		selection = -1
+	if 0 <= selection < len(labels):
+		return labels[selection][0]
+	return default
 
 
 def _create_game_stream(platform, api, session, game_id):
@@ -319,6 +367,7 @@ class ChessDialog(wx.Dialog):
 			else None
 		)
 		self._engine_presenter = EngineFeedbackPresenter(self._current_engine_verbosity)
+		self._engine_announcements = EngineAnnouncementPlanner()
 		self.engine_controller = EngineAnalysisController(
 			self.controller,
 			self.engine_service,
@@ -3081,6 +3130,36 @@ class ChessDialog(wx.Dialog):
 		name_field(self.engine_verbosity, verbosity_label)
 		self.engine_verbosity.SetSelection({"minimal": 0, "standard": 1, "detailed": 2}.get(settings["verbosity"], 1))
 		settings_row.Add(self.engine_verbosity, 0)
+		announce_label = "Automatic engine announcements"
+		settings_row.Add(wx.StaticText(box, label=announce_label), 0, wx.ALIGN_CENTER_VERTICAL)
+		self.engine_announcement_mode = wx.Choice(
+			box,
+			choices=[label for _mode, label in ANNOUNCEMENT_MODE_LABELS],
+			name=announce_label,
+		)
+		name_field(self.engine_announcement_mode, announce_label)
+		self.engine_announcement_mode.SetSelection(
+			{member.value: index for index, (member, _label) in enumerate(ANNOUNCEMENT_MODE_LABELS)}.get(
+				settings["announceMode"], len(ANNOUNCEMENT_MODE_LABELS) - 1
+			)
+		)
+		settings_row.Add(self.engine_announcement_mode, 0)
+		trigger_label = "Repeat engine announcements"
+		settings_row.Add(wx.StaticText(box, label=trigger_label), 0, wx.ALIGN_CENTER_VERTICAL)
+		self.engine_announcement_trigger = wx.Choice(
+			box,
+			choices=[label for _trigger, label in ANNOUNCEMENT_TRIGGER_LABELS],
+			name=trigger_label,
+		)
+		name_field(self.engine_announcement_trigger, trigger_label)
+		self.engine_announcement_trigger.SetSelection(
+			{member.value: index for index, (member, _label) in enumerate(ANNOUNCEMENT_TRIGGER_LABELS)}.get(
+				settings["announceTrigger"], 0
+			)
+		)
+		settings_row.Add(self.engine_announcement_trigger, 0)
+		self.engine_announcement_mode.Bind(wx.EVT_CHOICE, self._on_announcement_policy_changed)
+		self.engine_announcement_trigger.Bind(wx.EVT_CHOICE, self._on_announcement_policy_changed)
 		section.Add(settings_row, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 5)
 		self.engine_prefetch = wx.CheckBox(box, label="Prefetch one likely reply after exploration")
 		self.engine_prefetch.SetValue(settings["prefetch"])
@@ -3296,7 +3375,9 @@ class ChessDialog(wx.Dialog):
 					note = " Prefetch is enabled but inactive while a node limit is set."
 				elif reason == "time_limit":
 					note = " Prefetch is enabled but inactive while analysis time is longer than 2 seconds."
-			self._announce(f"Engine settings saved.{note}")
+			self._announce(
+				f"Engine settings saved.{note} {describe_announcement_policy(snapshot.announcements)}"
+			)
 
 	def _read_engine_settings(self, _event: wx.CommandEvent | None = None) -> None:
 		try:
@@ -3309,7 +3390,9 @@ class ChessDialog(wx.Dialog):
 				snapshot.options,
 				self.engine_service.capabilities(),
 				snapshot.exploration_budgets,
-			),
+			)
+			+ " "
+			+ describe_announcement_policy(snapshot.announcements),
 			kind=FeedbackKind.USER_QUERY,
 		)
 
@@ -3365,6 +3448,7 @@ class ChessDialog(wx.Dialog):
 			{"minimal": 0, "standard": 1, "detailed": 2}.get(opts.verbosity, 1)
 		)
 		self.engine_prefetch.SetValue(opts.prefetch)
+		_apply_announcement_policy(self, snapshot.announcements)
 
 	def _open_engine_settings(self) -> None:
 		self.activity_notebook.SetSelection(self._review_page_index)
@@ -5231,10 +5315,33 @@ class ChessDialog(wx.Dialog):
 			overall_seconds=self.engine_exploration_overall.GetValue(),
 		)
 
+	def _on_announcement_policy_changed(self, _event: wx.CommandEvent | None = None) -> None:
+		"""Save the policy as soon as it changes so every window follows it."""
+		policy = self._current_engine_announcement_policy()
+		self.engine_settings.save(replace(self.engine_settings.current(), announcements=policy))
+		self._engine_announcements.update_policy(policy)
+		self._announce(describe_announcement_policy(policy))
+
+	def _current_engine_announcement_policy(self) -> EngineAnnouncementPolicy:
+		"""Read the announcement controls, falling back to the saved defaults."""
+		mode = _choice_member(self, "engine_announcement_mode", ANNOUNCEMENT_MODE_LABELS, EngineAnnouncementMode.LINE)
+		trigger = _choice_member(
+			self,
+			"engine_announcement_trigger",
+			ANNOUNCEMENT_TRIGGER_LABELS,
+			EngineAnnouncementTrigger.EVERY_RESULT,
+		)
+		return EngineAnnouncementPolicy(mode, trigger)
+
 	def _engine_settings_from_controls(self) -> EngineSettingsSnapshot:
+		# The saved policy is the authority shared with spectator windows; showing
+		# it here means a change made in a watched game cannot be written back as a
+		# stale value when this dialog next saves.
+		_apply_announcement_policy(self, self.engine_settings.current().announcements)
 		return EngineSettingsSnapshot(
 			options=self._engine_options_from_controls(),
 			exploration_budgets=self._exploration_budgets_from_controls(),
+			announcements=self._current_engine_announcement_policy(),
 		)
 
 	def _current_engine_verbosity(self) -> Verbosity:
@@ -5452,7 +5559,7 @@ class ChessDialog(wx.Dialog):
 		self.engine_results.Set([self._engine_presenter.variation(variation, result.fen) for variation in result.variations])
 		if not result.variations:
 			if not getattr(self, "_suppress_auto_engine_speech", False):
-				self._announce("Analysis complete, but the engine returned no candidate line.")
+				self._announce_engine_result(result)
 			return
 		pending_action = self._pending_engine_action
 		self._pending_engine_action = None
@@ -5466,10 +5573,14 @@ class ChessDialog(wx.Dialog):
 			self._play_best_move()
 			return
 		if not getattr(self, "_suppress_auto_engine_speech", False):
-			self._announce(
-				f"Analysis complete. {len(result.variations)} candidate moves available. "
-				f"{self._engine_presenter.variation(result.variations[0], result.fen)}",
-			)
+			self._announce_engine_result(result)
+
+	def _announce_engine_result(self, result: AnalysisResult) -> None:
+		"""Speak this result only if the saved announcement policy allows it."""
+		self._engine_announcements.update_policy(self.engine_settings.current().announcements)
+		announcement = self._engine_announcements.announcement(result, self._engine_presenter)
+		if announcement:
+			self._announce(announcement)
 
 	def _select_engine_variation(self, _event: wx.CommandEvent) -> None:
 		result = self._analysis_result

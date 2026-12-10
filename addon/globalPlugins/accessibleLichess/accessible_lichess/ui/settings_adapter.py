@@ -29,6 +29,8 @@ def register_engine_config() -> None:
 		"prefetch": "boolean(default=False)",
 		"pvLength": "integer(default=12, min=1, max=256)",
 		"verbosity": 'option("minimal", "standard", "detailed", default="standard")',
+		"announceMode": 'option("off", "bestMove", "evaluation", "line", default="line")',
+		"announceTrigger": 'option("everyResult", "positionChange", default="everyResult")',
 		"explorationStageSeconds": "integer(default=10, min=1, max=600)",
 		"explorationOverallSeconds": "integer(default=60, min=1, max=3600)",
 	}

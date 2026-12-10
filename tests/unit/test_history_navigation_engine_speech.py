@@ -45,12 +45,20 @@ def test_workspace_shift_a_d_suppresses_auto_engine_move_announcement(monkeypatc
 		monkeypatch.setitem(sys.modules, "config", SimpleNamespace(conf={}))
 
 	try:
+		from globalPlugins.accessibleLichess.accessible_lichess.engine.models import EngineAnnouncementPolicy
+		from globalPlugins.accessibleLichess.accessible_lichess.presentation.engine_announcements import (
+			EngineAnnouncementPlanner,
+		)
 		from globalPlugins.accessibleLichess.accessible_lichess.ui import workspace_dialog
 
 		dlg = workspace_dialog.ChessDialog.__new__(workspace_dialog.ChessDialog)
 		dlg._engine_shutdown = False
 		dlg._suppress_auto_engine_speech = True
 		dlg._pending_engine_action = None
+		dlg._engine_announcements = EngineAnnouncementPlanner()
+		dlg.engine_settings = SimpleNamespace(
+			current=lambda: SimpleNamespace(announcements=EngineAnnouncementPolicy())
+		)
 		dlg.engine_controller = SimpleNamespace(is_result_current=lambda _r: True)
 		dlg._update_engine_analysis_controls = lambda: None
 		dlg.engine_status = SimpleNamespace(SetLabel=lambda _s: None)
@@ -87,12 +95,20 @@ def test_spectator_shift_a_d_suppresses_auto_engine_move_announcement(monkeypatc
 		monkeypatch.setitem(sys.modules, "config", SimpleNamespace(conf={}))
 
 	try:
+		from globalPlugins.accessibleLichess.accessible_lichess.engine.models import EngineAnnouncementPolicy
+		from globalPlugins.accessibleLichess.accessible_lichess.presentation.engine_announcements import (
+			EngineAnnouncementPlanner,
+		)
 		from globalPlugins.accessibleLichess.accessible_lichess.ui import spectator_dialogs
 
 		dlg = spectator_dialogs.WatchGameDialog.__new__(spectator_dialogs.WatchGameDialog)
 		dlg._closing = False
 		dlg._suppress_auto_engine_speech = False
 		dlg._pending_engine_action = None
+		dlg._engine_announcements = EngineAnnouncementPlanner()
+		dlg._engine_settings = SimpleNamespace(
+			current=lambda: SimpleNamespace(announcements=EngineAnnouncementPolicy())
+		)
 		dlg.engine_controller = SimpleNamespace(is_result_current=lambda _r: True)
 		dlg._update_engine_analysis_controls = lambda: None
 		dlg.analysis_status = SimpleNamespace(SetLabel=lambda _s: None)
@@ -121,3 +137,167 @@ def test_spectator_shift_a_d_suppresses_auto_engine_move_announcement(monkeypatc
 		for k in list(sys.modules):
 			if ".ui." in k and k not in before_ui:
 				sys.modules.pop(k, None)
+
+
+def _workspace_dialog_for_policy(monkeypatch, policy):
+	from tests.unit.test_broadcast_retry import _ensure_fake_wx_and_nvda
+
+	_ensure_fake_wx_and_nvda()
+	if "config" not in sys.modules:
+		monkeypatch.setitem(sys.modules, "config", SimpleNamespace(conf={}))
+	from globalPlugins.accessibleLichess.accessible_lichess.engine.models import EngineOptions
+	from globalPlugins.accessibleLichess.accessible_lichess.engine.settings import EngineSettingsSnapshot
+	from globalPlugins.accessibleLichess.accessible_lichess.presentation.engine_announcements import (
+		EngineAnnouncementPlanner,
+	)
+	from globalPlugins.accessibleLichess.accessible_lichess.presentation.engine_feedback import (
+		EngineFeedbackPresenter,
+	)
+	from globalPlugins.accessibleLichess.accessible_lichess.ui import workspace_dialog
+
+	dlg = workspace_dialog.ChessDialog.__new__(workspace_dialog.ChessDialog)
+	dlg._engine_shutdown = False
+	dlg._suppress_auto_engine_speech = False
+	dlg._pending_engine_action = None
+	dlg._engine_announcements = EngineAnnouncementPlanner()
+	dlg.engine_controller = SimpleNamespace(is_result_current=lambda _r: True)
+	dlg._update_engine_analysis_controls = lambda: None
+	dlg.engine_status = SimpleNamespace(SetLabel=lambda _s: None)
+	dlg.engine_results = SimpleNamespace(Set=lambda _items: None)
+	dlg._engine_presenter = EngineFeedbackPresenter()
+	dlg.engine_settings = SimpleNamespace(
+		current=lambda: EngineSettingsSnapshot(EngineOptions(), announcements=policy)
+	)
+	dlg.spoken = []
+	dlg._announce = lambda msg, **_kw: dlg.spoken.append(msg)
+	return dlg
+
+
+def test_the_workspace_announcement_selector_decides_whether_and_how_it_speaks(monkeypatch):
+	from globalPlugins.accessibleLichess.accessible_lichess.engine.models import (
+		EngineAnnouncementMode,
+		EngineAnnouncementPolicy,
+	)
+
+	silent = _workspace_dialog_for_policy(
+		monkeypatch, EngineAnnouncementPolicy(EngineAnnouncementMode.OFF)
+	)
+	silent._on_engine_result(_sample_result())
+	assert silent.spoken == [], "turning automatic announcements off must stay silent"
+
+	short = _workspace_dialog_for_policy(
+		monkeypatch, EngineAnnouncementPolicy(EngineAnnouncementMode.BEST_MOVE)
+	)
+	short._on_engine_result(_sample_result())
+	assert short.spoken == ["Analysis complete. Best move: White pawn to e4."]
+
+
+def test_the_workspace_announcement_controls_map_to_the_saved_policy(monkeypatch):
+	from globalPlugins.accessibleLichess.accessible_lichess.engine.models import (
+		EngineAnnouncementMode,
+		EngineAnnouncementPolicy,
+		EngineAnnouncementTrigger,
+	)
+
+	dlg = _workspace_dialog_for_policy(monkeypatch, EngineAnnouncementPolicy())
+	dlg.engine_announcement_mode = SimpleNamespace(GetSelection=lambda: 1)
+	dlg.engine_announcement_trigger = SimpleNamespace(GetSelection=lambda: 1)
+
+	assert dlg._current_engine_announcement_policy() == EngineAnnouncementPolicy(
+		EngineAnnouncementMode.BEST_MOVE, EngineAnnouncementTrigger.POSITION_CHANGE
+	)
+	# Missing controls fall back to the saved defaults instead of raising.
+	dlg.engine_announcement_mode = None
+	dlg.engine_announcement_trigger = None
+	assert dlg._current_engine_announcement_policy() == EngineAnnouncementPolicy()
+
+
+def test_the_spectator_uses_the_saved_announcement_policy(monkeypatch):
+	from tests.unit.test_broadcast_retry import _ensure_fake_wx_and_nvda
+
+	_ensure_fake_wx_and_nvda()
+	if "config" not in sys.modules:
+		monkeypatch.setitem(sys.modules, "config", SimpleNamespace(conf={}))
+	from globalPlugins.accessibleLichess.accessible_lichess.engine.models import (
+		EngineAnnouncementMode,
+		EngineAnnouncementPolicy,
+	)
+	from globalPlugins.accessibleLichess.accessible_lichess.presentation.engine_announcements import (
+		EngineAnnouncementPlanner,
+	)
+	from globalPlugins.accessibleLichess.accessible_lichess.presentation.engine_feedback import (
+		EngineFeedbackPresenter,
+	)
+	from globalPlugins.accessibleLichess.accessible_lichess.ui import spectator_dialogs
+
+	dlg = spectator_dialogs.WatchGameDialog.__new__(spectator_dialogs.WatchGameDialog)
+	dlg._closing = False
+	dlg._suppress_auto_engine_speech = False
+	dlg._pending_engine_action = None
+	dlg._engine_announcements = EngineAnnouncementPlanner()
+	dlg.engine_controller = SimpleNamespace(is_result_current=lambda _r: True)
+	dlg._update_engine_analysis_controls = lambda: None
+	dlg.analysis_status = SimpleNamespace(SetLabel=lambda _s: None)
+	dlg.engine_results = SimpleNamespace(Set=lambda _items: None)
+	dlg._engine_presenter = EngineFeedbackPresenter()
+	dlg.spoken = []
+	dlg._announce = lambda msg, **_kw: dlg.spoken.append(msg)
+
+	dlg._engine_settings = SimpleNamespace(
+		current=lambda: SimpleNamespace(
+			announcements=EngineAnnouncementPolicy(EngineAnnouncementMode.OFF)
+		)
+	)
+	dlg._on_engine_result(_sample_result())
+	assert dlg.spoken == [], "a watched game honours the saved off policy"
+
+	dlg._engine_settings = SimpleNamespace(
+		current=lambda: SimpleNamespace(
+			announcements=EngineAnnouncementPolicy(EngineAnnouncementMode.BEST_MOVE)
+		)
+	)
+	dlg._on_engine_result(_sample_result())
+	assert dlg.spoken == ["Analysis complete. Best move: White pawn to e4."]
+
+
+def test_the_watch_dialog_saves_the_announcement_policy_for_every_workspace(monkeypatch):
+	from tests.unit.test_broadcast_retry import _ensure_fake_wx_and_nvda
+
+	_ensure_fake_wx_and_nvda()
+	if "config" not in sys.modules:
+		monkeypatch.setitem(sys.modules, "config", SimpleNamespace(conf={}))
+	from globalPlugins.accessibleLichess.accessible_lichess.engine.models import (
+		EngineAnnouncementMode,
+		EngineAnnouncementPolicy,
+		EngineAnnouncementTrigger,
+		EngineOptions,
+	)
+	from globalPlugins.accessibleLichess.accessible_lichess.engine.settings import EngineSettingsSnapshot
+	from globalPlugins.accessibleLichess.accessible_lichess.presentation.engine_announcements import (
+		EngineAnnouncementPlanner,
+	)
+	from globalPlugins.accessibleLichess.accessible_lichess.ui import spectator_dialogs
+
+	dlg = spectator_dialogs.WatchGameDialog.__new__(spectator_dialogs.WatchGameDialog)
+	dlg._engine_announcements = EngineAnnouncementPlanner()
+	# Index 1 is "Best move only"; index 1 of the triggers is "Only when the position changes".
+	dlg.announcement_mode = SimpleNamespace(GetSelection=lambda: 1)
+	dlg.announcement_trigger = SimpleNamespace(GetSelection=lambda: 1)
+	dlg.spoken = []
+	dlg._announce = lambda msg, **_kw: dlg.spoken.append(msg)
+	saved: dict[str, object] = {}
+	dlg._engine_settings = SimpleNamespace(
+		current=lambda: EngineSettingsSnapshot(EngineOptions()),
+		save=lambda snapshot: saved.__setitem__("snapshot", snapshot),
+	)
+
+	dlg._save_announcement_policy()
+
+	policy = saved["snapshot"].announcements
+	assert policy == EngineAnnouncementPolicy(
+		EngineAnnouncementMode.BEST_MOVE, EngineAnnouncementTrigger.POSITION_CHANGE
+	)
+	assert dlg._engine_announcements.policy == policy
+	assert dlg.spoken == ["Engine announcements: best move only, once per position."]
+
+

@@ -363,6 +363,47 @@ class PresentationPreferences:
 	prefetch: bool = False
 
 
+class EngineAnnouncementMode(str, Enum):
+	"""How much of a completed engine result is spoken without being asked."""
+
+	OFF = "off"
+	BEST_MOVE = "bestMove"
+	EVALUATION = "evaluation"
+	LINE = "line"
+
+
+class EngineAnnouncementTrigger(str, Enum):
+	"""When an automatic engine announcement is allowed to speak."""
+
+	EVERY_RESULT = "everyResult"
+	POSITION_CHANGE = "positionChange"
+
+
+@dataclass(frozen=True)
+class EngineAnnouncementPolicy:
+	"""Saved user control over automatic engine speech.
+
+	``mode`` decides what is said; ``trigger`` decides when. Explicit requests
+	(evaluation, best move, candidate selection) never consult this policy,
+	because the user asked for them directly.
+	"""
+
+	mode: EngineAnnouncementMode = EngineAnnouncementMode.LINE
+	trigger: EngineAnnouncementTrigger = EngineAnnouncementTrigger.EVERY_RESULT
+
+	def __post_init__(self) -> None:
+		object.__setattr__(self, "mode", EngineAnnouncementMode(self.mode))
+		object.__setattr__(self, "trigger", EngineAnnouncementTrigger(self.trigger))
+
+	@property
+	def speaks(self) -> bool:
+		return self.mode is not EngineAnnouncementMode.OFF
+
+	@property
+	def speaks_once_per_position(self) -> bool:
+		return self.trigger is EngineAnnouncementTrigger.POSITION_CHANGE
+
+
 @dataclass(frozen=True)
 class EngineValidationResult:
 	"""Outcome of a bounded UCI engine handshake and capability probe."""

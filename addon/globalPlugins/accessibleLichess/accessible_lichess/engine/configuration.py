@@ -2,7 +2,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Protocol
 
-from .models import EngineOptions
+from .models import EngineAnnouncementMode, EngineAnnouncementPolicy, EngineAnnouncementTrigger, EngineOptions
 
 TIME_LIMIT_MIN_SECONDS = 1
 TIME_LIMIT_MAX_SECONDS = 600
@@ -98,6 +98,47 @@ def save_engine_options(settings: ConfigSection, options: EngineOptions) -> None
 	"""Assign serialized preferences through NVDA's item-assignment config API."""
 	for key, value in serialize_engine_options(options).items():
 		settings[key] = value
+
+
+def load_engine_announcement_policy(settings: ConfigSection) -> EngineAnnouncementPolicy:
+	"""Read the saved automatic-speech policy, tolerating older configurations.
+
+	A missing or unknown value falls back to the default rather than failing the
+	whole settings load, so an add-on upgrade never loses the engine settings.
+	"""
+	mode = _section_choice(settings, "announceMode", {member.value for member in EngineAnnouncementMode})
+	trigger = _section_choice(
+		settings, "announceTrigger", {member.value for member in EngineAnnouncementTrigger}
+	)
+	return EngineAnnouncementPolicy(
+		mode=mode or EngineAnnouncementMode.LINE,
+		trigger=trigger or EngineAnnouncementTrigger.EVERY_RESULT,
+	)
+
+
+def serialize_engine_announcement_policy(
+	policy: EngineAnnouncementPolicy,
+) -> dict[str, str]:
+	return {
+		"announceMode": EngineAnnouncementMode(policy.mode).value,
+		"announceTrigger": EngineAnnouncementTrigger(policy.trigger).value,
+	}
+
+
+def save_engine_announcement_policy(
+	settings: ConfigSection, policy: EngineAnnouncementPolicy
+) -> None:
+	for key, value in serialize_engine_announcement_policy(policy).items():
+		settings[key] = value
+
+
+def _section_choice(settings: ConfigSection, key: str, allowed: set[str]) -> str | None:
+	try:
+		value = settings[key]
+	except (KeyError, TypeError):
+		return None
+	text = str(value)
+	return text if text in allowed else None
 
 
 def _whole_seconds(value: float) -> int:

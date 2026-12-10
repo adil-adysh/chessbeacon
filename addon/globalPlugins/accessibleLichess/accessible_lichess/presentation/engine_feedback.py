@@ -60,6 +60,11 @@ def _choice(rank: int) -> str:
 	return _CHOICE_NAMES.get(rank, f"Choice number {rank}")
 
 
+def _sentence(text: str) -> str:
+	"""Finish a move description with a full stop without doubling it."""
+	return text if text.endswith((".", "!", "?")) else f"{text}."
+
+
 def _choice_name(rank: int, *, article: bool = False) -> str:
 	name = {1: "first", 2: "second", 3: "third"}.get(rank, f"number {rank}")
 	return f"the {name} choice" if article else f"{name} choice"
@@ -367,6 +372,21 @@ class EngineFeedbackPresenter:
 
 	def best_move(self, variation: Variation, root_fen: str | None = None) -> str:
 		return describe_best_move(variation, root_fen, self._current())
+
+	def best_move_only(self, variation: Variation, root_fen: str | None = None) -> str:
+		"""Name the first choice alone, for the shortest announcement mode."""
+		descriptions = _line_descriptions(variation, root_fen, Verbosity.MINIMAL)
+		if not descriptions:
+			return "No best move is available for this position."
+		return f"Best move: {_sentence(descriptions[0])}"
+
+	def evaluation_summary(self, variation: Variation, root_fen: str | None = None) -> str:
+		"""First choice plus its evaluation, without the suggested continuation."""
+		descriptions = _line_descriptions(variation, root_fen, Verbosity.MINIMAL)
+		evaluation = format_evaluation(variation, explicit=True, verbosity=Verbosity.STANDARD)
+		if not descriptions:
+			return f"No best move is available for this position. {evaluation}"
+		return f"Best move: {_sentence(descriptions[0])} {evaluation}"
 
 	def exploration_line(self, line: ExplorationLineResult | Variation, root_fen: str | None = None) -> str:
 		return describe_exploration_line(line, root_fen, self._current())
