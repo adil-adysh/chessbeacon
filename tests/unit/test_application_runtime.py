@@ -370,6 +370,43 @@ def test_runtime_records_start_failure_and_shutdown_events():
     assert shutdown.outcome == "completed"
 
 
+def test_diagnostics_record_the_cancellation_and_exit_window():
+    instance = ApplicationRuntime(name="ChessBeaconExitDiagnosticRuntime")
+    sink = RecordingSink()
+    instance.set_diagnostic_sink(sink)
+    instance.start()
+    started = threading.Event()
+
+    async def long_running():
+        started.set()
+        await asyncio.sleep(30)
+
+    submission = instance.submit(long_running, name="long-running", owner="tests")
+    assert started.wait(5.0)
+    submission.cancel()
+    assert instance.wait_for_idle(5.0)
+
+    report = instance.shutdown(timeout=2.0)
+    assert report.clean is True
+
+    kinds = sink.kinds()
+    assert kinds[0] == "runtime_started"
+    assert "task_cancel_requested" in kinds
+    assert "task_cancelled" in kinds
+    assert "runtime_shutdown_started" in kinds
+    assert kinds[-1] == "runtime_shutdown"
+
+    requested = next(event for event in sink.events if event.kind.value == "task_cancel_requested")
+    assert requested.operation == "long-running"
+    assert requested.reason_code.startswith("tests:")
+    cancelled = next(event for event in sink.events if event.kind.value == "task_cancelled")
+    assert cancelled.operation == "long-running"
+    assert cancelled.reason_code == "requested"
+    exiting = next(event for event in sink.events if event.kind.value == "runtime_shutdown_started")
+    assert exiting.operation == "ChessBeaconExitDiagnosticRuntime"
+    assert exiting.reason_code == "tasks=0"
+
+
 def test_runtime_marks_a_degraded_shutdown_in_diagnostics():
     instance = ApplicationRuntime(name="ChessBeaconDegradedRuntime")
     sink = RecordingSink()
@@ -394,7 +431,10 @@ def test_runtime_marks_a_degraded_shutdown_in_diagnostics():
 
     shutdown = next(event for event in sink.events if event.kind.value == "runtime_shutdown")
     assert shutdown.outcome == "incomplete"
-    assert shutdown.reason_code == "survivors=1"
+    # The report names the services that survived, so an exit investigation can
+    # tell which component was alive when NVDA finalized.
+    assert shutdown.reason_code.startswith("survivors=1:")
+    assert "stubborn" in shutdown.reason_code
 
 
 def test_a_failing_diagnostic_sink_does_not_affect_the_runtime():

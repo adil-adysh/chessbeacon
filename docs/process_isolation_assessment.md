@@ -37,16 +37,23 @@ Observed, not inferred:
 * The installed (pre-migration) build had five long-lived ChessBeacon threads:
   account events, gateway, engine, sound, watchdog. This is the debt the runtime
   and lifecycle registry now account for.
-* Three **subprocess** interpreter-exit tests (runtime only, cancelled silent
-  stream, platform lifecycle) exit 0 with `clean=True`, zero survivors and no
-  "Task was destroyed" warning.
+* Six **subprocess** interpreter-exit tests exit 0 with `clean=True`, zero
+  survivors and no "Task was destroyed" warning: runtime only, cancelled silent
+  stream, a request pending inside the coroutine gateway scheduler, a platform
+  lifecycle, a `redb` store opened/written/closed, and account-event monitoring
+  connected to a silent stream.
+* The runtime now records the exit window to the application diagnostic sink
+  (`runtime_shutdown_started` with a live-task count, `task_cancel_requested`,
+  `task_cancelled`, and an incomplete `runtime_shutdown` naming its surviving
+  tasks). This is what lets a crash record be correlated with what ChessBeacon
+  was still doing; it does not itself prevent a native fault.
 * Historical native aborts: `ucrtbase.dll` `0xc0000409` fast-fail 7 after
   `NVDA exit`, `wxmsw32u_core` `0xc000041d`, and one `wxbase32u` `0xc0000005`
   from the modal-shutdown path that was subsequently fixed. The `ucrtbase`
   abort remains **unclassified**; it was not reproduced during the probes.
 
 What the evidence does *not* show: that the abort is gone. A clean probe run and
-three clean subprocess exits are necessary but not sufficient.
+six clean subprocess exits are necessary but not sufficient.
 
 ## 3. Residual native surface
 

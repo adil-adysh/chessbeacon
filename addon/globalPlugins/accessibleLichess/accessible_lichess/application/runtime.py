@@ -257,6 +257,26 @@ class Submission:
 		return f"<Submission #{self._slot.identity} {self._slot.name!r} {self._slot.state.value}>"
 
 
+_SURVIVOR_NAME_LIMIT = 6
+
+
+def _shutdown_reason(report: RuntimeShutdownReport) -> str:
+	"""Compact description of an incomplete shutdown for the diagnostic sink.
+
+	Only task *names* are included: they are static identifiers chosen by the
+	code that submitted the task, never payloads, usernames or tokens. Knowing
+	which service was still alive when NVDA exited is exactly what a native
+	finalization investigation needs.
+	"""
+	names = [snapshot.name for snapshot in report.survivors[:_SURVIVOR_NAME_LIMIT]]
+	reason = f"survivors={len(report.survivors)}"
+	if names:
+		reason = f"{reason}:{','.join(names)}"
+	if len(report.survivors) > _SURVIVOR_NAME_LIMIT:
+		reason = f"{reason},+{len(report.survivors) - _SURVIVOR_NAME_LIMIT}"
+	return reason
+
+
 class ApplicationRuntime:
 	"""Owns the single ChessBeacon event loop and the tasks running on it."""
 
@@ -577,7 +597,14 @@ class ApplicationRuntime:
 	def _on_task_done(self, slot: _Slot, task: asyncio.Task[object]) -> None:
 		"""Record the outcome of a finished task. Runs on the loop thread."""
 		if task.cancelled():
+			requested = slot.cancel_requested
 			self._finish_slot(slot, outcome="cancelled", cancelled=True)
+			self._record_diagnostic(
+				DiagnosticKind.TASK_CANCELLED,
+				operation=slot.name,
+				outcome="cancelled",
+				reason_code="requested" if requested else "external",
+			)
 			return
 		error = task.exception()
 		if error is not None:
@@ -637,6 +664,14 @@ class ApplicationRuntime:
 			slot.cancel_requested = True
 			task = slot.task
 			slot.state = SubmissionState.CANCEL_REQUESTED
+			owner, generation = slot.owner, slot.generation
+		# Recorded outside the lock: a diagnostic sink must never run under it.
+		self._record_diagnostic(
+			DiagnosticKind.TASK_CANCEL_REQUESTED,
+			operation=slot.name,
+			outcome="requested",
+			reason_code=f"{owner}:{generation}",
+		)
 		if task is None or loop is None or not loop.is_running():
 			# A queued slot is cancelled by ``_start_slot`` when the loop reaches it.
 			return
@@ -786,6 +821,14 @@ class ApplicationRuntime:
 			loop = self._loop
 			watched = list(self._slots.values())
 		self._drain_deadline = started_at + timeout
+		# The exit window is what a native finalization crash has to be correlated
+		# with, so it is recorded even when the sink is only a log file.
+		self._record_diagnostic(
+			DiagnosticKind.RUNTIME_SHUTDOWN_STARTED,
+			operation=self._name,
+			outcome="started",
+			reason_code=f"tasks={len(watched)}",
+		)
 		if was_started and loop is not None and loop.is_running():
 			self._call_drain(loop)
 			if thread is not None:
@@ -830,7 +873,7 @@ class ApplicationRuntime:
 				DiagnosticKind.RUNTIME_SHUTDOWN,
 				operation=self._name,
 				outcome="incomplete",
-				reason_code=f"survivors={len(report.survivors)}",
+				reason_code=_shutdown_reason(report),
 			)
 		return report
 

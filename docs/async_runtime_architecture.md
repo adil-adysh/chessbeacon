@@ -161,15 +161,20 @@ a shrinking raw-thread budget, no UI imports in network/application layers.
 ## 8. Diagnostics
 
 The runtime can be given the application diagnostic sink
-(`set_diagnostic_sink`). It records exactly three things, each with the task
-name and, for failures, the exception *category* — never payloads, tokens or
-move data:
+(`set_diagnostic_sink`). It records task-level lifecycle events — start, the
+shutdown window, cancellation requests, cancellation, failure and the shutdown
+outcome — each with the task name and, for failures, the exception *category*
+— never payloads, tokens or move data. Task names are static identifiers chosen
+by the code that submits the task; no account, game or move data is included:
 
 | Event | When |
 | --- | --- |
 | `runtime_started` | the loop thread is ready |
+| `runtime_shutdown_started` | shutdown began, `reason_code` carries the number of live tasks, so an exit window is visible in the log even when the process dies afterwards |
+| `task_cancel_requested` | a submitted task was asked to cancel (`reason_code` = owner and generation) |
+| `task_cancelled` | a submitted task finished cancelled (`reason_code` = `requested` or `external`) |
 | `task_failed` | a task finished with an exception (operation = task name, reason_code = exception class) |
-| `runtime_shutdown` | shutdown finished, outcome `completed` or `incomplete` (with survivor count) |
+| `runtime_shutdown` | shutdown finished, outcome `completed` or `incomplete`; an incomplete outcome names the surviving task names (bounded) so a crash investigation can tell which service was still alive |
 
 A missing or failing sink cannot change behaviour: the runtime wraps the call in
 `record_diagnostic`, which contains sink failures and logs one warning.

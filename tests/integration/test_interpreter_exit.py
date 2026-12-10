@@ -277,6 +277,108 @@ def test_a_pending_scheduled_request_does_not_delay_process_exit():
 	assert elapsed < 60.0, f"child took {elapsed:.1f}s to exit"
 
 
+REDB_STORE = """
+import json, sys, threading
+from pathlib import Path
+from globalPlugins.accessibleLichess.accessible_lichess.lichess.persistent_store import PersistentLichessStore
+
+store = PersistentLichessStore(Path(sys.argv[1]))
+store.put_dataset(
+    namespace="public",
+    dataset_key="exit-probe",
+    dataset_kind="probe",
+    payload={"value": 1},
+    revision=1,
+    ttl_seconds=60.0,
+)
+record = store.get_dataset(namespace="public", dataset_key="exit-probe")
+backend = store.backend_kind
+persistent = store.is_persistent
+degraded = store.degraded_reason
+store.close()
+print("RESULT:" + json.dumps({
+    "backend": backend,
+    "persistent": persistent,
+    "degraded": degraded,
+    "stored": record is not None and record.payload == {"value": 1},
+    "threads": [t.name for t in threading.enumerate()],
+}))
+"""
+
+ACCOUNT_EVENT_STREAM = """
+import asyncio, json, sys, threading, time
+from globalPlugins.accessibleLichess.accessible_lichess.application.runtime import ApplicationRuntime
+from globalPlugins.accessibleLichess.accessible_lichess.lichess.async_client import AsyncAuthenticatedLichessClient
+from globalPlugins.accessibleLichess.accessible_lichess.lichess.async_streams import AsyncAccountEventService
+from globalPlugins.accessibleLichess.accessible_lichess.lichess.async_transport import AsyncLichessTransport
+from globalPlugins.accessibleLichess.accessible_lichess.lichess.streams import AccountConnectionState
+
+base_url = sys.argv[1]
+runtime = ApplicationRuntime(name="ExitProbeRuntime")
+runtime.start()
+transport = AsyncLichessTransport(base_url=base_url, read_timeout=300.0)
+runtime.add_shutdown_hook("transport", transport.aclose)
+state = {}
+
+def on_state_change(value):
+    state["connected"] = state.get("connected", False) or value is AccountConnectionState.CONNECTED
+
+service = AsyncAccountEventService(
+    AsyncAuthenticatedLichessClient(transport, "test-token"),
+    runtime,
+    on_state_change=on_state_change,
+)
+service.start()
+deadline = time.time() + 20
+while time.time() < deadline and not state.get("connected"):
+    time.sleep(0.01)
+service.close()
+report = runtime.shutdown(2.0)
+print("RESULT:" + json.dumps({
+    "connected": state.get("connected", False),
+    "state": service.state.value,
+    "clean": report.clean,
+    "loop_exited": report.loop_thread_exited,
+    "survivors": len(report.survivors),
+    "threads": [t.name for t in threading.enumerate()],
+}))
+"""
+
+
+def test_redb_store_process_exits_cleanly(tmp_path):
+	result = _parse_result(_run_child(REDB_STORE, str(tmp_path / "cache.redb")))
+	assert result["backend"] == "redb", result
+	assert result["persistent"] is True, result
+	assert result["degraded"] is None, result
+	assert result["stored"] is True, result
+	assert all(not name.startswith("ChessBeacon") for name in result["threads"]), result["threads"]
+
+
+def test_account_event_monitoring_process_exits_cleanly():
+	httpd = ThreadingHTTPServer(("127.0.0.1", 0), _SilentHandler)
+	httpd.daemon_threads = True
+	server_thread = threading.Thread(target=httpd.serve_forever, name="ExitTestServer", daemon=True)
+	server_thread.start()
+	host, port = httpd.server_address[:2]
+	began = time.monotonic()
+	try:
+		completed = _run_child(ACCOUNT_EVENT_STREAM, f"http://{host}:{port}")
+	finally:
+		httpd.shutdown()
+		httpd.server_close()
+		server_thread.join(timeout=5.0)
+	elapsed = time.monotonic() - began
+
+	result = _parse_result(completed)
+	assert result["connected"] is True, result
+	assert result["state"] == "closed", result
+	assert result["clean"] is True, result
+	assert result["loop_exited"] is True
+	assert result["survivors"] == 0
+	assert all("ExitProbeRuntime" not in name for name in result["threads"]), result["threads"]
+	assert elapsed < 60.0, f"child took {elapsed:.1f}s to exit"
+
+
 def test_platform_lifecycle_process_exits_cleanly():
 	result = _parse_result(_run_child(PLATFORM_LIFECYCLE))
 	assert result["clean"] is True, result
