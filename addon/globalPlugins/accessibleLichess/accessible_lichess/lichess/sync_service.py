@@ -25,7 +25,7 @@ from .async_streams import (
 )
 from .async_tournament_watch import AsyncLichessTournamentClient, AsyncTournamentDiscoveryService
 from .async_transport import AsyncLichessTransport
-from .auth import AsyncLichessOAuthLogout, LichessOAuth
+from .auth import AsyncLichessOAuthLogout, AsyncLichessOAuthValidation, LichessOAuth
 from .broadcasts import AsyncLichessBroadcastClient
 from .cache import LichessDataCache
 from .challenges import AsyncLichessChallenges
@@ -246,6 +246,7 @@ class LichessPlatform:
 		export_async_factory = None
 		broadcast_index_async_factory = None
 		logout_async_factory = None
+		validation_async_factory = None
 		if self.async_transport is not None and self.async_gateway is not None:
 			transport = self.async_transport
 			async_gateway = self.async_gateway
@@ -308,6 +309,13 @@ class LichessPlatform:
 					gateway=async_gateway,
 				)
 
+			def make_validation(source: LichessOAuth) -> AsyncLichessOAuthValidation:
+				return AsyncLichessOAuthValidation(
+					source,
+					transport,
+					gateway=async_gateway,
+				)
+
 			challenges_async_factory = make_challenges
 			games_async_factory = make_games
 			history_async_factory = make_history
@@ -315,6 +323,7 @@ class LichessPlatform:
 			arena_async_factory = make_arena
 			broadcast_index_async_factory = make_broadcast_index
 			logout_async_factory = make_logout
+			validation_async_factory = make_validation
 
 		self.account_service = LichessAccountService(
 			oauth=oauth,
@@ -330,6 +339,7 @@ class LichessPlatform:
 			can_sign_out_check=can_sign_out_check,
 			runtime=runtime,
 			async_logout_factory=logout_async_factory,
+			async_validation_factory=validation_async_factory,
 		)
 		repo_exec = executor or LichessAccountService._default_executor
 		self.active_games = ActiveGamesRepository(

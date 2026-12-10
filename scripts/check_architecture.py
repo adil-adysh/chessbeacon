@@ -189,12 +189,13 @@ _RAW_THREAD_BUDGET: dict[str, int] = {
 #: loop, which is the only shape this budget allows.
 _TO_THREAD_BUDGET: dict[str, int] = {
 	"accessible_lichess/lichess/repositories.py": 9,
-	# The two Win32 Credential Manager calls in the coroutine sign-out: read the
-	# saved token, then clear it. Both are short native calls with no network.
-	"accessible_lichess/lichess/auth.py": 2,
-	# The sign-out completion writes the protected marker and publishes state, and
-	# the cancelled-sign-out path clears the saved token the same way.
-	"accessible_lichess/lichess/account_service.py": 2,
+	# The two Win32 Credential Manager calls in the coroutine sign-out (read the
+	# saved token, clear it) and the one credential read the coroutine restore
+	# validation needs. All are short native calls with no network.
+	"accessible_lichess/lichess/auth.py": 3,
+	# The sign-out and restore completions write the protected marker and publish
+	# state, and the cancelled-sign-out path clears the saved token the same way.
+	"accessible_lichess/lichess/account_service.py": 3,
 }
 
 #: ``ThreadPoolExecutor`` pools that are still justified. A pool cannot be

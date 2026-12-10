@@ -103,8 +103,16 @@ Migrated and verified:
   `asyncio.to_thread` — a cancelled sign-out clears it too, so the session
   cannot survive a cancellation — and `_complete_sign_out` publishes the
   signed-out state under the same session-generation fence the thread path uses.
-  Account restoration still runs on the tracked worker (it needs the same async
-  validation machinery before it can move).
+  Account **restoration** now runs as a runtime task too:
+  `restore_saved_account_async` submits `AsyncLichessOAuthValidation` (coroutine
+  `/api/token/test` + `/api/account` through the gateway, with the credential
+  read in the default executor) and completes through the shared
+  `_apply_restore`, so the cached-identity offline path, the revoked and
+  missing-scope outcomes and the session-generation fence are the same code as
+  the thread path; a cancelled restore is abandoned without publishing a
+  fabricated outcome. The OAuth error mapping and the wire interpretation are
+  module-level helpers in `auth.py` shared by both validators, so a token cannot
+  be classified differently depending on the execution model.
 * defects found while migrating those two repositories, fixed in the same
   commits rather than deferred:
   * a forced `refresh_recent` that arrived while a batch was in flight was
@@ -148,10 +156,10 @@ Still to migrate (see §3 for the per-site table):
   event-driven browser before it can move;
 * `engine/service.py`, `engine/exploration.py` (executor + timers) and
   `ui/sound_player.py` — decisions recorded in §5;
-* the rest of the account lifecycle: saved-account restoration and browser
-  sign-in still run on the tracked worker. Both need coroutine credential
-  validation (`/api/token/test` + `/api/account`) before they can move; the
-  sign-out migration is the pattern they will follow;
+* the rest of the account lifecycle: browser sign-in (the OAuth callback server
+  and the code exchange) still runs on the tracked worker. It is a local HTTP
+  server plus one POST, so it needs its own decision rather than the restore
+  pattern;
 * the database execution model (§26 of the brief): `redb` calls are still made
   on whichever thread invokes the store.
 
@@ -204,7 +212,7 @@ wx.CallAfter(apply_snapshot) <--publish-- immutable snapshot / event
 | Creation site | Purpose | Old model | Now | Cancellation | Shutdown guarantee |
 | --- | --- | --- | --- | --- | --- |
 | `lichess/repositories.py::_default_executor` (8 call sites) | background repository refresh | daemon thread per refresh | tracked worker via `application.lifecycle` | token + registry | joined within the teardown deadline; admission refused after close |
-| `lichess/account_service.py::_default_executor` (4 call sites) | restore, sign-in, sign-out, old-stream close | daemon thread | tracked worker; **sign-out** now runs as a runtime task when the platform has one (`runtime=`, `async_logout_factory=`), revoking through `AsyncLichessOAuthLogout` on the loop and completing through the shared `_complete_sign_out` off the loop. Restore, sign-in and the old-stream close still use the tracked worker | token + registry; sign-out also `submission.cancel()` from `close()` | as above; a cancelled sign-out still clears the saved token, so it cannot leave a usable credential behind |
+| `lichess/account_service.py::_default_executor` (4 call sites) | restore, sign-in, sign-out, old-stream close | daemon thread | tracked worker; **sign-out and saved-account restoration** now run as runtime tasks when the platform has one (`runtime=`, `async_logout_factory=`, `async_validation_factory=`): sign-out revokes through `AsyncLichessOAuthLogout` and completes through the shared `_complete_sign_out`; restore validates through `AsyncLichessOAuthValidation` and completes through the shared `_apply_restore`; both completions run off the loop. Browser sign-in and the old-stream close still use the tracked worker | token + registry; sign-out/restore also `submission.cancel()` from `close()` | as above; a cancelled sign-out still clears the saved token, and a cancelled restore is abandoned without publishing an outcome |
 | HTTP requests (finite) | Lichess API | `urllib` on a worker thread | `AsyncLichessTransport.request` on the runtime | task cancel | response closed in the coroutine |
 | HTTP streams (new code) | NDJSON / PGN | blocked `recv` in a thread | `AsyncLichessTransport.stream_lines` | task cancel (measured 0.6 ms in NVDA) | response closed by its `async with` |
 | `nvda_integration._run_bounded_teardown` | bounded close of the sound sink and the Lichess platform | untracked daemon thread | tracked worker via `lifecycle.start(..., essential=True)`, so teardown can still start after admission closes and the thread appears in the inventory | joined with the step's own budget | reported by `join_all` if it overruns |

@@ -55,6 +55,16 @@ class _AsyncLogoutSource(Protocol):
 	async def logout(self, *, priority: RequestPriority = RequestPriority.RECONCILIATION) -> None: ...
 
 
+class _AsyncValidationSource(Protocol):
+	"""Minimal coroutine saved-account validation the restore path needs."""
+
+	async def validate_saved_account(
+		self,
+		*,
+		priority: RequestPriority = RequestPriority.RECONCILIATION,
+	) -> ValidatedAccount | None: ...
+
+
 class LichessAccountService:
 	"""Application-wide owner of Lichess OAuth, restoration, account events, and continuation."""
 
@@ -78,6 +88,7 @@ class LichessAccountService:
 		can_sign_out_check: Callable[[], str | None] | None = None,
 		runtime: ApplicationRuntime | None = None,
 		async_logout_factory: Callable[[LichessOAuth], _AsyncLogoutSource] | None = None,
+		async_validation_factory: Callable[[LichessOAuth], _AsyncValidationSource] | None = None,
 	) -> None:
 		self._gateway = gateway or LichessApiGateway(clock=clock)
 		self._oauth = oauth or LichessOAuth(
@@ -101,6 +112,7 @@ class LichessAccountService:
 		self._can_sign_out_check = can_sign_out_check
 		self._runtime = runtime
 		self._async_logout_factory = async_logout_factory
+		self._async_validation_factory = async_validation_factory
 		self._submission: Submission | None = None
 
 		self._lock = threading.RLock()
@@ -287,7 +299,14 @@ class LichessAccountService:
 		if notify is not None:
 			self._emit_state(*notify)
 		if should_start:
-			self._executor(lambda: self._run_restore(generation), "ChessBeaconAccountRestore")
+			if self._runtime is not None and self._async_validation_factory is not None:
+				self._submission = self._runtime.submit(
+					lambda: self._run_restore_async(generation),
+					name="ChessBeaconAccountRestore",
+					owner="lichess.account_service",
+				)
+			else:
+				self._executor(lambda: self._run_restore(generation), "ChessBeaconAccountRestore")
 
 	def restore_saved_account(self) -> AccountStateSnapshot:
 		"""Synchronously validate saved credentials (for tests/headless flows)."""
@@ -297,6 +316,39 @@ class LichessAccountService:
 			generation = self._session_generation
 		self._run_restore(generation)
 		return self.state()
+
+	def _restore_failure_outcome(
+		self,
+		error: BaseException,
+	) -> tuple[AccountAuthStatus, str, frozenset[str], frozenset[str]]:
+		"""Describe one validation failure exactly as ``_run_restore`` reports it."""
+		if isinstance(error, OAuthTransientError):
+			if error.retry_after is not None:
+				self._gateway.record_rate_limit(error.retry_after)
+			return (
+				AccountAuthStatus.TEMPORARILY_UNAVAILABLE,
+				str(error),
+				frozenset(),
+				frozenset(),
+			)
+		if isinstance(error, OAuthMissingScopeError):
+			return (
+				AccountAuthStatus.MISSING_PERMISSIONS,
+				str(error),
+				error.missing_scopes,
+				error.granted_scopes,
+			)
+		if isinstance(error, OAuthRevokedError):
+			return (AccountAuthStatus.REVOKED_OR_INVALID, str(error), frozenset(), frozenset())
+		# Network/transport uncertainty is temporary unless revocation is explicit.
+		if isinstance(error, OAuthError):
+			return (AccountAuthStatus.REVOKED_OR_INVALID, str(error), frozenset(), frozenset())
+		return (
+			AccountAuthStatus.TEMPORARILY_UNAVAILABLE,
+			str(error),
+			frozenset(),
+			frozenset(),
+		)
 
 	def _run_restore(self, generation: int) -> None:
 		validated: ValidatedAccount | None = None
@@ -317,27 +369,61 @@ class LichessAccountService:
 				priority=RequestPriority.RECONCILIATION,
 				deduplicable=False,
 			)
-		except OAuthTransientError as error:
-			if error.retry_after is not None:
-				self._gateway.record_rate_limit(error.retry_after)
-			failure_status = AccountAuthStatus.TEMPORARILY_UNAVAILABLE
-			failure_message = str(error)
-		except OAuthMissingScopeError as error:
-			failure_status = AccountAuthStatus.MISSING_PERMISSIONS
-			failure_message = str(error)
-			missing_scopes = error.missing_scopes
-			granted_on_missing = error.granted_scopes
-		except OAuthRevokedError as error:
-			failure_status = AccountAuthStatus.REVOKED_OR_INVALID
-			failure_message = str(error)
 		except (OAuthError, LichessAPIError, OSError, TimeoutError, ValueError) as error:
-			# Treat network/transport uncertainty conservatively as temporary if not explicit revocation.
-			if isinstance(error, OAuthError):
-				failure_status = AccountAuthStatus.REVOKED_OR_INVALID
-			else:
-				failure_status = AccountAuthStatus.TEMPORARILY_UNAVAILABLE
-			failure_message = str(error)
+			failure_status, failure_message, missing_scopes, granted_on_missing = self._restore_failure_outcome(error)
+		self._apply_restore(
+			generation,
+			validated,
+			failure_status,
+			failure_message,
+			missing_scopes,
+			granted_on_missing,
+		)
 
+	async def _run_restore_async(self, generation: int) -> None:
+		"""Validate the saved account on the loop, then complete off the loop."""
+		validated: ValidatedAccount | None = None
+		failure_status: AccountAuthStatus | None = None
+		failure_message: str | None = None
+		missing_scopes: frozenset[str] = frozenset()
+		granted_on_missing: frozenset[str] = frozenset()
+		try:
+			validated = await self._async_validation_factory(self._oauth).validate_saved_account()  # type: ignore[misc]
+		except asyncio.CancelledError:
+			self._abandon_restore(generation)
+			raise
+		except (OAuthError, LichessAPIError, OSError, TimeoutError, ValueError) as error:
+			failure_status, failure_message, missing_scopes, granted_on_missing = self._restore_failure_outcome(error)
+		await asyncio.to_thread(
+			self._apply_restore,
+			generation,
+			validated,
+			failure_status,
+			failure_message,
+			missing_scopes,
+			granted_on_missing,
+		)
+
+	def _abandon_restore(self, generation: int) -> None:
+		"""Withdraw a cancelled restore without publishing a fabricated outcome."""
+		waiters: list[Callable[[AccountStateSnapshot], None]] = []
+		with self._lock:
+			self._restore_in_flight = False
+			if self._closed or generation != self._session_generation:
+				waiters = self._drain_restoration_waiters_locked()
+		for waiter in waiters:
+			self._deliver_callback(lambda cb=waiter, snap=self._state: cb(snap))
+
+	def _apply_restore(
+		self,
+		generation: int,
+		validated: ValidatedAccount | None,
+		failure_status: AccountAuthStatus | None,
+		failure_message: str | None,
+		missing_scopes: frozenset[str],
+		granted_on_missing: frozenset[str],
+	) -> None:
+		"""Publish one restore outcome under the session-generation fence."""
 		waiters: list[Callable[[AccountStateSnapshot], None]] = []
 		notify: tuple[AccountStateSnapshot, tuple[Callable[[AccountStateSnapshot], None], ...]] | None = None
 		with self._lock:

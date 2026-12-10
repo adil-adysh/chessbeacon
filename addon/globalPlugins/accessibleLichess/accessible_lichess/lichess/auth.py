@@ -8,6 +8,7 @@ import json
 import secrets
 import threading
 import webbrowser
+from collections.abc import Iterable
 from dataclasses import dataclass
 from time import monotonic
 from typing import Any, Protocol
@@ -283,6 +284,11 @@ class LichessOAuth:
 		"""Return the saved access token, if any (a short native credential read)."""
 		return self._credentials.load()
 
+	@property
+	def scopes(self) -> tuple[str, ...]:
+		"""The scopes a saved token must still grant."""
+		return self._scopes
+
 	def authenticated_client(self) -> AuthenticatedLichessClient:
 		token = self._credentials.load()
 		if not token:
@@ -297,63 +303,17 @@ class LichessOAuth:
 		try:
 			validation = client.post_text("/api/token/test", token)
 			token_records: Any = json.loads(validation.decode("utf-8"))
-		except LichessRateLimitError as error:
-			raise OAuthTransientError(
-				f"Could not reach Lichess to verify the saved account: {error}",
-				retry_after=error.retry_after,
-			) from error
-		except (LichessTimeoutError, LichessConnectionError, OSError, TimeoutError) as error:
-			raise OAuthTransientError(f"Could not reach Lichess to verify the saved account: {error}") from error
-		except LichessHTTPError as error:
-			if error.status_code == 401:
-				raise OAuthRevokedError("Lichess rejected the saved access token") from error
-			if error.status_code >= 500 or error.status_code in {408, 425, 429}:
-				raise OAuthTransientError(f"Lichess account verification is temporarily unavailable ({error.status_code})") from error
-			raise OAuthError("Lichess token validation response was invalid") from error
-		except (UnicodeDecodeError, json.JSONDecodeError, ValueError, LichessAPIError) as error:
-			raise OAuthError("Lichess token validation response was invalid") from error
-		if not isinstance(token_records, dict):
-			raise OAuthError("Lichess token validation response was invalid")
-		token_info = token_records.get(token)
-		if not isinstance(token_info, dict):
-			raise OAuthRevokedError("Lichess did not validate the access token")
-		returned_scopes = token_info.get("scopes")
-		if not isinstance(returned_scopes, str):
-			raise OAuthError("Lichess token response omitted granted scopes")
-		granted = frozenset(scope for scope in returned_scopes.split(",") if scope)
-		missing = frozenset(self._scopes) - granted
-		if missing:
-			raise OAuthMissingScopeError(
-				"Lichess access token is missing required scopes",
-				granted_scopes=granted,
-				missing_scopes=missing,
-			)
+		except (LichessRateLimitError, LichessTimeoutError, LichessConnectionError, LichessHTTPError,
+			OSError, TimeoutError, UnicodeDecodeError, json.JSONDecodeError, ValueError,
+			LichessAPIError) as error:
+			raise_validation_failure(error)
+		granted = interpret_token_record(token, token_records, self._scopes)
 		try:
-			account_data = client.get_json("/api/account")
-		except LichessRateLimitError as error:
-			raise OAuthTransientError(
-				f"Could not reach Lichess account profile: {error}",
-				retry_after=error.retry_after,
-			) from error
-		except (LichessTimeoutError, LichessConnectionError, OSError, TimeoutError) as error:
-			raise OAuthTransientError(f"Could not reach Lichess account profile: {error}") from error
-		except LichessHTTPError as error:
-			if error.status_code == 401:
-				raise OAuthRevokedError("Lichess rejected the saved access token") from error
-			if error.status_code >= 500 or error.status_code in {408, 425, 429}:
-				raise OAuthTransientError(f"Lichess account verification is temporarily unavailable ({error.status_code})") from error
-			raise OAuthError("Could not validate the Lichess account") from error
-		except (ValueError, LichessAPIError) as error:
-			raise OAuthError("Could not validate the Lichess account") from error
-		if not isinstance(account_data, dict):
-			raise OAuthError("Lichess account response was invalid")
-		account_id = account_data.get("id")
-		username = account_data.get("username")
-		if not isinstance(account_id, str) or not isinstance(username, str):
-			raise OAuthError("Lichess account response omitted id or username")
-		if token_info.get("userId") != account_id:
-			raise OAuthRevokedError("Lichess account does not match the validated token")
-		return ValidatedAccount(LichessAccount(account_id, username), granted)
+			account_data: Any = client.get_json("/api/account")
+		except (LichessRateLimitError, LichessTimeoutError, LichessConnectionError, LichessHTTPError,
+			OSError, TimeoutError, ValueError, LichessAPIError) as error:
+			raise_validation_failure(error, profile=True)
+		return ValidatedAccount(interpret_account_record(token, token_records, account_data), granted)
 
 	def logout(self) -> None:
 		token = self._credentials.load()
@@ -452,3 +412,151 @@ class AsyncLichessOAuthLogout:
 			)
 		finally:
 			await asyncio.to_thread(self._oauth.clear_saved_credentials)
+
+
+def raise_validation_failure(error: BaseException, *, profile: bool = False) -> None:
+	"""Map one credential-validation failure to the OAuth error vocabulary.
+
+	Shared by the thread and coroutine validators, so a revoked, under-scoped,
+	rate-limited or unreachable token is classified identically in both.
+	"""
+	if isinstance(error, LichessRateLimitError):
+		raise OAuthTransientError(
+			f"Could not reach Lichess {'account profile' if profile else 'to verify the saved account'}: {error}",
+			retry_after=error.retry_after,
+		) from error
+	if isinstance(error, (LichessTimeoutError, LichessConnectionError, TimeoutError, OSError)):
+		raise OAuthTransientError(
+			f"Could not reach Lichess {'account profile' if profile else 'to verify the saved account'}: {error}"
+		) from error
+	if isinstance(error, LichessHTTPError):
+		if error.status_code == 401:
+			raise OAuthRevokedError("Lichess rejected the saved access token") from error
+		if error.status_code >= 500 or error.status_code in {408, 425, 429}:
+			raise OAuthTransientError(
+				f"Lichess account verification is temporarily unavailable ({error.status_code})"
+			) from error
+	raise OAuthError(
+		"Could not validate the Lichess account" if profile else "Lichess token validation response was invalid"
+	) from error
+
+
+def interpret_token_record(token: str, token_records: Any, scopes: Iterable[str]) -> frozenset[str]:
+	"""Validate the ``/api/token/test`` record and return the granted scopes."""
+	if not isinstance(token_records, dict):
+		raise OAuthError("Lichess token validation response was invalid")
+	token_info = token_records.get(token)
+	if not isinstance(token_info, dict):
+		raise OAuthRevokedError("Lichess did not validate the access token")
+	returned_scopes = token_info.get("scopes")
+	if not isinstance(returned_scopes, str):
+		raise OAuthError("Lichess token response omitted granted scopes")
+	granted = frozenset(scope for scope in returned_scopes.split(",") if scope)
+	missing = frozenset(scopes) - granted
+	if missing:
+		raise OAuthMissingScopeError(
+			"Lichess access token is missing required scopes",
+			granted_scopes=granted,
+			missing_scopes=missing,
+		)
+	return granted
+
+
+def interpret_account_record(token: str, token_records: Any, account_data: Any) -> LichessAccount:
+	"""Validate the ``/api/account`` record against the token's owner."""
+	if not isinstance(token_records, dict):
+		raise OAuthError("Lichess token validation response was invalid")
+	if not isinstance(account_data, dict):
+		raise OAuthError("Lichess account response was invalid")
+	account_id = account_data.get("id")
+	username = account_data.get("username")
+	if not isinstance(account_id, str) or not isinstance(username, str):
+		raise OAuthError("Lichess account response omitted id or username")
+	token_info = token_records.get(token)
+	if not isinstance(token_info, dict):
+		raise OAuthRevokedError("Lichess did not validate the access token")
+	if token_info.get("userId") != account_id:
+		raise OAuthRevokedError("Lichess account does not match the validated token")
+	return LichessAccount(account_id, username)
+
+
+class AsyncLichessOAuthValidation:
+	"""Coroutine saved-account validation for the runtime restore path.
+
+	The credential read is a native call and runs in the default executor; the
+	two requests are asynchronous and share the coroutine gateway, so a restore
+	in flight can be cancelled like any other task.
+	"""
+
+	def __init__(
+		self,
+		oauth: LichessOAuth,
+		transport: AsyncLichessTransport,
+		*,
+		gateway: AsyncLichessApiGateway | None = None,
+	) -> None:
+		self._oauth = oauth
+		self._transport = transport
+		self._gateway = gateway
+
+	async def validate_saved_account(
+		self,
+		*,
+		priority: RequestPriority = RequestPriority.RECONCILIATION,
+	) -> ValidatedAccount | None:
+		"""Validate the saved token, or return None when there is none."""
+		token = await asyncio.to_thread(self._oauth.saved_token)
+		if not token:
+			return None
+		api = AsyncAuthenticatedLichessClient(self._transport, token)
+		validation_path = "/api/token/test"
+		account_path = "/api/account"
+		try:
+			raw = await self._run(
+				RequestIdentity(
+					method="POST",
+					endpoint=validation_path,
+					account_partition="saved",
+					auth_partition="saved",
+					semantics="auth",
+				),
+				lambda: api.post_text(validation_path, token),
+				priority,
+			)
+			token_records = json.loads(raw.decode("utf-8"))
+			granted = interpret_token_record(token, token_records, self._oauth.scopes)
+			account_data = await self._run(
+				RequestIdentity(
+					method="GET",
+					endpoint=account_path,
+					account_partition="saved",
+					auth_partition="saved",
+					semantics="auth",
+				),
+				lambda: api.get_json(account_path),
+				priority,
+			)
+			return ValidatedAccount(interpret_account_record(token, token_records, account_data), granted)
+		except (
+			LichessRateLimitError,
+			LichessTimeoutError,
+			LichessConnectionError,
+			LichessHTTPError,
+			OSError,
+			TimeoutError,
+			UnicodeDecodeError,
+			json.JSONDecodeError,
+			ValueError,
+			LichessAPIError,
+		) as error:
+			raise_validation_failure(error)
+
+	async def _run(self, identity: RequestIdentity, work, priority: RequestPriority):
+		if self._gateway is None:
+			return await work()
+		return await self._gateway.execute(
+			identity,
+			work,
+			priority=priority,
+			deduplicable=False,
+		)
