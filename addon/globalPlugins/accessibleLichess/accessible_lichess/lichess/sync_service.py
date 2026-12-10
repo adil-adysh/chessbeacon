@@ -9,6 +9,7 @@ from pathlib import Path
 from time import monotonic
 
 from ..application.blocking import EMPTY_CONTEXTS, BlockingContexts
+from ..application.broadcast_ports import AsyncBroadcastDiscoveryPort
 from ..application.lichess_platform import (
 	AccountAuthStatus,
 	AccountStateSnapshot,
@@ -436,6 +437,29 @@ class LichessPlatform:
 			game_exports=self.game_exports,
 			arena=self.arena,
 			broadcasts=self.broadcasts,
+		)
+
+	def async_broadcast_discovery(
+		self,
+		token: str | None,
+		account_id: str | None,
+	) -> AsyncBroadcastDiscoveryPort | None:
+		"""Coroutine broadcast discovery for the browser, or None without a runtime.
+
+		The authenticated coroutine client carries the same ``study:read`` token
+		the signed-in account holds, shares the platform memory cache with the
+		thread client, and schedules every read through the coroutine gateway, so
+		the browser never needs a worker thread when a runtime exists.
+		"""
+		transport = self.async_transport
+		if transport is None or not token:
+			return None
+		return AsyncLichessBroadcastClient(
+			AsyncLichessClient(transport),
+			authenticated_client=AsyncAuthenticatedLichessClient(transport, token),
+			cache=self.memory_cache,
+			gateway=self.async_gateway,
+			account_id=account_id,
 		)
 
 	def game_stream(self, api, session, game_id):

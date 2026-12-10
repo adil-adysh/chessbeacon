@@ -150,10 +150,13 @@ Still to migrate (see §3 for the per-site table):
   the download and the local file write are one bounded action. The
   `My Games` and online-import downloads already use the coroutine path;
 * the broadcast browser's discovery port (`list_official`, `get_tournament`,
-  `get_round`, `get_round_pgn`, `search`): the index refresh is migrated, but the
-  authenticated detail, PGN and search reads are still synchronous methods the
-  browser drives from worker threads, so the port needs an async contract and an
-  event-driven browser before it can move;
+  `get_round`, `get_round_pgn`, `search`): **migrated**. The coroutine client
+  (`AsyncLichessBroadcastClient`) now serves all five reads, the browser submits
+  them as runtime tasks through `BroadcastBrowserController.submit_round_load` /
+  `submit_tournament_load` / `submit_round_pgn` / `submit_round_export`, and the
+  dialog keeps only its presentation logic; the thread executor remains the
+  fallback for a composition without a runtime or without a credential. See §3
+  and the two new test suites in §7;
 * `engine/service.py`, `engine/exploration.py` (executor + timers) and
   `ui/sound_player.py` — decisions recorded in §5;
 * the rest of the account lifecycle: browser sign-in (the OAuth callback server
@@ -243,7 +246,9 @@ wx.CallAfter(apply_snapshot) <--publish-- immutable snapshot / event
 | `lichess/repositories.py::CompletedGamesRepository` | persistent, account-isolated completed-game history (recent + older pages, and one `GAME_FINISH` insert) | daemon worker per batch via `executor`; blocking NDJSON read with a `threading.Event` cancel token | runtime task via `CompletedGamesRepository(runtime=..., async_history_factory=...)`. The batch is read by `AsyncLichessGameHistory.iter_user_game_summaries` on the loop (streamed through `aclosing`, fenced between rows by `should_stop`), the `GAME_FINISH` lookup by `fetch_game_summary`; the cursor read, the rows/cursor write and the finish insert are short redb calls awaited with `asyncio.to_thread`. `_sync_window`/`_apply_batch`/`_apply_finished_game` are shared with the thread path, so the incremental boundary and the generation fence exist once | `submission.cancel()` from `close()`; a cancelled batch calls `_abandon_batch` (clears "refreshing", persists nothing, keeps the previous rows and cursor) and re-raises | the batch never blocks the loop; the native writes are short and bounded by the default executor's shutdown wait |
 | `lichess/repositories.py::GameExportRepository` | one completed-game PGN export (persistent + memory cache) | daemon worker thread per download via the dialog's `_start_online_worker`, and another per `My Games` download via `MyGamesController`'s executor | runtime task via `GameExportRepository(runtime=..., async_client_factory=...)`: the download is `AsyncLichessGameExport.fetch_pgn` on the loop (public fetches use the unauthenticated client, authenticated ones the token client; single-flight enabled), and `_commit_download` validates and persists through `asyncio.to_thread`. The online dialog tracks its submission, releases its admission slot from the task's `finally`, and `_shutdown_online` cancels it; `MyGamesController` submits through `fetch_pgn_async`, marshals the result with its injected dispatch and cancels in-flight downloads in `close()` | `submission.cancel()` at dialog close / controller close | the response closes inside the cancelled coroutine; the native write is short and bounded by the default executor's shutdown wait; the thread path remains for *save PGN* and for a platform without a runtime |
 | `lichess/repositories.py::BroadcastRepository` | official broadcast index (persistent, public) | daemon worker per refresh with a `threading.Event` cancel token | runtime task via `BroadcastRepository(runtime=..., async_index_factory=...)`: `AsyncLichessBroadcastClient.list_official` reads `/api/broadcast` through the coroutine gateway with the shared memory cache, and `_complete_index_refresh` (shared with the thread path) writes the dataset through `asyncio.to_thread` under the index-generation fence. `close()` cancels the submission | `submission.cancel()` from `close()` | a cancelled read withdraws "refreshing" and persists nothing; the dataset write is short and bounded by the default executor's shutdown wait |
-| `lichess/gateway.py::LichessApiGateway` | finite-request scheduler: priorities, single-flight reads, 429 cooldown | one scheduler thread + `threading.Condition` + per-waiter events | `lichess/async_gateway.AsyncLichessApiGateway`: one supervisor runtime task owning a bounded `asyncio.PriorityQueue` and `max_concurrent_finite` worker coroutines; same metrics, priority upgrade when a reader joins a queued call, fail-fast 429, and cancelling the last waiter cancels the work. Created by `LichessPlatform` with the runtime and registered as a shutdown hook after the HTTP clients, so it stops first. The Arena index is the first caller; the remaining thread-gateway call sites are listed in §0 | task cancel through `close()`/`aclose()` | queued work fails fast; the scheduler task is awaited within the runtime deadline |
+| `lichess/gateway.py::LichessApiGateway` | finite-request scheduler: priorities, single-flight reads, 429 cooldown | one scheduler thread + `threading.Condition` + per-waiter events | `lichess/async_gateway.AsyncLichessApiGateway`: one supervisor runtime task owning a bounded `asyncio.PriorityQueue` and `max_concurrent_finite` worker coroutines; same metrics, priority upgrade when a reader joins a queued call, fail-fast 429, and cancelling the last waiter cancels the work. Created by `LichessPlatform` with the runtime and registered as a shutdown hook after the HTTP clients, so it stops first. Every migrated caller uses it | task cancel through `close()`/`aclose()` | queued work fails fast; the scheduler task is awaited within the runtime deadline |
+| `ui/broadcast_dialog.py` discovery reads (tournament details, round details, round PGN for the games list and the PGN export, and the remote search) | reading the data the broadcast browser displays | one daemon thread per read through `ThreadBroadcastExecutor`, so a slow detail read or a PGN export occupied a thread and could only be fenced, not cancelled | runtime tasks: `AsyncLichessBroadcastClient` serves all five reads (details, PGN, search, index) through the coroutine gateway on the shared memory cache, and `BroadcastBrowserController.submit_round_load` / `submit_tournament_load` / `submit_round_pgn` / `submit_round_export` own the submission, the completion dispatch (`wx.CallAfter`) and the one-in-flight-per-kind rule. The dialog keeps its generations, focus handling and status text and only falls back to the thread executor when the composition has no runtime or no credential. `BroadcastBrowserController.close()` cancels whatever is left, and the export's file write is the one bounded `to_thread` (documented budget) because a cancelling coroutine must not leave a half-written PGN | `submission.cancel()` on supersession and on browser close | a superseded read reports nothing; a cancelled export writes no destination file; a completion that arrives after the browser closed is dropped by the controller and re-fenced by the dialog |
+
 
 ### Still to migrate (phase-5 snapshot, kept as the audit trail)
 
@@ -258,7 +263,7 @@ genuinely open is the short list at the end of this section.
 | `lichess/streams.py::OnlineGameStreamService` | per-game board stream | daemon thread | `lichess/async_streams.AsyncOnlineGameStreamService`: the platform creates it when a runtime and async transport exist, and the dialog falls back to the thread version only without a platform; the six "spawn a thread to call `close()`" sites became one non-blocking close (thread count 14 → 9) | `task.cancel()` | as above |
 | `lichess/broadcast_stream.py::BroadcastRoundStreamService` | official broadcast round PGN stream (the original Escape freeze) | daemon thread + blocking PGN read + retirement of the response close | `lichess/async_streams.AsyncBroadcastRoundStreamService`: one runtime task, `AsyncStreamRunner`, shared `BroadcastPgnFramer`; the plugin uses it whenever a runtime and async transport exist | `task.cancel()` from `close(join_timeout=0)` | cancelled within the runtime deadline; the response closes inside the coroutine |
 | `lichess/spectator_stream.py` | public spectator game stream | daemon thread + blocking read | `lichess/async_streams.AsyncSpectatorStreamService`: the platform creates it when a runtime and async transport exist (`platform.spectator_stream`), and `WatchLiveDialog` injects that factory into the game viewer; the thread service remains as the no-runtime fallback | `task.cancel()` from a non-blocking `close()` | cancelled within the runtime deadline; the response closes inside the coroutine |
-| `lichess/gateway.py` call sites: `repositories.py`, `account_service.py`, `game_history.py`, `games.py`, `challenges.py`, `broadcasts.py`, `tournament_watch.py` | finite API reads and mutations | synchronous methods executed on executor worker threads calling `LichessApiGateway.execute` | async methods on runtime tasks calling `AsyncLichessApiGateway.execute`; cache-first snapshots and dataset policies stay unchanged. Every repository (challenges, active games, Arena, completed games, PGN export, broadcast index) and both account operations (restore, sign-out) are migrated; the broadcast browser's discovery port and the sync-service orchestration follow the same pattern |
+| `lichess/gateway.py` call sites: `repositories.py`, `account_service.py`, `game_history.py`, `games.py`, `challenges.py`, `broadcasts.py`, `tournament_watch.py` | finite API reads and mutations | synchronous methods executed on executor worker threads calling `LichessApiGateway.execute` | async methods on runtime tasks calling `AsyncLichessApiGateway.execute`; cache-first snapshots and dataset policies stay unchanged. Every repository (challenges, active games, Arena, completed games, PGN export, broadcast index), both account operations (restore, sign-out) and the five broadcast discovery reads are migrated; the sync-service orchestration follows the same pattern |
 | `lichess/sync_service.py` | warm-up and account sync orchestration | callbacks + worker threads | task scopes: public-data scope, account scope |
 | `sessions/broadcast_round.py`, `sessions/spectator.py` | round/spectator lifetime | close-on-thread | activity task scope |
 | `ui/*` (~20 `threading.Thread` sites) | dialog-local jobs | one thread per job | `runtime.submit` where the work is network/IO; keep synchronous only for short local work |
@@ -266,11 +271,11 @@ genuinely open is the short list at the end of this section.
 | `engine/service.py`, `engine/exploration.py` | UCI I/O, analysis timers | `ThreadPoolExecutor(1)` + `threading.Timer` | retained: the engine is a subprocess with blocking pipes, and an asyncio rewrite would move a third-party library (`python-chess` ``SimpleEngine``) onto our loop for no responsiveness gain (see §5) |
 | `lichess/auth.py` callback server | OAuth callback | local HTTP server thread | retained by decision (see §5): a synchronous loopback server with a bounded timeout, already off the UI thread |
 
-Still genuinely open: the broadcast browser's authenticated discovery port
-(`list_official`/`get_tournament`/`get_round`/`get_round_pgn`/`search` need an
-async port contract and an event-driven browser), `sync_service` task scopes, the
-retirement pool (it disappears once every reader is a coroutine), and the
-installed-NVDA acceptance pass.
+Still genuinely open: `sync_service` task scopes, the retirement pool (it
+disappears once every reader is a coroutine), *save PGN*'s remaining
+download-and-write action, and the installed-NVDA acceptance pass. The broadcast
+browser's discovery reads are no longer on this list: all five now run as runtime
+tasks through the coroutine client (see §3 and §7).
 
 ## 4. Shutdown guarantees
 
@@ -304,7 +309,8 @@ installed-NVDA acceptance pass.
   exactly that one call. See §3, §9 and `docs/async_runtime_architecture.md` §7a.
 * **Not-yet-migrated stream readers** — the thread implementations are now
   no-runtime fallbacks only: in production every stream, the scheduler, every
-  repository and both account operations run on the runtime.
+  repository, both account operations and all five broadcast discovery reads run
+  on the runtime.
 * **Retained by decision — browser sign-in.** The OAuth flow is a loopback
   `http.server` with a bounded timeout plus one token POST, already off the UI
   thread and cancellable through its own cancel event. Rewriting it as an
@@ -426,8 +432,23 @@ the concurrency migration, and it must not be reported as clean.
   work behind a native wait, and the repository/stream cases; each asserts exit
   status, cleanliness, survivors and that no runtime or worker thread survives
   the process.
-* `tests/unit/test_stream_interrupt.py`, `tests/unit/test_main_thread_watchdog.py`
-  — the freeze and watchdog regressions.
+* `tests/unit/test_broadcast_client_async.py` (9) — the coroutine broadcast
+  client's authenticated reads: the round and tournament details scheduled with
+  the account partition and the `study:read` credential, their payloads parsed
+  into the same models as the thread client, the shared memory cache serving the
+  second call with one wire request, the round PGN export's `clocks=1` request
+  and validated games, a body that parses into no game rejected, the search query
+  and page, a failed `get_json`/`get_text` call rejected before any credential
+  work, and cancellation that leaves nothing cached.
+* `tests/unit/test_broadcast_browser_async.py` (9) — the browser's discovery
+  reads as runtime tasks: a round load completes through the injected dispatch, a
+  failure reaches the completion instead of raising, a newer request supersedes
+  the older one (which is cancelled and reports nothing), closing the browser
+  cancels pending reads, a completed-round PGN load returns its games, the export
+  writes its file and refuses to write on an empty round, and both fallback
+  reasons (no runtime, no credential) report that the browser cannot submit.
+* `tests/unit/test_stream_interrupt.py` (4), `tests/unit/test_main_thread_watchdog.py`
+  (5) — the original freeze and the watchdog regressions.
 
 ## 8. Process isolation
 
@@ -449,7 +470,7 @@ property were removed; it never means "the code looks right".
 | --- | --- | --- | --- |
 | 1 | Development tree coherent and buildable | **met** | `pytest`, Ruff, architecture check, Pyright, SCons and the package validator all run clean on this branch; the tree is committed |
 | 2 | Selected runtime works inside the supported NVDA environment | **partially met** | the probe ran inside the NVDA process (`docs/nvda_runtime_compatibility.md` §3: module availability, TaskGroup, timeout, loopback HTTP, chunked NDJSON, 0.6 ms silent-stream cancel, clean loop exit). The *add-on* has not been reinstalled and re-verified inside NVDA |
-| 3 | Most network operations use genuinely asynchronous I/O | **met** | transport, clients, scheduler, four long-lived streams, Arena discovery, every repository, account restore/sign-out; the thread gateway and urllib remain only as no-runtime fallbacks |
+| 3 | Most network operations use genuinely asynchronous I/O | **met** | transport, clients, scheduler, four long-lived streams, Arena discovery, every repository, account restore/sign-out, and all five broadcast discovery reads (details, PGN, search, index); the thread gateway, urllib and the browser's thread executor remain only as no-runtime fallbacks |
 | 4 | Long-lived streaming needs no managed blocking reader threads | **met in production** | every stream service is created as a runtime task by `LichessPlatform`; the thread implementations are reachable only without a runtime |
 | 5 | Application, account and activity tasks have structured ownership | **met** | `ApplicationRuntime` admission/ownership/generations, `Submission.cancel`, activity closes (`close()` on each service), account session generations |
 | 6 | Stream cancellation stays responsive | **met** | 0.4–0.9 ms measured cancellation of a silent stream (loopback); 0.6 ms measured inside NVDA |

@@ -553,27 +553,82 @@ class LichessBroadcastClient:
 
 
 class AsyncLichessBroadcastClient:
-	"""Coroutine official-broadcast index read for the repository refresh.
+	"""Coroutine official-broadcast client for the browser and the index refresh.
 
-	Only the public index read exists here: the authenticated detail and search
-	reads still run on worker threads because the broadcast browser drives them
-	synchronously. The cache is the platform's shared memory cache, so the
-	coroutine and thread clients cannot disagree about freshness.
+	The public index needs no credential; the tournament, round, PGN and search
+	reads need the account's ``study:read`` token, which the transport supplies as
+	an authenticated coroutine client. Both this client and
+	:class:`LichessBroadcastClient` use the platform's shared memory cache and the
+	same cache keys, TTLs and refresh generations, so the two implementations
+	cannot disagree about freshness, and every read is cancellable by the task
+	that owns it.
 	"""
 
 	_OFFICIAL_CACHE_KEY = ("public", "official-broadcasts")
 	_OFFICIAL_TTL_SECONDS = 300.0
+	_TOURNAMENT_TTL_SECONDS = 300.0
+	_ROUND_TTL_SECONDS = 120.0
+	_SEARCH_TTL_SECONDS = 60.0
 
 	def __init__(
 		self,
 		public_client,
 		*,
+		authenticated_client=None,
 		cache: LichessDataCache | None = None,
 		gateway: AsyncLichessApiGateway | None = None,
+		account_id: str | None = None,
 	):
 		self._public_client = public_client
+		self._authenticated_client = authenticated_client
 		self._cache = cache or LichessDataCache()
 		self._gateway = gateway
+		self._account_id = account_id
+
+	async def _read(
+		self,
+		*,
+		endpoint: str,
+		params: tuple[tuple[str, str], ...] = (),
+		accept: str = "application/json",
+		auth_partition: str = "public",
+		work,
+		priority: RequestPriority = RequestPriority.FOREGROUND,
+	):
+		"""Run one finite read through the coroutine scheduler."""
+		if self._gateway is None:
+			return await work()
+		account_partition = (
+			self._account_id
+			if auth_partition != "public" and self._account_id
+			else "public"
+		)
+		return await self._gateway.execute(
+			RequestIdentity(
+				method="GET",
+				endpoint=endpoint,
+				params=params,
+				accept=accept,
+				account_partition=account_partition,
+				auth_partition=auth_partition,
+				semantics="read",
+			),
+			work,
+			priority=priority,
+			deduplicable=True,
+		)
+
+	def _require_authenticated(self):
+		client = self._authenticated_client
+		if client is None:
+			raise PermissionError(
+				"Connect a Lichess account with the study:read scope to load broadcast details"
+			)
+		return client
+
+	def _detail_cache_key(self, kind: str, identity: str) -> tuple[str, ...]:
+		account = self._account_id or f"client:{id(self._authenticated_client)}"
+		return ("account", account, "broadcast", kind, identity)
 
 	async def list_official(
 		self,
@@ -594,28 +649,147 @@ class AsyncLichessBroadcastClient:
 				items.append(parse_official_broadcast(payload))
 			return tuple(items)
 
-		if self._gateway is None:
-			result = await read()
-		else:
-			result = await self._gateway.execute(
-				RequestIdentity(
-					method="GET",
-					endpoint="/api/broadcast",
-					params=(("nb", "100"),),
-					accept="application/x-ndjson",
-					account_partition="public",
-					auth_partition="public",
-					semantics="read",
-				),
-				read,
-				priority=priority,
-				deduplicable=True,
-			)
+		result = await self._read(
+			endpoint="/api/broadcast",
+			params=(("nb", "100"),),
+			accept="application/x-ndjson",
+			work=read,
+			priority=priority,
+		)
 		self._cache.put_if_current(
 			self._OFFICIAL_CACHE_KEY,
 			generation,
 			result,
 			ttl_seconds=self._OFFICIAL_TTL_SECONDS,
+		)
+		return result
+
+	async def get_tournament(
+		self,
+		tournament_id: str,
+		*,
+		force_refresh: bool = False,
+		priority: RequestPriority = RequestPriority.FOREGROUND,
+	) -> BroadcastTournament:
+		"""Read one official broadcast tournament's details."""
+		tournament_id = _required_id(tournament_id, "broadcast tournament")
+		client = self._require_authenticated()
+		cache_key = self._detail_cache_key("tournament", tournament_id)
+		cached = self._cache.get_fresh(cache_key)
+		if cached is not None and not force_refresh:
+			return cached.value
+		generation = self._cache.begin_refresh(cache_key)
+		path = f"/api/broadcast/{tournament_id}"
+		payload = await self._read(
+			endpoint=path,
+			auth_partition="study:read",
+			work=lambda: client.get_json(path),
+			priority=priority,
+		)
+		result = parse_official_broadcast(payload)
+		self._cache.put_if_current(
+			cache_key, generation, result, ttl_seconds=self._TOURNAMENT_TTL_SECONDS
+		)
+		return result
+
+	async def get_round(
+		self,
+		round_id: str,
+		*,
+		force_refresh: bool = False,
+		priority: RequestPriority = RequestPriority.FOREGROUND,
+	) -> BroadcastRoundDetails:
+		"""Read one broadcast round's details."""
+		round_id = _required_id(round_id, "broadcast round")
+		client = self._require_authenticated()
+		cache_key = self._detail_cache_key("round", round_id)
+		cached = self._cache.get_fresh(cache_key)
+		if cached is not None and not force_refresh:
+			return cached.value
+		generation = self._cache.begin_refresh(cache_key)
+		path = f"/api/broadcast/-/-/{round_id}"
+		payload = await self._read(
+			endpoint=path,
+			auth_partition="study:read",
+			work=lambda: client.get_json(path),
+			priority=priority,
+		)
+		result = parse_broadcast_round_details(payload)
+		self._cache.put_if_current(
+			cache_key, generation, result, ttl_seconds=self._ROUND_TTL_SECONDS
+		)
+		return result
+
+	async def get_round_pgn(
+		self,
+		round_id: str,
+		*,
+		force_refresh: bool = False,
+		priority: RequestPriority = RequestPriority.FOREGROUND,
+	) -> tuple[BroadcastGame, ...]:
+		"""Read a broadcast round's complete PGN (one game per board)."""
+		round_id = _required_id(round_id, "broadcast round")
+		client = self._require_authenticated()
+		cache_key = self._detail_cache_key("round-pgn", round_id)
+		cached = self._cache.get_fresh(cache_key)
+		if cached is not None and not force_refresh:
+			return cached.value
+		generation = self._cache.begin_refresh(cache_key)
+		path = f"/api/broadcast/round/{round_id}.pgn?clocks=1"
+		text = await self._read(
+			endpoint=f"/api/broadcast/round/{round_id}.pgn",
+			params=(("clocks", "1"),),
+			accept="application/x-chess-pgn",
+			auth_partition="study:read",
+			work=lambda: client.get_text(path, accept="application/x-chess-pgn"),
+			priority=priority,
+		)
+		games = tuple(iter_broadcast_pgn_games(text.splitlines()))
+		if text.strip() and not games:
+			raise ValueError("Lichess broadcast round PGN contains no valid games")
+		self._cache.put_if_current(
+			cache_key, generation, games, ttl_seconds=self._ROUND_TTL_SECONDS
+		)
+		return games
+
+	async def search(
+		self,
+		query: str,
+		page: int = 1,
+		*,
+		force_refresh: bool = False,
+		priority: RequestPriority = RequestPriority.FOREGROUND,
+	) -> BroadcastSearchPage:
+		"""Search all official broadcasts; the pagination contract mirrors the thread client."""
+		client = self._require_authenticated()
+		if not isinstance(query, str) or not query.strip() or len(query.strip()) > 100:
+			raise ValueError("Broadcast search must contain 1 to 100 characters")
+		if not isinstance(page, int) or not 1 <= page <= 20:
+			raise ValueError("Broadcast search page must be from 1 to 20")
+		normalized_query = query.strip()
+		account_key = self._account_id or f"client:{id(client)}"
+		cache_key = (
+			"account",
+			account_key,
+			"broadcast-search",
+			normalized_query.casefold(),
+			str(page),
+		)
+		cached = self._cache.get_fresh(cache_key)
+		if cached is not None and not force_refresh:
+			return cached.value
+		generation = self._cache.begin_refresh(cache_key)
+		path = "/api/broadcast/search?" + urlencode({"q": normalized_query, "page": page})
+		payload = await self._read(
+			endpoint="/api/broadcast/search",
+			params=(("page", str(page)), ("q", normalized_query)),
+			auth_partition="study:read",
+			work=lambda: client.get_json(path),
+			priority=priority,
+		)
+		result = parse_broadcast_search_page(payload, query=normalized_query)
+		self._cache.put_if_current(
+			cache_key, generation, result, ttl_seconds=self._SEARCH_TTL_SECONDS
 		)
 		return result
 

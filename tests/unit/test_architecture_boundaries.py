@@ -293,13 +293,15 @@ def test_raw_thread_creation_above_the_budget_is_rejected() -> None:
 def test_to_thread_use_above_the_budget_is_rejected() -> None:
 	from scripts.check_architecture import _TO_THREAD_BUDGET
 
-	assert _TO_THREAD_BUDGET == {"accessible_lichess/application/blocking.py": 1}, (
-		"the fallback in application/blocking.py must be the only to_thread use"
-	)
+	assert _TO_THREAD_BUDGET == {
+		"accessible_lichess/application/blocking.py": 1,
+		"accessible_lichess/application/broadcast_browser.py": 1,
+	}, "only the blocking fallback and the bounded PGN file write may use to_thread"
 	at_budget = "import asyncio\nasync def call():\n    await asyncio.to_thread(work)\n"
 	over_budget = at_budget + "async def extra():\n    await asyncio.to_thread(work)\n"
 	sources = {
 		f"{PACKAGE}/application/blocking.py": at_budget,
+		f"{PACKAGE}/application/broadcast_browser.py": at_budget,
 		f"{PACKAGE}/lichess/new_service.py": at_budget,
 		# A migrated module that regresses to the default executor is refused even
 		# though it was inside the old budget.
@@ -311,9 +313,14 @@ def test_to_thread_use_above_the_budget_is_rejected() -> None:
 	assert ("to-thread-budget", "new_service.py") in codes
 	assert ("to-thread-budget", "repositories.py") in codes
 	assert ("to-thread-budget", "blocking.py") not in codes
+	assert ("to-thread-budget", "broadcast_browser.py") not in codes
 
 	over = check_concurrency_boundaries({f"{PACKAGE}/application/blocking.py": over_budget})
 	assert any(violation.code == "to-thread-budget" for violation in over)
+	over_browser = check_concurrency_boundaries(
+		{f"{PACKAGE}/application/broadcast_browser.py": over_budget}
+	)
+	assert any(violation.code == "to-thread-budget" for violation in over_browser)
 
 
 def test_new_thread_pool_executors_are_rejected() -> None:

@@ -186,6 +186,12 @@ _RAW_THREAD_BUDGET: dict[str, int] = {
 #: ``to_thread`` at all.
 _TO_THREAD_BUDGET: dict[str, int] = {
 	"accessible_lichess/application/blocking.py": 1,
+	# The broadcast round export's atomic file write: one bounded local write with
+	# no network, awaited inside the coroutine that owns the export, so cancelling
+	# the task cannot leave a half-written file (the writer replaces the
+	# destination only after the temporary file is complete). A third owned
+	# blocking context is not justified for a single user-initiated file action.
+	"accessible_lichess/application/broadcast_browser.py": 1,
 }
 
 #: ``ThreadPoolExecutor`` pools that are still justified. A pool cannot be

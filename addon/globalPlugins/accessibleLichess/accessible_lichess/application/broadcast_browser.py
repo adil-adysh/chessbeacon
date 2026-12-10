@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+import asyncio
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
 from enum import Enum
+from pathlib import Path
 from threading import Event
+from typing import TypeVar
 
+from ..offline.persistence import write_pgn_atomically
 from .broadcast_filters import (
 	EventFilter,
 	GameFilter,
@@ -19,23 +23,29 @@ from .broadcast_models import (
 	BroadcastGame,
 	BroadcastLink,
 	BroadcastRound,
+	BroadcastRoundDetails,
 	BroadcastSearchPage,
 	BroadcastTournament,
 	parse_broadcast_url,
 )
 from .broadcast_navigation import BroadcastNavigationState, ListSelectionState
 from .broadcast_ports import (
+	AsyncBroadcastDiscoveryPort,
 	BroadcastAccountPort,
 	BroadcastDiscoveryPort,
 	BroadcastExecutor,
 	BroadcastRoundSessionPort,
 )
 from .operations import OperationCoordinator, OperationKind, OperationTicket
+from .runtime import ApplicationRuntime, Submission
 
 
 class DiscoverySource(str, Enum):
 	PUBLIC_INDEX = "public_index"
 	REMOTE_SEARCH = "remote_search"
+
+
+_Result = TypeVar("_Result")
 
 
 @dataclass(frozen=True)
@@ -89,6 +99,9 @@ class BroadcastBrowserController:
 		account_port: BroadcastAccountPort | None = None,
 		authenticated_discovery_factory: Callable[[object, str | None], BroadcastDiscoveryPort] | None = None,
 		round_session: BroadcastRoundSessionPort | None = None,
+		runtime: ApplicationRuntime | None = None,
+		dispatch: Callable[[Callable[[], None]], None] | None = None,
+		async_discovery_factory: Callable[[object, str | None], AsyncBroadcastDiscoveryPort | None] | None = None,
 	):
 		self._discovery = discovery
 		self._operations = operations
@@ -102,6 +115,13 @@ class BroadcastBrowserController:
 		if changed is not None:
 			self._listeners.append(changed)
 		self._cancel = Event()
+		# A detail, PGN or search read is a runtime task when the composition root
+		# supplies a runtime *and* a coroutine discovery port; the thread executor
+		# stays as the fallback so a runtime-less composition keeps working.
+		self._runtime = runtime
+		self._dispatch = dispatch
+		self._async_discovery_factory = async_discovery_factory
+		self._pending: dict[str, Submission] = {}
 
 	@property
 	def state(self) -> BroadcastBrowserState:
@@ -152,6 +172,147 @@ class BroadcastBrowserController:
 		if self._authenticated_discovery_factory is None:
 			raise RuntimeError("Authenticated broadcast discovery is not configured")
 		return self._authenticated_discovery_factory(client, account_id)
+
+	# -- asynchronous discovery ------------------------------------------
+
+	def set_async_discovery_factory(
+		self,
+		factory: Callable[[object, str | None], AsyncBroadcastDiscoveryPort | None] | None,
+	) -> None:
+		self._async_discovery_factory = factory
+
+	@property
+	def supports_async_discovery(self) -> bool:
+		"""Whether a detail, PGN or search read can run as a runtime task."""
+		return (
+			self._runtime is not None
+			and self._dispatch is not None
+			and self._async_discovery_factory is not None
+		)
+
+	def async_discovery(self) -> AsyncBroadcastDiscoveryPort | None:
+		factory = self._async_discovery_factory
+		if factory is None:
+			return None
+		return factory(self._account.client, self._account.account_id)
+
+	def submit_round_load(
+		self,
+		round_id: str,
+		complete: Callable[[BroadcastRoundDetails | None, Exception | None], None],
+	) -> Submission | None:
+		"""Load one round's details as a runtime task; None means no runtime."""
+		return self._submit_discovery(
+			"round",
+			lambda discovery: discovery.get_round(round_id),
+			complete,
+		)
+
+	def submit_tournament_load(
+		self,
+		tournament_id: str,
+		complete: Callable[[BroadcastTournament | None, Exception | None], None],
+	) -> Submission | None:
+		"""Load one broadcast tournament's details as a runtime task."""
+		return self._submit_discovery(
+			"tournament",
+			lambda discovery: discovery.get_tournament(tournament_id),
+			complete,
+		)
+
+	def submit_round_pgn(
+		self,
+		round_id: str,
+		complete: Callable[[tuple[BroadcastGame, ...] | None, Exception | None], None],
+	) -> Submission | None:
+		"""Load a completed round's games as a runtime task."""
+		return self._submit_discovery(
+			"round-pgn",
+			lambda discovery: discovery.get_round_pgn(round_id),
+			complete,
+		)
+
+	def submit_round_export(
+		self,
+		round_id: str,
+		destination: Path,
+		complete: Callable[[tuple[BroadcastGame, ...] | None, Exception | None], None],
+	) -> Submission | None:
+		"""Load a round's PGN and write it to ``destination`` as a runtime task."""
+		return self._submit_discovery(
+			"round-export",
+			lambda discovery: self._export_round(discovery, round_id, destination),
+			complete,
+		)
+
+	async def _export_round(
+		self,
+		discovery: AsyncBroadcastDiscoveryPort,
+		round_id: str,
+		destination: Path,
+	) -> tuple[BroadcastGame, ...]:
+		"""Fetch the round PGN on the loop and write it off the caller's thread.
+
+		The write is a bounded local file operation with no network, and it runs
+		on the loop's default executor: awaiting it here keeps the export inside
+		the coroutine that owns it, so cancelling the task abandons nothing that
+		is already half-written (`write_pgn_atomically` replaces the destination
+		only after the temporary file is complete).
+		"""
+		games = await discovery.get_round_pgn(round_id)
+		if not games:
+			raise ValueError("Lichess returned no PGN games for this round")
+		text = "\n\n".join(game.pgn.rstrip() for game in games) + "\n"
+		await asyncio.to_thread(write_pgn_atomically, Path(destination), text)
+		return games
+
+	def _submit_discovery(
+		self,
+		kind: str,
+		work: Callable[[AsyncBroadcastDiscoveryPort], Awaitable[_Result]],
+		complete: Callable[[_Result | None, Exception | None], None],
+	) -> Submission | None:
+		"""Submit one discovery read, or return None when the composition cannot."""
+		runtime = self._runtime
+		dispatch = self._dispatch
+		if runtime is None or dispatch is None:
+			return None
+		discovery = self.async_discovery()
+		if discovery is None:
+			return None
+		# One read in flight per kind: a newer request supersedes the older one,
+		# which is what the dialog's generation fences already assume.
+		self._cancel_pending(kind)
+
+		async def run() -> None:
+			try:
+				result = await work(discovery)
+			except asyncio.CancelledError:
+				raise
+			except Exception as error:  # noqa: BLE001 - the completion reports it
+				dispatch(lambda error=error: complete(None, error))
+				return
+			dispatch(lambda result=result: complete(result, None))
+
+		submission = runtime.submit_quietly(
+			run,
+			name=f"ChessBeaconBroadcastDiscovery:{kind}",
+			owner="application.broadcast_browser",
+		)
+		if submission is not None:
+			self._pending[kind] = submission
+		return submission
+
+	def _cancel_pending(self, kind: str | None = None) -> None:
+		"""Cancel the in-flight discovery read of one kind, or every kind."""
+		if kind is None:
+			pending = list(self._pending.values())
+			self._pending.clear()
+		else:
+			submission = self._pending.pop(kind, None)
+			pending = [submission] if submission is not None else []
+		for submission in pending:
+			submission.cancel()
 
 	def refresh_account(self) -> BroadcastAccountState:
 		if self._account_port is None:
@@ -365,6 +526,7 @@ class BroadcastBrowserController:
 		if self._state.closed:
 			return
 		self._cancel.set()
+		self._cancel_pending()
 		self._operations.close()
 		self._publish(replace(self._state, loading=False, closed=True))
 

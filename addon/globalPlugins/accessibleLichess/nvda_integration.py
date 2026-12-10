@@ -599,6 +599,12 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			def authenticated_discovery_factory(client, account_id):
 				return platform.broadcasts.make_discovery_port(client, account_id)
 
+			def async_discovery_factory(client, account_id):
+				# The coroutine client needs the token the signed-in account holds;
+				# without one (or without a runtime) the browser keeps the thread
+				# path, so this returning None is a supported answer.
+				return platform.async_broadcast_discovery(getattr(client, "token", None), account_id)
+
 			executor = ThreadBroadcastExecutor(lambda callback: wx.CallAfter(callback))
 
 			def load_confirmed_round(client, account_id, round_id):
@@ -622,6 +628,9 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 				account_port=account_port,
 				authenticated_discovery_factory=authenticated_discovery_factory,
 				round_session=round_session,
+				runtime=platform.runtime,
+				dispatch=lambda callback: wx.CallAfter(callback),
+				async_discovery_factory=async_discovery_factory,
 			)
 			cached_index = platform.broadcasts.official_index_snapshot()
 			if cached_index.has_value and cached_index.items:
