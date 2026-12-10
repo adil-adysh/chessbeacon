@@ -1,10 +1,15 @@
-"""Shared formatting for game clocks."""
+"""Shared formatting for game clocks across offline, online, spectator and broadcast sources."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 
-from ..application.clock_models import ClockFreshness, ClockReading, ClockState
+from ..application.clock_models import (
+	ClockFreshness,
+	ClockReading,
+	ClockSource,
+	ClockState,
+)
 
 __all__ = [
 	"ClockProjection",
@@ -21,7 +26,7 @@ class ClockProjection:
 
 
 def format_clock_seconds(seconds: float | None) -> str | None:
-	"""Format remaining seconds as h:mm:ss or m:ss, clamping negative server values to zero."""
+	"""Format remaining seconds as h:mm:ss or m:ss, clamping negative values to zero."""
 	if seconds is None:
 		return None
 	whole_seconds = max(0, int(seconds))
@@ -39,65 +44,116 @@ def format_clock_centiseconds(centiseconds: int | None) -> str | None:
 	return format_clock_seconds(centiseconds / 100)
 
 
-def project_clock_reading(reading: ClockReading | None, *, historical_move: int | None = None) -> ClockProjection:
+def _historical_spoken_label(reading: ClockReading | None, historical_move: int | None) -> str:
+	if reading is not None and reading.move_number is not None:
+		color = f", {reading.move_color.capitalize()}'s move" if reading.move_color else ""
+		return f"Clocks after move {reading.move_number}{color}"
+	ply = historical_move if historical_move is not None else (reading.history_ply if reading is not None else None)
+	if ply is not None and ply > 0:
+		move_num = (ply + 1) // 2
+		color = "White's move" if ply % 2 == 1 else "Black's move"
+		return f"Clocks after move {move_num}, {color}"
+	return "Historical clocks"
+
+
+def project_clock_reading(
+	reading: ClockReading | None,
+	*,
+	historical_move: int | None = None,
+	detailed: bool = False,
+) -> ClockProjection:
 	"""Create concise visual and spoken descriptions from one atomic reading."""
-	if reading is None or reading.white_ms is None and reading.black_ms is None:
-		return ClockProjection("Clock unavailable", "Clock information is unavailable.")
-	white_display = format_clock_seconds(reading.white_ms / 1000 if reading.white_ms is not None else None)
-	black_display = format_clock_seconds(reading.black_ms / 1000 if reading.black_ms is not None else None)
-	white_spoken = _spoken_duration(reading.white_ms)
-	black_spoken = _spoken_duration(reading.black_ms)
-	values = []
-	if white_display is not None:
-		values.append(f"White {white_display}")
-	if black_display is not None:
-		values.append(f"Black {black_display}")
-	spoken_values = []
-	if white_spoken is not None:
-		spoken_values.append(f"White, {white_spoken}")
-	if black_spoken is not None:
-		spoken_values.append(f"Black, {black_spoken}")
-	if historical_move is not None or reading.freshness is ClockFreshness.HISTORICAL:
+	if reading is None:
+		if historical_move is not None:
+			return ClockProjection(
+				"Historical clock unavailable",
+				"No clock was recorded at this position.",
+			)
+		return ClockProjection("Clock unavailable", "Clock information is not available yet.")
+
+	if reading.untimed:
+		return ClockProjection("No clock", "This game has no clock.")
+
+	if reading.white_ms is None and reading.black_ms is None:
+		if historical_move is not None or reading.freshness is ClockFreshness.HISTORICAL:
+			return ClockProjection(
+				"Historical clock unavailable",
+				"No clock was recorded at this position.",
+			)
+		return ClockProjection("Clock unavailable", "Clock information is not available yet.")
+
+	white_display = format_clock_seconds(reading.white_ms / 1000) if reading.white_ms is not None else "unavailable"
+	black_display = format_clock_seconds(reading.black_ms / 1000) if reading.black_ms is not None else "unavailable"
+	white_spoken = _spoken_duration(reading.white_ms) or "clock unavailable"
+	black_spoken = _spoken_duration(reading.black_ms) or "clock unavailable"
+
+	display_pair = f"White {white_display}, Black {black_display}"
+	spoken_pair = f"White, {white_spoken}. Black, {black_spoken}."
+
+	is_historical = historical_move is not None or reading.freshness is ClockFreshness.HISTORICAL
+	is_stale = reading.freshness is ClockFreshness.STALE or reading.state in {ClockState.STALE, ClockState.RECONNECTING}
+
+	if is_historical:
 		move = f" at move {historical_move}" if historical_move is not None else ""
-		prefix_display = "Historical clocks" + move
-		prefix_spoken = "Historical clocks" + move
-	elif reading.freshness is ClockFreshness.STALE or reading.state is ClockState.RECONNECTING:
-		prefix_display = "Stale clock readings"
-		prefix_spoken = "Connection lost. Last confirmed clock readings"
-	elif reading.freshness is ClockFreshness.RETAINED or reading.state is ClockState.WAITING:
-		prefix_display = "Last clock reading"
-		prefix_spoken = "Last available clock readings"
-	elif reading.freshness is ClockFreshness.ESTIMATED or reading.state is ClockState.ESTIMATED:
-		prefix_display = "Estimated clocks"
-		prefix_spoken = "Estimated clocks"
-	else:
-		prefix_display = "Server-synchronized clocks"
-		prefix_spoken = "Server-synchronized clocks"
-	display = f"{prefix_display}: " + ", ".join(values)
-	spoken = prefix_spoken + ": " + ". ".join(spoken_values)
-	if reading.active_color is not None and reading.state in {ClockState.RUNNING, ClockState.ESTIMATED, ClockState.STALE}:
-		spoken += f". {reading.active_color.capitalize()}'s clock is running."
-	elif reading.state is ClockState.PAUSED:
-		spoken += ". The clock is stopped."
+		display = f"Historical clocks{move}: {display_pair}"
+		spoken = f"{_historical_spoken_label(reading, historical_move)}. {spoken_pair}"
 	elif reading.state is ClockState.COMPLETED:
-		spoken += ". The game is complete and both clocks are stopped."
-	if reading.source.value == "publicSpectator":
+		display = f"Final recorded clocks: {display_pair}"
+		spoken = f"Final recorded clocks. {spoken_pair}"
+	elif is_stale:
+		display = f"Stale clock readings: {display_pair}"
+		spoken = f"Connection lost. Last confirmed clocks. {spoken_pair}"
+	elif reading.source is ClockSource.OFFICIAL_BROADCAST:
+		display = f"Estimated clocks: {display_pair}"
+		spoken = f"Estimated clocks. {spoken_pair}"
+		if reading.active_color is not None and reading.state in {ClockState.RUNNING, ClockState.ESTIMATED}:
+			spoken += f" {reading.active_color.capitalize()}'s clock is running."
+	elif reading.source in {ClockSource.PUBLIC_SPECTATOR, ClockSource.ARENA_SPECTATOR}:
+		display = f"Delayed clock readings: {display_pair}"
+		spoken = f"Delayed clock readings. {spoken_pair}"
+	elif reading.state is ClockState.PAUSED:
+		display = f"{display_pair}, paused"
+		if reading.source is ClockSource.OFFLINE_LOCAL:
+			spoken = f"Clock paused. {spoken_pair}"
+		else:
+			spoken = f"{spoken_pair} The clock is stopped."
+	elif reading.state is ClockState.RUNNING and reading.active_color is not None:
+		active_cap = reading.active_color.capitalize()
+		display = f"{display_pair}, {active_cap} running"
+		spoken = f"{spoken_pair} {active_cap}'s clock is running."
+	elif reading.freshness is ClockFreshness.ESTIMATED or reading.state is ClockState.ESTIMATED:
+		display = f"Estimated clocks: {display_pair}"
+		spoken = f"Estimated clocks. {spoken_pair}"
+	else:
+		display = f"Last clock reading: {display_pair}"
+		spoken = spoken_pair
+
+	if reading.source is ClockSource.PUBLIC_SPECTATOR:
 		display += " (delayed public stream)"
-		spoken += ". The public spectator stream is delayed; these are not exact live clocks."
+
+	if detailed:
+		age_s = round((reading.observation_age_ms or 0) / 1000.0, 1)
+		spoken += (
+			f" Source: {reading.source.value}. Freshness: {reading.freshness.value}. "
+			f"Age: {age_s:g} seconds."
+		)
 	return ClockProjection(display, spoken)
 
 
 def _spoken_duration(milliseconds: int | None) -> str | None:
 	if milliseconds is None:
 		return None
+	if 0 < milliseconds < 1000:
+		tenths = max(1, round(milliseconds / 100))
+		return f"{tenths / 10:.1f} seconds"
 	seconds = max(0, milliseconds // 1000)
 	hours, remainder = divmod(seconds, 3600)
-	minutes, seconds = divmod(remainder, 60)
+	minutes, secs = divmod(remainder, 60)
 	parts = []
 	if hours:
 		parts.append(f"{hours} hour" + ("s" if hours != 1 else ""))
 	if minutes:
 		parts.append(f"{minutes} minute" + ("s" if minutes != 1 else ""))
-	if seconds or not parts:
-		parts.append(f"{seconds} second" + ("s" if seconds != 1 else ""))
+	if secs or not parts:
+		parts.append(f"{secs} second" + ("s" if secs != 1 else ""))
 	return " ".join(parts)

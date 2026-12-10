@@ -126,7 +126,6 @@ from ..policies.service import (
 )
 from ..presentation.announcements import (
 	ClockWarningTracker,
-	format_clock_announcement,
 	format_game_status,
 	format_move_announcement,
 	format_online_move_catch_up,
@@ -1664,11 +1663,14 @@ class ChessDialog(wx.Dialog):
 			return self._navigate_pgn(forward=True)
 		if name == "move":
 			return self._execute_source_move(command)
-		if name == "announce_clock":
+		if name in {"announce_clock", "announce_live_clock"}:
 			self._announce_clock()
 			return True
-		if name == "announce_live_clock":
-			self._read_online_clock()
+		if name == "announce_clock_status":
+			self._announce_clock(detailed=True)
+			return True
+		if name == "announce_historical_clock":
+			self._announce_historical_clock()
 			return True
 		if name == "announce_last_move":
 			self._announce_last_move()
@@ -1702,21 +1704,28 @@ class ChessDialog(wx.Dialog):
 			return False
 		return False
 
-	def _announce_clock(self) -> None:
-		if self.controller.mode is AppMode.ONLINE_GAME and not self._online_source_follows_live():
+	def _current_clock_reading(self):
+		if self.controller.mode is AppMode.ONLINE_GAME and self._game_session is not None:
+			return self._game_session.clock.current_reading()
+		if self._game_session is not None and not self._offline_only and not self._review_only:
+			return self._game_session.clock.current_reading()
+		return self.session.clock_reading()
+
+	def _announce_clock(self, *, detailed: bool = False) -> None:
+		reading = self._current_clock_reading()
+		projection = project_clock_reading(reading, detailed=detailed)
+		self._announce(projection.spoken_text, kind=FeedbackKind.USER_QUERY)
+
+	def _announce_historical_clock(self) -> None:
+		if self.controller.mode is AppMode.ONLINE_GAME:
+			ply = self.controller.online_history_ply if hasattr(self.controller, "online_history_ply") else 0
 			self._announce(
-				"Clock history is unavailable for this reviewed online position. Use clock live for current clocks."
+				project_clock_reading(None, historical_move=ply).spoken_text,
+				kind=FeedbackKind.USER_QUERY,
 			)
 			return
-		if self._game_session is not None:
-			self._read_online_clock()
-			return
-		snapshot = self.session.snapshot
-		if snapshot.clock is None:
-			self._announce("Clock information is unavailable.", kind=FeedbackKind.USER_QUERY)
-			return
 		self._announce(
-			f"White {snapshot.clock.white_seconds:.0f} seconds. Black {snapshot.clock.black_seconds:.0f} seconds.",
+			project_clock_reading(None, historical_move=0).spoken_text,
 			kind=FeedbackKind.USER_QUERY,
 		)
 
@@ -2321,12 +2330,9 @@ class ChessDialog(wx.Dialog):
 			status="analysis board" if analysis_only else snapshot.status.value,
 			result=result,
 		))
-		if snapshot.clock is None:
-			self.clock_status.SetLabel("Clock off")
-		else:
-			side = snapshot.clock.active_side or snapshot.turn
-			remaining = snapshot.clock.white_seconds if side == "white" else snapshot.clock.black_seconds
-			self.clock_status.SetLabel(format_clock_announcement(side, remaining))
+		clock_label = project_clock_reading(self.session.clock_reading()).display_text
+		if self.clock_status.GetLabel() != clock_label:
+			self.clock_status.SetLabel(clock_label)
 
 	def _set_optional_game_control(self, control: wx.Window, visible: bool, fallback: wx.Window) -> None:
 		"""Hide irrelevant actions without stranding focus on a hidden control."""
@@ -2522,13 +2528,7 @@ class ChessDialog(wx.Dialog):
 		))
 
 	def _read_clock(self) -> None:
-		clock = self.session.snapshot.clock
-		if clock is None:
-			self._announce("No game clock is set.")
-			return
-		side = clock.active_side or self.session.snapshot.turn
-		seconds = clock.white_seconds if side == "white" else clock.black_seconds
-		self._announce(format_clock_announcement(side, seconds))
+		self._announce_clock()
 
 	def _new_game(self) -> None:
 		settings = self._collect_game_settings()
@@ -4622,13 +4622,7 @@ class ChessDialog(wx.Dialog):
 		return project_clock_reading(self._game_session.clock.current_reading()).display_text
 
 	def _read_online_clock(self) -> None:
-		if self._game_session is None:
-			self._announce("Clock information is unavailable.", kind=FeedbackKind.USER_QUERY)
-			return
-		self._announce(
-			project_clock_reading(self._game_session.clock.current_reading()).spoken_text,
-			kind=FeedbackKind.USER_QUERY,
-		)
+		self._announce_clock()
 
 	def _offer_draw(self) -> None:
 		if self._game_session is None:

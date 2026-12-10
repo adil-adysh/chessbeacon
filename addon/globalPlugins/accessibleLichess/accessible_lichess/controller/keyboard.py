@@ -34,7 +34,12 @@ class BoardKeyAction:
 		command = BoardCommand(self.name, self.argument)
 		if command.category in {CommandCategory.NAVIGATION, CommandCategory.ANALYSIS}:
 			return command
-		if command.kind is CommandKind.ANNOUNCE_CLOCK:
+		if command.kind in {
+			CommandKind.ANNOUNCE_CLOCK,
+			CommandKind.ANNOUNCE_LIVE_CLOCK,
+			CommandKind.ANNOUNCE_HISTORICAL_CLOCK,
+			CommandKind.ANNOUNCE_CLOCK_STATUS,
+		}:
 			return command
 		return None
 
@@ -60,8 +65,11 @@ def map_board_gesture(
 	):
 		return BoardKeyAction("toggle_engine_analysis")
 	if not board_focused:
-		if engine_controls_focused and key == "L" and not (gesture.shift or gesture.control or gesture.alt):
-			return BoardKeyAction("toggle_engine_analysis")
+		if engine_controls_focused and not (gesture.shift or gesture.control or gesture.alt):
+			if key == "L":
+				return BoardKeyAction("toggle_engine_analysis")
+			if key == "T":
+				return BoardKeyAction("announce_clock")
 		return None
 	if spectator_mode and not gesture.shift and not gesture.control and not gesture.alt:
 		if key == "HOME":

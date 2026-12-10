@@ -8,6 +8,13 @@ from dataclasses import dataclass, replace
 
 import chess
 
+from ..application.clock_models import (
+	ClockAuthority,
+	ClockFreshness,
+	ClockReading,
+	ClockSource,
+	ClockState,
+)
 from ..chess_core.board import BoardState, MoveRecord, record_move
 from ..offline.clock import GameClock
 from ..offline.game_settings import GameSettings, OpponentKind
@@ -198,11 +205,20 @@ class OfflineGameSession:
 					expected_actor = self._role_for_color(self._side(self._board.board.turn)).kind
 					if actor is not expected_actor:
 						raise ValueError("It is not this player's turn.")
-					self._undo_stack.append((self._board.board.copy(stack=True), self._clock.snapshot() if self._clock else None))
+					# Validate legality before touching the clock so invalid moves never switch turns.
+					self._board.board.parse_uci(uci)
+					undo_clock = self._clock.snapshot() if self._clock else None
+					if self._clock is not None:
+						next_side = "black" if self._board.board.turn else "white"
+						if not self._clock.switch_turn(next_side):
+							self._expire_flagfall(events)
+							events.append(MoveRejected(self._session_id, self._revision, request_id, "The game ended on time."))
+							self._publish(events)
+							return request_id
+					self._undo_stack.append((self._board.board.copy(stack=True), undo_clock))
 					move = self._board.push_uci(uci)
 					events.append(MoveAccepted(self._session_id, self._revision + 1, request_id, move))
 					if self._clock is not None:
-						self._clock.switch_turn(self._side(self._board.board.turn))
 						self._clock_history.append(self._clock.snapshot())
 					else:
 						self._clock_history.append(None)
@@ -272,6 +288,28 @@ class OfflineGameSession:
 				PositionChanged(self._session_id, self._revision, self._snapshot()),
 			]
 			self._publish(events)
+
+	def clock_reading(self) -> ClockReading:
+		with self._lock:
+			if self._clock is None:
+				return ClockReading(
+					game_id=self._session_id,
+					white_ms=None,
+					black_ms=None,
+					active_color=None,
+					state=ClockState.UNAVAILABLE,
+					freshness=ClockFreshness.UNAVAILABLE,
+					source=ClockSource.OFFLINE_LOCAL,
+					measurement_id=f"{self._session_id}:untimed",
+					received_at=0.0,
+					precision_ms=1,
+					authority=ClockAuthority.NONE,
+					untimed=True,
+				)
+			return self._clock.reading(
+				game_id=self._session_id,
+				completed=self._status is not SessionStatus.ACTIVE and self._status is not SessionStatus.PAUSED,
+			)
 
 	def poll_clock(self) -> None:
 		with self._lock:

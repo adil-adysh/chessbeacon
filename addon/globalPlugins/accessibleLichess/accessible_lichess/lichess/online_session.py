@@ -11,7 +11,7 @@ from urllib.parse import quote
 
 import chess
 
-from ..application.clock_models import ClockMeasurement, ClockSource
+from ..application.clock_models import ClockFreshness, ClockMeasurement, ClockSource, ClockState
 from ..application.synchronized_clock import SynchronizedClock
 from ..policies.capabilities import Capability, GameContext, PolicyAction
 from ..policies.service import PolicyRequest, PolicyService
@@ -151,7 +151,16 @@ class OnlineClock:
 			raise ValueError("invalid server clock values")
 		with self._lock:
 			self._revision += 1
-			measurement_id = f"{white_ms}:{black_ms}:{turn}:{int(running)}"
+			current = self._synchronized.reading()
+			was_stale = current is not None and (
+				current.freshness in {ClockFreshness.STALE, ClockFreshness.RETAINED}
+				or current.state in {ClockState.STALE, ClockState.RECONNECTING}
+			)
+			measurement_id = (
+				f"recover:{self._revision}:{white_ms}:{black_ms}:{turn}:{int(running)}"
+				if was_stale
+				else f"{white_ms}:{black_ms}:{turn}:{int(running)}"
+			)
 			measurement = ClockMeasurement(
 				game_id="online-game",
 				white_ms=white_ms,
@@ -199,6 +208,9 @@ class OnlineClock:
 
 	def mark_error(self) -> None:
 		self._synchronized.mark_disconnected()
+
+	def mark_stale(self) -> None:
+		self._synchronized.mark_stale()
 
 	def finish(self) -> None:
 		self._synchronized.finish()
@@ -672,8 +684,12 @@ class OnlineGameSession:
 				running=clock_running,
 				received_at=received_at,
 			)
+			if not clock_running:
+				self._clock.finish()
 		elif snapshot.status != "started":
 			self._clock.finish()
+		else:
+			self._clock.mark_stale()
 		if self._pending and self._pending.state in {
 			MoveSubmissionState.SUBMITTING,
 			MoveSubmissionState.PENDING_CONFIRMATION,
