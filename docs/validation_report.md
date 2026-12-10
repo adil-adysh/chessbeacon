@@ -21,7 +21,7 @@ on Windows 11 (`feat/redb-persistent-storage`).
 
 | Command | Result |
 | --- | --- |
-| `python -m pytest` | **1735 passed, 6 skipped** (3 skipped are opt-in live network tests) |
+| `python -m pytest` | **1740 passed, 6 skipped** (3 skipped are opt-in live network tests) |
 | `$env:CHESSBEACON_LIVE_LICHESS_TESTS="1"; python -m pytest tests/integration/test_async_lichess_live.py` | **3 passed** against lichess.org over TLS |
 | `python -m ruff check addon/globalPlugins/accessibleLichess tests scripts` | clean |
 | `python -m pyright <new async modules>` | 0 errors, 0 warnings |
@@ -81,8 +81,9 @@ traffic. Those require the installed build.
 | `tests/unit/test_lichess_games.py` (4) | ongoing-games parsing (shared parser), malformed entries rejected, and the coroutine client: scheduled through the gateway with `nb` params and the account partition, never deduplicated |
 | `tests/unit/test_arena_repository_async.py` (7) | the public Arena index on the runtime: a refresh publishes and persists the *current* `ArenaTournament` payload, a restored dataset round-trips through that same shape, an old payload shape restores as empty rather than failing, a failure keeps the rows without a second write, a superseded refresh cannot publish or persist, `close()` cancels, and a runtime-less repository keeps the executor path |
 | `tests/unit/test_completed_games_repository_async.py` (13) | the persistent completed-game history on the runtime against a **real** `redb` store: a batch refresh persists and publishes from a runtime task (token/account reached the factory), a full first page is published as `partial` rather than `complete`, the next batch uses the persisted boundary as its `since` window, older pages use the `until` window and mark exhaustion, the account/session fence is asked between streamed rows, a superseded batch cannot publish its rows, a failure keeps the previous rows and records the error, `close()` cancels an in-flight batch and withdraws "refreshing", a `GAME_FINISH` event inserts one game, a failed game-finish lookup falls back to a recent refresh, and a runtime-less repository keeps the thread path |
+| `tests/unit/test_my_games_controller_async.py` (5) | My Games opens a PGN as a runtime task: the blocking method is never used, a cached game opens with no task, a failure reaches the error callback and clears the notice, `close()` cancels an in-flight download, and a runtime-less controller still uses the executor contract |
 | `tests/unit/test_game_export_repository_async.py` (8) | the on-demand PGN export on the runtime: a download persists and the next read is served from cache without a request, a cached game needs no request at all, `force_refresh` bypasses the cache, a signed-out export uses the public client (no borrowed token), an empty export and an invalid PGN are rejected without persisting, cancelling the task abandons the download and persists nothing, and a runtime-less repository keeps the synchronous path |
-| Full suite | 1735 passed, 6 skipped |
+| Full suite | 1740 passed, 6 skipped |
 
 ## 5. Runtime evidence inside NVDA
 

@@ -79,8 +79,13 @@ Migrated and verified:
   a long game cannot delay other tasks. The dialog's admission slot is released
   from the task's own `finally`, and `_shutdown_online` cancels whatever is still
   tracked, so closing the dialog cancels its export instead of leaving a reader
-  behind. `My Games` and *save PGN* still use the synchronous repository method
-  (see §0) because their consumers are still worker-thread call sites.
+  behind. `My Games` uses the same coroutine path through
+  `MyGamesController(..., runtime=..., dispatch=...)`: the controller awaits
+  `fetch_pgn_async` on the runtime and marshals the completion with the injected
+  dispatch (`wx.CallAfter`), cancelling any download still in flight in its own
+  `close()`. Only *save PGN* keeps the worker path — it is a bounded local file
+  write in the same action, which §28 allows — and the executor remains as the
+  controller's fallback for a runtime-less composition.
 * defects found while migrating those two repositories, fixed in the same
   commits rather than deferred:
   * a forced `refresh_recent` that arrived while a batch was in flight was
@@ -113,11 +118,10 @@ Still to migrate (see §3 for the per-site table):
   synchronous method whose caller is still an executor worker, so they move to
   `AsyncLichessApiGateway.execute` together with their repository/sync scopes;
 * `lichess/sync_service.py` orchestration, and the session close paths;
-* `GameExportRepository` for the remaining two consumers: `My Games` needs
-  `MyGamesController.open_game_pgn`'s `submit(work, done)` contract to become an
-  async submission with a UI-thread completion, and *save PGN* uses the generic
-  `_run_online_action` worker; both still call the synchronous method. The
-  repository already exposes the coroutine path they will use, and
+* `GameExportRepository` for the remaining consumer: *save PGN* still calls the
+  synchronous method from the dialog's generic `_run_online_action` worker, where
+  the download and the local file write are one bounded action. The
+  `My Games` and online-import downloads already use the coroutine path;
   `BroadcastRepository` (persistent and shared with the broadcast browser's
   discovery port) is the last migrating repository;
 * `engine/service.py`, `engine/exploration.py` (executor + timers) and
@@ -185,7 +189,7 @@ wx.CallAfter(apply_snapshot) <--publish-- immutable snapshot / event
 | `lichess/repositories.py::ActiveGamesRepository` | authoritative `/api/account/playing` reconciliation | daemon worker per refresh via `executor` | runtime task via `ActiveGamesRepository(runtime=..., async_api_factory=...)`; `_complete_refresh` keeps the policy reconcile, the generation/session fence and the publish in one place, and the protected-marker write is awaited with `asyncio.to_thread` instead of running on the loop | `submission.cancel()` from `close()`, or account/generation fencing | a cancelled refresh keeps the rows and clears `refresh_in_progress`; the marker write is short and bounded by the default executor's shutdown wait |
 | `lichess/repositories.py::ArenaRepository` | public Arena tournament index (persistent) | daemon worker per refresh via `executor` | runtime task via `ArenaRepository(runtime=..., async_client_factory=...)`; the fetch is `AsyncLichessTournamentClient.current_tournaments` on the loop, and the completion (dataset write + snapshot) runs with `asyncio.to_thread` so the native write stays off the loop. The persisted payload now matches `ArenaTournament`, so write and restore agree | `submission.cancel()` from `close()` | a cancelled refresh keeps the rows; the dataset write is short and bounded by the default executor's shutdown wait |
 | `lichess/repositories.py::CompletedGamesRepository` | persistent, account-isolated completed-game history (recent + older pages, and one `GAME_FINISH` insert) | daemon worker per batch via `executor`; blocking NDJSON read with a `threading.Event` cancel token | runtime task via `CompletedGamesRepository(runtime=..., async_history_factory=...)`. The batch is read by `AsyncLichessGameHistory.iter_user_game_summaries` on the loop (streamed through `aclosing`, fenced between rows by `should_stop`), the `GAME_FINISH` lookup by `fetch_game_summary`; the cursor read, the rows/cursor write and the finish insert are short redb calls awaited with `asyncio.to_thread`. `_sync_window`/`_apply_batch`/`_apply_finished_game` are shared with the thread path, so the incremental boundary and the generation fence exist once | `submission.cancel()` from `close()`; a cancelled batch calls `_abandon_batch` (clears "refreshing", persists nothing, keeps the previous rows and cursor) and re-raises | the batch never blocks the loop; the native writes are short and bounded by the default executor's shutdown wait |
-| `lichess/repositories.py::GameExportRepository` | one completed-game PGN export (persistent + memory cache) | daemon worker thread per download via the dialog's `_start_online_worker` | runtime task via `GameExportRepository(runtime=..., async_client_factory=...)`: the download is `AsyncLichessGameExport.fetch_pgn` on the loop (public fetches use the unauthenticated client, authenticated ones the token client; single-flight enabled), and `_commit_download` validates and persists through `asyncio.to_thread`. The dialog tracks the submission, releases its admission slot from the task's `finally`, and `_shutdown_online` cancels it | `submission.cancel()` at dialog close | the response closes inside the cancelled coroutine; the native write is short and bounded by the default executor's shutdown wait; the thread path remains for `My Games`/save-PGN and for a platform without a runtime |
+| `lichess/repositories.py::GameExportRepository` | one completed-game PGN export (persistent + memory cache) | daemon worker thread per download via the dialog's `_start_online_worker`, and another per `My Games` download via `MyGamesController`'s executor | runtime task via `GameExportRepository(runtime=..., async_client_factory=...)`: the download is `AsyncLichessGameExport.fetch_pgn` on the loop (public fetches use the unauthenticated client, authenticated ones the token client; single-flight enabled), and `_commit_download` validates and persists through `asyncio.to_thread`. The online dialog tracks its submission, releases its admission slot from the task's `finally`, and `_shutdown_online` cancels it; `MyGamesController` submits through `fetch_pgn_async`, marshals the result with its injected dispatch and cancels in-flight downloads in `close()` | `submission.cancel()` at dialog close / controller close | the response closes inside the cancelled coroutine; the native write is short and bounded by the default executor's shutdown wait; the thread path remains for *save PGN* and for a platform without a runtime |
 | `lichess/gateway.py::LichessApiGateway` | finite-request scheduler: priorities, single-flight reads, 429 cooldown | one scheduler thread + `threading.Condition` + per-waiter events | `lichess/async_gateway.AsyncLichessApiGateway`: one supervisor runtime task owning a bounded `asyncio.PriorityQueue` and `max_concurrent_finite` worker coroutines; same metrics, priority upgrade when a reader joins a queued call, fail-fast 429, and cancelling the last waiter cancels the work. Created by `LichessPlatform` with the runtime and registered as a shutdown hook after the HTTP clients, so it stops first. The Arena index is the first caller; the remaining thread-gateway call sites are listed in §0 | task cancel through `close()`/`aclose()` | queued work fails fast; the scheduler task is awaited within the runtime deadline |
 
 ### Still to migrate (tracked)

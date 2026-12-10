@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from threading import RLock
@@ -23,6 +24,7 @@ from .lichess_platform import (
 	validate_completed_game_id,
 )
 from .operations import OperationCoordinator, OperationKind
+from .runtime import ApplicationRuntime, Submission
 
 
 class BackgroundExecutor(Protocol):
@@ -66,12 +68,21 @@ class MyGamesController:
 		game_exports: GameExportRepositoryPort,
 		operations: OperationCoordinator,
 		executor: BackgroundExecutor,
+		*,
+		runtime: ApplicationRuntime | None = None,
+		dispatch: Callable[[Callable[[], None]], None] | None = None,
 	) -> None:
 		self._account_port = account_port
 		self._completed_games = completed_games
 		self._game_exports = game_exports
 		self._operations = operations
 		self._executor = executor
+		# A download is a runtime task when the composition root has one; the
+		# executor stays as the fallback so this controller keeps working in a
+		# runtime-less composition (and in the headless tests).
+		self._runtime = runtime
+		self._dispatch = dispatch
+		self._submissions: set[Submission] = set()
 		self._lock = RLock()
 		self._listeners: list[Callable[[MyGamesState], None]] = []
 		self._state = MyGamesState(account=account_port.state())
@@ -191,20 +202,109 @@ class MyGamesController:
 			)
 
 		def done(result: object | None, error: Exception | None) -> None:
-			with self._lock:
-				closed = self._state.closed
-				if not closed and self._state.opening_game_id == cleaned_id:
-					self._publish_locked(replace(self._state, opening_game_id=None, status_notice=None))
-			if closed or not self._operations.is_valid(ticket):
-				return
-			if error is not None or not isinstance(result, str):
-				self._operations.fail(ticket)
-				on_error(cleaned_id, str(error) if error is not None else "Invalid game PGN response.")
-				return
-			self._operations.complete(ticket)
-			on_loaded(cleaned_id, result)
+			self._finish_open_game(
+				ticket,
+				cleaned_id,
+				result if isinstance(result, str) else None,
+				error,
+				on_loaded,
+				on_error,
+			)
 
+		if (
+			self._runtime is not None
+			and self._dispatch is not None
+			and self._game_exports.supports_async
+			and self._submit_download(ticket, cleaned_id, account_id, force_refresh, on_loaded, on_error)
+		):
+			return
 		self._executor.submit(work, done)
+
+	def _submit_download(
+		self,
+		ticket,
+		game_id: str,
+		account_id: str | None,
+		force_refresh: bool,
+		on_loaded: Callable[[str, str], None],
+		on_error: Callable[[str, str], None],
+	) -> bool:
+		"""Download one PGN as a runtime task; return False if none could start."""
+		runtime = self._runtime
+		dispatch = self._dispatch
+		if runtime is None or dispatch is None:
+			return False
+		holder: list[Submission] = []
+
+		async def run() -> None:
+			try:
+				pgn = await self._game_exports.fetch_pgn_async(
+					game_id,
+					account_id=account_id,
+					force_refresh=force_refresh,
+					priority=RequestPriority.FOREGROUND,
+				)
+			except asyncio.CancelledError:
+				raise
+			except Exception as error:  # noqa: BLE001 - boundary returns all task failures
+				# Application boundary: report every failure through the documented
+				# callback instead of leaving the operation ticket in flight.
+				dispatch(
+					lambda error=error: self._finish_open_game(
+						ticket, game_id, None, error, on_loaded, on_error
+					)
+				)
+			else:
+				dispatch(
+					lambda pgn=pgn: self._finish_open_game(
+						ticket, game_id, pgn, None, on_loaded, on_error
+					)
+				)
+			finally:
+				submission = holder[0] if holder else None
+				if submission is not None:
+					with self._lock:
+						self._submissions.discard(submission)
+
+		submission = runtime.submit_quietly(
+			run,
+			name="ChessBeaconMyGamesDownload",
+			owner="application.my_games",
+		)
+		if submission is None:
+			return False
+		holder.append(submission)
+		with self._lock:
+			if self._state.closed:
+				submission.cancel()
+				return True
+			# Keep the tracked set bounded by dropping finished downloads.
+			self._submissions = {item for item in self._submissions if not item.done}
+			self._submissions.add(submission)
+		return True
+
+	def _finish_open_game(
+		self,
+		ticket,
+		game_id: str,
+		pgn: str | None,
+		error: Exception | None,
+		on_loaded: Callable[[str, str], None],
+		on_error: Callable[[str, str], None],
+	) -> None:
+		"""Apply one download outcome on the UI thread."""
+		with self._lock:
+			closed = self._state.closed
+			if not closed and self._state.opening_game_id == game_id:
+				self._publish_locked(replace(self._state, opening_game_id=None, status_notice=None))
+		if closed or not self._operations.is_valid(ticket):
+			return
+		if error is not None or pgn is None:
+			self._operations.fail(ticket)
+			on_error(game_id, str(error) if error is not None else "Invalid game PGN response.")
+			return
+		self._operations.complete(ticket)
+		on_loaded(game_id, pgn)
 
 	def search_completeness_message(self) -> str:
 		"""Explain clearly whether the current view reflects a subset of downloaded games."""
@@ -252,7 +352,12 @@ class MyGamesController:
 			self._unsub_account()
 			self._unsub_games()
 			self._operations.close()
+			pending = tuple(self._submissions)
+			self._submissions.clear()
 			self._publish_locked(replace(self._state, closed=True, refresh_in_progress=False, loading_older=False))
+		# Closing the activity cancels its downloads instead of leaving them running.
+		for submission in pending:
+			submission.cancel()
 
 	def _on_account_changed(self, account: AccountStateSnapshot) -> None:
 		with self._lock:

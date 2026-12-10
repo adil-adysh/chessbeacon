@@ -496,6 +496,8 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 				platform.game_exports,
 				OperationCoordinator("my-games"),
 				ThreadBroadcastExecutor(lambda callback: wx.CallAfter(callback)),
+				runtime=platform.runtime,
+				dispatch=lambda callback: wx.CallAfter(callback),
 			)
 
 			def open_game_for_review(_game_id: str, pgn_text: str) -> None:

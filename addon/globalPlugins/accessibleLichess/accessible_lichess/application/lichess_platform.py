@@ -320,11 +320,28 @@ class CompletedGamesRepositoryPort(Protocol):
 
 
 class GameExportRepositoryPort(Protocol):
-	"""Repository contract for validated completed-game PGN caching."""
+	"""Repository contract for validated completed-game PGN caching.
+
+	Both execution models are declared because the composition root decides which
+	one exists: a platform with a runtime offers the coroutine download, and a
+	platform without one keeps the synchronous method.
+	"""
+
+	@property
+	def supports_async(self) -> bool: ...
 
 	def get_cached_pgn(self, game_id: str, *, account_id: str | None = None) -> str | None: ...
 
 	def fetch_pgn(
+		self,
+		game_id: str,
+		*,
+		account_id: str | None = None,
+		force_refresh: bool = False,
+		priority: RequestPriority = RequestPriority.FOREGROUND,
+	) -> str: ...
+
+	async def fetch_pgn_async(
 		self,
 		game_id: str,
 		*,
