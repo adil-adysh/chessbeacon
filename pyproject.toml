@@ -21,7 +21,17 @@ testpaths = ["tests"]
 line-length = 110
 target-version = "py311"
 builtins = ["_"]
-extend-exclude = ["addon/globalPlugins/accessibleLichess/vendor/chess"]
+extend-exclude = [
+	"addon/globalPlugins/accessibleLichess/vendor/chess",
+	"addon/globalPlugins/accessibleLichess/vendor/redb",
+	"addon/globalPlugins/accessibleLichess/vendor/pytz",
+	# Vendored third-party asynchronous stack (see scripts/vendor_async_dependencies.py).
+	"addon/globalPlugins/accessibleLichess/vendor/httpx",
+	"addon/globalPlugins/accessibleLichess/vendor/httpcore",
+	"addon/globalPlugins/accessibleLichess/vendor/h11",
+	"addon/globalPlugins/accessibleLichess/vendor/anyio",
+	"addon/globalPlugins/accessibleLichess/vendor/sniffio",
+]
 
 [tool.ruff.format]
 indent-style = "tab"
@@ -34,6 +44,8 @@ ignore = ["W191"]
 "addon/globalPlugins/accessibleLichess/**/*.py" = ["N999"]
 # Malformed server payloads are protocol/value errors, not caller type errors.
 "addon/globalPlugins/accessibleLichess/accessible_lichess/lichess/client.py" = ["TRY004"]
+"addon/globalPlugins/accessibleLichess/accessible_lichess/lichess/async_client.py" = ["TRY004"]
+"addon/globalPlugins/accessibleLichess/accessible_lichess/lichess/async_streams.py" = ["TRY004"]
 # Malformed data received from Lichess is consistently reported as a protocol/value error.
 "addon/globalPlugins/accessibleLichess/accessible_lichess/lichess/challenges.py" = ["TRY004"]
 "addon/globalPlugins/accessibleLichess/accessible_lichess/lichess/games.py" = ["TRY004"]
@@ -49,3 +61,5 @@ ignore = ["W191"]
 pythonPlatform = "Windows"
 typeCheckingMode = "basic"
 extraPaths = ["addon", "addon/globalPlugins/accessibleLichess/vendor"]
+# Vendored third-party code is pinned and verified by hash; it is not our code to fix.
+exclude = ["addon/globalPlugins/accessibleLichess/vendor"]

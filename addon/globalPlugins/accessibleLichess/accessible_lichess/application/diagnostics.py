@@ -21,6 +21,15 @@ class DiagnosticKind(str, Enum):
 	STALE_RESULT_REJECTED = "stale_result_rejected"
 	ANALYSIS_MANAGER_CLOSED = "analysis_manager_closed"
 	ADDON_SHUTDOWN = "addon_shutdown"
+	RUNTIME_STARTED = "runtime_started"
+	RUNTIME_SHUTDOWN_STARTED = "runtime_shutdown_started"
+	RUNTIME_SHUTDOWN = "runtime_shutdown"
+	TASK_CANCEL_REQUESTED = "task_cancel_requested"
+	TASK_CANCELLED = "task_cancelled"
+	TASK_FAILED = "task_failed"
+	BLOCKING_WORKER_STARTED = "blocking_worker_started"
+	BLOCKING_WORKER_TERMINATED = "blocking_worker_terminated"
+	BLOCKING_WORKER_SHUTDOWN_INCOMPLETE = "blocking_worker_shutdown_incomplete"
 
 
 @dataclass(frozen=True)

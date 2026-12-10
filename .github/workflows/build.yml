@@ -48,6 +48,10 @@ jobs:
           } else {
             python scripts/check_architecture.py
           }
+      - name: Verify vendored dependencies and NVDA runtime compatibility
+        run: |
+          python scripts/vendor_dependencies.py
+          python scripts/check_nvda_runtime_compatibility.py
       - name: Type-check application contracts
         run: python -m pyright addon/globalPlugins/accessibleLichess/accessible_lichess/application
       - name: Build NVDA add-on

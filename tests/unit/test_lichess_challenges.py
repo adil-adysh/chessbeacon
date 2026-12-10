@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 from globalPlugins.accessibleLichess.accessible_lichess.lichess.challenges import (
+	AsyncLichessChallenges,
 	ChallengeLists,
 	LichessChallenges,
 )
@@ -84,3 +87,42 @@ def test_challenge_list_cache_expires_and_successful_mutations_invalidate() -> N
 	challenges.accept("incoming-1")
 	challenges.list_challenges()
 	assert len(api.calls) == 4
+
+
+class FakeAsyncAPI:
+	def __init__(self, payload=None):
+		self.calls = []
+		self.payload = payload or {
+			"in": [{"id": "incoming-1", "status": "created", "challenger": {"name": "Opponent"}}],
+			"out": [],
+		}
+
+	async def get_json(self, path):
+		self.calls.append(path)
+		return self.payload
+
+
+class RecordingAsyncGateway:
+	def __init__(self):
+		self.identities = []
+
+	async def execute(self, identity, work, *, priority=None):
+		self.identities.append(identity)
+		return await work()
+
+
+def test_async_challenge_list_parses_schedules_and_reuses_the_cache() -> None:
+	api = FakeAsyncAPI()
+	gateway = RecordingAsyncGateway()
+	challenges = AsyncLichessChallenges(api, account_id="me", gateway=gateway)
+
+	result = asyncio.run(challenges.list_challenges())
+	assert isinstance(result, ChallengeLists)
+	assert result.incoming[0].id == "incoming-1"
+	assert gateway.identities[0].endpoint == "/api/challenge"
+	assert gateway.identities[0].account_partition == "me"
+
+	again = asyncio.run(challenges.list_challenges())
+	assert again is result
+	assert len(api.calls) == 1
+	assert len(gateway.identities) == 1

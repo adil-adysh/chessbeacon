@@ -1,6 +1,7 @@
 from pathlib import Path
 
 from scripts.check_architecture import (
+	check_concurrency_boundaries,
 	check_package_identity,
 	check_source_boundaries,
 	check_vendor_paths,
@@ -235,3 +236,105 @@ def test_addon_package_and_metadata_identity_are_preserved(tmp_path) -> None:
 	violations = check_package_identity(tmp_path)
 	assert len(violations) == 1
 	assert violations[0].code == "addon-identity"
+
+
+def test_only_the_owned_runtime_module_may_create_or_run_an_event_loop() -> None:
+	violations = check_concurrency_boundaries(
+		{
+			f"{PACKAGE}/ui/workspace_dialog.py": (
+				"import asyncio\n\n"
+				"def open_board():\n"
+				"    asyncio.run(coro())\n"
+			),
+			f"{PACKAGE}/lichess/gateway.py": (
+				"def serve(loop):\n"
+				"    loop.run_forever()\n"
+			),
+			f"{PACKAGE}/application/runtime.py": (
+				"import asyncio\n\n"
+				"def start():\n"
+				"    loop = asyncio.new_event_loop()\n"
+				"    loop.run_forever()\n"
+			),
+		}
+	)
+
+	assert [violation.code for violation in violations if violation.code == "event-loop-ownership"] == [
+		"event-loop-ownership",
+		"event-loop-ownership",
+	]
+	assert all(
+		violation.path.endswith(("workspace_dialog.py", "gateway.py"))
+		for violation in violations
+		if violation.code == "event-loop-ownership"
+	)
+
+
+def test_raw_thread_creation_above_the_budget_is_rejected() -> None:
+	over_budget = "import threading\n" + "".join(
+		f"threading.Thread(target=work, name='t{index}')\n" for index in range(15)
+	)
+	at_budget = "import threading\n" + "".join(
+		f"threading.Thread(target=work, name='t{index}')\n" for index in range(1)
+	)
+	sources = {
+		f"{PACKAGE}/ui/workspace_dialog.py": over_budget,
+		f"{PACKAGE}/ui/main_thread_watchdog.py": at_budget,
+		f"{PACKAGE}/application/new_service.py": "import threading\nthreading.Thread(target=work)\n",
+	}
+	violations = check_concurrency_boundaries(sources)
+
+	codes = {(violation.code, violation.path.rsplit("/", 1)[-1]) for violation in violations}
+	assert ("raw-thread-budget", "workspace_dialog.py") in codes
+	assert ("raw-thread-budget", "new_service.py") in codes
+	assert ("raw-thread-budget", "main_thread_watchdog.py") not in codes
+
+
+def test_to_thread_use_above_the_budget_is_rejected() -> None:
+	from scripts.check_architecture import _TO_THREAD_BUDGET
+
+	assert _TO_THREAD_BUDGET == {
+		"accessible_lichess/application/blocking.py": 1,
+		"accessible_lichess/application/broadcast_browser.py": 1,
+		"accessible_lichess/lichess/repositories.py": 1,
+	}, "only the blocking fallback and the two bounded PGN file writes may use to_thread"
+	at_budget = "import asyncio\nasync def call():\n    await asyncio.to_thread(work)\n"
+	over_budget = at_budget + "async def extra():\n    await asyncio.to_thread(work)\n"
+	sources = {
+		f"{PACKAGE}/application/blocking.py": at_budget,
+		f"{PACKAGE}/application/broadcast_browser.py": at_budget,
+		f"{PACKAGE}/lichess/repositories.py": at_budget,
+		f"{PACKAGE}/lichess/new_service.py": at_budget,
+	}
+	violations = check_concurrency_boundaries(sources)
+
+	codes = {(violation.code, violation.path.rsplit("/", 1)[-1]) for violation in violations}
+	assert ("to-thread-budget", "new_service.py") in codes
+	assert ("to-thread-budget", "blocking.py") not in codes
+	assert ("to-thread-budget", "broadcast_browser.py") not in codes
+	assert ("to-thread-budget", "repositories.py") not in codes
+
+	for allowed in ("application/blocking.py", "application/broadcast_browser.py",
+			"lichess/repositories.py"):
+		over = check_concurrency_boundaries({f"{PACKAGE}/{allowed}": over_budget})
+		assert any(violation.code == "to-thread-budget" for violation in over), allowed
+
+
+def test_new_thread_pool_executors_are_rejected() -> None:
+	engine_source = (
+		"from concurrent.futures import ThreadPoolExecutor\n"
+		"executor = ThreadPoolExecutor(max_workers=1)\n"
+	)
+	new_pool = (
+		"import concurrent.futures\n"
+		"pool = concurrent.futures.ThreadPoolExecutor(max_workers=4)\n"
+	)
+	violations = check_concurrency_boundaries(
+		{
+			f"{PACKAGE}/engine/service.py": engine_source,
+			f"{PACKAGE}/lichess/new_service.py": new_pool,
+		}
+	)
+	codes = {(violation.code, violation.path.rsplit("/", 1)[-1]) for violation in violations}
+	assert ("thread-pool-budget", "new_service.py") in codes
+	assert ("thread-pool-budget", "service.py") not in codes

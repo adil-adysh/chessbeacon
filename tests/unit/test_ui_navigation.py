@@ -333,9 +333,11 @@ def test_main_menu_exposes_a_tournament_watching_destination() -> None:
 		Activity.CONTINUE_GAME,
 		Activity.OFFLINE,
 		Activity.ONLINE,
+		Activity.MY_GAMES,
 		Activity.WATCH_LIVE,
 		Activity.OFFICIAL_BROADCASTS,
 		Activity.REVIEW_ANALYZE,
+		Activity.LICHESS_ACCOUNT,
 		Activity.SETTINGS,
 		Activity.HELP,
 	]
@@ -349,14 +351,16 @@ def test_menu_list_item_names_include_a_concise_purpose_once() -> None:
 	labels = menu_accessible_labels()
 
 	assert labels[1] == "New offline game — Choose settings and start a local chess game"
-	assert labels[2] == "Play online — Manage Lichess games, challenges, and account"
-	assert len(labels) == len(set(labels)) == 8
+	assert labels[2] == "Play online — Manage active Lichess games and challenges"
+	assert labels[3] == "My games — Browse, filter, and review your Lichess games"
+	assert labels[7] == "Lichess account — Sign in, view account status, or sign out"
+	assert len(labels) == len(set(labels)) == 10
 
 
 def test_account_status_shows_username_or_signed_out_state_without_secrets() -> None:
-	assert account_status_label(None) == "Lichess: Not connected. Connect or sign in from Play Online."
+	assert account_status_label(None) == "Lichess: Not connected. Open Lichess Account to sign in."
 	assert account_status_label("ChessFriend") == (
-		"Lichess: Connected as ChessFriend. Manage sign-out in Play Online."
+		"Lichess: Connected as ChessFriend. Manage sign-out in Lichess Account."
 	)
 
 

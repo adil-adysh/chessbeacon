@@ -2764,3 +2764,138 @@ def test_watch_dialog_batches_midgame_stream_burst_into_single_announcement() ->
 	assert "Game loaded." in spoken[0]
 	assert dlg.cursor.view.history_available is True
 	assert dlg.cursor.view.ply == 23
+
+def test_save_pgn_runs_as_a_runtime_task(monkeypatch, tmp_path):
+	"""The dialog's save action must not download and write on a worker thread."""
+	import threading
+	import time
+
+	monkeypatch.setitem(sys.modules, "config", SimpleNamespace(conf={}))
+	from accessible_lichess.ui import workspace_dialog
+	from globalPlugins.accessibleLichess.accessible_lichess.application.runtime import (
+		ApplicationRuntime,
+	)
+
+	runtime = ApplicationRuntime(name="ChessBeaconSavePgnRuntime")
+	runtime.start()
+	target = tmp_path / "game.pgn"
+	calls = []
+	announcements = []
+
+	class Exports:
+		async def save_pgn_async(self, game_id, path, *, account_id=None):
+			calls.append((game_id, path, account_id))
+			target.write_text("[Event \"Saved\"]\n\n1. e4 *\n", encoding="utf-8")
+
+	dlg = SimpleNamespace(
+		_platform=SimpleNamespace(runtime=runtime),
+		_online_closed=False,
+		_online_worker_slots=threading.Semaphore(2),
+		_online_workers_lock=threading.Lock(),
+		_online_submissions=set(),
+		_announce_online_action=announcements.append,
+		_announce=announcements.append,
+	)
+
+	# The task announces through wx.CallAfter; run it inline so the test is
+	# deterministic without a UI loop.
+	monkeypatch.setattr(
+		workspace_dialog.wx, "CallAfter", lambda callback, *args: callback(*args), raising=False
+	)
+	try:
+		started = workspace_dialog.ChessDialog._start_pgn_save_task(
+			dlg, Exports(), "game0001", str(target), "me"
+		)
+
+		assert started is True
+		deadline = time.monotonic() + 5.0
+		while time.monotonic() < deadline and not announcements:
+			time.sleep(0.005)
+		assert calls == [("game0001", str(target), "me")]
+		assert target.exists()
+		assert announcements == [f"PGN saved to {target}."]
+		# The admission slot and the tracked submission are released by the task.
+		assert dlg._online_submissions == set()
+		assert dlg._online_worker_slots.acquire(blocking=False) is True
+		dlg._online_worker_slots.release()
+	finally:
+		runtime.shutdown(timeout=2.0)
+
+def test_engine_controls_accept_the_float_durations_the_model_stores(monkeypatch):
+	"""A wx.SpinCtrl takes ints; the options and budgets store whole-second floats.
+
+	The installed build raised ``TypeError: SpinCtrl.SetValue(): arguments did not
+	match any overloaded call`` inside ``_refresh_engine_controls_from_store`` and
+	aborted opening the activity. The fake controls below reject a float exactly
+	like wx does, so this fails if the conversion is dropped again.
+	"""
+	monkeypatch.setitem(sys.modules, "config", SimpleNamespace(conf={}))
+	from accessible_lichess.engine.models import EngineOptions, ExplorationBudgets
+	from accessible_lichess.ui import workspace_dialog
+
+	class StrictSpin:
+		def __init__(self, name: str) -> None:
+			self.name = name
+			self.values: list[int] = []
+			self.last = None
+
+		def SetValue(self, value) -> None:
+			if isinstance(value, bool) or not isinstance(value, int):
+				raise TypeError(
+					f"SpinCtrl.SetValue(): arguments did not match any overloaded call: "
+					f"{self.name} got {type(value).__name__}"
+				)
+			self.values.append(value)
+
+	class StrictText:
+		last = None
+
+		def ChangeValue(self, value) -> None:
+			self.last = value
+
+	class StrictCheck:
+		last = None
+
+		def SetValue(self, value) -> None:
+			self.last = value
+
+	class StrictChoice:
+		last = None
+
+		def SetSelection(self, value) -> None:
+			self.last = value
+
+	spins = {
+		name: StrictSpin(name)
+		for name in (
+			"engine_threads",
+			"engine_hash",
+			"engine_multipv",
+			"engine_time",
+			"engine_depth",
+			"engine_nodes",
+			"engine_pv_length",
+			"engine_exploration_stage",
+			"engine_exploration_overall",
+		)
+	}
+	options = EngineOptions(time_limit=2.0, depth_limit=None, node_limit=None)
+	budgets = ExplorationBudgets(per_stage_seconds=10.0, overall_seconds=60.0)
+	dlg = SimpleNamespace(
+		engine_path=StrictText(),
+		engine_verbosity=StrictChoice(),
+		engine_prefetch=StrictCheck(),
+		engine_settings=SimpleNamespace(
+			current=lambda: SimpleNamespace(options=options, exploration_budgets=budgets)
+		),
+		**spins,
+	)
+
+	workspace_dialog.ChessDialog._refresh_engine_controls_from_store(dlg)
+
+	assert spins["engine_time"].values == [2]
+	assert spins["engine_exploration_stage"].values == [10]
+	assert spins["engine_exploration_overall"].values == [60]
+	assert spins["engine_depth"].values == [0]
+	assert spins["engine_nodes"].values == [0]
+	assert dlg.engine_path.last == ""

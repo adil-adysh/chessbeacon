@@ -30,6 +30,35 @@ class BroadcastDiscoveryPort(Protocol):
 	def get_round_pgn(self, round_id: str, *, force_refresh: bool = False) -> tuple[BroadcastGame, ...]: ...
 
 
+class AsyncBroadcastDiscoveryPort(Protocol):
+	"""Coroutine twin of :class:`BroadcastDiscoveryPort`.
+
+	The browser submits these on the application runtime when one exists, so a
+	detail, PGN or search read costs no thread and is cancelled by cancelling the
+	task that owns it.
+	"""
+
+	async def list_official(
+		self, *, force_refresh: bool = False
+	) -> tuple[BroadcastTournament, ...]: ...
+
+	async def search(
+		self, query: str, page: int = 1, *, force_refresh: bool = False
+	) -> BroadcastSearchPage: ...
+
+	async def get_tournament(
+		self, tournament_id: str, *, force_refresh: bool = False
+	) -> BroadcastTournament: ...
+
+	async def get_round(
+		self, round_id: str, *, force_refresh: bool = False
+	) -> BroadcastRoundDetails: ...
+
+	async def get_round_pgn(
+		self, round_id: str, *, force_refresh: bool = False
+	) -> tuple[BroadcastGame, ...]: ...
+
+
 class BroadcastExecutor(Protocol):
 	"""Run a task off the UI thread and deliver its result through a UI-safe callback."""
 

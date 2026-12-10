@@ -133,6 +133,79 @@ _UI_OBJECT_NAMES = {
 	"widget",
 }
 
+#: The only module allowed to create or run an event loop.
+_OWNED_LOOP_MODULE = "accessible_lichess/application/runtime.py"
+
+#: Event-loop entry points that would create a second loop or block a thread.
+_FORBIDDEN_EVENT_LOOP_CALLS = frozenset({
+	"asyncio.run",
+	"asyncio.Runner",
+	"asyncio.new_event_loop",
+	"asyncio.get_event_loop",
+	"run_until_complete",
+	"run_forever",
+})
+
+#: Raw ``threading.Thread``/``threading.Timer`` creations that still exist while
+#: services migrate to the runtime. This is a ratchet: new background work must
+#: go through ``application.runtime`` (asyncio tasks) or ``application.lifecycle``
+#: (tracked workers), and these numbers may only go down.
+_RAW_THREAD_BUDGET: dict[str, int] = {
+	"accessible_lichess/application/blocking.py": 1,
+	"accessible_lichess/application/broadcast_ports.py": 1,
+	"accessible_lichess/application/lifecycle.py": 1,
+	"accessible_lichess/application/runtime.py": 1,
+	"accessible_lichess/engine/exploration.py": 2,
+	"accessible_lichess/engine/service.py": 3,
+	"accessible_lichess/lichess/broadcast_stream.py": 1,
+	"accessible_lichess/lichess/gateway.py": 1,
+	"accessible_lichess/lichess/spectator_stream.py": 1,
+	"accessible_lichess/lichess/streaming/retirement.py": 1,
+	"accessible_lichess/lichess/streams.py": 2,
+	"accessible_lichess/lichess/tournament_watch.py": 2,
+	"accessible_lichess/sessions/broadcast_round.py": 1,
+	"accessible_lichess/ui/main_thread_watchdog.py": 1,
+	"accessible_lichess/ui/sound_player.py": 1,
+	"accessible_lichess/ui/spectator_dialogs.py": 5,
+	"accessible_lichess/ui/workspace_dialog.py": 9,
+
+}
+
+#: ``asyncio.to_thread`` calls: short, bounded native work that must not run on
+#: the loop. The runtime shuts the default executor down with a bounded wait, but
+#: a ``to_thread`` around a blocking read would still hide an uninterruptible
+#: call, so new uses are refused unless this budget (and the documentation in
+#: ``docs/async_runtime_architecture.md``) is updated deliberately.
+#:
+#: The only remaining use is the *fallback* in ``application/blocking.py``: a
+#: composition without an application runtime has no owned worker, so the
+#: coroutine paths fall back to the loop's default executor. Every production
+#: composition owns two worker threads instead (see ``BlockingContexts``), so
+#: redb transactions and Credential Manager calls no longer create default
+#: executor threads, and no repository, auth or account module calls
+#: ``to_thread`` at all.
+_TO_THREAD_BUDGET: dict[str, int] = {
+	"accessible_lichess/application/blocking.py": 1,
+	# The broadcast round export's atomic file write: one bounded local write with
+	# no network, awaited inside the coroutine that owns the export, so cancelling
+	# the task cannot leave a half-written file (the writer replaces the
+	# destination only after the temporary file is complete). A third owned
+	# blocking context is not justified for a single user-initiated file action.
+	"accessible_lichess/application/broadcast_browser.py": 1,
+	# ``GameExportRepository.save_pgn_async``: the same bounded atomic write for
+	# *save PGN*, which used to run the download and the write together on a
+	# worker thread. One call, one file, no network.
+	"accessible_lichess/lichess/repositories.py": 1,
+}
+
+#: ``ThreadPoolExecutor`` pools that are still justified. A pool cannot be
+#: cancelled mid-function, and its threads outlive the work, so the only
+#: retained pool is the engine's single UCI worker (a subprocess with blocking
+#: pipes). New pools are refused; use the runtime or ``application.lifecycle``.
+_THREAD_POOL_BUDGET: dict[str, int] = {
+	"accessible_lichess/engine/service.py": 1,
+}
+
 
 def _normalize_path(path: str | Path) -> str:
 	return str(path).replace("\\", "/").lstrip("./")
@@ -501,6 +574,32 @@ def check_source_boundaries(sources: Mapping[str, str]) -> list[ArchitectureViol
 					"infrastructure-ui-import", normalized_path,
 					f"Infrastructure code imports UI module {target!r}.", line,
 				))
+			if _is_under(target, ("sqlite3",)):
+				violations.append(ArchitectureViolation(
+					"sqlite-forbidden", normalized_path,
+					"Runtime add-on code must not import sqlite3 (missing from NVDA embedded Python).", line,
+				))
+			if _is_under(target, ("redb",)) and not normalized_path.endswith("/lichess/persistent_store.py"):
+				violations.append(ArchitectureViolation(
+					"redb-boundary", normalized_path,
+					"Only accessible_lichess.lichess.persistent_store may import redb.", line,
+				))
+		if normalized_path.endswith("/lichess/persistent_store.py"):
+			top_tree = ast.parse(source)
+			for node in top_tree.body:
+				if isinstance(node, (ast.Import, ast.ImportFrom)):
+					mod = (
+						node.module
+						if isinstance(node, ast.ImportFrom) and node.module
+						else ""
+					)
+					names = [a.name for a in node.names] if isinstance(node, ast.Import) else [mod]
+					if any(_is_under(n, ("redb",)) for n in names if n):
+						violations.append(ArchitectureViolation(
+							"redb-top-level-import", normalized_path,
+							"persistent_store must import redb lazily inside initialization rather than at module top level.",
+							node.lineno,
+						))
 	module_paths = {
 		_local_module_name(module.removesuffix(".__init__")): _normalize_path(source_path)
 		for source_path in sources
@@ -529,6 +628,131 @@ def _ui_sound_classification_calls(source: str) -> list[tuple[int, str]]:
 			or (isinstance(node.func, ast.Attribute) and node.func.attr in classifier_names)
 		)
 	]
+
+
+def _dotted_call_name(func: ast.expr) -> str:
+	chain = _attribute_chain(func)
+	return ".".join(chain)
+
+
+def _event_loop_violations(source: str, path: str) -> list[tuple[int, str]]:
+	"""Detect code that would create or run a second event loop."""
+	if path.endswith(_OWNED_LOOP_MODULE):
+		return []
+	tree = ast.parse(source)
+	found: list[tuple[int, str]] = []
+	for node in ast.walk(tree):
+		if not isinstance(node, ast.Call):
+			continue
+		name = _dotted_call_name(node.func)
+		short = name.rsplit(".", maxsplit=1)[-1]
+		full = f"asyncio.{short}" if name.startswith("asyncio.") else short
+		if full in _FORBIDDEN_EVENT_LOOP_CALLS:
+			found.append((node.lineno, full))
+	return found
+
+
+def _raw_thread_count(source: str) -> int:
+	"""Count direct ``threading.Thread``/``threading.Timer`` constructions."""
+	tree = ast.parse(source)
+	total = 0
+	for node in ast.walk(tree):
+		if not isinstance(node, ast.Call):
+			continue
+		func = node.func
+		if (
+			isinstance(func, ast.Attribute)
+			and func.attr in {"Thread", "Timer"}
+			and isinstance(func.value, ast.Name)
+			and func.value.id == "threading"
+		):
+			total += 1
+	return total
+
+
+def _budget_key(path: str) -> str:
+	normalized = _normalize_path(path)
+	marker = "addon/globalPlugins/accessibleLichess/"
+	if normalized.startswith(marker):
+		return normalized[len(marker):]
+	return normalized
+
+
+def _to_thread_count(source: str) -> int:
+	"""Count ``asyncio.to_thread(...)`` calls."""
+	tree = ast.parse(source)
+	total = 0
+	for node in ast.walk(tree):
+		if not isinstance(node, ast.Call):
+			continue
+		func = node.func
+		if (
+			isinstance(func, ast.Attribute)
+			and func.attr == "to_thread"
+			and isinstance(func.value, ast.Name)
+			and func.value.id == "asyncio"
+		):
+			total += 1
+	return total
+
+
+def _thread_pool_count(source: str) -> int:
+	"""Count ``ThreadPoolExecutor(...)`` constructions (bare or module-qualified)."""
+	tree = ast.parse(source)
+	total = 0
+	for node in ast.walk(tree):
+		if not isinstance(node, ast.Call):
+			continue
+		func = node.func
+		if (
+			isinstance(func, ast.Name) and func.id == "ThreadPoolExecutor"
+		) or (isinstance(func, ast.Attribute) and func.attr == "ThreadPoolExecutor"):
+			total += 1
+	return total
+
+
+def check_concurrency_boundaries(sources: Mapping[str, str]) -> list[ArchitectureViolation]:
+	"""Enforce one owned event loop and shrinking thread/executor budgets."""
+	violations: list[ArchitectureViolation] = []
+	for path, source in sources.items():
+		normalized = _normalize_path(path)
+		try:
+			for line, name in _event_loop_violations(source, normalized):
+				violations.append(ArchitectureViolation(
+					"event-loop-ownership", normalized,
+					f"Only accessible_lichess.application.runtime may own the event loop; found {name}().",
+					line,
+				))
+			count = _raw_thread_count(source)
+			to_thread_count = _to_thread_count(source)
+			thread_pool_count = _thread_pool_count(source)
+		except SyntaxError:
+			continue
+		key = _budget_key(normalized)
+		budget = _RAW_THREAD_BUDGET.get(key, 0)
+		if count > budget:
+			violations.append(ArchitectureViolation(
+				"raw-thread-budget", normalized,
+				f"Module creates {count} raw threads but the migration budget is {budget}. "
+				"Route new background work through application.runtime or application.lifecycle.",
+			))
+		to_thread_budget = _TO_THREAD_BUDGET.get(key, 0)
+		if to_thread_count > to_thread_budget:
+			violations.append(ArchitectureViolation(
+				"to-thread-budget", normalized,
+				f"Module uses asyncio.to_thread {to_thread_count} times but the budget is "
+				f"{to_thread_budget}. Only short, bounded native calls are allowed off the loop; "
+				"document the call and raise the budget deliberately (docs/async_runtime_architecture.md).",
+			))
+		thread_pool_budget = _THREAD_POOL_BUDGET.get(key, 0)
+		if thread_pool_count > thread_pool_budget:
+			violations.append(ArchitectureViolation(
+				"thread-pool-budget", normalized,
+				f"Module creates {thread_pool_count} ThreadPoolExecutor(s) but the budget is "
+				f"{thread_pool_budget}. A pool cannot cancel a running function; use the runtime "
+				"or application.lifecycle instead (docs/async_runtime_architecture.md).",
+			))
+	return violations
 
 
 def check_workspace_contracts(sources: Mapping[str, str]) -> list[ArchitectureViolation]:
@@ -693,8 +917,10 @@ def main(argv: list[str] | None = None) -> int:
 	args = parser.parse_args(argv)
 	repo_root = Path(__file__).resolve().parents[1]
 	base_ref = _normalize_base_ref(args.base_ref)
-	violations = check_source_boundaries(_runtime_sources(repo_root))
-	violations.extend(check_workspace_contracts(_runtime_sources(repo_root)))
+	sources = _runtime_sources(repo_root)
+	violations = check_source_boundaries(sources)
+	violations.extend(check_concurrency_boundaries(sources))
+	violations.extend(check_workspace_contracts(sources))
 	violations.extend(check_package_identity(repo_root))
 	try:
 		violations.extend(check_vendor_changes(repo_root, base_ref))

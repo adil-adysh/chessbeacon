@@ -55,6 +55,7 @@ from ..lichess.broadcasts import (
 )
 from ..lichess.cache import LichessDataCache
 from ..lichess.client import LichessAPIError, LichessHTTPError, LichessRateLimitError
+from ..lichess.repositories import ArenaRepository, GameExportRepository
 from ..lichess.spectator import LichessSpectator
 from ..lichess.spectator_stream import (
 	SpectatorConnectionState,
@@ -63,7 +64,12 @@ from ..lichess.spectator_stream import (
 	SpectatorStreamService,
 )
 from ..lichess.streaming.rate_limit import rate_limit_cooldown
-from ..lichess.tournament_watch import LichessTournamentClient, TournamentDiscoveryService, TournamentGame
+from ..lichess.tournament_watch import (
+	LichessTournamentClient,
+	TournamentDiscoveryPort,
+	TournamentDiscoveryService,
+	TournamentGame,
+)
 from ..offline.persistence import write_pgn_atomically
 from ..policies.capabilities import Capability, GameContext, PolicyAction, PolicyError, PolicyReasonCode
 from ..policies.service import PolicyRequest
@@ -249,6 +255,10 @@ class WatchLiveDialog(wx.Dialog):
 		analysis_job_manager: AnalysisJobManager | None = None,
 		cache: LichessDataCache | None = None,
 		sound_feedback: SoundFeedbackService | None = None,
+		arena_repository: ArenaRepository | None = None,
+		game_exports: GameExportRepository | None = None,
+		spectator_stream_factory: Callable[[object, str], object] | None = None,
+		tournament_discovery: Callable[[], TournamentDiscoveryPort] | None = None,
 	):
 		super().__init__(parent, title="ChessBeacon — Watch Live", size=(760, 640))
 		self._account_guard = account_guard
@@ -256,12 +266,26 @@ class WatchLiveDialog(wx.Dialog):
 		self._speech = speech or SpeechCoordinator()
 		self._analysis_job_manager = analysis_job_manager or AnalysisJobManager()
 		self._sound_feedback = sound_feedback
-		self._service = TournamentDiscoveryService(LichessTournamentClient(cache=cache))
+		self._arena_repository = arena_repository
+		self._game_exports = game_exports
+		self._spectator_stream_factory = spectator_stream_factory
+		if tournament_discovery is not None:
+			# The composition root knows whether discovery runs as runtime tasks or
+			# on worker threads; the dialog only consumes the port.
+			self._service: TournamentDiscoveryPort = tournament_discovery()
+		else:
+			client = (
+				arena_repository.client
+				if arena_repository is not None
+				else LichessTournamentClient(cache=cache)
+			)
+			self._service = TournamentDiscoveryService(client)
 		self._tournaments = []
 		self._games: list[TournamentGame] = []
 		self._game_ids: list[str] = []
 		self._game_list_state = TournamentGameListState()
 		self._tournament_request_id: int | None = None
+		self._auto_load_timer: wx.CallLater | None = None
 		self._watcher: WatchGameDialog | None = None
 		self._closing = False
 		self._defer_live_render = False
@@ -318,7 +342,12 @@ class WatchLiveDialog(wx.Dialog):
 		self._timer = wx.Timer(self)
 		self.Bind(wx.EVT_TIMER, self._poll_service, self._timer)
 		self._timer.Start(100)
-		self._refresh_tournaments()
+		cached_snap = arena_repository.snapshot() if arena_repository is not None else None
+		if cached_snap is not None and cached_snap.has_value and cached_snap.items:
+			self._show_tournaments(cached_snap.items)
+			self._refresh_tournaments(force_refresh=False)
+		else:
+			self._refresh_tournaments()
 		wx.CallAfter(self.tournament_list.SetFocus)
 
 	def _refresh_tournaments(
@@ -368,7 +397,18 @@ class WatchLiveDialog(wx.Dialog):
 			self._game_list_state = self._game_list_state.select_tournament(tournament_id)
 			self._service.cancel_games()
 			self._clear_game_list()
+			if self._auto_load_timer is not None:
+				self._auto_load_timer.Stop()
+				self._auto_load_timer = None
+			if tournament_id is not None:
+				self._auto_load_timer = wx.CallLater(300, self._auto_load_selected_tournament, tournament_id)
 		self.refresh_games_button.Enable(tournament_id is not None)
+
+	def _auto_load_selected_tournament(self, expected_id: str) -> None:
+		self._auto_load_timer = None
+		if self._closing or self._selected_tournament_id() != expected_id:
+			return
+		self._refresh_games()
 
 	def _clear_game_list(self) -> None:
 		self._games.clear()
@@ -423,20 +463,32 @@ class WatchLiveDialog(wx.Dialog):
 			)
 			if index != wx.NOT_FOUND:
 				self.tournament_list.SetSelection(index)
+		if self.tournament_list.GetSelection() == wx.NOT_FOUND and self._tournaments:
+			self.tournament_list.SetSelection(0)
 		selected_after_refresh = self._selected_tournament_id()
-		if selected_after_refresh != self._game_list_state.selected_tournament_id:
+		selection_changed = selected_after_refresh != self._game_list_state.selected_tournament_id
+		if selection_changed:
 			self._game_list_state = self._game_list_state.select_tournament(selected_after_refresh)
 			self._service.cancel_games()
 			self._clear_game_list()
-		self.refresh_games_button.Enable(self.tournament_list.GetSelection() != wx.NOT_FOUND)
+		self.refresh_games_button.Enable(selected_after_refresh is not None)
 		if not self._tournaments:
 			message = "No Arena tournaments are currently in progress. Refresh to check again."
+			self._set_status(message, announce=True)
+		elif selected_after_refresh is not None and (
+			selection_changed
+			or (
+				not self._games
+				and self._game_list_state.active_request_id is None
+			)
+		):
+			self._refresh_games()
 		else:
 			message = (
 				f"Found {len(self._tournaments)} Arena tournaments in progress. "
 				"Choose one, then load its games."
 			)
-		self._set_status(message, announce=True)
+			self._set_status(message, announce=True)
 
 	def _render_games(self) -> None:
 		selected_id = self._selected_game_id()
@@ -457,6 +509,17 @@ class WatchLiveDialog(wx.Dialog):
 		if index == wx.NOT_FOUND or index >= len(self._game_ids):
 			return None
 		return self._game_ids[index]
+
+	def _create_spectator_stream(self, game_id: str):
+		"""Create the spectator stream through the injected factory when present.
+
+		The factory comes from the Lichess platform, which knows whether to run the
+		stream as a coroutine task or on a worker thread. Without it the dialog
+		falls back to the thread implementation.
+		"""
+		if self._spectator_stream_factory is not None:
+			return self._spectator_stream_factory(self.session, game_id)
+		return SpectatorStreamService(self._client, self.session, game_id)
 
 	def _watch_selected_game(self) -> None:
 		game_id = self._selected_game_id()
@@ -483,6 +546,7 @@ class WatchLiveDialog(wx.Dialog):
 			self._speech,
 			analysis_job_manager=self._analysis_job_manager,
 			sound_feedback=self._sound_feedback,
+			spectator_stream_factory=self._spectator_stream_factory,
 		)
 		self._watcher = watcher
 		try:
@@ -512,8 +576,21 @@ class WatchLiveDialog(wx.Dialog):
 	def _begin_close(self) -> None:
 		if not self._closing:
 			self._closing = True
+			if self._auto_load_timer is not None:
+				self._auto_load_timer.Stop()
+				self._auto_load_timer = None
 			self._timer.Stop()
-			threading.Thread(target=self._service.close, name="ChessBeaconTournamentShutdown", daemon=True).start()
+			service = self._service
+			if service.nonblocking_close:
+				# Cancelling runtime tasks returns immediately; the owning coroutines
+				# close their HTTP responses, so no close thread is needed.
+				service.close()
+			else:
+				threading.Thread(
+					target=service.close,
+					name="ChessBeaconTournamentShutdown",
+					daemon=True,
+				).start()
 
 	def _on_close(self, event: wx.CloseEvent) -> None:
 		self._begin_close()
@@ -521,6 +598,14 @@ class WatchLiveDialog(wx.Dialog):
 			self.EndModal(wx.ID_CANCEL)
 		else:
 			event.Skip()
+
+	def prepare_for_shutdown(self) -> None:
+		"""Stop timers, streams and the nested viewer's work; NVDA ends the modal."""
+		self._begin_close()
+		watcher = self._watcher
+		prepare = getattr(watcher, "prepare_for_shutdown", None)
+		if prepare is not None:
+			prepare()
 
 	def close_for_shutdown(self) -> None:
 		if self._watcher is not None:
@@ -543,6 +628,7 @@ class WatchGameDialog(wx.Dialog):
 		on_retry_broadcast: Callable[[], None] | None = None,
 		broadcast_session: BroadcastRoundSession | None = None,
 		sound_feedback: SoundFeedbackService | None = None,
+		spectator_stream_factory: Callable[[object, str], object] | None = None,
 	):
 		title = "Watch Official Broadcast Game" if broadcast_game is not None else "Watch Lichess Game"
 		super().__init__(parent, title=title, size=(1120, 760), style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER)
@@ -559,6 +645,7 @@ class WatchGameDialog(wx.Dialog):
 		self._unsubscribe_broadcast_session: Callable[[], None] = lambda: None
 		self._on_retry_broadcast = on_retry_broadcast
 		self._speech_session_id = f"spectator-{game_id}-{uuid4().hex}"
+		self._spectator_stream_factory = spectator_stream_factory
 		self._analysis_job_workspace_id = self._speech_session_id
 		self.analysis_job_manager = analysis_job_manager or AnalysisJobManager()
 		self._client = None if self._broadcast_mode else LichessSpectator()
@@ -569,7 +656,7 @@ class WatchGameDialog(wx.Dialog):
 		self.stream = (
 			None
 			if self._broadcast_mode
-			else SpectatorStreamService(self._client, self.session, game_id)
+			else self._create_spectator_stream(game_id)
 		)
 		self.analysis_source = SpectatorAnalysisPositionSource(self.cursor, account_guard)
 		self._engine_service = EngineService(
@@ -2737,20 +2824,22 @@ class WatchGameDialog(wx.Dialog):
 			self._pending_engine_action = None
 			self.engine_results.Clear()
 			self._leave_variation()
-			self.analysis_status.SetLabel("Automatic analysis enabled")
-			self._update_engine_analysis_controls()
 			position_board = chess.Board(self.analysis_source.fen)
 			self.engine_controller.enable_auto_analysis(
 				lambda: self._engine_settings.current().options,
 				callback=lambda result: wx.CallAfter(self._on_engine_result, result),
 			)
+			self.analysis_status.SetLabel("Automatic analysis enabled")
+			self._update_engine_analysis_controls()
 			self._announce(
 				f"Analyzing viewed position, move {position_board.fullmove_number}."
 			)
 		except PolicyError as error:
+			self._update_engine_analysis_controls()
 			self._announce(describe_feedback_error(error))
 		except (OSError, RuntimeError, ValueError):
 			log.exception("Could not start spectator engine analysis")
+			self._update_engine_analysis_controls()
 			self._announce("Unable to start engine analysis. Check the engine path and settings.")
 
 	def _toggle_analysis(self) -> None:
@@ -3021,33 +3110,41 @@ class WatchGameDialog(wx.Dialog):
 				revision=revision,
 			)
 
+	def _begin_close(self) -> None:
+		if self._closing:
+			return
+		self._closing = True
+		self.cursor.history_reconciliation.cancel()
+		self.workspace_session.close()
+		self.analysis_job_manager.cancel_workspace(self._analysis_job_workspace_id)
+		self.analysis_orchestrator.close()
+		self._unsubscribe_policy_revision()
+		self._unsubscribe_broadcast_session()
+		self._speech.invalidate_session(self._speech_session_id)
+		if self._sound_feedback is not None:
+			self._sound_feedback.cancel_workspace(self._speech_session_id)
+		if self._speech.foreground_session == self._speech_session_id:
+			self._speech.set_foreground_session(None)
+		self._timer.Stop()
+		self._unsubscribe_cursor()
+		if self.position_source is not None:
+			self.position_source.close()
+		self.engine_exploration.close()
+		self._stop_branch_analysis()
+		self.engine_controller.release()
+		threading.Thread(
+			target=self._engine_service.shutdown, name="ChessBeaconSpectatorEngineShutdown", daemon=True,
+		).start()
+		self.analysis_source.close()
+		if self.stream is not None:
+			threading.Thread(target=self.stream.close, name="ChessBeaconSpectatorShutdown", daemon=True).start()
+
+	def prepare_for_shutdown(self) -> None:
+		"""Stop owned timers, streams and engine work without ending the modal loop."""
+		self._begin_close()
+
 	def _on_close(self, event: wx.CloseEvent) -> None:
-		if not self._closing:
-			self.cursor.history_reconciliation.cancel()
-			self.workspace_session.close()
-			self.analysis_job_manager.cancel_workspace(self._analysis_job_workspace_id)
-			self._closing = True
-			self.analysis_orchestrator.close()
-			self._unsubscribe_policy_revision()
-			self._unsubscribe_broadcast_session()
-			self._speech.invalidate_session(self._speech_session_id)
-			if self._sound_feedback is not None:
-				self._sound_feedback.cancel_workspace(self._speech_session_id)
-			if self._speech.foreground_session == self._speech_session_id:
-				self._speech.set_foreground_session(None)
-			self._timer.Stop()
-			self._unsubscribe_cursor()
-			if self.position_source is not None:
-				self.position_source.close()
-			self.engine_exploration.close()
-			self._stop_branch_analysis()
-			self.engine_controller.release()
-			threading.Thread(
-				target=self._engine_service.shutdown, name="ChessBeaconSpectatorEngineShutdown", daemon=True,
-			).start()
-			self.analysis_source.close()
-			if self.stream is not None:
-				threading.Thread(target=self.stream.close, name="ChessBeaconSpectatorShutdown", daemon=True).start()
+		self._begin_close()
 		if self.IsModal():
 			self.EndModal(wx.ID_CANCEL)
 		else:

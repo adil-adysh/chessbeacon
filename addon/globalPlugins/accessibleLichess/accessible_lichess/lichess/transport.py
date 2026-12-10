@@ -27,6 +27,37 @@ class HTTPResponse:
 			return self.stream.read()  # type: ignore[union-attr]
 		return self.body
 
+	def interrupt(self) -> None:
+		"""Wake a reader blocked on this response without closing the stream.
+
+		Safe from any thread: it shuts the underlying socket down, which makes a
+		blocked ``read`` return instead of waiting for the next byte. It never
+		touches the buffered reader, so it cannot block on that reader's lock.
+		"""
+		stream = self.stream
+		if stream is None:
+			return
+		try:
+			handle = stream.fileno()  # type: ignore[union-attr]
+		except (AttributeError, OSError, ValueError):
+			return
+		if not isinstance(handle, int) or handle < 0:
+			return
+		try:
+			sock = socket.socket(fileno=handle)
+		except OSError:
+			return
+		try:
+			sock.shutdown(socket.SHUT_RDWR)
+		except OSError:
+			pass
+		finally:
+			# The handle still belongs to the reader; never close it here.
+			try:
+				sock.detach()
+			except OSError:
+				pass
+
 	def close(self) -> None:
 		if self.stream is not None:
 			self.stream.close()  # type: ignore[union-attr]
@@ -44,8 +75,8 @@ def urllib_request_transport(
 	url: str,
 	timeout: float,
 	headers: dict[str, str],
-	method: str,
-	body: bytes | None,
+	method: str = "GET",
+	body: bytes | None = None,
 ) -> HTTPResponse:
 	if method not in {"GET", "POST", "DELETE"}:
 		raise ValueError("Only GET, POST, and DELETE requests are supported")

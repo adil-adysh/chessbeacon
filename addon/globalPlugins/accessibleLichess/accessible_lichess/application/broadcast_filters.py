@@ -5,9 +5,11 @@ from __future__ import annotations
 import re
 import unicodedata
 from dataclasses import dataclass
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta, timezone, tzinfo
 from enum import Enum
 from typing import TypeVar
+
+import pytz
 
 _Item = TypeVar("_Item")
 _ROUND_NUMBER = re.compile(r"\d+")
@@ -71,11 +73,11 @@ def filter_events(
 	events: tuple[_Item, ...],
 	criteria: EventFilter = EventFilter(),
 	*,
-	local_timezone: str | None = None,
+	local_timezone: tzinfo | str | None = None,
 ) -> tuple[_Item, ...]:
 	if criteria.date_range is not None and local_timezone is None:
 		raise ValueError("local_timezone is required when filtering by date")
-	timezone_info = _zone(local_timezone) if local_timezone is not None else None
+	timezone_info = _resolve_timezone(local_timezone) if local_timezone is not None else None
 	filtered = tuple(
 		event
 		for event in events
@@ -226,12 +228,32 @@ def _natural_round_key(name: str) -> tuple[int, int | str, str]:
 	return (0, int(match.group()), _fold(name))
 
 
-def _zone(timezone_name: str):
+_FIXED_OFFSET_RE = re.compile(r"^(?:UTC)?([+-])(\d{1,2})(?::?(\d{2}))?$", re.IGNORECASE)
+
+
+def _resolve_timezone(timezone_spec: tzinfo | str) -> tzinfo:
+	if isinstance(timezone_spec, tzinfo):
+		return timezone_spec
+	if not isinstance(timezone_spec, str) or not timezone_spec.strip():
+		raise ValueError("local_timezone must be a valid time zone name, LOCAL, UTC offset, or tzinfo")
+	raw = timezone_spec.strip()
+	upper = raw.upper()
+	if upper in {"UTC", "Z"}:
+		return UTC
+	if upper == "LOCAL":
+		local_tz = datetime.now().astimezone().tzinfo
+		if local_tz is None:
+			raise ValueError("Local system timezone is unavailable")
+		return local_tz
+	match = _FIXED_OFFSET_RE.fullmatch(raw)
+	if match is not None:
+		sign = 1 if match.group(1) == "+" else -1
+		hours = int(match.group(2))
+		minutes = int(match.group(3) or 0)
+		if hours > 23 or minutes > 59:
+			raise ValueError("local_timezone offset is out of range")
+		return timezone(sign * timedelta(hours=hours, minutes=minutes))
 	try:
-		from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
-	except ModuleNotFoundError as error:
-		raise ValueError("Named time-zone filtering is unavailable in this Python runtime") from error
-	try:
-		return ZoneInfo(timezone_name)
-	except (ZoneInfoNotFoundError, TypeError) as error:
+		return pytz.timezone(raw)
+	except pytz.UnknownTimeZoneError as error:
 		raise ValueError("local_timezone must name a valid time zone") from error

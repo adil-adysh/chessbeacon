@@ -5,10 +5,13 @@ import re
 import threading
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
+from typing import Protocol
 from urllib.parse import quote
 
+from ..application.lichess_platform import RequestPriority
 from .cache import LichessDataCache
 from .client import LichessClient, LichessStream
+from .gateway import LichessApiGateway, RequestIdentity
 from .transport import Transport, urllib_transport
 
 _TOURNAMENT_ID = re.compile(r"^[A-Za-z0-9]{8}$")
@@ -139,6 +142,28 @@ def parse_live_tournament_game(payload: object) -> TournamentGame | None:
 	return TournamentGame(game_id, white, black, variant, speed, rated)
 
 
+class TournamentDiscoveryPort(Protocol):
+	"""What the Watch Live dialog needs from a discovery implementation.
+
+	Both ``TournamentDiscoveryService`` (daemon threads) and
+	``AsyncTournamentDiscoveryService`` (runtime tasks) satisfy this, so the UI
+	never branches on the execution model. ``nonblocking_close`` says whether
+	``close()`` may be called inline on NVDA's UI thread.
+	"""
+
+	nonblocking_close: bool
+
+	def refresh_tournaments(self, *, force_refresh: bool = False) -> int: ...
+
+	def refresh_games(self, tournament_id: str) -> int: ...
+
+	def cancel_games(self) -> None: ...
+
+	def drain_events(self, limit: int = 64) -> tuple[TournamentWatchEvent, ...]: ...
+
+	def close(self) -> None: ...
+
+
 class LichessTournamentClient:
 	"""Public tournament API wrapper. Call methods from worker threads."""
 
@@ -148,9 +173,11 @@ class LichessTournamentClient:
 		transport: Transport = urllib_transport,
 		timeout: float = 10.0,
 		cache: LichessDataCache | None = None,
+		gateway: LichessApiGateway | None = None,
 	):
 		self._client = LichessClient(transport=transport, timeout=timeout)
 		self._cache = cache or LichessDataCache()
+		self._gateway = gateway
 
 	def current_tournaments(
 		self,
@@ -166,7 +193,22 @@ class LichessTournamentClient:
 		if generation is None:
 			generation = self._cache.begin_refresh(cache_key)
 		try:
-			payload = json.loads(self._client.get_text("/api/tournament", accept="application/json"))
+			if self._gateway is not None:
+				raw = self._gateway.execute(
+					RequestIdentity(
+						method="GET",
+						endpoint="/api/tournament",
+						accept="application/json",
+						account_partition="public",
+						auth_partition="public",
+						semantics="read",
+					),
+					lambda: self._client.get_text("/api/tournament", accept="application/json"),
+					priority=RequestPriority.FOREGROUND,
+				)
+			else:
+				raw = self._client.get_text("/api/tournament", accept="application/json")
+			payload = json.loads(raw)
 		except json.JSONDecodeError as error:
 			raise ValueError("Lichess tournament list contains invalid JSON") from error
 		tournaments = parse_active_tournaments(payload)
@@ -191,6 +233,8 @@ class LichessTournamentClient:
 
 class TournamentDiscoveryService:
 	"""Fetch tournament lists and games away from the UI thread."""
+
+	nonblocking_close = False
 
 	def __init__(self, client: LichessTournamentClient, *, queue_limit: int = 64, join_timeout: float = 2.0):
 		import queue
@@ -324,7 +368,7 @@ class TournamentDiscoveryService:
 	def _run(self, request: _DiscoveryRequest, target) -> None:
 		try:
 			target(request)
-		except (OSError, RuntimeError, TimeoutError, ValueError, AttributeError) as error:
+		except (OSError, RuntimeError, TimeoutError, ValueError, AttributeError, TypeError) as error:
 			if not request.cancel.is_set():
 				self._publish(
 					request,

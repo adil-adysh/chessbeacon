@@ -4,11 +4,13 @@ from collections.abc import Callable
 
 import wx
 
+from ..application.lichess_platform import AccountStateSnapshot
 from .navigation import (
 	MAIN_MENU_ENTRIES,
 	Activity,
 	MenuCloseAction,
 	MenuKeyAction,
+	account_snapshot_status_label,
 	account_status_label,
 	menu_accessible_labels,
 	menu_close_action,
@@ -84,6 +86,9 @@ class MainMenuDialog(wx.Dialog):
 
 	def set_account_status(self, username: str | None) -> None:
 		self.account_status.SetLabel(account_status_label(username))
+
+	def set_account_snapshot(self, snapshot: AccountStateSnapshot) -> None:
+		self.account_status.SetLabel(account_snapshot_status_label(snapshot))
 
 	def set_return_action(self, can_return: bool) -> None:
 		if can_return:

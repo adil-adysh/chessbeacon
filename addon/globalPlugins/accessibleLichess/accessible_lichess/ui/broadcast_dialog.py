@@ -50,7 +50,6 @@ from ..presentation.broadcast_labels import (
 from ..presentation.speech import SpeechCoordinator
 from ..sessions.broadcast_round import BroadcastRoundSession
 from ..ui.account_control_state import account_control_presentation
-from ..ui.account_controls import LichessAccountControls
 from ..ui.dialog_lifecycle import dismiss_dialog
 from .accessibility import NamedAccessible as _NamedAccessible
 from .accessible_list import AccessibleListAdapter, AccessibleListItem
@@ -101,6 +100,9 @@ class OfficialBroadcastsDialog(wx.Dialog):
 		self._search_query = ""
 		self._event_detail_generation = 0
 		self._event_details_loading = False
+		self._search_generation = 0
+		self._loading = False
+		self._pending_after_auth: Callable[[], None] | None = None
 		self._list_accessibility: list[wx.Accessible] = []
 		self._active_round_id: str | None = None
 		self._completed_round_generation = 0
@@ -134,14 +136,14 @@ class OfficialBroadcastsDialog(wx.Dialog):
 		self.status = wx.StaticText(self, label="Loading the public official broadcast list…")
 		self.status.SetName("Official broadcast loading and authorization status")
 		root.Add(self.status, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 10)
-		self.account_controls = LichessAccountControls(
-			self,
-			controller.connect_account,
-			controller.disconnect_account,
+		initial_account_text = (
+			account_control_presentation(controller.account_control_state).status
+			if controller.account_control_state is not None
+			else "Lichess: Not connected"
 		)
-		self.account_controls.update(controller.account_control_state)
-		root.Add(self.account_controls.status, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 10)
-		root.Add(self.account_controls.buttons, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
+		self.account_status = wx.StaticText(self, label=initial_account_text)
+		self.account_status.SetName("Lichess account sign-in status")
+		root.Add(self.account_status, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 10)
 		event_filter_row = wx.BoxSizer(wx.HORIZONTAL)
 		self.event_filter_input = wx.TextCtrl(self)
 		self.event_filter_input.SetName("Filter events already loaded in ChessBeacon")
@@ -362,8 +364,10 @@ class OfficialBroadcastsDialog(wx.Dialog):
 		self.Bind(wx.EVT_CLOSE, self._on_close)
 		self._timer = wx.Timer(self)
 		self.Bind(wx.EVT_TIMER, self._poll_round_stream, self._timer)
-		self._timer.Start(100)
+		self._timer.Start(250)
 		self._unsubscribe_browser_controller = self._controller.subscribe(self._on_browser_controller_changed)
+		if self._controller.state.all_events:
+			self._on_browser_controller_changed(self._controller.state)
 		self._load_official()
 		wx.CallAfter(self.tournament_list.SetFocus)
 
@@ -380,6 +384,15 @@ class OfficialBroadcastsDialog(wx.Dialog):
 
 	def _auth_client(self) -> object | None:
 		return self._controller.refresh_account().client
+
+	def _request_auth_and_resume(self, description: str, continuation: Callable[[], None]) -> None:
+		self._pending_after_auth = continuation
+		self._set_status(
+			f"{description} requires a connected Lichess account with study:read. "
+			"Starting sign-in; this action will continue automatically once connected.",
+			announce=True,
+		)
+		self._controller.connect_account()
 
 	def _on_browser_controller_changed(self, state) -> None:
 		if self._closing:
@@ -402,7 +415,14 @@ class OfficialBroadcastsDialog(wx.Dialog):
 			self._event_rows.render(tuple(
 				AccessibleListItem(item.id, format_broadcast_tournament(item)) for item in self._tournaments
 			))
-			self._event_rows.select(state.event_selection.highlighted_id)
+			selected_event_id = state.event_selection.highlighted_id
+			if selected_event_id is None and self._tournaments:
+				selected_event_id = self._tournaments[0].id
+			self._event_rows.select(selected_event_id)
+			if hasattr(self, "open_event_button"):
+				has_event = self.tournament_list.GetSelection() != wx.NOT_FOUND
+				self.open_event_button.Enable(has_event)
+				self.event_details_button.Enable(has_event)
 			self._round_rows.render(tuple(
 				AccessibleListItem(item.id, format_broadcast_round(item)) for item in self._rounds
 			))
@@ -412,13 +432,27 @@ class OfficialBroadcastsDialog(wx.Dialog):
 			))
 			self._game_rows.select(state.game_selection.highlighted_id)
 		if state.loading:
-			self.status.SetLabel("Loading broadcast discovery in the background…")
+			if state.all_events:
+				self.status.SetLabel(
+					f"Showing {len(state.events)} of {len(state.all_events)} cached events from {self._result_source}. "
+					"Updating in the background…"
+				)
+			else:
+				self.status.SetLabel("Loading broadcast discovery in the background…")
 		elif state.error:
-			self.status.SetLabel(f"Broadcast discovery failed: {state.error}")
+			if state.all_events:
+				self.status.SetLabel(
+					f"Showing {len(state.events)} of {len(state.all_events)} cached events. "
+					f"Background update failed: {state.error}"
+				)
+			else:
+				self.status.SetLabel(f"Broadcast discovery failed: {state.error}")
 		elif state.all_events:
 			self.status.SetLabel(
 				f"Showing {len(state.events)} of {len(state.all_events)} events from {self._result_source}."
 			)
+		else:
+			self.status.SetLabel(f"No official broadcasts found in {self._result_source}.")
 		self._update_browser_page_layout()
 
 	def _load_official(self, *, force_refresh: bool = False) -> None:
@@ -650,7 +684,9 @@ class OfficialBroadcastsDialog(wx.Dialog):
 				)
 			)
 		self._event_filter = EventFilter()
-		self.event_filter_input.SetValue("")
+		self.event_filter_input.ChangeValue("")
+		self.event_status_choice.SetSelection(0)
+		self.event_sort_choice.SetSelection(0)
 		self._controller.set_event_filter(self._event_filter)
 		self._controller.set_events(tuple(events), source=DiscoverySource.PUBLIC_INDEX)
 		self._all_tournaments = tuple(events)
@@ -669,29 +705,33 @@ class OfficialBroadcastsDialog(wx.Dialog):
 			return
 		client = self._auth_client()
 		if client is None:
-			self._set_status(
-				"Opening a broadcast round URL requires a connected Lichess account with study:read.",
-				announce=True,
+			self._request_auth_and_resume(
+				"Opening a broadcast round URL",
+				lambda target=link: self._open_direct_round(target),
 			)
-			self._controller.connect_account()
 			return
 		account_id = self._controller.account.account_id
 		self._direct_url_generation += 1
 		self._direct_game_id = None
 		generation = self._direct_url_generation
 		self._set_status("Loading the linked broadcast round in the background…", announce=True)
-		discovery = self._controller.authenticated_discovery(client, account_id)
-		self._executor.submit(
-			lambda: discovery.get_round(link.round_id),
-			lambda result, error: self._direct_round_loaded(
+
+		def complete(result, error) -> None:
+			self._direct_round_loaded(
 				generation,
 				account_id,
 				link.round_id,
 				link.game_id,
 				result if isinstance(result, BroadcastRoundDetails) else None,
 				str(error) if error is not None else None,
-			),
-		)
+			)
+
+		# The detail read is a runtime task when the composition has one; the
+		# thread executor is the fallback for a runtime-less composition, and only
+		# then is the synchronous discovery port built.
+		if self._controller.submit_round_load(link.round_id, complete) is None:
+			discovery = self._controller.authenticated_discovery(client, account_id)
+			self._executor.submit(lambda: discovery.get_round(link.round_id), complete)
 
 	def _direct_round_loaded(
 		self,
@@ -726,12 +766,10 @@ class OfficialBroadcastsDialog(wx.Dialog):
 	def _request_search(self, query: str, page: int) -> None:
 		self._controller.refresh_account()
 		if self._controller.account.client is None:
-			self._set_status(
-				"Remote search requires a connected Lichess account with study:read. Starting sign-in; "
-				"search again after connecting.",
-				announce=True,
+			self._request_auth_and_resume(
+				"Remote broadcast search",
+				lambda q=query, p=page: self._request_search(q, p),
 			)
-			self._controller.connect_account()
 			return
 		if self._controller.state.loading:
 			self._set_status("Wait for the current broadcast request to finish.", announce=True)
@@ -758,12 +796,10 @@ class OfficialBroadcastsDialog(wx.Dialog):
 			return
 		client = self._auth_client()
 		if client is None:
-			self._set_status(
-				"Loading complete event details requires a connected Lichess account with study:read. "
-				"Starting sign-in; open the event again after connecting.",
-				announce=True,
+			self._request_auth_and_resume(
+				"Loading complete event details",
+				self._open_selected_event,
 			)
-			self._controller.connect_account()
 			return
 		if self._event_details_loading:
 			self._set_status("Wait for the current event details request to finish.", announce=True)
@@ -775,18 +811,20 @@ class OfficialBroadcastsDialog(wx.Dialog):
 		tournament_id = tournament.id
 		account_id = self._controller.account.account_id
 		self._set_status(f"Loading all rounds for {tournament.name} in the background…", announce=True)
-		discovery = self._controller.authenticated_discovery(client, account_id)
-		self._executor.submit(
-			lambda: discovery.get_tournament(tournament_id),
-			lambda result, error: self._event_details_loaded(
+
+		def complete(result, error) -> None:
+			self._event_details_loaded(
 				tournament_id,
 				account_id,
 				generation,
 				initiating_control,
 				result if isinstance(result, BroadcastTournament) else None,
 				str(error) if error is not None else None,
-			),
-		)
+			)
+
+		if self._controller.submit_tournament_load(tournament_id, complete) is None:
+			discovery = self._controller.authenticated_discovery(client, account_id)
+			self._executor.submit(lambda: discovery.get_tournament(tournament_id), complete)
 
 	def _event_details_loaded(
 		self,
@@ -836,9 +874,12 @@ class OfficialBroadcastsDialog(wx.Dialog):
 		self._all_rounds = tournament.rounds
 		self._apply_round_filter()
 		self.load_round_button.Disable()
-		if tournament.default_round_id is not None:
+		target_round_id = tournament.default_round_id
+		if target_round_id is None and self._rounds:
+			target_round_id = self._rounds[0].id
+		if target_round_id is not None:
 			default_index = next(
-				(index for index, round_item in enumerate(self._rounds) if round_item.id == tournament.default_round_id),
+				(index for index, round_item in enumerate(self._rounds) if round_item.id == target_round_id),
 				wx.NOT_FOUND,
 			)
 			if default_index != wx.NOT_FOUND:
@@ -846,14 +887,25 @@ class OfficialBroadcastsDialog(wx.Dialog):
 				self._round_rows.select(default_round_id)
 				self._controller.highlight_round(default_round_id)
 				self.load_round_button.Enable()
+		is_signed_in = self._auth_client() is not None
 		self.export_round_button.Enable(
-			self.round_list.GetSelection() != wx.NOT_FOUND and self._auth_client() is not None
+			self.round_list.GetSelection() != wx.NOT_FOUND and is_signed_in
 		)
 		self._update_browser_page_layout()
-		self._update_browser_page_layout()
-		self._set_status(f"Opened {tournament.name}. Choose a round, then load its games.")
+		if is_signed_in and target_round_id is not None and self.round_list.GetSelection() != wx.NOT_FOUND:
+			self._set_status(f"Opened {tournament.name}. Loading round games…")
+			wx.CallAfter(self._auto_load_default_round, target_round_id)
+		else:
+			self._set_status(f"Opened {tournament.name}. Choose a round, then load its games.")
 		if focus:
 			self.round_list.SetFocus()
+
+	def _auto_load_default_round(self, expected_round_id: str) -> None:
+		if self._closing or self._browser_page != "rounds":
+			return
+		if self._round_rows.selected_id() != expected_round_id:
+			return
+		self._load_selected_round()
 
 	def _on_tournament_selected(self, _event: wx.CommandEvent) -> None:
 		self._cancel_filter_announcement()
@@ -892,8 +944,10 @@ class OfficialBroadcastsDialog(wx.Dialog):
 			return
 		client = self._auth_client()
 		if client is None:
-			self._set_status("Exporting broadcast PGN requires a connected account with study:read.", announce=True)
-			self._controller.connect_account()
+			self._request_auth_and_resume(
+				"Exporting broadcast PGN",
+				self._export_selected_round,
+			)
 			return
 		round_item = self._rounds[index]
 		dialog = wx.FileDialog(
@@ -913,24 +967,27 @@ class OfficialBroadcastsDialog(wx.Dialog):
 		generation = self._round_export_generation
 		account_id = self._controller.account.account_id
 		self._set_status(f"Exporting {round_item.name} in the background…", announce=True)
-		discovery = self._controller.authenticated_discovery(client, account_id)
 
 		def export() -> None:
+			discovery = self._controller.authenticated_discovery(client, account_id)
 			games = discovery.get_round_pgn(round_item.id)
 			if not games:
 				raise ValueError("Lichess returned no PGN games for this round")
 			write_pgn_atomically(destination, "\n\n".join(game.pgn.rstrip() for game in games) + "\n")
 
-		self._executor.submit(
-			export,
-			lambda _result, error: self._round_export_complete(
+		def complete(result, error) -> None:
+			self._round_export_complete(
 				round_item.name,
 				destination,
 				account_id,
 				generation,
 				str(error) if error is not None else None,
-			),
-		)
+			)
+
+		# A runtime task fetches on the loop and writes the file off it; the
+		# thread executor stays for a runtime-less composition.
+		if self._controller.submit_round_export(round_item.id, destination, complete) is None:
+			self._executor.submit(export, complete)
 
 	def _round_export_complete(
 		self,
@@ -1054,12 +1111,10 @@ class OfficialBroadcastsDialog(wx.Dialog):
 			return
 		client = self._auth_client()
 		if client is None:
-			self._set_status(
-				"Loading live round games requires a connected Lichess account with study:read. "
-				"Starting sign-in; load the round again after connecting.",
-				announce=True,
+			self._request_auth_and_resume(
+				"Loading round games",
+				self._load_selected_round,
 			)
-			self._controller.connect_account()
 			return
 		round_item = self._rounds[index]
 		initiating_control = wx.Window.FindFocus()
@@ -1091,18 +1146,20 @@ class OfficialBroadcastsDialog(wx.Dialog):
 		generation = self._completed_round_generation
 		account_id = self._controller.account.account_id
 		self._set_status(f"Loading completed games for {round_item.name} in the background…", announce=True)
-		discovery = self._controller.authenticated_discovery(client, account_id)
-		self._executor.submit(
-			lambda: discovery.get_round_pgn(round_item.id),
-			lambda result, error: self._completed_round_loaded(
+
+		def complete(result, error) -> None:
+			self._completed_round_loaded(
 				round_item.id,
 				account_id,
 				generation,
 				initiating_control,
 				result if isinstance(result, tuple) else (),
 				str(error) if error is not None else None,
-			),
-		)
+			)
+
+		if self._controller.submit_round_pgn(round_item.id, complete) is None:
+			discovery = self._controller.authenticated_discovery(client, account_id)
+			self._executor.submit(lambda: discovery.get_round_pgn(round_item.id), complete)
 
 	def _completed_round_loaded(
 		self,
@@ -1136,14 +1193,7 @@ class OfficialBroadcastsDialog(wx.Dialog):
 		if should_focus:
 			self.game_list.SetFocus()
 		self._visible_games = self._controller.state.games
-		self._game_rows.render(tuple(
-			AccessibleListItem(game.game_id, format_broadcast_game(game)) for game in self._visible_games
-		))
-		if len(self._visible_games) == 1:
-			self.game_list.SetSelection(0)
-		self.watch_button.Enable(self.game_list.GetSelection() != wx.NOT_FOUND)
-		self.game_details_button.Enable(self.game_list.GetSelection() != wx.NOT_FOUND)
-		self._update_game_navigation_buttons()
+		self._render_game_projection()
 		self._set_round_connection_status("Completed round. All available PGN games are loaded.", retry_available=False,
 			retry_connecting=False)
 		self._set_status(f"Loaded {len(self._games)} completed games for {self._rounds[index].name}.", announce=True)
@@ -1201,11 +1251,10 @@ class OfficialBroadcastsDialog(wx.Dialog):
 				retry_available=True,
 				retry_connecting=False,
 			)
-			self._set_status(
-				"Retrying the broadcast stream requires a connected Lichess account with study:read.",
-				announce=True,
+			self._request_auth_and_resume(
+				"Retrying the broadcast stream",
+				self._retry_round_stream,
 			)
-			self._controller.connect_account()
 			return
 		if not self._round_session.retry(client):
 			return
@@ -1222,23 +1271,32 @@ class OfficialBroadcastsDialog(wx.Dialog):
 		account_id = account.account_id
 		account_changed = account_id != self._last_account_id
 		if account_changed:
+			was_round_active = self._active_round_id is not None
 			self._last_account_id = account_id
 			self._invalidate_account_bound_work()
+		else:
+			was_round_active = False
 		if state != self._last_account_control_state:
 			self._cancel_filter_announcement()
 			self._last_account_control_state = state
-			self.account_controls.update(state)
-			_announce_browser_status(
-				self._speech,
-				f"Lichess account: {account_control_presentation(state).status}.",
-				source="official-broadcast-account",
-				session_id=self._speech_session_id,
-			)
-		if account_changed:
+			if state is not None:
+				if hasattr(self, "account_status"):
+					self.account_status.SetLabel(account_control_presentation(state).status)
+				_announce_browser_status(
+					self._speech,
+					f"Lichess account: {account_control_presentation(state).status}.",
+					source="official-broadcast-account",
+					session_id=self._speech_session_id,
+				)
+		if account_changed and was_round_active:
 			self._set_status(
 				"The Lichess account changed. The previous round stream was closed; open a round again to continue.",
 				announce=True,
 			)
+		pending = getattr(self, "_pending_after_auth", None)
+		if account.client is not None and pending is not None:
+			self._pending_after_auth = None
+			pending()
 		service = self._round_session.active_service
 		if service is None:
 			return
@@ -1353,7 +1411,9 @@ class OfficialBroadcastsDialog(wx.Dialog):
 		if self._direct_game_id is not None and self._direct_game_id in visible_ids:
 			self._game_rows.select(self._direct_game_id)
 			self._direct_game_id = None
-			self._watch_selected_game()
+			# Never open a modal viewer from a timer/snapshot callback: finish this
+			# dispatch first, then run the modal loop from a fresh UI event.
+			wx.CallAfter(self._open_direct_game_if_open)
 		if snapshot.state.value == "connected":
 			self._set_round_connection_status("Connected.", retry_available=False, retry_connecting=False)
 
@@ -1382,6 +1442,10 @@ class OfficialBroadcastsDialog(wx.Dialog):
 
 	def _game_id_at(self, index: int) -> str | None:
 		return self._visible_games[index].game_id if 0 <= index < len(self._visible_games) else None
+
+	def _open_direct_game_if_open(self) -> None:
+		if not self._closing:
+			self._watch_selected_game()
 
 	def _watch_selected_game(self) -> None:
 		game_id = self._game_id_at(self.game_list.GetSelection())
@@ -1443,7 +1507,7 @@ class OfficialBroadcastsDialog(wx.Dialog):
 		except ValueError as error:
 			self._set_status(f"Could not save recently watched broadcast: {error}")
 
-	def _begin_close(self) -> None:
+	def _begin_close(self, *, end_viewer: bool = True) -> None:
 		if self._closing:
 			return
 		self._closing = True
@@ -1455,8 +1519,19 @@ class OfficialBroadcastsDialog(wx.Dialog):
 		self._list_cancel.set()
 		self._timer.Stop()
 		self._cancel_filter_announcement()
+		self._pending_after_auth = None
+		unsubscribe = getattr(self, "_unsubscribe_browser_controller", None)
+		if unsubscribe is not None:
+			unsubscribe()
+			self._unsubscribe_browser_controller = None
+		self._controller.close()
 		if self._watcher is not None:
-			self._watcher.Close()
+			if end_viewer:
+				self._watcher.Close()
+			else:
+				prepare_viewer = getattr(self._watcher, "prepare_for_shutdown", None)
+				if prepare_viewer is not None:
+					prepare_viewer()
 		self._retire_round_stream(
 			clear_active_round=False,
 			thread_name="ChessBeaconBroadcastShutdown",
@@ -1578,6 +1653,7 @@ class OfficialBroadcastsDialog(wx.Dialog):
 		self._controller.back()
 		self._browser_page = self._controller.state.navigation.page.value
 		if current_page is BroadcastPage.GAMES:
+			self._retire_round_stream(clear_active_round=True)
 			self._update_back_control()
 			self.round_list.SetFocus()
 		elif current_page is BroadcastPage.ROUNDS:
@@ -1649,6 +1725,10 @@ class OfficialBroadcastsDialog(wx.Dialog):
 			self.EndModal(wx.ID_CANCEL)
 		else:
 			event.Skip()
+
+	def prepare_for_shutdown(self) -> None:
+		"""Stop browser work and the viewer's timers without ending a modal loop."""
+		self._begin_close(end_viewer=False)
 
 	def close_for_shutdown(self) -> None:
 		self._dismiss()
