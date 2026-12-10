@@ -17,6 +17,7 @@ from ..presentation.engine_manager_view import (
 	format_release_details,
 )
 from .accessibility import name_field
+from .dialog_lifecycle import is_window_alive
 from .engine_configuration_dialog import EngineConfigurationDialog
 
 
@@ -183,10 +184,7 @@ class DownloadEngineDialog(wx.Dialog):
 
 	def _on_controller_update(self, _snapshot: EngineManagerSnapshot) -> None:
 		def apply() -> None:
-			try:
-				if not self or self.IsBeingDeleted():
-					return
-			except RuntimeError:
+			if not is_window_alive(self):
 				return
 			self._load_provider_releases()
 
@@ -205,10 +203,7 @@ class DownloadEngineDialog(wx.Dialog):
 			self._announce(str(error))
 
 	def _on_refresh_done(self, error: Exception | None) -> None:
-		try:
-			if not self or self.IsBeingDeleted():
-				return
-		except RuntimeError:
+		if not is_window_alive(self):
 			return
 		if error is not None:
 			self._announce(str(error))
@@ -344,10 +339,7 @@ class EngineManagerDialog(wx.Dialog):
 		wx.CallAfter(self._apply_snapshot_safe, snapshot)
 
 	def _apply_snapshot_safe(self, snapshot: EngineManagerSnapshot) -> None:
-		try:
-			if not self or self._closing or self.IsBeingDeleted():
-				return
-		except RuntimeError:
+		if self._closing or not is_window_alive(self):
 			return
 		self._apply_snapshot(snapshot, speak=True)
 
@@ -394,7 +386,8 @@ class EngineManagerDialog(wx.Dialog):
 			self._announce(status_msg)
 
 		self._update_action_states(snapshot)
-		self._maybe_offer_first_default(snapshot)
+		if speak:
+			self._maybe_offer_first_default(snapshot)
 
 	def _maybe_offer_first_default(self, snapshot: EngineManagerSnapshot) -> None:
 		if (
@@ -525,10 +518,7 @@ class EngineManagerDialog(wx.Dialog):
 			self._announce(str(error))
 
 	def _after_update_check(self, installation_id: str, error: Exception | None) -> None:
-		try:
-			if not self or self._closing or self.IsBeingDeleted():
-				return
-		except RuntimeError:
+		if self._closing or not is_window_alive(self):
 			return
 		if error is not None:
 			self._announce(str(error))
@@ -628,6 +618,12 @@ class EngineManagerDialog(wx.Dialog):
 			self._back()
 			return
 		event.Skip()
+
+	def prepare_for_shutdown(self) -> None:
+		self._closing = True
+		if self._unsubscribe is not None:
+			self._unsubscribe()
+			self._unsubscribe = None
 
 	def _on_close(self, event: wx.CloseEvent) -> None:
 		if event.CanVeto():

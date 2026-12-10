@@ -54,6 +54,7 @@ from ..ui.account_control_state import account_control_presentation
 from ..ui.dialog_lifecycle import dismiss_dialog
 from .accessibility import NamedAccessible as _NamedAccessible
 from .accessible_list import AccessibleListAdapter, AccessibleListItem
+from .dialog_lifecycle import safe_end_modal
 from .spectator_dialogs import (
 	WatchGameDialog,
 	_announce_browser_status,
@@ -2013,9 +2014,7 @@ class OfficialBroadcastsDialog(wx.Dialog):
 
 	def _on_close(self, event: wx.CloseEvent) -> None:
 		self._begin_close()
-		if self.IsModal():
-			self.EndModal(wx.ID_CANCEL)
-		else:
+		if not safe_end_modal(self, wx.ID_CANCEL):
 			event.Skip()
 
 	def prepare_for_shutdown(self) -> None:

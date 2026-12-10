@@ -28,7 +28,7 @@ from .models import (
 	ReleaseAsset,
 )
 from .providers.base import EngineProvider
-from .registry import EngineRegistry, RegistryPersistenceError, generate_installation_id
+from .registry import DuplicateEngineError, EngineRegistry, RegistryPersistenceError, generate_installation_id
 from .validation import validate_uci_engine
 
 log = logging.getLogger(__name__)
@@ -210,9 +210,11 @@ class EngineInstaller:
 
 			try:
 				await run_blocking(commit_fs_and_registry)
-			except (RegistryPersistenceError, OSError) as error:
+			except (DuplicateEngineError, RegistryPersistenceError, OSError) as error:
 				if committed_dir is not None and committed_dir.exists():
 					shutil.rmtree(committed_dir, ignore_errors=True)
+				if isinstance(error, DuplicateEngineError):
+					raise DuplicateInstallationError(str(error), reason_code="already_installed") from error
 				raise InstallationError(
 					"Could not save the installed engine to the registry.",
 					reason_code="registry_write_failed",
