@@ -2471,6 +2471,116 @@ def test_event_selection_and_filter_preserve_round_stream_and_prevent_stale_refi
 	assert dlg.game_list.GetCount() == 0
 
 
+def test_round_game_and_command_filtering_update_status_preserve_color_and_clear_cleanly():
+	from accessible_lichess.application.broadcast_browser import BroadcastBrowserController
+	from accessible_lichess.application.operations import OperationCoordinator
+
+	dlg = _make_bare_broadcast_dialog()
+	wx_mod = sys.modules["wx"]
+
+	class _Choice(wx_mod.Window):
+		def __init__(self, selection=0):
+			super().__init__()
+			self._sel = selection
+
+		def GetSelection(self):
+			return self._sel
+
+		def SetSelection(self, sel):
+			self._sel = sel
+
+	class _Text(wx_mod.Window):
+		def __init__(self, text=""):
+			super().__init__()
+			self._text = text
+
+		def GetValue(self):
+			return self._text
+
+		def SetValue(self, v):
+			self._text = v
+			handler = self._bindings.get(wx_mod.EVT_TEXT)
+			if handler is not None:
+				handler(None)
+
+		def ChangeValue(self, v):
+			self._text = v
+
+	ctrl = BroadcastBrowserController(
+		SimpleNamespace(list_official=lambda *_a, **_k: ()),
+		OperationCoordinator("filter-test"),
+	)
+	dlg._controller = ctrl
+	dlg._speech_session_id = "filter-test"
+	spoken = []
+	dlg._speech = SimpleNamespace(
+		cancel_and_speak=lambda *_a, **_k: None,
+		announce=lambda event, *_a, **_k: spoken.append(event.text),
+	)
+	del dlg._set_status
+	dlg.status = wx_mod.StaticText()
+	dlg.tournament_list = wx_mod.ListBox()
+	dlg._event_rows = broadcast_dialog.AccessibleListAdapter(dlg.tournament_list)
+	dlg.event_filter_input = _Text()
+	dlg.event_status_choice = _Choice()
+	dlg.event_sort_choice = _Choice()
+	dlg.round_filter_input = _Text()
+	dlg.round_status_choice = _Choice()
+	dlg.round_sort_choice = _Choice()
+	dlg.game_filter_input = _Text()
+	dlg.game_status_choice = _Choice()
+	dlg.game_color_choice = _Choice()
+	dlg.game_sort_choice = _Choice()
+	dlg.command_input = _Text()
+	dlg.clear_filters_button = wx_mod.Button(label="Clear filters")
+	dlg.open_event_button = wx_mod.Button()
+	dlg.event_details_button = wx_mod.Button()
+	dlg.load_round_button = wx_mod.Button()
+	dlg.export_round_button = wx_mod.Button()
+	dlg.watch_button = wx_mod.Button()
+	dlg.game_details_button = wx_mod.Button()
+	dlg.previous_game_button = wx_mod.Button()
+	dlg.next_game_button = wx_mod.Button()
+
+	r1 = BroadcastRound("r1", "Round 1", "r1", "https://lichess.org/b/e/r1", False, finished_at=100)
+	r2 = BroadcastRound("r2", "Round 2", "r2", "https://lichess.org/b/e/r2", True)
+	dlg._all_rounds = (r1, r2)
+	dlg._browser_page = "rounds"
+	dlg._round_rows.render(tuple(
+		broadcast_dialog.AccessibleListItem(r.id, r.name) for r in dlg._all_rounds
+	))
+	dlg._round_rows.select("r1")
+
+	# Filter rounds by Live: status updates to round counts, fallback selects r2, load enabled
+	dlg.round_status_choice.SetSelection(1)
+	dlg._on_round_filter(None)
+	assert [r.id for r in dlg._rounds] == ["r2"]
+	assert dlg._round_rows.selected_id() == "r2"
+	assert dlg.load_round_button.IsEnabled() is True
+	assert "1 of 2 rounds" in dlg.status.GetLabel()
+
+	# Games page: command 'player gukesh color white' keeps color="white" even without EVT_TEXT loss
+	g1 = BroadcastGame("g1", "Gukesh", "Carlsen", "fen", (), (), None, "*", "*", revision=1)
+	g2 = BroadcastGame("g2", "Carlsen", "Gukesh", "fen", (), (), None, "1-0", "*", revision=1)
+	dlg._games = {"g1": g1, "g2": g2}
+	dlg._browser_page = "games"
+	dlg.command_input.ChangeValue("player gukesh color white")
+	dlg._run_broadcast_command()
+	assert dlg.command_input.GetValue() == ""
+	assert [g.game_id for g in dlg._visible_games] == ["g1"]
+	assert dlg._game_filter.color == "white"
+	assert dlg.game_color_choice.GetSelection() == 1
+	assert "1 of 2 games" in dlg.status.GetLabel()
+
+	# Clear filters resets all controls, sort choices, and announces cleared state
+	dlg._clear_filters()
+	assert len(dlg._rounds) == 2
+	assert len(dlg._visible_games) == 2
+	assert dlg.round_status_choice.GetSelection() == 0
+	assert dlg.game_color_choice.GetSelection() == 0
+	assert "Filters cleared." in dlg.status.GetLabel()
+
+
 def test_game_update_replaces_only_its_visible_row(monkeypatch):
 	dlg = _make_bare_broadcast_dialog()
 	services = []

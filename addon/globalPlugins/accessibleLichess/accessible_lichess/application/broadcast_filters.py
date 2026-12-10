@@ -81,7 +81,10 @@ def filter_events(
 	filtered = tuple(
 		event
 		for event in events
-		if _matches_text(criteria.text, (getattr(event, "name", ""), getattr(event, "description", "") or ""))
+		if _matches_text(
+			criteria.text,
+			(getattr(event, "name", ""), getattr(event, "description", "") or "", getattr(event, "slug", "")),
+		)
 		and (criteria.status is None or _event_status(event) == _status(criteria.status))
 		and (
 			criteria.date_range is None
@@ -100,13 +103,36 @@ def filter_rounds(rounds: tuple[_Item, ...], criteria: RoundFilter = RoundFilter
 	)
 	if criteria.sort_order is RoundSortOrder.NATURAL:
 		return tuple(sorted(filtered, key=lambda item: _natural_round_key(getattr(item, "name", ""))))
+	if criteria.sort_order is RoundSortOrder.DATE_ASCENDING:
+		return tuple(
+			sorted(
+				filtered,
+				key=lambda item: (
+					getattr(item, "starts_at", None) is None,
+					getattr(item, "starts_at", None) or 0,
+					_natural_round_key(getattr(item, "name", "")),
+				),
+			)
+		)
 	return tuple(
 		sorted(
 			filtered,
-			key=lambda item: getattr(item, "starts_at", None) or 0,
-			reverse=criteria.sort_order is RoundSortOrder.DATE_DESCENDING,
+			key=lambda item: (
+				getattr(item, "starts_at", None) is None,
+				-(getattr(item, "starts_at", None) or 0),
+				_natural_round_key(getattr(item, "name", "")),
+			),
 		)
 	)
+
+
+_GAME_RESULT_ORDER = {
+	"unfinished": 0,
+	"white_won": 1,
+	"black_won": 2,
+	"draw": 3,
+	"unknown": 4,
+}
 
 
 def filter_games(games: tuple[_Item, ...], criteria: GameFilter = GameFilter()) -> tuple[_Item, ...]:
@@ -118,9 +144,13 @@ def filter_games(games: tuple[_Item, ...], criteria: GameFilter = GameFilter()) 
 		and (criteria.status is None or _game_status(game) == _status(criteria.status))
 	)
 	if criteria.sort_order is GameSortOrder.PLAYER:
-		return tuple(sorted(filtered, key=lambda item: _fold(getattr(item, "white", ""))))
+		return tuple(
+			sorted(filtered, key=lambda item: (_fold(getattr(item, "white", "")), _fold(getattr(item, "black", ""))))
+		)
 	if criteria.sort_order is GameSortOrder.RESULT:
-		return tuple(sorted(filtered, key=lambda item: getattr(item, "result", "*")))
+		return tuple(
+			sorted(filtered, key=lambda item: _GAME_RESULT_ORDER.get(_game_status(item), 4))
+		)
 	return filtered
 
 
@@ -178,9 +208,25 @@ def _sort_events(events: tuple[_Item, ...], order: EventSortOrder) -> tuple[_Ite
 	if order is EventSortOrder.NAME:
 		return tuple(sorted(events, key=lambda event: _fold(getattr(event, "name", ""))))
 	if order is EventSortOrder.DATE_ASCENDING:
-		return tuple(sorted(events, key=lambda event: min(getattr(event, "dates", ()), default=0)))
+		return tuple(
+			sorted(
+				events,
+				key=lambda event: (
+					not (dates := getattr(event, "dates", ())),
+					min(dates, default=0),
+				),
+			)
+		)
 	if order is EventSortOrder.DATE_DESCENDING:
-		return tuple(sorted(events, key=lambda event: max(getattr(event, "dates", ()), default=0), reverse=True))
+		return tuple(
+			sorted(
+				events,
+				key=lambda event: (
+					not (dates := getattr(event, "dates", ())),
+					-(max(dates, default=0)),
+				),
+			)
+		)
 	priority = {"live": 0, "upcoming": 1, "unknown": 2, "completed": 3}
 	return tuple(sorted(events, key=lambda event: priority.get(_event_status(event), 2)))
 

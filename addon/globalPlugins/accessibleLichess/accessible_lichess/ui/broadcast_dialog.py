@@ -131,6 +131,9 @@ class OfficialBroadcastsDialog(wx.Dialog):
 		self._list_cancel = threading.Event()
 		self._result_source = "public list"
 		self._browser_page = "events"
+		self._opened_event_id: str | None = None
+		self._loaded_round_id: str | None = None
+		self._suppress_controller_sync = False
 		self._filter_announcement_timer: wx.CallLater | None = None
 		self._last_account_control_state = controller.account_control_state
 		self._last_account_id = controller.account.account_id
@@ -297,6 +300,11 @@ class OfficialBroadcastsDialog(wx.Dialog):
 		self.game_status_choice.SetSelection(0)
 		self.game_status_choice.Bind(wx.EVT_CHOICE, self._on_game_options)
 		game_options.Add(self.game_status_choice, 1, wx.RIGHT, 6)
+		self.game_color_choice = wx.Choice(self, choices=["Both colors", "Playing White", "Playing Black"])
+		self.game_color_choice.SetName("Filter player query by piece color")
+		self.game_color_choice.SetSelection(0)
+		self.game_color_choice.Bind(wx.EVT_CHOICE, self._on_game_options)
+		game_options.Add(self.game_color_choice, 1, wx.RIGHT, 6)
 		self.game_sort_choice = wx.Choice(self, choices=["Round order", "Player", "Result"])
 		self.game_sort_choice.SetName("Sort broadcast games")
 		self.game_sort_choice.SetSelection(0)
@@ -357,6 +365,11 @@ class OfficialBroadcastsDialog(wx.Dialog):
 		self.next_game_button.Disable()
 		self.next_game_button.Bind(wx.EVT_BUTTON, lambda _event: self._select_adjacent_game(1))
 		buttons.Add(self.next_game_button, 0, wx.RIGHT, 8)
+		self.clear_filters_button = wx.Button(self, label="Clear filters")
+		self.clear_filters_button.SetName("Clear active broadcast filters and sorting")
+		self.clear_filters_button.Disable()
+		self.clear_filters_button.Bind(wx.EVT_BUTTON, lambda _event: self.dispatch(BroadcastAction.CLEAR_FILTERS))
+		buttons.Add(self.clear_filters_button, 0, wx.RIGHT, 8)
 		self.back_button = wx.Button(self, label="Main menu")
 		self.back_button.SetName("Return to the previous official broadcast page or the ChessBeacon main menu")
 		self.back_button.Bind(wx.EVT_BUTTON, lambda _event: self.dispatch(BroadcastAction.BACK))
@@ -449,7 +462,7 @@ class OfficialBroadcastsDialog(wx.Dialog):
 		self._controller.connect_account()
 
 	def _on_browser_controller_changed(self, state) -> None:
-		if self._closing:
+		if self._closing or getattr(self, "_suppress_controller_sync", False):
 			return
 		self._sync_account_projection()
 		self._all_tournaments = state.all_events
@@ -481,12 +494,23 @@ class OfficialBroadcastsDialog(wx.Dialog):
 			self._round_rows.render(tuple(
 				AccessibleListItem(item.id, format_broadcast_round(item)) for item in self._rounds
 			))
-			self._round_rows.select(state.round_selection.highlighted_id)
+			selected_round_id = state.round_selection.highlighted_id
+			if selected_round_id is None and self._rounds:
+				selected_round_id = self._rounds[0].id
+			self._round_rows.select(selected_round_id)
 			self._game_rows.render(tuple(
 				AccessibleListItem(item.game_id, format_broadcast_game(item)) for item in self._visible_games
 			))
-			self._game_rows.select(state.game_selection.highlighted_id)
-		if state.loading:
+			selected_game_id = state.game_selection.highlighted_id
+			if selected_game_id is None and self._visible_games:
+				selected_game_id = self._visible_games[0].game_id
+			self._game_rows.select(selected_game_id)
+		page = getattr(state.navigation, "page", BroadcastPage.EVENTS)
+		if page is BroadcastPage.ROUNDS:
+			self.status.SetLabel(self._format_round_filter_status())
+		elif page is BroadcastPage.GAMES:
+			self.status.SetLabel(self._format_game_filter_status())
+		elif state.loading:
 			if state.all_events:
 				self.status.SetLabel(
 					f"Showing {len(state.events)} of {len(state.all_events)} cached events from {self._result_source}. "
@@ -503,12 +527,124 @@ class OfficialBroadcastsDialog(wx.Dialog):
 			else:
 				self.status.SetLabel(f"Broadcast discovery failed: {state.error}")
 		elif state.all_events:
-			self.status.SetLabel(
-				f"Showing {len(state.events)} of {len(state.all_events)} events from {self._result_source}."
-			)
+			self.status.SetLabel(self._format_event_filter_status())
 		else:
 			self.status.SetLabel(f"No official broadcasts found in {self._result_source}.")
 		self._update_browser_page_layout()
+
+	@staticmethod
+	def _set_text_silently(control: object | None, value: str) -> None:
+		if control is None:
+			return
+		change = getattr(control, "ChangeValue", None)
+		if callable(change):
+			change(value)
+		else:
+			set_val = getattr(control, "SetValue", None)
+			if callable(set_val):
+				set_val(value)
+
+	def _sync_event_controls(self, criteria: EventFilter) -> None:
+		self._set_text_silently(getattr(self, "event_filter_input", None), criteria.text)
+		status_choice = getattr(self, "event_status_choice", None)
+		if status_choice is not None:
+			status_choice.SetSelection({None: 0, "live": 1, "upcoming": 2, "completed": 3}.get(criteria.status, 0))
+		sort_choice = getattr(self, "event_sort_choice", None)
+		if sort_choice is not None:
+			sort_choice.SetSelection({
+				EventSortOrder.LIVE_FIRST: 0,
+				EventSortOrder.DATE_ASCENDING: 1,
+				EventSortOrder.DATE_DESCENDING: 2,
+				EventSortOrder.NAME: 3,
+			}.get(criteria.sort_order, 0))
+
+	def _sync_round_controls(self, criteria: RoundFilter) -> None:
+		self._set_text_silently(getattr(self, "round_filter_input", None), criteria.text)
+		status_choice = getattr(self, "round_status_choice", None)
+		if status_choice is not None:
+			status_choice.SetSelection({
+				None: 0,
+				"live": 1,
+				"upcoming": 2,
+				"awaiting_previous_round": 3,
+				"completed": 4,
+			}.get(criteria.status, 0))
+		sort_choice = getattr(self, "round_sort_choice", None)
+		if sort_choice is not None:
+			sort_choice.SetSelection({
+				RoundSortOrder.NATURAL: 0,
+				RoundSortOrder.DATE_ASCENDING: 1,
+				RoundSortOrder.DATE_DESCENDING: 2,
+			}.get(criteria.sort_order, 0))
+
+	def _sync_game_controls(self, criteria: GameFilter) -> None:
+		self._set_text_silently(getattr(self, "game_filter_input", None), criteria.player)
+		status_choice = getattr(self, "game_status_choice", None)
+		if status_choice is not None:
+			status_choice.SetSelection({
+				None: 0,
+				"unfinished": 1,
+				"white_won": 2,
+				"black_won": 3,
+				"draw": 4,
+			}.get(criteria.status, 0))
+		color_choice = getattr(self, "game_color_choice", None)
+		if color_choice is not None:
+			color_choice.SetSelection({None: 0, "white": 1, "black": 2}.get(criteria.color, 0))
+		sort_choice = getattr(self, "game_sort_choice", None)
+		if sort_choice is not None:
+			sort_choice.SetSelection({
+				GameSortOrder.DEFAULT: 0,
+				GameSortOrder.PLAYER: 1,
+				GameSortOrder.RESULT: 2,
+			}.get(criteria.sort_order, 0))
+
+	def _schedule_filter_announcement(self, message: str) -> None:
+		self._cancel_filter_announcement()
+		call_later = getattr(wx, "CallLater", None)
+		if callable(call_later) and call_later is not object:
+			self._filter_announcement_timer = call_later(500, self._announce_filter_status, message)
+
+	def _format_event_filter_status(self) -> str:
+		source = getattr(self, "_result_source", "public list")
+		if not self._all_tournaments:
+			if source == "public list":
+				return "The public list contains no official broadcasts. Refresh the public list or search all broadcasts."
+			return "Lichess returned no broadcasts for this search. Try another event name or search page."
+		if not self._tournaments:
+			return (
+				f"No events in the {source} match the filter. "
+				"Clear the filter to show the loaded events or search all broadcasts on Lichess."
+			)
+		visible = len(self._tournaments)
+		total = len(self._all_tournaments)
+		count = f"Showing {visible} of {total}" if visible != total else f"Showing {total}"
+		return (
+			f"{count} events from the {source}. "
+			"Typing filters loaded events; Search all broadcasts searches Lichess."
+		)
+
+	def _format_round_filter_status(self) -> str:
+		if not self._all_rounds:
+			return "This broadcast event currently has no loaded rounds."
+		if not self._rounds:
+			return "No rounds match the active filter. Clear the filter to show all rounds."
+		visible = len(self._rounds)
+		total = len(self._all_rounds)
+		if visible != total:
+			return f"Showing {visible} of {total} rounds matching the filter."
+		return f"Showing {total} {'round' if total == 1 else 'rounds'}."
+
+	def _format_game_filter_status(self) -> str:
+		total = len(self._games)
+		visible = len(self._visible_games)
+		if total == 0:
+			return "No games loaded in the selected broadcast round yet."
+		if visible == 0:
+			return "No games match the active filter. Clear the filter to show all games in this round."
+		if visible != total:
+			return f"Showing {visible} of {total} games matching the filter."
+		return f"Showing {total} {'game' if total == 1 else 'games'}."
 
 	def _load_official(self, *, force_refresh: bool = False) -> None:
 		if self._closing or self._controller.state.loading:
@@ -516,7 +652,7 @@ class OfficialBroadcastsDialog(wx.Dialog):
 		self._cancel_filter_announcement()
 		self._controller.load_public_index(force_refresh=force_refresh)
 
-	def _on_local_filter(self, _event: wx.CommandEvent) -> None:
+	def _on_local_filter(self, _event: wx.CommandEvent | None) -> None:
 		self._cancel_filter_announcement()
 		status = {1: "live", 2: "upcoming", 3: "completed"}.get(self.event_status_choice.GetSelection())
 		sort_order = (
@@ -529,53 +665,43 @@ class OfficialBroadcastsDialog(wx.Dialog):
 			text=self.event_filter_input.GetValue().strip(), status=status, sort_order=sort_order
 		)
 		self._event_filter = criteria
-		self._controller.set_event_filter(criteria)
 		message = self._apply_local_filter()
-		self._filter_announcement_timer = wx.CallLater(
-			500,
-			self._announce_filter_status,
-			message,
-		)
+		self._schedule_filter_announcement(message)
 
 	def _on_event_options(self, event: wx.CommandEvent) -> None:
 		self._on_local_filter(event)
 
 	def _apply_local_filter(self) -> str:
 		selected_id = self._event_rows.selected_id()
-		self._controller.set_event_filter(self._event_filter)
-		state = self._controller.state
-		self._all_tournaments = state.all_events
-		self._tournaments = state.events
-		self._event_rows.render(tuple(
-			AccessibleListItem(tournament.id, format_broadcast_tournament(tournament))
-			for tournament in self._tournaments
-		))
-		self._event_rows.select(selected_id)
+		self._suppress_controller_sync = True
+		try:
+			self._controller.set_event_filter(self._event_filter)
+			state = self._controller.state
+			self._all_tournaments = state.all_events
+			self._tournaments = state.events
+			self._event_rows.render(tuple(
+				AccessibleListItem(tournament.id, format_broadcast_tournament(tournament))
+				for tournament in self._tournaments
+			))
+			target_id = selected_id
+			if not self._event_rows.select(target_id):
+				fallback_id = state.event_selection.highlighted_id or (
+					self._tournaments[0].id if self._tournaments else None
+				)
+				if fallback_id is not None and self._event_rows.select(fallback_id):
+					self._controller.highlight_event(fallback_id)
+		finally:
+			self._suppress_controller_sync = False
+		has_selection = self.tournament_list.GetSelection() != wx.NOT_FOUND
 		open_event_button = getattr(self, "open_event_button", None)
 		if open_event_button is not None:
-			open_event_button.Enable(self.tournament_list.GetSelection() != wx.NOT_FOUND)
+			open_event_button.Enable(has_selection)
 		event_details_button = getattr(self, "event_details_button", None)
 		if event_details_button is not None:
-			event_details_button.Enable(self.tournament_list.GetSelection() != wx.NOT_FOUND)
-		if not self._all_tournaments:
-			if self._result_source == "public list":
-				message = "The public list contains no official broadcasts. Refresh the public list or search all broadcasts."
-			else:
-				message = "Lichess returned no broadcasts for this search. Try another event name or search page."
-		elif not self._tournaments:
-			message = (
-				f"No events in the {self._result_source} match the filter. "
-				"Clear the filter to show the loaded events or search all broadcasts on Lichess."
-			)
-		else:
-			visible = len(self._tournaments)
-			total = len(self._all_tournaments)
-			count = f"Showing {visible} of {total}" if visible != total else f"Showing {total}"
-			message = (
-				f"{count} events from the {self._result_source}. "
-				"Typing filters loaded events; Search all broadcasts searches Lichess."
-			)
-		self.status.SetLabel(message)
+			event_details_button.Enable(has_selection)
+		message = self._format_event_filter_status()
+		if getattr(self, "_browser_page", "events") == "events":
+			self.status.SetLabel(message)
 		self._update_browser_page_layout()
 		return message
 
@@ -652,30 +778,20 @@ class OfficialBroadcastsDialog(wx.Dialog):
 				return
 			if command.kind is BroadcastCommandKind.EVENT_FILTER and command.event_filter is not None:
 				self._event_filter = command.event_filter
-				self.event_filter_input.SetValue(command.event_filter.text)
-				self.event_status_choice.SetSelection({None: 0, "live": 1, "upcoming": 2, "completed": 3}.get(
-					command.event_filter.status, 0
-				))
-				self.event_sort_choice.SetSelection({
-					EventSortOrder.LIVE_FIRST: 0,
-					EventSortOrder.DATE_ASCENDING: 1,
-					EventSortOrder.DATE_DESCENDING: 2,
-					EventSortOrder.NAME: 3,
-				}.get(command.event_filter.sort_order, 0))
-				self._controller.set_event_filter(command.event_filter)
-				self._apply_local_filter()
+				self._sync_event_controls(command.event_filter)
+				message = self._apply_local_filter()
+				if message:
+					self._set_status(message, announce=True)
 			elif command.kind is BroadcastCommandKind.GAME_FILTER and command.game_filter is not None:
 				self._game_filter = command.game_filter
-				self.game_filter_input.SetValue(command.game_filter.player)
-				self.game_status_choice.SetSelection({
-					None: 0,
-					"unfinished": 1,
-					"white_won": 2,
-					"black_won": 3,
-					"draw": 4,
-				}.get(command.game_filter.status, 0))
-				self._controller.set_game_filter(command.game_filter)
+				self._sync_game_controls(command.game_filter)
+				self._suppress_controller_sync = True
+				try:
+					self._controller.set_game_filter(command.game_filter)
+				finally:
+					self._suppress_controller_sync = False
 				self._render_game_projection()
+				self._set_status(self._format_game_filter_status(), announce=True)
 			elif command.kind is BroadcastCommandKind.OPEN_URL:
 				try:
 					self._open_broadcast_link(self._controller.parse_broadcast_url(command.value))
@@ -810,14 +926,22 @@ class OfficialBroadcastsDialog(wx.Dialog):
 		self._rounds = (details.round,)
 		self._all_rounds = self._rounds
 		self._round_filter = RoundFilter()
-		self.round_filter_input.SetValue("")
-		self._controller.set_round_filter(self._round_filter)
-		self._controller.set_rounds(self._rounds)
+		self._sync_round_controls(self._round_filter)
+		self._suppress_controller_sync = True
+		try:
+			self._controller.set_round_filter(self._round_filter)
+			self._controller.set_rounds(self._rounds)
+		finally:
+			self._suppress_controller_sync = False
 		self._round_rows.render((AccessibleListItem(details.round.id, format_broadcast_round(details.round)),))
 		self._round_rows.select(round_id)
-		self.game_filter_input.SetValue("")
 		self._game_filter = GameFilter()
-		self._controller.set_game_filter(self._game_filter)
+		self._sync_game_controls(self._game_filter)
+		self._suppress_controller_sync = True
+		try:
+			self._controller.set_game_filter(self._game_filter)
+		finally:
+			self._suppress_controller_sync = False
 		self._invalidate_navigation_intent()
 		self._direct_game_id = game_id
 		if game_id is not None:
@@ -934,9 +1058,19 @@ class OfficialBroadcastsDialog(wx.Dialog):
 		self._show_event_rounds(result, focus=should_focus)
 
 	def _show_event_rounds(self, tournament: BroadcastTournament, *, focus: bool = False) -> None:
-		self._controller.highlight_event(tournament.id)
-		self._controller.commit_event()
-		self._controller.set_rounds(tournament.rounds)
+		event_changed = tournament.id != getattr(self, "_opened_event_id", None)
+		self._opened_event_id = tournament.id
+		self._suppress_controller_sync = True
+		try:
+			self._controller.highlight_event(tournament.id)
+			self._controller.commit_event()
+			if event_changed:
+				self._round_filter = RoundFilter()
+				self._sync_round_controls(self._round_filter)
+				self._controller.set_round_filter(self._round_filter)
+			self._controller.set_rounds(tournament.rounds)
+		finally:
+			self._suppress_controller_sync = False
 		self._browser_page = "rounds"
 		self._update_back_control()
 		self._all_rounds = tournament.rounds
@@ -1072,49 +1206,77 @@ class OfficialBroadcastsDialog(wx.Dialog):
 		else:
 			self._set_status(f"Exported {round_name} PGN to {destination}.", announce=True)
 
-	def _on_round_filter(self, _event: wx.CommandEvent) -> None:
-		self._round_filter = RoundFilter(
-			text=self.round_filter_input.GetValue(),
-			status={1: "live", 2: "upcoming", 3: "awaiting_previous_round", 4: "completed"}.get(
-				self.round_status_choice.GetSelection()
-			),
-			sort_order=(
-				RoundSortOrder.NATURAL,
-				RoundSortOrder.DATE_ASCENDING,
-				RoundSortOrder.DATE_DESCENDING,
-			)[self.round_sort_choice.GetSelection()],
+	def _on_round_filter(self, _event: wx.CommandEvent | None) -> None:
+		self._cancel_filter_announcement()
+		status = {1: "live", 2: "upcoming", 3: "awaiting_previous_round", 4: "completed"}.get(
+			self.round_status_choice.GetSelection()
 		)
-		self._controller.set_round_filter(self._round_filter)
-		self._apply_round_filter()
+		sort_order = (
+			RoundSortOrder.NATURAL,
+			RoundSortOrder.DATE_ASCENDING,
+			RoundSortOrder.DATE_DESCENDING,
+		)[self.round_sort_choice.GetSelection()]
+		self._round_filter = RoundFilter(
+			text=self.round_filter_input.GetValue().strip(),
+			status=status,
+			sort_order=sort_order,
+		)
+		message = self._apply_round_filter()
+		self._schedule_filter_announcement(message)
 
 	def _on_round_options(self, _event: wx.CommandEvent) -> None:
 		self._on_round_filter(_event)
 
-	def _apply_round_filter(self) -> None:
+	def _apply_round_filter(self) -> str:
 		selected_id = self._round_rows.selected_id()
-		self._controller.set_rounds(self._all_rounds)
-		self._rounds = self._controller.state.rounds
-		self._round_rows.render(tuple(
-			AccessibleListItem(item.id, format_broadcast_round(item)) for item in self._rounds
-		))
-		self._round_rows.select(selected_id)
-		self.load_round_button.Enable(self.round_list.GetSelection() != wx.NOT_FOUND)
-		self.export_round_button.Enable(
-			self.round_list.GetSelection() != wx.NOT_FOUND and self._auth_client() is not None
-		)
+		self._suppress_controller_sync = True
+		try:
+			self._controller.set_round_filter(self._round_filter)
+			self._controller.set_rounds(self._all_rounds)
+			state = self._controller.state
+			self._rounds = state.rounds
+			self._round_rows.render(tuple(
+				AccessibleListItem(item.id, format_broadcast_round(item)) for item in self._rounds
+			))
+			if not self._round_rows.select(selected_id):
+				fallback_id = state.round_selection.highlighted_id or (
+					self._rounds[0].id if self._rounds else None
+				)
+				if fallback_id is not None and self._round_rows.select(fallback_id):
+					self._controller.highlight_round(fallback_id)
+		finally:
+			self._suppress_controller_sync = False
+		has_selection = self.round_list.GetSelection() != wx.NOT_FOUND
+		self.load_round_button.Enable(has_selection)
+		self.export_round_button.Enable(has_selection and self._auth_client() is not None)
+		message = self._format_round_filter_status()
+		if getattr(self, "_browser_page", "events") == "rounds":
+			self.status.SetLabel(message)
+		self._update_browser_page_layout()
+		return message
 
-	def _on_game_filter(self, _event: wx.CommandEvent) -> None:
+	def _on_game_filter(self, _event: wx.CommandEvent | None) -> None:
+		self._cancel_filter_announcement()
+		color_choice = getattr(self, "game_color_choice", None)
+		if color_choice is not None:
+			color = {0: None, 1: "white", 2: "black"}.get(color_choice.GetSelection())
+		else:
+			color = self._game_filter.color
 		self._game_filter = GameFilter(
-			player=self.game_filter_input.GetValue(),
+			player=self.game_filter_input.GetValue().strip(),
 			status={1: "unfinished", 2: "white_won", 3: "black_won", 4: "draw"}.get(
 				self.game_status_choice.GetSelection()
 			),
+			color=color,
 			sort_order=(GameSortOrder.DEFAULT, GameSortOrder.PLAYER, GameSortOrder.RESULT)[
 				self.game_sort_choice.GetSelection()
 			],
 		)
-		self._controller.set_game_filter(self._game_filter)
 		self._render_game_projection()
+		message = self._format_game_filter_status()
+		if getattr(self, "_browser_page", "events") == "games":
+			self.status.SetLabel(message)
+			self._schedule_filter_announcement(message)
 
 	def _on_game_options(self, _event: wx.CommandEvent) -> None:
 		self._on_game_filter(_event)
@@ -1122,25 +1284,38 @@ class OfficialBroadcastsDialog(wx.Dialog):
 	def _render_game_projection(self, *, selected_id: str | None = None) -> None:
 		if selected_id is None:
 			selected_id = self._game_id_at(self.game_list.GetSelection())
-		self._controller.set_games(tuple(self._games.values()))
-		self._visible_games = self._controller.state.games
-		self._game_rows.render(tuple(
-			AccessibleListItem(game.game_id, format_broadcast_game(game)) for game in self._visible_games
-		))
-		pending_intent = getattr(self, "_pending_navigation_intent", None)
-		target_game_id = pending_intent.game_id if pending_intent is not None else self._direct_game_id
-		if target_game_id is not None:
-			self._invalidate_navigation_intent()
-			if self._game_rows.select(target_game_id):
-				self._watch_selected_game(game_id=target_game_id)
-			else:
-				self._set_status("The linked game is not present in the completed round PGN.", announce=True)
-		self._game_rows.select(selected_id)
-		if self.game_list.GetSelection() == wx.NOT_FOUND and len(self._visible_games) == 1:
-			self.game_list.SetSelection(0)
+		self._suppress_controller_sync = True
+		try:
+			self._controller.set_game_filter(self._game_filter)
+			self._controller.set_games(tuple(self._games.values()))
+			state = self._controller.state
+			self._visible_games = state.games
+			self._game_rows.render(tuple(
+				AccessibleListItem(game.game_id, format_broadcast_game(game)) for game in self._visible_games
+			))
+			pending_intent = getattr(self, "_pending_navigation_intent", None)
+			target_game_id = pending_intent.game_id if pending_intent is not None else self._direct_game_id
+			if target_game_id is not None:
+				self._invalidate_navigation_intent()
+				if self._game_rows.select(target_game_id):
+					self._watch_selected_game(game_id=target_game_id)
+				else:
+					self._set_status("The linked game is not present in the completed round PGN.", announce=True)
+			if not self._game_rows.select(selected_id):
+				fallback_id = state.game_selection.highlighted_id or (
+					self._visible_games[0].game_id if self._visible_games else None
+				)
+				if fallback_id is not None and self._game_rows.select(fallback_id):
+					self._controller.highlight_game(fallback_id)
+			elif self.game_list.GetSelection() == wx.NOT_FOUND and len(self._visible_games) == 1:
+				self.game_list.SetSelection(0)
+		finally:
+			self._suppress_controller_sync = False
 		self.watch_button.Enable(self.game_list.GetSelection() != wx.NOT_FOUND)
 		self.game_details_button.Enable(self.game_list.GetSelection() != wx.NOT_FOUND)
 		self._update_game_navigation_buttons()
+		if getattr(self, "_browser_page", "events") == "games":
+			self.status.SetLabel(self._format_game_filter_status())
 		self._update_browser_page_layout()
 
 	def _on_game_selected(self, _event: wx.CommandEvent) -> None:
@@ -1189,6 +1364,15 @@ class OfficialBroadcastsDialog(wx.Dialog):
 		if not preserve_direct_intent:
 			self._invalidate_navigation_intent()
 		round_item = self._rounds[index]
+		if round_item.id != getattr(self, "_loaded_round_id", None):
+			self._loaded_round_id = round_item.id
+			self._game_filter = GameFilter()
+			self._sync_game_controls(self._game_filter)
+			self._suppress_controller_sync = True
+			try:
+				self._controller.set_game_filter(self._game_filter)
+			finally:
+				self._suppress_controller_sync = False
 		initiating_control = wx.Window.FindFocus()
 		if round_item.status.value == "completed":
 			self._load_completed_round(client, round_item, initiating_control)
@@ -1672,6 +1856,10 @@ class OfficialBroadcastsDialog(wx.Dialog):
 		)
 		self.previous_page_button.Enable(presentation.controls.previous_page.enabled)
 		self.next_page_button.Enable(presentation.controls.next_page.enabled)
+		clear_button = getattr(self, "clear_filters_button", None)
+		if clear_button is not None:
+			clear_button.Show(presentation.controls.clear_filters.visible)
+			clear_button.Enable(presentation.controls.clear_filters.enabled)
 		self.back_button.Enable(presentation.controls.back.enabled)
 		self.Layout()
 
@@ -1704,22 +1892,35 @@ class OfficialBroadcastsDialog(wx.Dialog):
 			self._navigate_back()
 
 	def _clear_filters(self) -> None:
-		self.event_filter_input.SetValue("")
-		self.event_status_choice.SetSelection(0)
-		self.round_filter_input.SetValue("")
-		self.game_filter_input.SetValue("")
+		self._cancel_filter_announcement()
+		focused = wx.Window.FindFocus()
+		clear_button = getattr(self, "clear_filters_button", None)
 		self._event_filter = EventFilter()
 		self._round_filter = RoundFilter()
 		self._game_filter = GameFilter()
-		self._controller.set_event_filter(self._event_filter)
-		self._controller.set_round_filter(self._round_filter)
-		self._controller.set_game_filter(self._game_filter)
+		self._sync_event_controls(self._event_filter)
+		self._sync_round_controls(self._round_filter)
+		self._sync_game_controls(self._game_filter)
 		self._apply_local_filter()
 		self._apply_round_filter()
-		self._on_game_filter(None)
+		self._render_game_projection()
+		page_summary = {
+			"events": self._format_event_filter_status(),
+			"rounds": self._format_round_filter_status(),
+			"games": self._format_game_filter_status(),
+		}.get(self._browser_page, self._format_event_filter_status())
+		if clear_button is not None and focused is clear_button:
+			active_list = {
+				"events": getattr(self, "tournament_list", None),
+				"rounds": getattr(self, "round_list", None),
+				"games": getattr(self, "game_list", None),
+			}.get(self._browser_page)
+			if active_list is not None:
+				active_list.SetFocus()
+		self._set_status(f"Filters cleared. {page_summary}", announce=True)
 
 	def _return_to_official(self) -> None:
-		self.search_query_input.SetValue("")
+		self._set_text_silently(getattr(self, "search_query_input", None), "")
 		self._search_query = ""
 		self._search_page = 1
 		self._result_source = "public list"

@@ -9,6 +9,7 @@ from globalPlugins.accessibleLichess.accessible_lichess.application.broadcast_fi
 	EventFilter,
 	EventSortOrder,
 	GameFilter,
+	GameSortOrder,
 	RoundFilter,
 	RoundSortOrder,
 	filter_events,
@@ -72,3 +73,46 @@ def test_event_sort_by_name_is_stable_for_equal_names() -> None:
 	)
 
 	assert filter_events(events, EventFilter(sort_order=EventSortOrder.NAME)) == events
+
+
+def test_event_and_round_date_sorts_place_missing_dates_last() -> None:
+	events = (
+		SimpleNamespace(id="undated", name="No Date", description=None, slug="no-date", dates=()),
+		SimpleNamespace(id="older", name="Older", description=None, slug="older-slug", dates=(1_700_000_000_000,)),
+		SimpleNamespace(id="newer", name="Newer", description=None, slug="newer", dates=(1_750_000_000_000,)),
+	)
+	asc_events = filter_events(events, EventFilter(sort_order=EventSortOrder.DATE_ASCENDING))
+	desc_events = filter_events(events, EventFilter(sort_order=EventSortOrder.DATE_DESCENDING))
+	assert [e.id for e in asc_events] == ["older", "newer", "undated"]
+	assert [e.id for e in desc_events] == ["newer", "older", "undated"]
+	assert [e.id for e in filter_events(events, EventFilter(text="older-slug"))] == ["older"]
+
+	rounds = (
+		SimpleNamespace(id="r3", name="Round 3", slug="r3", starts_at=None),
+		SimpleNamespace(id="r2", name="Round 2", slug="r2", starts_at=2000),
+		SimpleNamespace(id="r1", name="Round 1", slug="r1", starts_at=1000),
+	)
+	assert [r.id for r in filter_rounds(rounds, RoundFilter(sort_order=RoundSortOrder.DATE_ASCENDING))] == [
+		"r1",
+		"r2",
+		"r3",
+	]
+	assert [r.id for r in filter_rounds(rounds, RoundFilter(sort_order=RoundSortOrder.DATE_DESCENDING))] == [
+		"r2",
+		"r1",
+		"r3",
+	]
+
+
+def test_game_sort_groups_unicode_and_ascii_draws_and_tiebreaks_black() -> None:
+	games = (
+		SimpleNamespace(game_id="u_draw", white="Zed", black="Beta", result="½-½"),
+		SimpleNamespace(game_id="w_win", white="Alice", black="Zed", result="1-0"),
+		SimpleNamespace(game_id="a_draw", white="Alice", black="Alpha", result="1/2-1/2"),
+		SimpleNamespace(game_id="live", white="Bob", black="Cara", result="*"),
+	)
+	by_player = filter_games(games, GameFilter(sort_order=GameSortOrder.PLAYER))
+	assert [g.game_id for g in by_player] == ["a_draw", "w_win", "live", "u_draw"]
+	by_result = filter_games(games, GameFilter(sort_order=GameSortOrder.RESULT))
+	assert by_result[0].game_id == "live"
+	assert {by_result[2].game_id, by_result[3].game_id} == {"u_draw", "a_draw"}

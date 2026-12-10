@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from enum import Enum
 
 from ..application.broadcast_browser import BroadcastBrowserState
+from ..application.broadcast_filters import EventFilter, GameFilter, RoundFilter
 from ..application.broadcast_navigation import BroadcastPage
 from .broadcast_labels import format_broadcast_game, format_broadcast_round, format_broadcast_tournament
 
@@ -85,7 +86,11 @@ def project_broadcast_browser(state: BroadcastBrowserState) -> BroadcastBrowserP
 		result_summary = f"{result_summary}. Error: {state.error}"
 	search_page = state.search_page
 	remote = page is BroadcastPage.EVENTS
-	filtered = bool(state.event_filter.text or state.round_filter.text or state.game_filter.player)
+	filtered = (
+		state.event_filter != EventFilter()
+		or state.round_filter != RoundFilter()
+		or state.game_filter != GameFilter()
+	)
 	connected = state.account.client is not None
 	primary = {
 		BroadcastPage.EVENTS: ActionPresentation(True, state.event_selection.highlighted_id is not None and not state.loading,

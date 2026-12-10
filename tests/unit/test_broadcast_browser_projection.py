@@ -3,6 +3,12 @@ from globalPlugins.accessibleLichess.accessible_lichess.application.broadcast_br
 	BroadcastBrowserState,
 	DiscoverySource,
 )
+from globalPlugins.accessibleLichess.accessible_lichess.application.broadcast_filters import (
+	EventFilter,
+	EventSortOrder,
+	GameFilter,
+	RoundFilter,
+)
 from globalPlugins.accessibleLichess.accessible_lichess.application.broadcast_models import (
 	BroadcastGame,
 	BroadcastRound,
@@ -63,3 +69,23 @@ def test_round_and_game_projection_only_shows_the_current_page_filter():
 	assert projection.controls.retry.visible
 	assert projection.controls.retry.enabled
 	assert projection.controls.primary.action is BroadcastAction.OPEN_GAME
+
+
+def test_clear_filters_action_tracks_status_color_and_sort_options():
+	event_sorted = BroadcastBrowserState(
+		event_filter=EventFilter(sort_order=EventSortOrder.DATE_DESCENDING),
+	)
+	assert project_broadcast_browser(event_sorted).controls.clear_filters.enabled is True
+
+	round_status = BroadcastBrowserState(
+		round_filter=RoundFilter(status="live"),
+	)
+	assert project_broadcast_browser(round_status).controls.clear_filters.enabled is True
+
+	game_color = BroadcastBrowserState(
+		game_filter=GameFilter(color="white"),
+	)
+	assert project_broadcast_browser(game_color).controls.clear_filters.enabled is True
+
+	default_state = BroadcastBrowserState()
+	assert project_broadcast_browser(default_state).controls.clear_filters.enabled is False
