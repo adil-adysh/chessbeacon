@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import threading
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from enum import Enum
 from time import monotonic
@@ -131,3 +132,87 @@ class StreamRunner(Generic[StreamT]):
 			self._on_retrying(attempt, delay, failure)
 			if self._sleep(delay):
 				return
+
+
+class AsyncStreamRunner(Generic[StreamT]):
+	"""Coroutine equivalent of :class:`StreamRunner`.
+
+	Same classification, healthy-connection credit, failure budget and terminal
+	reporting; the stream is opened, consumed and closed by coroutines running on
+	the application runtime, and retry delays are ``await asyncio.sleep`` so a
+	shutdown or activity close cancels the wait immediately.
+
+	Cancellation is deletion: ``task.cancel()`` raises ``CancelledError`` inside
+	``consume``, the ``finally`` block awaits ``close_stream`` for the resource it
+	opened, and the exception propagates. The runner never swallows cancellation.
+	"""
+
+	def __init__(
+		self,
+		*,
+		policy: RetryPolicy,
+		open_stream: Callable[[], Awaitable[StreamT]],
+		consume: Callable[[StreamT], Awaitable[bool]],
+		close_stream: Callable[[StreamT], Awaitable[None]],
+		on_opened: Callable[[], None],
+		on_retrying: Callable[[int, float, StreamFailure], None],
+		on_terminal: Callable[[StreamTerminal], None],
+		sleep: Callable[[float], Awaitable[None]],
+		clock: Callable[[], float] = monotonic,
+	):
+		self._policy = policy
+		self._open_stream = open_stream
+		self._consume = consume
+		self._close_stream = close_stream
+		self._on_opened = on_opened
+		self._on_retrying = on_retrying
+		self._on_terminal = on_terminal
+		self._sleep = sleep
+		self._clock = clock
+
+	async def run(self) -> None:
+		budget = ConsecutiveFailureBudget()
+		while True:
+			stream: StreamT | None = None
+			opened_at: float | None = None
+			failure = StreamFailure.END_OF_STREAM
+			error: BaseException | None = None
+			try:
+				stream = await self._open_stream()
+				opened_at = self._clock()
+				self._on_opened()
+				completed = await self._consume(stream)
+				if completed:
+					return
+			except asyncio.CancelledError:
+				raise
+			except Exception as stream_error:  # noqa: BLE001 - classified below
+				error = stream_error
+				failure = classify_stream_failure(stream_error)
+				if failure in TERMINAL_FAILURES:
+					self._on_terminal(StreamTerminal(_TERMINAL_REASONS[failure], failure, stream_error))
+					return
+				if opened_at is not None and self._clock() - opened_at >= self._policy.healthy_connection_seconds:
+					budget.record_success()
+			else:
+				if opened_at is not None and self._clock() - opened_at >= self._policy.healthy_connection_seconds:
+					budget.record_success()
+			finally:
+				if stream is not None:
+					try:
+						await self._close_stream(stream)
+					except asyncio.CancelledError:
+						raise
+					except Exception:  # noqa: BLE001 - cleanup must not replace the stream outcome
+						log.warning("Stream cleanup failed")
+			attempt = budget.record_failure()
+			if budget.exhausted(self._policy):
+				self._on_terminal(StreamTerminal(StreamTerminalReason.RETRIES_EXHAUSTED, failure, error))
+				return
+			delay = self._policy.failure_delay(
+				failure,
+				attempt=attempt,
+				retry_after=getattr(error, "retry_after", None),
+			)
+			self._on_retrying(attempt, delay, failure)
+			await self._sleep(delay)

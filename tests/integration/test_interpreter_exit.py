@@ -1,0 +1,216 @@
+"""Interpreter-exit tests in real subprocesses.
+
+A test that passes inside an interpreter that is still running proves nothing
+about process termination: daemon threads and pending tasks only matter when
+CPython finalizes. Each case here starts a fresh child process, performs
+representative work, shuts the runtime down, exits normally, and the parent
+asserts the exit status, the reported shutdown outcome and that no thread
+survived.
+
+The silent-stream case uses a real loopback HTTP server owned by the parent, so
+the child opens a genuine socket, parks on it, cancels the task and then exits.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+ADDON_DIR = REPO_ROOT / "addon"
+ADDON_ROOT = ADDON_DIR / "globalPlugins" / "accessibleLichess"
+VENDOR_ROOT = ADDON_ROOT / "vendor"
+
+RESULT_MARKER = "RESULT:"
+
+
+class _SilentHandler(BaseHTTPRequestHandler):
+	protocol_version = "HTTP/1.1"
+
+	def log_message(self, *_args) -> None:
+		return
+
+	def do_GET(self) -> None:
+		self.send_response(200)
+		self.send_header("Content-Type", "application/x-ndjson")
+		self.send_header("Content-Length", "1048576")
+		self.end_headers()
+		# Headers only: the stream stays silent until the peer disconnects.
+		try:
+			while True:
+				time.sleep(0.02)
+		except (ConnectionResetError, OSError):
+			return
+
+
+def _child_env() -> dict[str, str]:
+	env = dict(os.environ)
+	env["PYTHONPATH"] = os.pathsep.join([str(ADDON_DIR), str(ADDON_ROOT), str(VENDOR_ROOT)])
+	env["PYTHONIOENCODING"] = "utf-8"
+	return env
+
+
+def _run_child(code: str, *args: str, timeout: float = 90.0) -> subprocess.CompletedProcess[str]:
+	return subprocess.run(
+		[sys.executable, "-c", code, *args],
+		capture_output=True,
+		check=False,
+		text=True,
+		timeout=timeout,
+		env=_child_env(),
+		cwd=str(REPO_ROOT),
+	)
+
+
+def _parse_result(completed: subprocess.CompletedProcess[str]) -> dict:
+	assert completed.returncode == 0, (
+		f"child exited with {completed.returncode}\nstdout:\n{completed.stdout}\nstderr:\n{completed.stderr}"
+	)
+	assert "Task was destroyed" not in completed.stderr, completed.stderr
+	for line in completed.stdout.splitlines():
+		if line.startswith(RESULT_MARKER):
+			return json.loads(line[len(RESULT_MARKER) :])
+	raise AssertionError(f"child produced no result: {completed.stdout}\n{completed.stderr}")
+
+
+RUNTIME_ONLY = """
+import asyncio, json, threading
+from globalPlugins.accessibleLichess.accessible_lichess.application.runtime import ApplicationRuntime
+
+runtime = ApplicationRuntime(name="ExitProbeRuntime")
+runtime.start()
+done = threading.Event()
+
+async def work(index):
+    return index
+
+async def main():
+    for index in range(3):
+        runtime.submit(lambda i=index: work(i), name=f"task-{index}", owner="exit-probe")
+    await asyncio.sleep(0.05)
+    done.set()
+
+runtime.submit(main, name="main", owner="exit-probe")
+done.wait(30)
+import time
+deadline = time.time() + 30
+while time.time() < deadline and runtime.active_count() != 0:
+    time.sleep(0.01)
+finished = len(runtime.finished_snapshot())
+report = runtime.shutdown(2.0)
+print("RESULT:" + json.dumps({
+    "finished": finished,
+    "clean": report.clean,
+    "loop_exited": report.loop_thread_exited,
+    "survivors": len(report.survivors),
+    "completed": report.completed,
+    "threads": [t.name for t in threading.enumerate()],
+}))
+"""
+
+SILENT_STREAM = """
+import asyncio, json, threading, sys
+from globalPlugins.accessibleLichess.accessible_lichess.application.runtime import ApplicationRuntime
+from globalPlugins.accessibleLichess.accessible_lichess.lichess.async_transport import AsyncLichessTransport
+
+base_url = sys.argv[1]
+runtime = ApplicationRuntime(name="ExitProbeRuntime")
+runtime.start()
+transport = AsyncLichessTransport(base_url=base_url, read_timeout=300.0)
+runtime.add_shutdown_hook("transport", transport.aclose)
+done = threading.Event()
+state = {}
+
+async def scenario():
+    async def consume():
+        async for _line in transport.stream_lines("GET", "/silent"):
+            pass
+    task = asyncio.create_task(consume(), name="silent-stream")
+    await asyncio.sleep(0.4)
+    started = asyncio.get_running_loop().time()
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        state["cancelled"] = True
+        state["cancel_seconds"] = round(asyncio.get_running_loop().time() - started, 4)
+    done.set()
+
+runtime.submit(scenario, name="scenario", owner="exit-probe")
+done.wait(30)
+report = runtime.shutdown(2.0)
+print("RESULT:" + json.dumps({
+    "cancelled": state.get("cancelled", False),
+    "cancel_seconds": state.get("cancel_seconds"),
+    "clean": report.clean,
+    "loop_exited": report.loop_thread_exited,
+    "survivors": len(report.survivors),
+    "threads": [t.name for t in threading.enumerate()],
+}))
+"""
+
+PLATFORM_LIFECYCLE = """
+import asyncio, json, threading
+from globalPlugins.accessibleLichess.accessible_lichess.application.runtime import ApplicationRuntime
+from globalPlugins.accessibleLichess.accessible_lichess.lichess.sync_service import LichessPlatform
+
+runtime = ApplicationRuntime(name="ExitProbeRuntime")
+runtime.start()
+platform = LichessPlatform(db_path=None, runtime=runtime)
+platform.sync_service.warm_up_startup()
+platform.close()
+report = runtime.shutdown(2.0)
+print("RESULT:" + json.dumps({
+    "clean": report.clean,
+    "loop_exited": report.loop_thread_exited,
+    "survivors": len(report.survivors),
+    "threads": [t.name for t in threading.enumerate()],
+}))
+"""
+
+
+def test_runtime_only_process_exits_cleanly():
+	result = _parse_result(_run_child(RUNTIME_ONLY))
+	assert result["clean"] is True, result
+	assert result["loop_exited"] is True
+	assert result["survivors"] == 0
+	assert result["finished"] == 4, result  # three tasks plus the coordinating task
+	assert all(not name.startswith("ExitProbeRuntime") for name in result["threads"]), result["threads"]
+
+
+def test_cancelled_silent_stream_does_not_delay_process_exit():
+	httpd = ThreadingHTTPServer(("127.0.0.1", 0), _SilentHandler)
+	httpd.daemon_threads = True
+	server_thread = threading.Thread(target=httpd.serve_forever, name="ExitTestServer", daemon=True)
+	server_thread.start()
+	host, port = httpd.server_address[:2]
+	began = time.monotonic()
+	try:
+		completed = _run_child(SILENT_STREAM, f"http://{host}:{port}")
+	finally:
+		httpd.shutdown()
+		httpd.server_close()
+		server_thread.join(timeout=5.0)
+	elapsed = time.monotonic() - began
+
+	result = _parse_result(completed)
+	assert result["cancelled"] is True, result
+	assert result["cancel_seconds"] is not None and result["cancel_seconds"] < 1.0, result
+	assert result["clean"] is True, result
+	assert result["loop_exited"] is True
+	assert result["survivors"] == 0
+	assert all("ExitProbeRuntime" not in name for name in result["threads"]), result["threads"]
+	assert elapsed < 60.0, f"child took {elapsed:.1f}s to exit"
+
+
+def test_platform_lifecycle_process_exits_cleanly():
+	result = _parse_result(_run_child(PLATFORM_LIFECYCLE))
+	assert result["clean"] is True, result
+	assert result["loop_exited"] is True
+	assert result["survivors"] == 0

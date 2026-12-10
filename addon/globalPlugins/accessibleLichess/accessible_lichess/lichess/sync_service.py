@@ -13,8 +13,12 @@ from ..application.lichess_platform import (
 	PlatformMetricsSnapshot,
 	RequestPriority,
 )
+from ..application.runtime import ApplicationRuntime
 from ..policies.service import PolicyService
 from .account_service import LichessAccountService
+from .async_client import AsyncAuthenticatedLichessClient
+from .async_streams import AsyncAccountEventService
+from .async_transport import AsyncLichessTransport
 from .auth import LichessOAuth
 from .cache import LichessDataCache
 from .credentials import WindowsCredentialStore
@@ -184,6 +188,7 @@ class LichessPlatform:
 		clock: Callable[[], float] = monotonic,
 		wall_clock: Callable[[], float] | None = None,
 		can_sign_out_check: Callable[[], str | None] | None = None,
+		runtime: ApplicationRuntime | None = None,
 	) -> None:
 		import time
 
@@ -192,12 +197,32 @@ class LichessPlatform:
 		self.memory_cache = LichessDataCache(capacity=256, clock=clock)
 		self.store = PersistentLichessStore(db_path, wall_clock=effective_wall_clock)
 		self.gateway = gateway or LichessApiGateway(clock=clock)
+		self.runtime = runtime
+		# The asynchronous transport exists only when an application runtime does:
+		# it owns HTTPX clients that must be closed by the runtime's shutdown
+		# hooks, never by an unrelated test or a synchronous caller.
+		self.async_transport: AsyncLichessTransport | None = None
+		account_events_factory = None
+		if runtime is not None:
+			self.async_transport = AsyncLichessTransport()
+			transport = self.async_transport
+			runtime.add_shutdown_hook("lichess-http-clients", transport.aclose)
+
+			def account_events_factory(client, on_event, on_state):
+				return AsyncAccountEventService(
+					AsyncAuthenticatedLichessClient(transport, client.token),
+					runtime,
+					on_publish=on_event,
+					on_state_change=on_state,
+				)
+
 		self.account_service = LichessAccountService(
 			oauth=oauth,
 			gateway=self.gateway,
 			store=self.store,
 			policy_service=self.policy_service,
 			active_game_guard=active_game_guard,
+			account_events_factory=account_events_factory,
 			dispatch=dispatch,
 			executor=executor,
 			clock=clock,

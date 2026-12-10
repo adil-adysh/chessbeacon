@@ -19,6 +19,7 @@ import asyncio
 import json
 import logging
 from collections.abc import AsyncIterator, Mapping
+from contextlib import aclosing
 from typing import Any
 from urllib.parse import quote, urlencode
 
@@ -119,10 +120,17 @@ class AsyncLichessClient:
 		attempt = 0
 		while True:
 			try:
-				async for line in self._transport.stream_lines("GET", path, headers={"Accept": accept}):
-					event = parse_ndjson_line(line)
-					if event is not None:
-						yield event
+				# ``aclosing`` closes the transport generator (and therefore the
+				# HTTP response) deterministically when this task is cancelled or
+				# when iteration stops early; an ``async for`` alone would leave
+				# the response to the garbage collector.
+				async with aclosing(
+					self._transport.stream_lines("GET", path, headers={"Accept": accept})
+				) as lines:
+					async for line in lines:
+						event = parse_ndjson_line(line)
+						if event is not None:
+							yield event
 				return
 			except (HttpTransportTimeout, HttpTransportUnavailable) as error:
 				if attempt >= max_reconnects:
@@ -237,16 +245,19 @@ class AsyncAuthenticatedLichessClient:
 		attempt = 0
 		while True:
 			try:
-				async for line in self._transport.stream_lines(
-					"GET",
-					path,
-					token=self._token,
-					headers={"Accept": accept},
-					read_timeout=read_timeout,
-				):
-					event = parse_ndjson_line(line)
-					if event is not None:
-						yield event
+				async with aclosing(
+					self._transport.stream_lines(
+						"GET",
+						path,
+						token=self._token,
+						headers={"Accept": accept},
+						read_timeout=read_timeout,
+					)
+				) as lines:
+					async for line in lines:
+						event = parse_ndjson_line(line)
+						if event is not None:
+							yield event
 				return
 			except (HttpTransportTimeout, HttpTransportUnavailable) as error:
 				if attempt >= max_reconnects:
@@ -263,15 +274,18 @@ class AsyncAuthenticatedLichessClient:
 	) -> AsyncIterator[str]:
 		"""Yield raw non-empty lines (used for PGN streams)."""
 		_validate_path(path)
-		async for line in self._transport.stream_lines(
-			"GET",
-			path,
-			token=self._token,
-			headers={"Accept": accept},
-			read_timeout=read_timeout,
-		):
-			if line:
-				yield line
+		async with aclosing(
+			self._transport.stream_lines(
+				"GET",
+				path,
+				token=self._token,
+				headers={"Accept": accept},
+				read_timeout=read_timeout,
+			)
+		) as lines:
+			async for line in lines:
+				if line:
+					yield line
 
 	async def _request(
 		self,

@@ -306,6 +306,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 				policy_service=self._account_policy(),
 				dispatch=lambda callback: wx.CallAfter(callback),
 				can_sign_out_check=self._can_sign_out_message,
+				runtime=self._runtime,
 			)
 			log.info(
 				"ChessBeacon persistent storage initialized: backend=%s degraded=%s path=%s",

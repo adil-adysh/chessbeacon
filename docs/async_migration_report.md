@@ -59,7 +59,8 @@ wx.CallAfter(apply_snapshot) <--publish-- immutable snapshot / event
 
 | Creation site | Purpose | Current model | Target |
 | --- | --- | --- | --- |
-| `lichess/streams.py` (`AccountEventService`, game stream) | account events, live game state | daemon thread + blocking NDJSON | coroutine task per stream on the runtime |
+| `lichess/streams.py::AccountEventService` | authenticated account-event stream | daemon thread + blocking NDJSON + `thread.join` | `lichess/async_streams.AsyncAccountEventService`: one runtime task driven by `AsyncStreamRunner`, same state machine, dedupe and retry policy | `task.cancel()` from a non-blocking `close()` | cancelled within the runtime deadline; the response is closed by the coroutine that owns it |
+| `lichess/streams.py::OnlineGameStreamService` | per-game board stream | daemon thread | `lichess/async_streams.AsyncOnlineGameStreamService` — implemented and tested, but the dialog still constructs the thread version | `task.cancel()` | as above |
 | `lichess/broadcast_stream.py`, `lichess/spectator_stream.py` | official broadcast / spectator streams | daemon thread + blocking read | coroutine task, cancelled with the activity scope |
 | `lichess/tournament_watch.py` | arena discovery polling | daemon thread + timers | scheduled coroutine with cancellation-aware backoff |
 | `lichess/gateway.py` (4 workers) | request scheduler, rate limiting | threads + lock | `asyncio.Queue`/`Semaphore` scheduler on the runtime |
@@ -102,6 +103,10 @@ wx.CallAfter(apply_snapshot) <--publish-- immutable snapshot / event
 | Close an HTTP client | per-request opener | 0.0 ms `aclose()` |
 | Loop thread exit | n/a | exits with 0 pending tasks |
 | Long-lived ChessBeacon threads in a running NVDA (installed build) | 5 (`ChessBeacon-LichessEvents`, `ChessBeaconApiGateway-0`, `ChessBeaconEngine_0`, `ChessBeaconSounds`, `ChessBeaconUiWatchdog`) | not yet asserted for the migrated build |
+| Account-event stream close | `thread.join(2.0)` after closing the socket from the caller's thread | task cancellation; `close()` returns immediately |
+| Process exit after runtime shutdown (subprocess) | n/a | exit 0, `clean=True`, 0 survivors, no `Task was destroyed` warning |
+| Process exit after cancelling a silent stream (subprocess) | n/a | exit 0, cancellation < 1 s, 0 survivors |
+| Process exit for a platform lifecycle with warm-up + close (subprocess) | n/a | exit 0, `clean=True`, 0 survivors |
 
 ## 7. Test coverage added
 
@@ -113,6 +118,16 @@ wx.CallAfter(apply_snapshot) <--publish-- immutable snapshot / event
   cancellation latency, read-timeout mapping, client lifecycle.
 * `tests/unit/test_async_client.py` — payload parsing, error vocabulary mapping,
   rate limits, reconnect policy, cancellation cleanup.
+* `tests/unit/test_async_streams.py` — account-event ordering, dedupe, terminal
+  authentication failure, retry-then-success, non-blocking close, game-stream
+  snapshots and game-id rejection.
+* `tests/unit/test_platform_runtime.py` — composition: the platform creates the
+  async transport only with a runtime, registers it as a shutdown hook, and
+  builds the async account-event service from the sync client's token.
+* `tests/integration/test_interpreter_exit.py` — **subprocess** exit tests:
+  runtime only, cancelled silent stream against a real loopback server, and a
+  platform lifecycle; each asserts exit status, cleanliness, survivors and that
+  no runtime thread survives the process.
 * `tests/unit/test_stream_interrupt.py`, `tests/unit/test_main_thread_watchdog.py`
   — the freeze and watchdog regressions.
 

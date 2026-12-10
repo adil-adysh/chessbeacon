@@ -331,6 +331,11 @@ class AuthenticatedLichessClient:
 		self._request_lock = threading.Lock()
 		self._cooldown_until = 0.0
 
+	@property
+	def token(self) -> str:
+		"""The access token this client was built for (never logged)."""
+		return self._token
+
 	def get_json(self, path: str) -> Any:
 		with self._open_request(path, "GET", None, "application/json") as response:
 			try:
