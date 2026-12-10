@@ -107,6 +107,10 @@ def _reset_for_tests() -> None:
 	"""Re-open the pool after :func:`shutdown`. Tests only; production never calls it."""
 	global _STARTED, _CLOSED
 	with _LOCK:
+		# A worker that was just released may still be unwinding; give it a brief
+		# grace period so a teardown does not fail on a passing test.
+		for worker in _WORKERS:
+			worker.join(1.0)
 		if _alive_count():
 			raise RuntimeError("cannot reset the retirement pool while workers are alive")
 		_WORKERS.clear()
