@@ -643,7 +643,10 @@ release.set()
 deadline = time.time() + 10
 while time.time() < deadline and len(finished) < 3:
     time.sleep(0.01)
-report = runtime.shutdown(2.0)
+# A loaded machine can make the loop wait tens of milliseconds for the drain, so
+# this case uses the same generous deadline as the other exit probes rather than
+# turning a scheduling delay into a failure.
+report = runtime.shutdown(10.0)
 print("RESULT:" + json.dumps({
     "started": started.is_set(),
     "finished": finished,

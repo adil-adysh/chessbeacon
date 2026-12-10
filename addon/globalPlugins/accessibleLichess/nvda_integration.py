@@ -679,6 +679,8 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 	def _show_workspace(self, activity: Activity, *, setup_new_game: bool = True) -> bool:
 		if self._terminated:
 			return False
+		created_workspace = False
+		workspace: ChessDialog | None = None
 		try:
 			platform = self._ensure_platform()
 			review_only = activity is Activity.REVIEW_ANALYZE
@@ -709,6 +711,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 					self._review_dialog = workspace
 				else:
 					self._dialog = workspace
+				created_workspace = True
 			if self._coordinator is None:
 				if self._menu is None:
 					self._show_main_menu()
@@ -720,11 +723,32 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			self._coordinator.open_activity(activity, setup_new_game=setup_new_game)
 		except Exception:
 			log.exception(f"Could not open ChessBeacon activity {activity.value}")
+			if created_workspace:
+				self._discard_failed_workspace(workspace)
 			self._navigation.close_current_dialog()
 			self._show_main_menu()
 			self._announce_application("Unable to open that ChessBeacon activity.")
 			return False
 		return True
+
+	def _discard_failed_workspace(self, workspace: ChessDialog | None) -> None:
+		"""Destroy a workspace whose open sequence raised, instead of caching it.
+
+		A dialog that fails to finish opening is already partially transitioned:
+		its constructor started the clock and online timers, and ``show_activity``
+		may have switched the notebook page and recorded the activity before the
+		failure. Keeping it cached means every later attempt reuses that state and
+		fails the same way, and letting it live means timer callbacks keep running
+		against a window that is never shown. ``Destroy()`` deletes a window that
+		has not been shown yet, which stops its timers; ``_on_dialog_destroy``
+		then clears the cached references and the coordinator's workspace.
+		"""
+		if workspace is None:
+			return
+		try:
+			workspace.Destroy()
+		except Exception:  # closing a half-built window must not raise
+			log.warning("Could not destroy a workspace that failed to open", exc_info=True)
 
 	def _show_context_help(self, activity: Activity) -> None:
 		wx.MessageBox(context_help_text(activity), "ChessBeacon Help", wx.OK | wx.ICON_INFORMATION, self._menu)
