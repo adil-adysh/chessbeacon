@@ -29,6 +29,7 @@ from .auth import LichessOAuth
 from .cache import LichessDataCache
 from .challenges import AsyncLichessChallenges
 from .credentials import WindowsCredentialStore
+from .games import AsyncLichessGames
 from .gateway import LichessApiGateway
 from .persistent_store import PersistentLichessStore
 from .repositories import (
@@ -237,6 +238,7 @@ class LichessPlatform:
 			account_events_factory = _make_account_events
 
 		challenges_async_factory = None
+		games_async_factory = None
 		if self.async_transport is not None and self.async_gateway is not None:
 			transport = self.async_transport
 			gateway = self.async_gateway
@@ -248,7 +250,15 @@ class LichessPlatform:
 					account_id=account_id,
 				)
 
+			def make_games(token: str, account_id: str) -> AsyncLichessGames:
+				return AsyncLichessGames(
+					AsyncAuthenticatedLichessClient(transport, token),
+					gateway=gateway,
+					account_id=account_id,
+				)
+
 			challenges_async_factory = make_challenges
+			games_async_factory = make_games
 
 		self.account_service = LichessAccountService(
 			oauth=oauth,
@@ -271,6 +281,8 @@ class LichessPlatform:
 			dispatch=dispatch,
 			clock=clock,
 			wall_clock=effective_wall_clock,
+			runtime=runtime,
+			async_api_factory=games_async_factory,
 		)
 		self.challenges = ChallengesRepository(
 			self.account_service,

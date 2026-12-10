@@ -184,6 +184,13 @@ A missing or failing sink cannot change behaviour: the runtime wraps the call in
 * No `ThreadPoolExecutor` for network work: cancelling a future does not stop a
   running function, and a blocked socket keeps its thread alive.
 * No `asyncio.to_thread` around blocking stream reads.
+* `asyncio.to_thread` is used only for *short, bounded* native calls that must
+  not run on the loop (today: the protected fair-play marker write from the
+  active-games refresh completion). The runtime shuts the default executor down
+  with a bounded wait in `_drain` and reports `default_executor_shutdown` in the
+  shutdown report, so such a call cannot silently outlive the loop. A cancelled
+  `to_thread` await leaves its short call running to completion; that is
+  acceptable only because the call is a small idempotent write.
 * No second concurrency framework: AnyIO is present only as HTTPX's internal
   dependency; Trio is not used.
 * No per-request or per-activity event loop.

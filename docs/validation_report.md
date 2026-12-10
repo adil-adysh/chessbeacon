@@ -21,7 +21,7 @@ on Windows 11 (`feat/redb-persistent-storage`).
 
 | Command | Result |
 | --- | --- |
-| `python -m pytest` | **1684 passed, 6 skipped** (3 skipped are opt-in live network tests) |
+| `python -m pytest` | **1692 passed, 6 skipped** (3 skipped are opt-in live network tests) |
 | `$env:CHESSBEACON_LIVE_LICHESS_TESTS="1"; python -m pytest tests/integration/test_async_lichess_live.py` | **3 passed** against lichess.org over TLS |
 | `python -m ruff check addon/globalPlugins/accessibleLichess tests scripts` | clean |
 | `python -m pyright <new async modules>` | 0 errors, 0 warnings |
@@ -76,7 +76,9 @@ traffic. Those require the installed build.
 | `tests/unit/test_async_tournament_watch.py` (13) | Arena discovery as runtime tasks: cache-first index (one request, shared 15 s freshness), the index read scheduled through the gateway, superseding a refresh (only the newest result is published), deduplicated game events and 50-event progress, quiet-stream cancel in < 0.5 s with the response closed, non-blocking close, one error event per failure, no events after `cancel_games()`, invalid tournament id rejected without a submission, drop-oldest publishing that never blocks the loop, and rollback when the runtime refuses the submission |
 | `tests/unit/test_challenges_repository_async.py` (6) | the first repository on the coroutine model: refresh published from a runtime task (with the token/account passed to the factory), a forced refresh during flight runs again after completion, a superseded refresh cannot publish, a failure keeps the previous rows and records the error, `close()` cancels an in-flight refresh and clears the flag, and a runtime-less repository still uses the thread executor path |
 | `tests/unit/test_lichess_challenges.py` (5) | challenge validation and mutations, the shared list parser, and the coroutine client: parse, schedule through the recording gateway with the account partition, and reuse the fresh cache |
-| Full suite | 1684 passed, 6 skipped |
+| `tests/unit/test_active_games_repository_async.py` (6) | the fair-play reconciliation read on the runtime: an authoritative success publishes the rows and reconciles the protected active-game set, `reconcile_policy=False` leaves policy and marker untouched, a failure marks activity unknown, persists the marker and keeps the rows, a superseded refresh cannot publish or reconcile, `close()` cancels and clears the flag, and a runtime-less repository keeps the executor path |
+| `tests/unit/test_lichess_games.py` (4) | ongoing-games parsing (shared parser), malformed entries rejected, and the coroutine client: scheduled through the gateway with `nb` params and the account partition, never deduplicated |
+| Full suite | 1692 passed, 6 skipped |
 
 ## 5. Runtime evidence inside NVDA
 

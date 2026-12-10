@@ -37,6 +37,14 @@ Migrated and verified:
   path, so only the fetch differs; a cancellation still clears "refreshing",
   keeps the previous rows and propagates (this is the pattern the other
   repositories follow next);
+* the authoritative account reconciliation: `ActiveGamesRepository` runs the
+  `/api/account/playing` read as a runtime task. The fetch moves to the loop, but
+  the policy reconcile and the protected-marker write stay in the shared
+  completion path; the marker write is a short native store call and is awaited
+  through `asyncio.to_thread`, whose default executor the runtime already shuts
+  down with a bounded, reported wait. Fair-play semantics are unchanged: only a
+  non-stale authoritative success reconciles, and a failure marks account
+  activity unknown before the snapshot is republished;
 * architecture enforcement (one event loop, shrinking raw-thread budget) and
   subprocess interpreter-exit tests.
 
@@ -109,6 +117,7 @@ wx.CallAfter(apply_snapshot) <--publish-- immutable snapshot / event
 | UI watchdog | stall detection | daemon thread | `ui.main_thread_watchdog`, registered with the lifecycle registry | stop event | joined in `terminate()` |
 | `lichess/tournament_watch.py` | arena discovery (tournament index + live-game NDJSON) | a daemon thread per refresh, a daemon thread per stream close | `lichess/async_tournament_watch.AsyncTournamentDiscoveryService`: one runtime task per request with the same request-id/event contract, cache-first index, `cancel_games()` → `submission.cancel()`. The dialog consumes a `TournamentDiscoveryPort` and calls `close()` inline when `nonblocking_close` is true | task cancel | responses closed by their `aclosing` in the owning coroutine; pending requests are cancelled by `close()` |
 | `lichess/repositories.py::ChallengesRepository` | account challenge list refresh | daemon worker per refresh via `executor` | runtime task via `ChallengesRepository(runtime=..., async_api_factory=...)`; `ChallengesRepository._complete_refresh` is the single completion path for both models, and `close()` cancels the in-flight submission | `submission.cancel()` from `close()`, or account/generation fencing | a cancelled refresh keeps the previous rows, clears `refresh_in_progress` and re-raises |
+| `lichess/repositories.py::ActiveGamesRepository` | authoritative `/api/account/playing` reconciliation | daemon worker per refresh via `executor` | runtime task via `ActiveGamesRepository(runtime=..., async_api_factory=...)`; `_complete_refresh` keeps the policy reconcile, the generation/session fence and the publish in one place, and the protected-marker write is awaited with `asyncio.to_thread` instead of running on the loop | `submission.cancel()` from `close()`, or account/generation fencing | a cancelled refresh keeps the rows and clears `refresh_in_progress`; the marker write is short and bounded by the default executor's shutdown wait |
 | `lichess/gateway.py::LichessApiGateway` | finite-request scheduler: priorities, single-flight reads, 429 cooldown | one scheduler thread + `threading.Condition` + per-waiter events | `lichess/async_gateway.AsyncLichessApiGateway`: one supervisor runtime task owning a bounded `asyncio.PriorityQueue` and `max_concurrent_finite` worker coroutines; same metrics, priority upgrade when a reader joins a queued call, fail-fast 429, and cancelling the last waiter cancels the work. Created by `LichessPlatform` with the runtime and registered as a shutdown hook after the HTTP clients, so it stops first. The Arena index is the first caller; the remaining thread-gateway call sites are listed in §0 | task cancel through `close()`/`aclose()` | queued work fails fast; the scheduler task is awaited within the runtime deadline |
 
 ### Still to migrate (tracked)

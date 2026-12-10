@@ -86,6 +86,17 @@ def _is_network_unavailable(error: Exception) -> bool:
 	)
 
 
+class _AsyncGamesSource(Protocol):
+	"""Minimal coroutine games API the active-games refresh needs."""
+
+	async def list_ongoing(
+		self,
+		*,
+		limit: int = 10,
+		priority: RequestPriority = RequestPriority.RECONCILIATION,
+	) -> tuple[OngoingGame, ...]: ...
+
+
 class ActiveGamesRepository:
 	"""Display repository + authoritative reconciliation fence for active Lichess games."""
 
@@ -98,6 +109,8 @@ class ActiveGamesRepository:
 		dispatch: Callable[[Callable[[], None]], None] | None = None,
 		clock: Callable[[], float] = monotonic,
 		wall_clock: Callable[[], float] | None = None,
+		runtime: ApplicationRuntime | None = None,
+		async_api_factory: Callable[[str, str], _AsyncGamesSource] | None = None,
 	) -> None:
 		self._account = account_service
 		self._gateway = gateway
@@ -105,6 +118,9 @@ class ActiveGamesRepository:
 		self._dispatch = dispatch
 		self._clock = clock
 		self._wall_clock = wall_clock or (lambda: 0.0)
+		self._runtime = runtime
+		self._async_api_factory = async_api_factory
+		self._submission: Submission | None = None
 		self._policy = DEFAULT_DATASET_POLICIES["active_games"]
 		self._lock = threading.RLock()
 		self._generation = 0
@@ -207,83 +223,178 @@ class ActiveGamesRepository:
 			)
 			self._publish_locked()
 
-		def work() -> None:
-			games_api = LichessGames(client, gateway=self._gateway, account_id=account_id)
-			games: tuple[OngoingGame, ...] | None = None
-			error_msg: str | None = None
-			offline = False
-			try:
-				games = games_api.list_ongoing(limit=50, priority=priority)
-			except (LichessAPIError, OSError, TimeoutError, ValueError) as error:
-				error_msg = str(error)
-				offline = _is_network_unavailable(error)
-				self._account.policy_service.mark_account_activity_unknown()
-				self._account.persist_policy_marker()
+		token = getattr(client, "token", None)
+		if self._runtime is not None and self._async_api_factory is not None and token:
+			# Only the fetch moves to the loop; the policy reconcile, the marker
+			# write and the publish stay in one shared completion path.
+			self._submission = self._runtime.submit(
+				lambda: self._refresh_async(
+					gen, account_id, session_gen, token, priority, reconcile_policy
+				),
+				name="ChessBeaconActiveGamesSync",
+				owner="lichess.repositories",
+			)
+			return
+		self._executor(
+			lambda: self._refresh_inline(gen, account_id, session_gen, client, priority, reconcile_policy),
+			"ChessBeaconActiveGamesSync",
+		)
 
-			run_again = False
-			should_persist_marker = False
-			current_account = self._account.state()
-			with self._lock:
-				self._refresh_in_flight = False
-				stale = (
-					gen != self._generation
-					or current_account.account_id != account_id
-					or current_account.session_generation != session_gen
-				)
-				if not stale:
-					if games is not None:
-						if reconcile_policy:
-							self._account.policy_service.reconcile_active_competitive_games(
-								g.game_id for g in games
-							)
-							should_persist_marker = True
-						now = self._wall_clock()
-						self._snapshot = DataSnapshot(
-							items=games,
-							has_value=True,
-							dataset_identity="active_games",
-							account_identity=account_id,
-							revision=self._snapshot.revision + 1,
-							fetched_at=now,
-							freshness=DataFreshness.FRESH,
-							synchronization_state=SynchronizationState.FRESH,
-							completeness="complete",
-							refresh_in_progress=False,
-							next_refresh_eligible_at=now + self._policy.fresh_ttl_seconds,
-							last_error=None,
-							source="network",
-						)
-					else:
-						self._snapshot = DataSnapshot(
-							items=self._snapshot.items,
-							has_value=self._snapshot.has_value,
-							dataset_identity="active_games",
-							account_identity=account_id,
-							revision=self._snapshot.revision + 1,
-							fetched_at=self._snapshot.fetched_at,
-							freshness=DataFreshness.STALE if self._snapshot.has_value else DataFreshness.MISSING,
-							synchronization_state=(
-								SynchronizationState.OFFLINE
-								if (offline and self._snapshot.has_value)
-								else SynchronizationState.STALE
-								if self._snapshot.has_value
-								else SynchronizationState.UNAVAILABLE
-							),
-							completeness=self._snapshot.completeness,
-							refresh_in_progress=False,
-							last_error=error_msg,
-							source=self._snapshot.source,
-						)
-					self._publish_locked()
-				if self._pending_reconcile:
-					self._pending_reconcile = False
-					run_again = True
-			if should_persist_marker:
-				self._account.persist_policy_marker()
-			if run_again:
-				self.refresh(force=True, priority=priority, reconcile_policy=True)
+	def _refresh_inline(self, gen, account_id, session_gen, client, priority, reconcile_policy) -> None:
+		games_api = LichessGames(client, gateway=self._gateway, account_id=account_id)
+		games: tuple[OngoingGame, ...] | None = None
+		error_msg: str | None = None
+		offline = False
+		try:
+			games = games_api.list_ongoing(limit=50, priority=priority)
+		except (LichessAPIError, OSError, TimeoutError, ValueError) as error:
+			error_msg = str(error)
+			offline = _is_network_unavailable(error)
+			self._account.policy_service.mark_account_activity_unknown()
+			self._account.persist_policy_marker()
+		should_persist, run_again = self._complete_refresh(
+			gen,
+			account_id,
+			session_gen,
+			games,
+			error_msg,
+			priority,
+			reconcile_policy,
+			offline=offline,
+		)
+		if should_persist:
+			self._account.persist_policy_marker()
+		if run_again:
+			self.refresh(force=True, priority=priority, reconcile_policy=True)
 
-		self._executor(work, "ChessBeaconActiveGamesSync")
+	async def _refresh_async(
+		self,
+		gen,
+		account_id,
+		session_gen,
+		token,
+		priority,
+		reconcile_policy,
+	) -> None:
+		api = self._async_api_factory(token, account_id)  # type: ignore[misc]
+		games: tuple[OngoingGame, ...] | None = None
+		error_msg: str | None = None
+		offline = False
+		try:
+			games = await api.list_ongoing(limit=50, priority=priority)
+		except asyncio.CancelledError:
+			self._complete_refresh(
+				gen,
+				account_id,
+				session_gen,
+				None,
+				None,
+				priority,
+				False,
+				allow_rerun=False,
+			)
+			raise
+		except (LichessAPIError, OSError, TimeoutError, ValueError) as error:
+			error_msg = str(error)
+			offline = _is_network_unavailable(error)
+			# Unknown activity is a fair-play transition: mark it immediately, then
+			# write the protected marker without blocking the loop.
+			self._account.policy_service.mark_account_activity_unknown()
+			await asyncio.to_thread(self._account.persist_policy_marker)
+		should_persist, run_again = self._complete_refresh(
+			gen,
+			account_id,
+			session_gen,
+			games,
+			error_msg,
+			priority,
+			reconcile_policy,
+			offline=offline,
+		)
+		if should_persist:
+			await asyncio.to_thread(self._account.persist_policy_marker)
+		if run_again:
+			self.refresh(force=True, priority=priority, reconcile_policy=True)
+
+	def _complete_refresh(
+		self,
+		gen: int,
+		account_id: str,
+		session_gen: int,
+		games: tuple[OngoingGame, ...] | None,
+		error_msg: str | None,
+		priority: RequestPriority,
+		reconcile_policy: bool,
+		*,
+		offline: bool = False,
+		allow_rerun: bool = True,
+	) -> tuple[bool, bool]:
+		"""Apply one refresh outcome under the generation/account/session fence.
+
+		Returns ``(persist_policy_marker, run_again)``; callers persist the marker
+		and start the follow-up refresh so both execution models stay identical.
+		"""
+		run_again = False
+		should_persist_marker = False
+		current_account = self._account.state()
+		with self._lock:
+			self._refresh_in_flight = False
+			stale = (
+				gen != self._generation
+				or current_account.account_id != account_id
+				or current_account.session_generation != session_gen
+			)
+			if not stale:
+				if games is not None:
+					if reconcile_policy:
+						self._account.policy_service.reconcile_active_competitive_games(
+							g.game_id for g in games
+						)
+						should_persist_marker = True
+					now = self._wall_clock()
+					self._snapshot = DataSnapshot(
+						items=games,
+						has_value=True,
+						dataset_identity="active_games",
+						account_identity=account_id,
+						revision=self._snapshot.revision + 1,
+						fetched_at=now,
+						freshness=DataFreshness.FRESH,
+						synchronization_state=SynchronizationState.FRESH,
+						completeness="complete",
+						refresh_in_progress=False,
+						next_refresh_eligible_at=now + self._policy.fresh_ttl_seconds,
+						last_error=None,
+						source="network",
+					)
+				else:
+					self._snapshot = DataSnapshot(
+						items=self._snapshot.items,
+						has_value=self._snapshot.has_value,
+						dataset_identity="active_games",
+						account_identity=account_id,
+						revision=self._snapshot.revision + 1,
+						fetched_at=self._snapshot.fetched_at,
+						freshness=DataFreshness.STALE if self._snapshot.has_value else DataFreshness.MISSING,
+						synchronization_state=(
+							SynchronizationState.OFFLINE
+							if (offline and self._snapshot.has_value)
+							else SynchronizationState.STALE
+							if self._snapshot.has_value
+							else SynchronizationState.UNAVAILABLE
+						),
+						completeness=self._snapshot.completeness,
+						refresh_in_progress=False,
+						last_error=error_msg,
+						source=self._snapshot.source,
+					)
+				self._publish_locked()
+			if allow_rerun and self._pending_reconcile:
+				self._pending_reconcile = False
+				run_again = True
+			elif not allow_rerun:
+				self._pending_reconcile = False
+		return should_persist_marker, run_again
 
 	def _on_account_changed(self, state: AccountStateSnapshot) -> None:
 		with self._lock:
@@ -346,6 +457,10 @@ class ActiveGamesRepository:
 	def close(self) -> None:
 		self._unsub_account()
 		self._unsub_events()
+		submission = self._submission
+		self._submission = None
+		if submission is not None:
+			submission.cancel()
 
 
 class _AsyncChallengeSource(Protocol):
