@@ -226,6 +226,11 @@ Anything that still requires a dedicated OS thread must be justified in
 
 ## 6. Open risks (not resolved by this document)
 
+* The build now installed in NVDA is a mid-migration one: its `workspace_dialog.py`
+  still hands a float to a `wx.SpinCtrl` and therefore cannot open an activity
+  (`TypeError: SpinCtrl.SetValue(): arguments did not match any overloaded call`,
+  logged at 15:41:31). The working tree fixes that. Until the fixed build is
+  installed, every installed-runtime observation describes the old payload.
 * One probe run per configuration is not proof that NVDA's *exit* path is safe.
   `ucrtbase.dll 0xc0000409` (fast-fail 7) has not been reproduced by the probe,
   and it has not been shown to be caused by the previous design either.
