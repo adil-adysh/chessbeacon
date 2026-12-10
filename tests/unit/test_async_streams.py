@@ -454,6 +454,42 @@ def test_broadcast_stream_survives_one_unparseable_update(runtime):
 		service.close()
 
 
+def test_broadcast_stream_publishes_the_first_snapshot_while_the_round_is_quiet(runtime):
+	"""A round sends one snapshot and then nothing until the next move.
+
+	The reader hands over non-empty lines only, so the blank line after the
+	movetext never arrives. If the framer waits for the next block, the dialog
+	stays at "connected, waiting for round games" for minutes although the game
+	is right there in the response.
+	"""
+	# `stream_text_lines` drops empty lines, so the batch carries none: the
+	# framer sees exactly what the live reader delivers. The response then stays
+	# open, the way a quiet round does between moves.
+	class QuietPgnClient(FakePgnClient):
+		def stream_text_lines(self, path, *, accept=None, read_timeout=None):
+			batch = self.batches.pop(0)
+
+			async def stream():
+				for line in batch:
+					yield line
+				while True:
+					await asyncio.sleep(0.01)
+
+			return stream()
+
+	batch = [line for line in BROADCAST_PGN.splitlines(keepends=True) if line.strip()]
+	client = QuietPgnClient([batch])
+	service = AsyncBroadcastRoundStreamService(client, "round001", runtime, retry_delay_seconds=0.01)
+	service.start()
+	try:
+		assert _wait_for(
+			lambda: any(event.kind == "game" for event in service.drain_events()), timeout=3.0
+		), "the opening snapshot must be published without waiting for another update"
+		assert not service.finished, "the stream must stay open while the round is played"
+	finally:
+		service.close()
+
+
 def test_broadcast_stream_parses_a_repeated_snapshot_with_an_indented_header(runtime):
 	"""A repeated full snapshot must not merge into the previous one.
 

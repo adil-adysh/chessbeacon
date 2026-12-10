@@ -21,13 +21,13 @@ concurrency and Phase 3 stabilization work, and — just as importantly — what
 
 | Command | Result |
 | --- | --- |
-| `python -m pytest` | **1875 passed, 7 skipped** (24.78 s; includes 21 `test_phase3_regressions.py` + `test_real_transport_async.py` + 12 `test_interpreter_exit.py`; skipped are opt-in live Lichess tests + 1 in `test_board_workspace.py`) |
+| `python -m pytest` | **1878 passed, 7 skipped** (25.48 s; includes 21 `test_phase3_regressions.py` + `test_real_transport_async.py` + 12 `test_interpreter_exit.py`; skipped are opt-in live Lichess tests + 1 in `test_board_workspace.py`) |
 | `python -m ruff check addon/globalPlugins/accessibleLichess tests scripts` | All checks passed (0 errors) |
 | `python -m pyright addon/globalPlugins/accessibleLichess/accessible_lichess/application` | **0 errors, 0 warnings, 0 informations** (CI type-check gate) |
 | `python -m pyright addon/globalPlugins/accessibleLichess` | 254 errors, 3 warnings (missing NVDA/wx modules outside NVDA and pre-existing UI/core typing issues) |
 | `python scripts/check_architecture.py` | Architecture boundaries passed (includes Phase 3 UI/process-safety contracts) |
 | `python scripts/check_nvda_runtime_compatibility.py` | NVDA runtime compatibility check passed (`redb.pyd` x86_64 vs `C:\Program Files\NVDA`) |
-| `scons` | Built `accessibleLichess-0.1.0.nvda-addon` (3,682,936 bytes / 3.51 MiB) |
+| `scons` | Built `accessibleLichess-0.1.0.nvda-addon` (3,683,311 bytes / 3.51 MiB) |
 | `python scripts/validate_addon_package.py` | Validated `accessibleLichess-0.1.0.nvda-addon` |
 | Phase 3 scale benchmark + 30-cycle stability + 6 subprocess isolation experiments | Passed cleanly (see §3 and §4a) |
 | Live installed NVDA acceptance | Not run in this session (NVDA 2026.3.1 was running without authorization to reinstall/restart user's primary screen reader) |
@@ -88,7 +88,7 @@ Wait times and latency targets for live Lichess traffic and native wx rendering 
 | `tests/unit/test_phase3_regressions.py` (21) | Complete Phase 3 regression matrix covering CB-34..CB-53 (shutdown truth, DB owner lifecycle, physical worker bounds, exit signals, task-creation cancellation, dispatch cooldown, shared rate-limit authority, 50k bounded My Games projection & query supersession, deferred store/runtime startup, off-UI PGN review, non-blocking account creds, per-timestamp DST offsets, generation-fenced direct navigation, single shutdown deadline, scope isolation, lock-free listener publication) |
 | `tests/integration/test_real_transport_async.py` (1) | Real HTTPX loopback transport: finite JSON GET, chunked NDJSON streaming, <1 s silent-stream cancellation vs 10 s timeout, and HTTP 429 cooldown enforcement before subsequent dispatch |
 | `tests/integration/test_interpreter_exit.py` (12) | Fresh subprocess interpreter-exit verification across normal, silent-stream, pending request, `redb` store, account stream, repository sync, batch commit, broadcast index refresh, platform lifecycle, pending blocking work, failed shutdown hook, and `async finally` + 2-generation reload transitions |
-| Full suite | 1875 passed, 7 skipped |
+| Full suite | 1878 passed, 7 skipped |
 
 ## 5. Runtime evidence inside NVDA
 
@@ -188,14 +188,46 @@ Regression tests: `test_broadcast_pgn_framer_splits_a_repeated_snapshot_with_an_
 `test_broadcast_stream_parses_a_repeated_snapshot_with_an_indented_header`.
 Mutation check: restoring the old `[Event ` rule reproduces the same two
 signatures — `illegal san: 'e4'` and `Stream broadcast-round round001 stopped:
-reason=protocol failure=protocol`. The installed build predates this second fix
-until the package is reinstalled.
+reason=protocol failure=protocol`.
+
+### Round never loads after a restart (2026-12-10, 19:42–19:48 session)
+
+After NVDA restarted with the tag-boundary fix loaded, the user reported the
+round still not loading. The bridge showed a stream that had *received* the
+snapshot and published nothing:
+
+| Evidence | Value |
+| --- | --- |
+| `GET /api/stream/broadcast/round/S4C6oJ1k.pgn` | `200`, response `num_bytes_downloaded=1333`, `is_stream_consumed=True` |
+| service state | `connected=True`, `finished=False`, `_revisions={}`, queue empty |
+| dialog | `No games loaded in the selected broadcast round yet.` / `Connected. Waiting for round games.` |
+| fresh request with the same client | first line after 0.82 s, so the network, token and client were fine |
+
+The data was in the process and the framer had it buffered: the async reader
+drops every blank line, so the framer's blank-line flush never runs, and the
+next `[Event` block only comes with the *next move*. A quiet round therefore
+left the opening snapshot in the buffer for minutes — "connected, waiting for
+round games" although the game was already in the response.
+
+The framer now also flushes when a movetext line ends with the game's result
+token (`*`, `1-0`, `0-1`, `1/2-1/2`), which every Lichess round update carries.
+Verified live inside the running NVDA, not only in pytest: a probe using the
+app's own client and runtime started a real `AsyncBroadcastRoundStreamService`
+for the same round and published `game revision=1, 23 moves` while the stream
+stayed open; reloading the dialog then showed `Showing 1 game.` with `12. Nc3`.
+Regression tests: `test_broadcast_pgn_framer_emits_a_finished_game_without_a_following_block`,
+`test_broadcast_pgn_framer_does_not_emit_a_game_mid_movetext`,
+`test_broadcast_stream_publishes_the_first_snapshot_while_the_round_is_quiet`;
+with the flush removed the last one reproduces the live symptom (no event for
+the whole 3 s window, stream still open) and the framer test sees an empty
+result. The dialog's already-open stream needed one round reload to pick the
+new code up; a restart loads it from disk.
 
 ## 6. Not verified (explicit gaps)
 
 1. **Installed NVDA acceptance has not been re-run on the Phase 3 build**
    (live NVDA 2026.3.1 was running without authorization to reinstall or restart):
-   while 1,875 pure-Python/integration/subprocess tests pass, interactive NVDA
+   while 1,878 pure-Python/integration/subprocess tests pass, interactive NVDA
    focus/speech, My Games live wx keyset browsing, Escape from live silent
    broadcasts, add-on reload, and quit/restart must be validated inside NVDA.
 2. **The `ucrtbase.dll 0xc0000409` abort (`0xa527e`) remains an open release

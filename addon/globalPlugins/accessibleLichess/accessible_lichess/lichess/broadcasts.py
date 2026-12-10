@@ -36,6 +36,9 @@ from .spectator import SpectatorPlayer
 from .spectator_stream import SpectatorSnapshot
 
 _BROADCAST_ID = re.compile(r"^[A-Za-z0-9]{8}$")
+# A PGN movetext line ends with the game's result token; that is the one place a
+# live update is known to be complete without waiting for the next block.
+_GAME_RESULT_TOKEN = re.compile(r"(?:^|\s)(?:\*|1-0|0-1|1/2-1/2|½-½)$")
 
 log = logging.getLogger(__name__)
 
@@ -325,15 +328,19 @@ class BroadcastPgnFramer:
 
 	The stream is line-oriented and a game may be delivered in several updates.
 	This framer owns the boundary rules so the synchronous and asynchronous
-	readers share them instead of duplicating a parser.
+	readers share them instead of duplicating a parser. A game is emitted as soon
+	as its movetext line ends with the result token, and a block also ends at any
+	tag line once movetext has begun or at a blank line — so a quiet round
+	publishes its snapshot immediately and a missed boundary cannot merge two
+	snapshots into one game.
 
 	``strict=True`` (the default, used for one-shot exports) turns a game block
 	that cannot be parsed into a ``ValueError``. ``strict=False`` is for the
 	*live* round stream: one unparseable update — a variant board, an illegal
 	move line, a partially delivered game — must not end a round that is still
-	being played, so the block is logged and skipped and the next ``[Event``
-	header resynchronises the framing. ``skipped`` counts those blocks so a
-	consumer can tell "this response was unusable" from "one update was bad".
+	being played, so the block is logged and skipped and the next tag line
+	resynchronises the framing. ``skipped`` counts those blocks so a consumer can
+	tell "this response was unusable" from "one update was bad".
 	"""
 
 	__slots__ = ("_buffer", "_has_moves", "_strict", "skipped")
@@ -360,6 +367,19 @@ class BroadcastPgnFramer:
 			self._buffer.append(line)
 			if not line.startswith("[") and not line.startswith("{"):
 				self._has_moves = True
+				# A round stream can sit silent for minutes between moves, so a
+				# finished game must be published as soon as its result token
+				# arrives. Waiting for the next block (or for a blank line the
+				# reader drops) leaves the first snapshot buffered and the dialog
+				# "waiting for round games" while the game is already visible.
+				if _GAME_RESULT_TOKEN.search(line):
+					completed.extend(self._flush())
+				# A round stream can sit silent for minutes between moves, so a
+				# finished game must be published as soon as its result token
+				# arrives. Waiting for the next block (or for a blank line the
+				# reader drops) leaves the first snapshot buffered and the dialog
+				# "waiting for round games" while the game is already visible.
+
 		elif self._has_moves and self._buffer:
 			completed.extend(self._flush())
 		return tuple(completed)

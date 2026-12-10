@@ -446,6 +446,42 @@ def test_confirm_broadcast_correction_requires_exact_game_id_and_moves() -> None
 	assert module.confirm_broadcast_correction(round_pgn_mismatch, candidate) is None
 
 
+def test_broadcast_pgn_framer_emits_a_finished_game_without_a_following_block() -> None:
+	module = broadcasts_module()
+	# The async reader drops blank lines, and a quiet round sends no further
+	# update for minutes. A complete game must be emitted by the line that ends
+	# it, not by the next block that happens to arrive.
+	block = (
+		'[Event "Round 1"]\n'
+		'[Site "https://lichess.org/broadcast/r1/game0001"]\n'
+		'[White "A"]\n[Black "B"]\n[Result "*"]\n\n'
+		"1. e4 e5 2. Nf3 *\n"
+	)
+	framer = module.BroadcastPgnFramer(strict=False)
+	games = [
+		game
+		for line in block.splitlines()
+		for game in framer.feed(line)
+	]
+	assert [game.game_id for game in games] == ["game0001"]
+	assert len(games[0].uci_moves) == 3
+	assert framer.close() == (), "the finished game was already returned by feed()"
+
+
+def test_broadcast_pgn_framer_does_not_emit_a_game_mid_movetext() -> None:
+	module = broadcasts_module()
+	block = (
+		'[Event "Round 1"]\n'
+		'[Site "https://lichess.org/broadcast/r1/game0001"]\n'
+		'[White "A"]\n[Black "B"]\n[Result "*"]\n\n'
+		"1. e4 e5 { a comment mentions 1-0 } 2. Nf3\n"
+	)
+	framer = module.BroadcastPgnFramer(strict=False)
+	games = [game for line in block.splitlines() for game in framer.feed(line)]
+	assert games == []
+	assert len(framer.close()) == 1
+
+
 def test_broadcast_pgn_framing_strictness_decides_whether_one_bad_update_ends_the_stream() -> None:
 	module = broadcasts_module()
 	standard = """[Event "Championship"]
