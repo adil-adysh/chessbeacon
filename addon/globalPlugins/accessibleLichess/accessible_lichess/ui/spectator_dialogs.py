@@ -55,6 +55,7 @@ from ..lichess.broadcasts import (
 )
 from ..lichess.cache import LichessDataCache
 from ..lichess.client import LichessAPIError, LichessHTTPError, LichessRateLimitError
+from ..lichess.repositories import ArenaRepository, GameExportRepository
 from ..lichess.spectator import LichessSpectator
 from ..lichess.spectator_stream import (
 	SpectatorConnectionState,
@@ -249,6 +250,8 @@ class WatchLiveDialog(wx.Dialog):
 		analysis_job_manager: AnalysisJobManager | None = None,
 		cache: LichessDataCache | None = None,
 		sound_feedback: SoundFeedbackService | None = None,
+		arena_repository: ArenaRepository | None = None,
+		game_exports: GameExportRepository | None = None,
 	):
 		super().__init__(parent, title="ChessBeacon — Watch Live", size=(760, 640))
 		self._account_guard = account_guard
@@ -256,12 +259,16 @@ class WatchLiveDialog(wx.Dialog):
 		self._speech = speech or SpeechCoordinator()
 		self._analysis_job_manager = analysis_job_manager or AnalysisJobManager()
 		self._sound_feedback = sound_feedback
-		self._service = TournamentDiscoveryService(LichessTournamentClient(cache=cache))
+		self._arena_repository = arena_repository
+		self._game_exports = game_exports
+		client = arena_repository.client if arena_repository is not None else LichessTournamentClient(cache=cache)
+		self._service = TournamentDiscoveryService(client)
 		self._tournaments = []
 		self._games: list[TournamentGame] = []
 		self._game_ids: list[str] = []
 		self._game_list_state = TournamentGameListState()
 		self._tournament_request_id: int | None = None
+		self._auto_load_timer: wx.CallLater | None = None
 		self._watcher: WatchGameDialog | None = None
 		self._closing = False
 		self._defer_live_render = False
@@ -318,7 +325,12 @@ class WatchLiveDialog(wx.Dialog):
 		self._timer = wx.Timer(self)
 		self.Bind(wx.EVT_TIMER, self._poll_service, self._timer)
 		self._timer.Start(100)
-		self._refresh_tournaments()
+		cached_snap = arena_repository.snapshot() if arena_repository is not None else None
+		if cached_snap is not None and cached_snap.has_value and cached_snap.items:
+			self._show_tournaments(cached_snap.items)
+			self._refresh_tournaments(force_refresh=False)
+		else:
+			self._refresh_tournaments()
 		wx.CallAfter(self.tournament_list.SetFocus)
 
 	def _refresh_tournaments(
@@ -368,7 +380,18 @@ class WatchLiveDialog(wx.Dialog):
 			self._game_list_state = self._game_list_state.select_tournament(tournament_id)
 			self._service.cancel_games()
 			self._clear_game_list()
+			if self._auto_load_timer is not None:
+				self._auto_load_timer.Stop()
+				self._auto_load_timer = None
+			if tournament_id is not None:
+				self._auto_load_timer = wx.CallLater(300, self._auto_load_selected_tournament, tournament_id)
 		self.refresh_games_button.Enable(tournament_id is not None)
+
+	def _auto_load_selected_tournament(self, expected_id: str) -> None:
+		self._auto_load_timer = None
+		if self._closing or self._selected_tournament_id() != expected_id:
+			return
+		self._refresh_games()
 
 	def _clear_game_list(self) -> None:
 		self._games.clear()
@@ -512,6 +535,9 @@ class WatchLiveDialog(wx.Dialog):
 	def _begin_close(self) -> None:
 		if not self._closing:
 			self._closing = True
+			if self._auto_load_timer is not None:
+				self._auto_load_timer.Stop()
+				self._auto_load_timer = None
 			self._timer.Stop()
 			threading.Thread(target=self._service.close, name="ChessBeaconTournamentShutdown", daemon=True).start()
 
@@ -2737,20 +2763,22 @@ class WatchGameDialog(wx.Dialog):
 			self._pending_engine_action = None
 			self.engine_results.Clear()
 			self._leave_variation()
-			self.analysis_status.SetLabel("Automatic analysis enabled")
-			self._update_engine_analysis_controls()
 			position_board = chess.Board(self.analysis_source.fen)
 			self.engine_controller.enable_auto_analysis(
 				lambda: self._engine_settings.current().options,
 				callback=lambda result: wx.CallAfter(self._on_engine_result, result),
 			)
+			self.analysis_status.SetLabel("Automatic analysis enabled")
+			self._update_engine_analysis_controls()
 			self._announce(
 				f"Analyzing viewed position, move {position_board.fullmove_number}."
 			)
 		except PolicyError as error:
+			self._update_engine_analysis_controls()
 			self._announce(describe_feedback_error(error))
 		except (OSError, RuntimeError, ValueError):
 			log.exception("Could not start spectator engine analysis")
+			self._update_engine_analysis_controls()
 			self._announce("Unable to start engine analysis. Check the engine path and settings.")
 
 	def _toggle_analysis(self) -> None:

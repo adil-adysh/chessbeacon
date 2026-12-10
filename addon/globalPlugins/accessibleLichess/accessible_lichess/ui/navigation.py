@@ -5,13 +5,18 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Protocol
 
+from ..application.lichess_platform import AccountStateSnapshot
+from ..presentation.account_status import format_account_summary_label
+
 
 class Activity(str, Enum):
 	MAIN_MENU = "mainMenu"
 	CONTINUE_GAME = "continueGame"
 	OFFLINE = "offline"
 	ONLINE = "online"
+	MY_GAMES = "myGames"
 	REVIEW_ANALYZE = "reviewAnalyze"
+	LICHESS_ACCOUNT = "lichessAccount"
 	SETTINGS = "settings"
 	HELP = "help"
 	WATCH_LIVE = "watchLive"
@@ -135,9 +140,10 @@ def format_ongoing_game_label(game: OngoingGameSummary) -> str:
 
 
 MAIN_MENU_ENTRIES = (
-	MenuEntry(Activity.CONTINUE_GAME, "Continue a game", "Resume an unfinished game or choose a saved game"),
+	MenuEntry(Activity.CONTINUE_GAME, "Continue a game", "Resume an unfinished local, online, or saved game"),
 	MenuEntry(Activity.OFFLINE, "New offline game", "Choose settings and start a local chess game"),
-	MenuEntry(Activity.ONLINE, "Play online", "Manage Lichess games, challenges, and account"),
+	MenuEntry(Activity.ONLINE, "Play online", "Manage active Lichess games and challenges"),
+	MenuEntry(Activity.MY_GAMES, "My games", "Browse, filter, and review your Lichess games"),
 	MenuEntry(
 		Activity.WATCH_LIVE,
 		"Watch an Arena game",
@@ -149,7 +155,8 @@ MAIN_MENU_ENTRIES = (
 		"Find official events, rounds, and broadcast games",
 	),
 	MenuEntry(Activity.REVIEW_ANALYZE, "Review a game or analyze a position", "Open a PGN or explore a chess position"),
-	MenuEntry(Activity.SETTINGS, "Settings", "Change offline game and engine preferences"),
+	MenuEntry(Activity.LICHESS_ACCOUNT, "Lichess account", "Sign in, view account status, or sign out"),
+	MenuEntry(Activity.SETTINGS, "Settings", "Change offline game, engine, sound, and cache preferences"),
 	MenuEntry(Activity.HELP, "Help", "Read keyboard and navigation guidance"),
 )
 
@@ -161,8 +168,12 @@ def menu_accessible_labels() -> tuple[str, ...]:
 
 def account_status_label(username: str | None) -> str:
 	if username:
-		return f"Lichess: Connected as {username}. Manage sign-out in Play Online."
-	return "Lichess: Not connected. Connect or sign in from Play Online."
+		return f"Lichess: Connected as {username}. Manage sign-out in Lichess Account."
+	return "Lichess: Not connected. Open Lichess Account to sign in."
+
+
+def account_snapshot_status_label(snapshot: AccountStateSnapshot) -> str:
+	return format_account_summary_label(snapshot)
 
 
 def context_help_text(activity: Activity) -> str:
@@ -184,8 +195,18 @@ def context_help_text(activity: Activity) -> str:
 			"opponent. Use Continue a game to resume an existing game. Escape returns to the menu."
 		),
 		Activity.ONLINE: (
-			"Play Online: connect to Lichess in your browser, review challenges and ongoing games, or create a "
-			"challenge. Moves are confirmed by the Lichess game stream. Escape returns to the menu without resigning."
+			"Play Online: review active challenges and ongoing games, create a challenge, or play a live game. "
+			"Moves are confirmed by the Lichess game stream. Manage sign-in or sign-out from Lichess Account. "
+			"Escape returns to the menu without resigning."
+		),
+		Activity.MY_GAMES: (
+			"My Games: browse and filter your downloaded Lichess games locally, load older history from Lichess, "
+			"open any game directly for review without typing its ID, or export its PGN. Cached games remain "
+			"available while offline."
+		),
+		Activity.LICHESS_ACCOUNT: (
+			"Lichess Account: sign in via browser OAuth, cancel a pending sign-in, view your connected username "
+			"and permissions, or sign out and revoke access. Sign-out is blocked while an active game is playing."
 		),
 		Activity.REVIEW_ANALYZE: (
 			"Review and Analyze: open a PGN and navigate its move history, or explore a position on the local "

@@ -76,8 +76,9 @@ def test_broadcast_account_actions_use_the_public_workspace_contract() -> None:
 	assert "_online_oauth" not in source
 	assert "_connect_lichess" not in source
 	assert "_disconnect_lichess" not in source
+	assert "LichessAccountControls" not in source
+	assert "disconnect_account" not in source
 	assert "connect_account()" in source
-	assert "controller.disconnect_account" in source
 	assert "authenticated_client()" not in source
 
 
@@ -156,13 +157,10 @@ def test_local_workspaces_do_not_initialize_the_shared_online_account_policy():
 		node for node in ast.walk(tree)
 		if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "ChessDialog"
 	]
-	assert len(constructors) == 3
+	assert len(constructors) == 1
 	for call in constructors:
 		policy = next(keyword.value for keyword in call.keywords if keyword.arg == "policy_service")
-		if any(keyword.arg == "offline_only" for keyword in call.keywords):
-			assert ast.unparse(policy) == "None if review_only or offline_only else self._account_policy()"
-		else:
-			assert ast.unparse(policy) == "self._account_policy()"
+		assert ast.unparse(policy) == "None if review_only or offline_only else self._account_policy()"
 
 
 def test_workspace_stop_uses_the_existing_engine_stop_handler():
