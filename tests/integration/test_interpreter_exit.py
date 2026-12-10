@@ -410,6 +410,85 @@ print("RESULT:" + json.dumps({
 """
 
 
+COMPLETED_GAMES_BATCH_SYNC = """
+import asyncio, json, threading, time
+from types import SimpleNamespace
+from globalPlugins.accessibleLichess.accessible_lichess.application.lichess_platform import (
+    AccountAuthStatus,
+    AccountStateSnapshot,
+)
+from globalPlugins.accessibleLichess.accessible_lichess.application.runtime import ApplicationRuntime
+from globalPlugins.accessibleLichess.accessible_lichess.lichess.repositories import (
+    CompletedGamesRepository,
+)
+
+runtime = ApplicationRuntime(name="ExitProbeRuntime")
+runtime.start()
+
+class Account:
+    def __init__(self):
+        self._snapshot = AccountStateSnapshot(
+            status=AccountAuthStatus.VERIFIED,
+            account_id="me",
+            username="me",
+        )
+    def state(self):
+        return self._snapshot
+    @property
+    def account_id(self):
+        return "me"
+    def authenticated_client(self):
+        return SimpleNamespace(token="test-token")
+    def subscribe(self, listener):
+        return lambda: None
+    def subscribe_events(self, listener):
+        return lambda: None
+
+class Store:
+    def get_game_sync_cursor(self, account_id):
+        return None
+    def query_completed_games(self, account_id):
+        return ()
+
+started = threading.Event()
+
+class History:
+    async def iter_user_game_summaries(
+        self, username, *, limit=50, since_ms=None, until_ms=None,
+        account_id=None, priority=None, should_stop=None,
+    ):
+        started.set()
+        await asyncio.sleep(30)
+        raise AssertionError("the pending batch must be cancelled")
+    async def fetch_game_summary(self, *args, **kwargs):
+        raise AssertionError("no game-finish lookup is expected")
+
+repository = CompletedGamesRepository(
+    Account(),
+    Store(),
+    None,
+    executor=lambda work, name: None,
+    dispatch=None,
+    wall_clock=lambda: 0.0,
+    runtime=runtime,
+    async_history_factory=lambda token, account_id: History(),
+)
+repository.refresh_recent(force=True)
+started.wait(30)
+# Let the batch reach its await, then exit while the stream is still open.
+time.sleep(0.2)
+report = runtime.shutdown(2.0)
+print("RESULT:" + json.dumps({
+    "started": started.is_set(),
+    "in_flight": repository.snapshot().refresh_in_progress,
+    "clean": report.clean,
+    "loop_exited": report.loop_thread_exited,
+    "survivors": len(report.survivors),
+    "threads": [t.name for t in threading.enumerate()],
+}))
+"""
+
+
 def test_redb_store_process_exits_cleanly(tmp_path):
 	result = _parse_result(_run_child(REDB_STORE, str(tmp_path / "cache.redb")))
 	assert result["backend"] == "redb", result
@@ -449,6 +528,17 @@ def test_an_active_repository_sync_does_not_delay_process_exit():
 	assert result["started"] is True, result
 	# The runtime cancels the in-flight refresh during shutdown, so the process
 	# exits without waiting for the (deliberately endless) request.
+	assert result["clean"] is True, result
+	assert result["loop_exited"] is True
+	assert result["survivors"] == 0
+	assert all("ExitProbeRuntime" not in name for name in result["threads"]), result["threads"]
+
+
+def test_an_active_completed_games_batch_does_not_delay_process_exit():
+	result = _parse_result(_run_child(COMPLETED_GAMES_BATCH_SYNC))
+	assert result["started"] is True, result
+	# The cancelled batch persists nothing and clears "refreshing"; the process
+	# exits without waiting for the deliberately endless stream.
 	assert result["clean"] is True, result
 	assert result["loop_exited"] is True
 	assert result["survivors"] == 0

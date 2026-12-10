@@ -190,9 +190,10 @@ A missing or failing sink cannot change behaviour: the runtime wraps the call in
   subprocess with blocking pipes — and the thread-pool budget enforces that.
 * No `asyncio.to_thread` around blocking stream reads.
 * `asyncio.to_thread` is used only for *short, bounded* native calls that must
-  not run on the loop (today: the protected fair-play marker write and the Arena
-  dataset write during a repository completion). The runtime shuts the default
-  executor down with a bounded wait in `_drain` and reports
+  not run on the loop (today: the protected fair-play marker write, the Arena
+  dataset write, and the completed-game cursor read, rows+cursor write and
+  game-finish insert — `redb` is a synchronous native binding). The runtime shuts
+  the default executor down with a bounded wait in `_drain` and reports
   `default_executor_shutdown` in the shutdown report, so such a call cannot
   silently outlive the loop. A cancelled `to_thread` await leaves its short call
   running to completion; that is acceptable only because the call is a small

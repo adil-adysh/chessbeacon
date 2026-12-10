@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from time import monotonic
 from typing import Protocol
 
@@ -765,6 +765,31 @@ class ChallengesRepository:
 			submission.cancel()
 
 
+class _AsyncHistorySource(Protocol):
+	"""Minimal coroutine completed-game API the persistent repository needs."""
+
+	async def iter_user_game_summaries(
+		self,
+		username: str,
+		*,
+		limit: int = 50,
+		since_ms: int | None = None,
+		until_ms: int | None = None,
+		account_id: str | None = None,
+		priority: RequestPriority = RequestPriority.FOREGROUND,
+		should_stop: Callable[[], bool] | None = None,
+	) -> tuple[CompletedGameSummary, ...]: ...
+
+	async def fetch_game_summary(
+		self,
+		game_id: str,
+		*,
+		account_username: str = "",
+		account_id: str | None = None,
+		priority: RequestPriority = RequestPriority.RECONCILIATION,
+	) -> CompletedGameSummary: ...
+
+
 class CompletedGamesRepository:
 	"""Persistent, account-isolated, incremental completed-game metadata repository."""
 
@@ -780,6 +805,8 @@ class CompletedGamesRepository:
 		dispatch: Callable[[Callable[[], None]], None] | None = None,
 		wall_clock: Callable[[], float] | None = None,
 		initial_batch_size: int = 50,
+		runtime: ApplicationRuntime | None = None,
+		async_history_factory: Callable[[str, str], _AsyncHistorySource] | None = None,
 	) -> None:
 		self._account = account_service
 		self._store = store
@@ -788,6 +815,9 @@ class CompletedGamesRepository:
 		self._dispatch = dispatch
 		self._wall_clock = wall_clock or (lambda: 0.0)
 		self._initial_batch_size = initial_batch_size
+		self._runtime = runtime
+		self._async_history_factory = async_history_factory
+		self._submission: Submission | None = None
 		self._policy = DEFAULT_DATASET_POLICIES["completed_games_recent"]
 		self._lock = threading.RLock()
 		self._generation = 0
@@ -911,6 +941,23 @@ class CompletedGamesRepository:
 				priority=priority,
 			)
 
+		token = getattr(client, "token", None)
+		if self._runtime is not None and self._async_history_factory is not None and token:
+			self._submission = self._runtime.submit(
+				lambda: self._execute_batch_async(
+					token=token,
+					account_id=account_id,
+					username=username,
+					session_gen=session_gen,
+					generation=gen,
+					older=False,
+					batch_size=self._initial_batch_size,
+					priority=priority,
+				),
+				name="ChessBeaconCompletedGamesSync",
+				owner="lichess.repositories",
+			)
+			return
 		self._executor(work, "ChessBeaconCompletedGamesSync")
 
 	def load_older(self, *, batch_size: int = 50) -> None:
@@ -957,6 +1004,23 @@ class CompletedGamesRepository:
 				priority=RequestPriority.FOREGROUND,
 			)
 
+		token = getattr(client, "token", None)
+		if self._runtime is not None and self._async_history_factory is not None and token:
+			self._submission = self._runtime.submit(
+				lambda: self._execute_batch_async(
+					token=token,
+					account_id=account_id,
+					username=username,
+					session_gen=session_gen,
+					generation=gen,
+					older=True,
+					batch_size=batch_size,
+					priority=RequestPriority.FOREGROUND,
+				),
+				name="ChessBeaconCompletedGamesOlder",
+				owner="lichess.repositories",
+			)
+			return
 		self._executor(work, "ChessBeaconCompletedGamesOlder")
 
 	def _execute_sync_batch(
@@ -972,20 +1036,10 @@ class CompletedGamesRepository:
 		priority: RequestPriority,
 	) -> None:
 		history = LichessGameHistory(client)
-		cursor = self._store.get_game_sync_cursor(account_id)
-		since_ms: int | None = None
-		until_ms: int | None = None
-		if older:
-			if cursor is not None and cursor.oldest_ms is not None:
-				until_ms = max(0, cursor.oldest_ms + 1)
-		else:
-			if cursor is not None and cursor.newest_ms is not None:
-				since_ms = max(0, cursor.newest_ms - self._BOUNDARY_OVERLAP_MS)
-
+		cursor, since_ms, until_ms = self._sync_window(account_id, older)
 		batch: list[CompletedGameSummary] = []
 		error_msg: str | None = None
 		offline = False
-		cancelled_by_account_change = False
 		cancel_event = threading.Event()
 
 		def fetch_stream() -> list[CompletedGameSummary]:
@@ -1006,21 +1060,8 @@ class CompletedGamesRepository:
 			return collected
 
 		try:
-			params = [("max", str(batch_size)), ("mode", "older" if older else "recent")]
-			if since_ms is not None:
-				params.append(("since", str(since_ms)))
-			if until_ms is not None:
-				params.append(("until", str(until_ms)))
 			batch = self._gateway.execute(
-				RequestIdentity(
-					method="GET",
-					endpoint=f"/api/games/user/{account_id}",
-					params=tuple(params),
-					accept="application/x-ndjson",
-					account_partition=account_id,
-					auth_partition="authenticated",
-					semantics="read",
-				),
+				self._batch_identity(account_id, older, batch_size, since_ms, until_ms),
 				fetch_stream,
 				priority=priority,
 				deduplicable=False,
@@ -1030,6 +1071,137 @@ class CompletedGamesRepository:
 			error_msg = str(error)
 			offline = _is_network_unavailable(error)
 
+		self._apply_batch(
+			cursor=cursor,
+			account_id=account_id,
+			session_gen=session_gen,
+			generation=generation,
+			older=older,
+			batch_size=batch_size,
+			batch=batch,
+			error_msg=error_msg,
+			offline=offline,
+		)
+
+	async def _execute_batch_async(
+		self,
+		*,
+		token: str,
+		account_id: str,
+		username: str,
+		session_gen: int,
+		generation: int,
+		older: bool,
+		batch_size: int,
+		priority: RequestPriority,
+	) -> None:
+		"""Fetch one batch on the runtime loop, then apply it off the loop.
+
+		The cursor read and the redb writes are short, bounded native calls, so
+		they run through ``asyncio.to_thread``; the network read is genuinely
+		asynchronous and is cancelled as a task. Only the fetch differs from the
+		thread path — the persistence and the generation fence are shared with
+		:meth:`_apply_batch`.
+		"""
+		api = self._async_history_factory(token, account_id)  # type: ignore[misc]
+		cursor, since_ms, until_ms = await asyncio.to_thread(self._sync_window, account_id, older)
+		batch: tuple[CompletedGameSummary, ...] = ()
+		error_msg: str | None = None
+		offline = False
+		try:
+			batch = await api.iter_user_game_summaries(
+				username,
+				limit=batch_size,
+				since_ms=since_ms,
+				until_ms=until_ms,
+				account_id=account_id,
+				priority=priority,
+				should_stop=self._left_account(account_id, session_gen),
+			)
+		except asyncio.CancelledError:
+			# Abandoned work persists nothing and keeps the previous rows, but it
+			# must clear "refreshing" before the cancellation propagates.
+			self._abandon_batch(generation, account_id, session_gen)
+			raise
+		except (LichessAPIError, OSError, TimeoutError, ValueError) as error:
+			error_msg = str(error)
+			offline = _is_network_unavailable(error)
+		await asyncio.to_thread(
+			self._apply_batch,
+			cursor=cursor,
+			account_id=account_id,
+			session_gen=session_gen,
+			generation=generation,
+			older=older,
+			batch_size=batch_size,
+			batch=batch,
+			error_msg=error_msg,
+			offline=offline,
+		)
+
+	def _left_account(self, account_id: str, session_gen: int) -> Callable[[], bool]:
+		"""Fence predicate the asynchronous batch checks between streamed rows."""
+
+		def should_stop() -> bool:
+			current = self._account.state()
+			return current.account_id != account_id or current.session_generation != session_gen
+
+		return should_stop
+
+	def _sync_window(
+		self,
+		account_id: str,
+		older: bool,
+	) -> tuple[CompletedGameSyncCursor | None, int | None, int | None]:
+		"""Read the persisted boundary the next batch must continue from."""
+		cursor = self._store.get_game_sync_cursor(account_id)
+		since_ms: int | None = None
+		until_ms: int | None = None
+		if older:
+			if cursor is not None and cursor.oldest_ms is not None:
+				until_ms = max(0, cursor.oldest_ms + 1)
+		elif cursor is not None and cursor.newest_ms is not None:
+			since_ms = max(0, cursor.newest_ms - self._BOUNDARY_OVERLAP_MS)
+		return cursor, since_ms, until_ms
+
+	@staticmethod
+	def _batch_identity(
+		account_id: str,
+		older: bool,
+		batch_size: int,
+		since_ms: int | None,
+		until_ms: int | None,
+	) -> RequestIdentity:
+		"""Sanitized request identity for one completed-game batch."""
+		params = [("max", str(batch_size)), ("mode", "older" if older else "recent")]
+		if since_ms is not None:
+			params.append(("since", str(since_ms)))
+		if until_ms is not None:
+			params.append(("until", str(until_ms)))
+		return RequestIdentity(
+			method="GET",
+			endpoint=f"/api/games/user/{account_id}",
+			params=tuple(params),
+			accept="application/x-ndjson",
+			account_partition=account_id,
+			auth_partition="authenticated",
+			semantics="read",
+		)
+
+	def _apply_batch(
+		self,
+		*,
+		cursor: CompletedGameSyncCursor | None,
+		account_id: str,
+		session_gen: int,
+		generation: int,
+		older: bool,
+		batch_size: int,
+		batch: Sequence[CompletedGameSummary],
+		error_msg: str | None,
+		offline: bool,
+	) -> None:
+		"""Persist one batch outcome and publish it under the fence."""
 		with self._lock:
 			self._sync_in_flight = False
 			current = self._account.state()
@@ -1038,8 +1210,6 @@ class CompletedGamesRepository:
 				or current.account_id != account_id
 				or current.session_generation != session_gen
 			):
-				cancelled_by_account_change = True
-			if cancelled_by_account_change:
 				return
 
 			if error_msg is None:
@@ -1115,6 +1285,38 @@ class CompletedGamesRepository:
 				)
 			self._publish_locked()
 
+	def _abandon_batch(self, generation: int, account_id: str, session_gen: int) -> None:
+		"""Clear an abandoned batch without persisting anything it had not applied.
+
+		Cancellation is not failure: the previous persisted rows stay authoritative,
+		the cursor keeps its boundary, and a later refresh re-reads the same window.
+		Only the "refreshing" flag must be withdrawn so the UI stops waiting.
+		"""
+		with self._lock:
+			self._sync_in_flight = False
+			current = self._account.state()
+			if (
+				generation != self._generation
+				or current.account_id != account_id
+				or current.session_generation != session_gen
+			):
+				return
+			self._snapshot = DataSnapshot(
+				items=self._snapshot.items,
+				has_value=self._snapshot.has_value,
+				dataset_identity="completed_games",
+				account_identity=account_id,
+				revision=self._snapshot.revision + 1,
+				fetched_at=self._snapshot.fetched_at,
+				freshness=self._snapshot.freshness,
+				synchronization_state=self._snapshot.synchronization_state,
+				completeness=self._snapshot.completeness,
+				refresh_in_progress=False,
+				last_error=self._snapshot.last_error,
+				source=self._snapshot.source,
+			)
+			self._publish_locked()
+
 	def ingest_finished_game(self, game_id: str) -> None:
 		"""Fetch and insert one newly completed game triggered by GAME_FINISH."""
 		state = self._account.state()
@@ -1154,53 +1356,108 @@ class CompletedGamesRepository:
 				self.refresh_recent(force=True, priority=RequestPriority.RECONCILIATION)
 				return
 
-			with self._lock:
-				current = self._account.state()
-				if (
-					gen != self._generation
-					or current.account_id != account_id
-					or current.session_generation != session_gen
-				):
-					return
-				self._store.upsert_completed_games(account_id, (summary,))
-				cursor = self._store.get_game_sync_cursor(account_id)
-				total = self._store.count_completed_games(account_id)
-				newest = max(
-					filter(None, [summary.last_move_at_ms, cursor.newest_ms if cursor else None]),
-					default=None,
-				)
-				oldest = min(
-					filter(None, [summary.last_move_at_ms, cursor.oldest_ms if cursor else None]),
-					default=None,
-				)
-				now = self._wall_clock()
-				self._store.save_game_sync_cursor(
-					CompletedGameSyncCursor(
-						account_id=account_id,
-						newest_ms=newest,
-						oldest_ms=oldest,
-						exhausted_older=cursor.exhausted_older if cursor else False,
-						total_synced=total,
-						last_sync_at=now,
-					)
-				)
-				all_games = self._store.query_completed_games(account_id)
-				self._snapshot = DataSnapshot(
-					items=all_games,
-					has_value=True,
-					dataset_identity="completed_games",
-					account_identity=account_id,
-					revision=self._snapshot.revision + 1,
-					fetched_at=now,
-					freshness=DataFreshness.FRESH,
-					synchronization_state=self._snapshot.synchronization_state,
-					completeness=self._snapshot.completeness,
-					refresh_in_progress=self._sync_in_flight,
-					source="event",
-				)
-				self._publish_locked()
+			self._apply_finished_game(gen, account_id, session_gen, summary)
 
+		token = getattr(client, "token", None)
+		if self._runtime is not None and self._async_history_factory is not None and token:
+			self._submission = self._runtime.submit(
+				lambda: self._ingest_async(
+					token=token,
+					account_id=account_id,
+					username=username,
+					session_gen=session_gen,
+					generation=gen,
+					game_id=cleaned_id,
+				),
+				name="ChessBeaconGameFinishSync",
+				owner="lichess.repositories",
+			)
+			return
 		self._executor(work, "ChessBeaconGameFinishSync")
+
+	async def _ingest_async(
+		self,
+		*,
+		token: str,
+		account_id: str,
+		username: str,
+		session_gen: int,
+		generation: int,
+		game_id: str,
+	) -> None:
+		"""Fetch one finished game on the loop and persist it off the loop."""
+		api = self._async_history_factory(token, account_id)  # type: ignore[misc]
+		try:
+			summary = await api.fetch_game_summary(
+				game_id,
+				account_username=username,
+				account_id=account_id,
+				priority=RequestPriority.RECONCILIATION,
+			)
+		except asyncio.CancelledError:
+			raise
+		except (LichessAPIError, OSError, TimeoutError, ValueError):
+			# The single-game export failed, so fall back to the batch refresh,
+			# exactly as the thread path does.
+			self.refresh_recent(force=True, priority=RequestPriority.RECONCILIATION)
+			return
+		await asyncio.to_thread(
+			self._apply_finished_game, generation, account_id, session_gen, summary
+		)
+
+	def _apply_finished_game(
+		self,
+		generation: int,
+		account_id: str,
+		session_gen: int,
+		summary: CompletedGameSummary,
+	) -> None:
+		"""Insert one finished game and advance the sync boundary under the fence."""
+		with self._lock:
+			current = self._account.state()
+			if (
+				generation != self._generation
+				or current.account_id != account_id
+				or current.session_generation != session_gen
+			):
+				return
+			self._store.upsert_completed_games(account_id, (summary,))
+			cursor = self._store.get_game_sync_cursor(account_id)
+			total = self._store.count_completed_games(account_id)
+			newest = max(
+				filter(None, [summary.last_move_at_ms, cursor.newest_ms if cursor else None]),
+				default=None,
+			)
+			oldest = min(
+				filter(None, [summary.last_move_at_ms, cursor.oldest_ms if cursor else None]),
+				default=None,
+			)
+			now = self._wall_clock()
+			self._store.save_game_sync_cursor(
+				CompletedGameSyncCursor(
+					account_id=account_id,
+					newest_ms=newest,
+					oldest_ms=oldest,
+					exhausted_older=cursor.exhausted_older if cursor else False,
+					total_synced=total,
+					last_sync_at=now,
+				)
+			)
+			all_games = self._store.query_completed_games(account_id)
+			self._snapshot = DataSnapshot(
+				items=all_games,
+				has_value=True,
+				dataset_identity="completed_games",
+				account_identity=account_id,
+				revision=self._snapshot.revision + 1,
+				fetched_at=now,
+				freshness=DataFreshness.FRESH,
+				synchronization_state=self._snapshot.synchronization_state,
+				completeness=self._snapshot.completeness,
+				refresh_in_progress=self._sync_in_flight,
+				source="event",
+			)
+			self._publish_locked()
 
 	def _restore_for_account(self, state: AccountStateSnapshot, *, stale: bool = False) -> None:
 		with self._lock:
@@ -1282,6 +1539,10 @@ class CompletedGamesRepository:
 	def close(self) -> None:
 		self._unsub_account()
 		self._unsub_events()
+		submission = self._submission
+		self._submission = None
+		if submission is not None:
+			submission.cancel()
 
 
 class GameExportRepository:

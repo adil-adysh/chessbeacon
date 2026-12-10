@@ -21,11 +21,11 @@ on Windows 11 (`feat/redb-persistent-storage`).
 
 | Command | Result |
 | --- | --- |
-| `python -m pytest` | **1703 passed, 6 skipped** (3 skipped are opt-in live network tests) |
+| `python -m pytest` | **1720 passed, 6 skipped** (3 skipped are opt-in live network tests) |
 | `$env:CHESSBEACON_LIVE_LICHESS_TESTS="1"; python -m pytest tests/integration/test_async_lichess_live.py` | **3 passed** against lichess.org over TLS |
 | `python -m ruff check addon/globalPlugins/accessibleLichess tests scripts` | clean |
 | `python -m pyright <new async modules>` | 0 errors, 0 warnings |
-| `python -m pyright addon/globalPlugins/accessibleLichess` | 218 errors — pre-existing baseline, dominated by NVDA/wx modules unresolvable outside NVDA; not caused by this work (see §4) |
+| `python -m pyright addon/globalPlugins/accessibleLichess` | 210 errors — pre-existing baseline, dominated by NVDA/wx modules unresolvable outside NVDA; not caused by this work (see §4) |
 | `python scripts/check_architecture.py` | passed |
 | `python scripts/check_nvda_runtime_compatibility.py` | passed (native extension x86_64, no missing DLLs, no missing imports, asyncio modules present, vendored async packages present in tree and archive) |
 | `python scripts/vendor_async_dependencies.py` | verified anyio 4.16.0, h11 0.16.0, httpcore 1.0.9, httpx 0.29.0, sniffio 1.3.1 (121 files, 1160 KiB) |
@@ -63,13 +63,13 @@ traffic. Those require the installed build.
 | --- | --- |
 | `tests/unit/test_application_runtime.py` (22) | admission, refusal without creating coroutines, essential work, cancellation, stubborn tasks, one deadline, reload re-arm, generation retirement, shutdown hooks, default executor, and the diagnostics contract (start, cancel request, cancelled task, shutdown window with a task count, incomplete shutdown naming its survivors) |
 | `tests/unit/test_async_transport.py` (7) | real loopback HTTP: finite request, 404 passthrough, credential isolation, chunked NDJSON, silent-stream cancellation < 500 ms, read-timeout mapping, client lifecycle |
-| `tests/unit/test_async_client.py` (13) | payload parsing, error vocabulary mapping, 429/Retry-After, reconnect policy, cancellation cleanup |
+| `tests/unit/test_async_client.py` (18) | payload parsing, error vocabulary mapping, 429/Retry-After, reconnect policy, cancellation cleanup, and the coroutine completed-game client (the incremental window query string, the `should_stop` fence ending collection after one row, invalid batch requests rejected, the single-game JSON export path) |
 | `tests/integration/test_async_lichess_live.py` (3, opt-in) | the production async stack against the real Lichess API: TLS user lookup, broadcast index JSON, and cancelling a live game stream in under 2 s |
 | `tests/unit/test_async_streams.py` (16) | account events ordering/dedupe/terminal auth, retry-then-success, non-blocking close, game snapshots and game-id rejection, broadcast completion/dedupe/cancel/404 |
 | `tests/unit/test_platform_runtime.py` (6) | platform creates the async transport only with a runtime, registers it as a shutdown hook, builds the async event service from the token, and chooses the async tournament-discovery implementation (with the shared memory cache) only when a runtime exists |
 | `tests/unit/test_retirement_pool.py` (6) | pool registration, off-thread close, join on shutdown, dropped work after shutdown, idempotent and bounded shutdown |
 | `tests/integration/test_async_stream_stability.py` (1) | 15 cycles x 3 stream kinds against a loopback server: every close returns the runtime to idle, thread count stays flat, 45 tasks finished, median close-to-idle 14 ms (includes the idle-poll granularity; raw cancellation is 0.5 ms in the transport tests) |
-| `tests/integration/test_interpreter_exit.py` (7) | **subprocess** exit: runtime only, cancelled silent stream, a pending request inside the coroutine gateway scheduler, a platform lifecycle (which owns the scheduler), a `redb` store opened/written/closed, account-event monitoring connected to a silent stream, and an active repository synchronization (challenges refresh pending when shutdown begins) — every case exit 0, clean, 0 survivors |
+| `tests/integration/test_interpreter_exit.py` (8) | **subprocess** exit: runtime only, cancelled silent stream, a pending request inside the coroutine gateway scheduler, a platform lifecycle (which owns the scheduler), a `redb` store opened/written/closed, account-event monitoring connected to a silent stream, an active challenges refresh pending when shutdown begins, and an active completed-games batch pending when shutdown begins — every case exit 0, clean, 0 survivors |
 | `tests/integration/test_repository_sync_stability.py` (1) | 25 consecutive challenges refreshes on a real runtime: every cycle publishes fresh state, `wait_for_idle` succeeds, `active_count()` is 0, the thread count does not grow, the bounded submission history stays under its limit, and the final shutdown is clean with no survivors |
 | `tests/unit/test_architecture_boundaries.py` (21) | import boundaries, event-loop ownership, raw-thread budget ratchet, the to_thread budget and the thread-pool budget |
 | `tests/unit/test_stream_interrupt.py` (4), `test_main_thread_watchdog.py` (5) | the original freeze and the watchdog regressions |
@@ -80,7 +80,8 @@ traffic. Those require the installed build.
 | `tests/unit/test_active_games_repository_async.py` (6) | the fair-play reconciliation read on the runtime: an authoritative success publishes the rows and reconciles the protected active-game set, `reconcile_policy=False` leaves policy and marker untouched, a failure marks activity unknown, persists the marker and keeps the rows, a superseded refresh cannot publish or reconcile, `close()` cancels and clears the flag, and a runtime-less repository keeps the executor path |
 | `tests/unit/test_lichess_games.py` (4) | ongoing-games parsing (shared parser), malformed entries rejected, and the coroutine client: scheduled through the gateway with `nb` params and the account partition, never deduplicated |
 | `tests/unit/test_arena_repository_async.py` (7) | the public Arena index on the runtime: a refresh publishes and persists the *current* `ArenaTournament` payload, a restored dataset round-trips through that same shape, an old payload shape restores as empty rather than failing, a failure keeps the rows without a second write, a superseded refresh cannot publish or persist, `close()` cancels, and a runtime-less repository keeps the executor path |
-| Full suite | 1703 passed, 6 skipped |
+| `tests/unit/test_completed_games_repository_async.py` (11) | the persistent completed-game history on the runtime against a **real** `redb` store: a batch refresh persists and publishes from a runtime task (token/account reached the factory), a full first page is published as `partial` rather than `complete`, the next batch uses the persisted boundary as its `since` window, older pages use the `until` window and mark exhaustion, the account/session fence is asked between streamed rows, a superseded batch cannot publish its rows, a failure keeps the previous rows and records the error, `close()` cancels an in-flight batch and withdraws "refreshing", a `GAME_FINISH` event inserts one game, a failed game-finish lookup falls back to a recent refresh, and a runtime-less repository keeps the thread path |
+| Full suite | 1720 passed, 6 skipped |
 
 ## 5. Runtime evidence inside NVDA
 
@@ -104,14 +105,16 @@ This is a compatibility demonstration, not acceptance testing of the add-on.
    resolution is made anywhere in this repository.
 3. **UI responsiveness under real use is unmeasured** (menu latency, cached
    activity latency, long-session CPU/memory).
-4. **Pyright is not clean overall** (232 pre-existing errors); only the new
+4. **Pyright is not clean overall** (210 pre-existing errors); only the new
    modules are clean.
 5. **`queue.Queue.shutdown()`** is present in NVDA and documented in the runtime compatibility report, but the retirement pool deliberately uses explicit sentinels (see that document); no worker currently uses `Queue.shutdown()`.
-6. **Remaining blocking readers**: the legacy online-play dialog still constructs
-   `OnlineGameStreamService` (thread) and `AccountEventService` (thread), the
-   spectator stream still uses a thread, and the gateway still uses worker
-   threads. The raw-thread budget in `scripts/check_architecture.py` records
-   exactly how many.
+6. **Remaining blocking readers**: the account-event service, the game and
+   spectator stream services and the broadcast round stream all still have a
+   thread implementation, used only when the platform has no runtime; the thread
+   gateway and its remaining call sites (`GameExportRepository`,
+   `BroadcastRepository`, the account service and the sync service) are still
+   synchronous. The raw-thread budget in `scripts/check_architecture.py` records
+   exactly how many threads remain.
 
 ## 7. How to reproduce
 

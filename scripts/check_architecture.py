@@ -175,8 +175,18 @@ _RAW_THREAD_BUDGET: dict[str, int] = {
 #: a ``to_thread`` around a blocking read would still hide an uninterruptible
 #: call, so new uses are refused unless this budget (and the documentation in
 #: ``docs/async_runtime_architecture.md``) is updated deliberately.
+#:
+#: ``lichess/repositories.py`` = 7, all of them redb (a synchronous native
+#: binding) or the protected fair-play marker file:
+#: * 2 x ``persist_policy_marker`` in the active-games completion;
+#: * 2 x the Arena dataset completion;
+#: * ``_sync_window`` (cursor read) and ``_apply_batch`` (rows + cursor write) in
+#:   the completed-games batch;
+#: * ``_apply_finished_game`` for the single game-finish insert.
+#: Each call is a small idempotent read or write with no network or unbounded
+#: loop, which is the only shape this budget allows.
 _TO_THREAD_BUDGET: dict[str, int] = {
-	"accessible_lichess/lichess/repositories.py": 4,
+	"accessible_lichess/lichess/repositories.py": 7,
 }
 
 #: ``ThreadPoolExecutor`` pools that are still justified. A pool cannot be

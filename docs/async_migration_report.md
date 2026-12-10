@@ -57,6 +57,19 @@ Migrated and verified:
   restores as empty instead of failing;
 * architecture enforcement (one event loop, shrinking raw-thread budget) and
   subprocess interpreter-exit tests.
+* the persistent completed-game history: `CompletedGamesRepository` now runs both
+  its incremental batch (recent *and* older pages) and its `GAME_FINISH` lookup as
+  runtime tasks with `AsyncLichessGameHistory`. The coroutine client streams
+  `/api/games/user/{user}` through `aclosing`, so the response is closed inside
+  the task that owns it; the account/session fence is checked between streamed
+  rows through a `should_stop` predicate instead of a `threading.Event`, so a
+  superseded batch stops downloading rather than discarding what it already
+  fetched. The redb cursor read, the rows/cursor write and the game-finish insert
+  are short native calls awaited with `asyncio.to_thread`; the persistence code
+  itself is shared with the thread path (`_sync_window`, `_apply_batch`,
+  `_apply_finished_game`), so the incremental-boundary semantics exist once.
+  Both read helpers (`_summary_params`, `_summary_export_path`) are now shared by
+  the thread and coroutine clients, so the query strings cannot drift apart.
 
 Still to migrate (see §3 for the per-site table):
 
@@ -65,6 +78,10 @@ Still to migrate (see §3 for the per-site table):
   synchronous method whose caller is still an executor worker, so they move to
   `AsyncLichessApiGateway.execute` together with their repository/sync scopes;
 * `lichess/sync_service.py` orchestration, and the session close paths;
+* `GameExportRepository` (its `fetch_pgn` is still called from
+  `ui/workspace_dialog.py` worker threads, so the UI must consume an async result
+  before the repository can move) and `BroadcastRepository` (persistent and
+  shared with the broadcast browser's discovery port);
 * `engine/service.py`, `engine/exploration.py` (executor + timers) and
   `ui/sound_player.py` — decisions recorded in §5;
 * the database execution model (§26 of the brief): `redb` calls are still made
@@ -129,6 +146,7 @@ wx.CallAfter(apply_snapshot) <--publish-- immutable snapshot / event
 | `lichess/repositories.py::ChallengesRepository` | account challenge list refresh | daemon worker per refresh via `executor` | runtime task via `ChallengesRepository(runtime=..., async_api_factory=...)`; `ChallengesRepository._complete_refresh` is the single completion path for both models, and `close()` cancels the in-flight submission | `submission.cancel()` from `close()`, or account/generation fencing | a cancelled refresh keeps the previous rows, clears `refresh_in_progress` and re-raises |
 | `lichess/repositories.py::ActiveGamesRepository` | authoritative `/api/account/playing` reconciliation | daemon worker per refresh via `executor` | runtime task via `ActiveGamesRepository(runtime=..., async_api_factory=...)`; `_complete_refresh` keeps the policy reconcile, the generation/session fence and the publish in one place, and the protected-marker write is awaited with `asyncio.to_thread` instead of running on the loop | `submission.cancel()` from `close()`, or account/generation fencing | a cancelled refresh keeps the rows and clears `refresh_in_progress`; the marker write is short and bounded by the default executor's shutdown wait |
 | `lichess/repositories.py::ArenaRepository` | public Arena tournament index (persistent) | daemon worker per refresh via `executor` | runtime task via `ArenaRepository(runtime=..., async_client_factory=...)`; the fetch is `AsyncLichessTournamentClient.current_tournaments` on the loop, and the completion (dataset write + snapshot) runs with `asyncio.to_thread` so the native write stays off the loop. The persisted payload now matches `ArenaTournament`, so write and restore agree | `submission.cancel()` from `close()` | a cancelled refresh keeps the rows; the dataset write is short and bounded by the default executor's shutdown wait |
+| `lichess/repositories.py::CompletedGamesRepository` | persistent, account-isolated completed-game history (recent + older pages, and one `GAME_FINISH` insert) | daemon worker per batch via `executor`; blocking NDJSON read with a `threading.Event` cancel token | runtime task via `CompletedGamesRepository(runtime=..., async_history_factory=...)`. The batch is read by `AsyncLichessGameHistory.iter_user_game_summaries` on the loop (streamed through `aclosing`, fenced between rows by `should_stop`), the `GAME_FINISH` lookup by `fetch_game_summary`; the cursor read, the rows/cursor write and the finish insert are short redb calls awaited with `asyncio.to_thread`. `_sync_window`/`_apply_batch`/`_apply_finished_game` are shared with the thread path, so the incremental boundary and the generation fence exist once | `submission.cancel()` from `close()`; a cancelled batch calls `_abandon_batch` (clears "refreshing", persists nothing, keeps the previous rows and cursor) and re-raises | the batch never blocks the loop; the native writes are short and bounded by the default executor's shutdown wait |
 | `lichess/gateway.py::LichessApiGateway` | finite-request scheduler: priorities, single-flight reads, 429 cooldown | one scheduler thread + `threading.Condition` + per-waiter events | `lichess/async_gateway.AsyncLichessApiGateway`: one supervisor runtime task owning a bounded `asyncio.PriorityQueue` and `max_concurrent_finite` worker coroutines; same metrics, priority upgrade when a reader joins a queued call, fail-fast 429, and cancelling the last waiter cancels the work. Created by `LichessPlatform` with the runtime and registered as a shutdown hook after the HTTP clients, so it stops first. The Arena index is the first caller; the remaining thread-gateway call sites are listed in §0 | task cancel through `close()`/`aclose()` | queued work fails fast; the scheduler task is awaited within the runtime deadline |
 
 ### Still to migrate (tracked)
@@ -139,7 +157,7 @@ wx.CallAfter(apply_snapshot) <--publish-- immutable snapshot / event
 | `lichess/streams.py::OnlineGameStreamService` | per-game board stream | daemon thread | `lichess/async_streams.AsyncOnlineGameStreamService`: the platform creates it when a runtime and async transport exist, and the dialog falls back to the thread version only without a platform; the six "spawn a thread to call `close()`" sites became one non-blocking close (thread count 14 → 9) | `task.cancel()` | as above |
 | `lichess/broadcast_stream.py::BroadcastRoundStreamService` | official broadcast round PGN stream (the original Escape freeze) | daemon thread + blocking PGN read + retirement of the response close | `lichess/async_streams.AsyncBroadcastRoundStreamService`: one runtime task, `AsyncStreamRunner`, shared `BroadcastPgnFramer`; the plugin uses it whenever a runtime and async transport exist | `task.cancel()` from `close(join_timeout=0)` | cancelled within the runtime deadline; the response closes inside the coroutine |
 | `lichess/spectator_stream.py` | public spectator game stream | daemon thread + blocking read | `lichess/async_streams.AsyncSpectatorStreamService`: the platform creates it when a runtime and async transport exist (`platform.spectator_stream`), and `WatchLiveDialog` injects that factory into the game viewer; the thread service remains as the no-runtime fallback | `task.cancel()` from a non-blocking `close()` | cancelled within the runtime deadline; the response closes inside the coroutine |
-| `lichess/gateway.py` call sites: `repositories.py`, `account_service.py`, `games.py`, `challenges.py`, `broadcasts.py`, `tournament_watch.py` | finite API reads and mutations | synchronous methods executed on executor worker threads calling `LichessApiGateway.execute` | async methods on runtime tasks calling `AsyncLichessApiGateway.execute`; cache-first snapshots and dataset policies stay unchanged. `ChallengesRepository`, `ActiveGamesRepository` and `ArenaRepository` are migrated; `CompletedGamesRepository`, `GameExportRepository`, `BroadcastRepository`, the account service and the sync service follow the same pattern |
+| `lichess/gateway.py` call sites: `repositories.py`, `account_service.py`, `game_history.py`, `games.py`, `challenges.py`, `broadcasts.py`, `tournament_watch.py` | finite API reads and mutations | synchronous methods executed on executor worker threads calling `LichessApiGateway.execute` | async methods on runtime tasks calling `AsyncLichessApiGateway.execute`; cache-first snapshots and dataset policies stay unchanged. `ChallengesRepository`, `ActiveGamesRepository`, `ArenaRepository` and `CompletedGamesRepository` are migrated; `GameExportRepository`, `BroadcastRepository`, the account service and the sync service follow the same pattern |
 | `lichess/sync_service.py` | warm-up and account sync orchestration | callbacks + worker threads | task scopes: public-data scope, account scope |
 | `sessions/broadcast_round.py`, `sessions/spectator.py` | round/spectator lifetime | close-on-thread | activity task scope |
 | `ui/*` (~20 `threading.Thread` sites) | dialog-local jobs | one thread per job | `runtime.submit` where the work is network/IO; keep synchronous only for short local work |
@@ -167,7 +185,7 @@ wx.CallAfter(apply_snapshot) <--publish-- immutable snapshot / event
   moving it to asyncio subprocesses needs a separate decision and test pass.
 * **Credential Manager** — Win32 calls are synchronous by nature; they are short
   and run on a bounded worker, never on the UI thread.
-* **Default executor (`asyncio.to_thread`)** — used by the migrated repository completions for the protected fair-play marker write and the Arena dataset write; bounded by the runtime's default-executor shutdown and enforced with a per-module budget. See §3 and `docs/async_runtime_architecture.md`.
+* **Default executor (`asyncio.to_thread`)** — used by the migrated repository completions for the protected fair-play marker write, the Arena dataset write, and the completed-game cursor read / rows+cursor write / game-finish insert (redb is a synchronous native binding); bounded by the runtime's default-executor shutdown and enforced with a per-module budget. See §3 and `docs/async_runtime_architecture.md`.
 * **Not-yet-migrated stream readers** — see §3; they are the remaining source of
   long-lived blocking threads.
 

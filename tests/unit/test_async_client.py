@@ -23,6 +23,9 @@ from globalPlugins.accessibleLichess.accessible_lichess.lichess.client import (
 	LichessRateLimitError,
 	LichessTimeoutError,
 )
+from globalPlugins.accessibleLichess.accessible_lichess.lichess.game_history import (
+	AsyncLichessGameHistory,
+)
 
 
 class FakeTransport:
@@ -209,3 +212,115 @@ def test_stream_rejection_is_terminal_and_not_retried():
         run(collect())
     assert info.value.status_code == 404
     assert len(transport.stream_calls) == 1, "a 404 stream must not be retried"
+
+
+class FakeGameHistoryClient:
+	"""Stand-in for the authenticated coroutine client the history API reads through."""
+
+	def __init__(self, *, events=None, payload=None, error=None) -> None:
+		self.events = list(events or [])
+		self.payload = payload
+		self.error = error
+		self.stream_calls: list[tuple[str, str]] = []
+		self.json_calls: list[str] = []
+
+	async def iter_ndjson(self, path, *, accept="application/x-ndjson", **kwargs):
+		self.stream_calls.append((path, accept))
+		for event in self.events:
+			yield event
+
+	async def get_json(self, path):
+		self.json_calls.append(path)
+		if self.error is not None:
+			raise self.error
+		return self.payload
+
+
+def _ndjson_event(game_id: str, *, last_move_at: int) -> dict:
+	return {
+		"id": game_id,
+		"rated": True,
+		"variant": "standard",
+		"speed": "blitz",
+		"createdAt": last_move_at - 60_000,
+		"lastMoveAt": last_move_at,
+		"status": "resign",
+		"winner": "white",
+		"players": {
+			"white": {"user": {"name": "Me", "id": "me"}, "rating": 1500},
+			"black": {"user": {"name": "Opponent", "id": "opponent"}, "rating": 1520},
+		},
+	}
+
+
+def test_async_history_batch_builds_the_incremental_window_query():
+	client = FakeGameHistoryClient(events=[_ndjson_event("game0001", last_move_at=5000)])
+	history = AsyncLichessGameHistory(client, account_id="me")
+
+	items = run(
+		history.iter_user_game_summaries(
+			"Me",
+			limit=3,
+			since_ms=1000,
+			until_ms=4000,
+			account_id="me",
+		)
+	)
+
+	assert [item.game_id for item in items] == ["game0001"]
+	path, accept = client.stream_calls[0]
+	assert accept == "application/x-ndjson"
+	assert path.startswith("/api/games/user/Me?")
+	assert "max=3" in path and "finished=true" in path and "clocks=true" in path
+	assert "since=1000" in path and "until=4000" in path
+
+
+def test_async_history_batch_stops_consuming_when_the_fence_flips():
+	client = FakeGameHistoryClient(
+		events=[
+			_ndjson_event("game0003", last_move_at=3000),
+			_ndjson_event("game0002", last_move_at=2000),
+			_ndjson_event("game0001", last_move_at=1000),
+		]
+	)
+	history = AsyncLichessGameHistory(client, account_id="me")
+	asked: list[int] = []
+
+	def stop_immediately() -> bool:
+		asked.append(len(asked))
+		return True
+
+	items = run(
+		history.iter_user_game_summaries(
+			"Me", limit=10, account_id="me", should_stop=stop_immediately
+		)
+	)
+
+	# The fence is checked after each row, so the first row is kept and the rest
+	# of the stream is abandoned instead of downloaded and discarded.
+	assert [item.game_id for item in items] == ["game0003"]
+	assert len(asked) == 1
+
+
+def test_async_history_rejects_an_invalid_batch_request():
+	history = AsyncLichessGameHistory(FakeGameHistoryClient(), account_id="me")
+	with pytest.raises(ValueError):
+		run(history.iter_user_game_summaries("   ", limit=10))
+	with pytest.raises(ValueError):
+		run(history.iter_user_game_summaries("Me", limit=0))
+
+
+def test_async_history_fetch_summary_uses_the_json_export_query():
+	client = FakeGameHistoryClient(payload=_ndjson_event("game0009", last_move_at=9000))
+	history = AsyncLichessGameHistory(client, account_id="me")
+
+	summary = run(history.fetch_game_summary("game0009", account_username="Me", account_id="me"))
+
+	assert summary.game_id == "game0009"
+	assert client.json_calls == ["/game/export/game0009?clocks=true&opening=true&moves=false&pgnInJson=false"]
+
+
+def test_async_history_fetch_summary_rejects_an_invalid_game_id():
+	history = AsyncLichessGameHistory(FakeGameHistoryClient(), account_id="me")
+	with pytest.raises(ValueError):
+		run(history.fetch_game_summary("short"))

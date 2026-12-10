@@ -3,14 +3,17 @@ from __future__ import annotations
 import json
 import re
 import threading
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import aclosing
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlencode
 
-from ..application.lichess_platform import CompletedGameSummary
+from ..application.lichess_platform import CompletedGameSummary, RequestPriority
 from ..chess_core.pgn import PGNReview
 from ..offline.persistence import write_pgn_atomically
+from .async_gateway import AsyncLichessApiGateway
+from .gateway import RequestIdentity
 
 PGN_ACCEPT = "application/x-chess-pgn"
 NDJSON_ACCEPT = "application/x-ndjson"
@@ -184,24 +187,8 @@ class LichessGameHistory:
 		cancel_event: threading.Event | None = None,
 	) -> Iterator[CompletedGameSummary]:
 		"""Stream structured NDJSON metadata for a user's completed games."""
-		if not username or not username.strip():
-			raise ValueError("username must not be empty")
-		if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= 500:
-			raise ValueError("limit must be from 1 to 500 games")
-		params: list[tuple[str, str]] = [
-			("max", str(limit)),
-			("finished", "true"),
-			("sort", "dateDesc"),
-			("clocks", "true"),
-			("opening", "true"),
-			("moves", "false"),
-			("pgnInJson", "false"),
-		]
-		if since_ms is not None:
-			params.append(("since", str(max(0, int(since_ms)))))
-		if until_ms is not None:
-			params.append(("until", str(max(0, int(until_ms)))))
-		path = f"/api/games/user/{quote(username.strip(), safe='')}?{urlencode(params)}"
+		clean_username = _validate_summary_request(username, limit)
+		path = f"/api/games/user/{quote(clean_username, safe='')}?{urlencode(_summary_params(limit, since_ms, until_ms))}"
 		with self._api.open_text_stream(path, accept=NDJSON_ACCEPT) as stream:
 			for line in stream.iter_lines(cancel_event):
 				stripped = line.strip()
@@ -213,7 +200,7 @@ class LichessGameHistory:
 					raise ValueError("Lichess user game stream returned invalid JSON") from error
 				yield parse_user_game_ndjson_summary(
 					payload,
-					account_username=username.strip(),
+					account_username=clean_username,
 					account_id=account_id,
 				)
 
@@ -227,8 +214,7 @@ class LichessGameHistory:
 		"""Fetch structured JSON metadata for one completed game."""
 		if not isinstance(game_id, str) or re.fullmatch(r"[A-Za-z0-9]{8}", game_id) is None:
 			raise ValueError("Lichess game ID must be 8 alphanumeric characters")
-		path = f"/game/export/{game_id}?clocks=true&opening=true&moves=false&pgnInJson=false"
-		raw = self._api.get_text(path, accept=JSON_ACCEPT)
+		raw = self._api.get_text(_summary_export_path(game_id), accept=JSON_ACCEPT)
 		try:
 			payload = json.loads(raw)
 		except json.JSONDecodeError as error:
@@ -252,3 +238,156 @@ class LichessGameHistory:
 		pgn = self._fetch_game(game_id)
 		PGNReview.from_text(pgn)
 		return pgn
+
+
+class AsyncLichessGameHistory:
+	"""Coroutine completed-game reads for the repository refresh path.
+
+	Only the two reads the repository needs are here: the recent/older batch and
+	the single game-finish lookup. PGN export and file download stay in
+	:class:`LichessGameHistory` until their dialog call sites become coroutines,
+	so nothing is duplicated speculatively.
+
+	The batch read is deliberately not deduplicated: two consumers must not share
+	one answer, and Lichess counts each ``/api/games/user`` stream against the
+	rate limit. ``should_stop`` lets the repository abandon a batch as soon as
+	the account or session generation changes, instead of downloading rows it
+	would have to discard; the stream is closed in the same step by
+	``aclosing``.
+	"""
+
+	def __init__(
+		self,
+		api,
+		*,
+		gateway: AsyncLichessApiGateway | None = None,
+		account_id: str | None = None,
+	):
+		self._api = api
+		self._gateway = gateway
+		self._account_id = account_id
+
+	async def iter_user_game_summaries(
+		self,
+		username: str,
+		*,
+		limit: int = 50,
+		since_ms: int | None = None,
+		until_ms: int | None = None,
+		account_id: str | None = None,
+		priority: RequestPriority = RequestPriority.FOREGROUND,
+		should_stop: Callable[[], bool] | None = None,
+	) -> tuple[CompletedGameSummary, ...]:
+		"""Collect one bounded batch of completed-game metadata."""
+		clean_username = _validate_summary_request(username, limit)
+		params = _summary_params(limit, since_ms, until_ms)
+		path = f"/api/games/user/{quote(clean_username, safe='')}?{urlencode(params)}"
+
+		async def collect() -> tuple[CompletedGameSummary, ...]:
+			items: list[CompletedGameSummary] = []
+			async with aclosing(self._api.iter_ndjson(path, accept=NDJSON_ACCEPT)) as events:
+				async for payload in events:
+					items.append(
+						parse_user_game_ndjson_summary(
+							payload,
+							account_username=clean_username,
+							account_id=account_id,
+						)
+					)
+					if should_stop is not None and should_stop():
+						break
+			return tuple(items)
+
+		if self._gateway is None:
+			return await collect()
+		return await self._gateway.execute(
+			RequestIdentity(
+				method="GET",
+				endpoint="/api/games/user",
+				params=tuple(params),
+				accept=NDJSON_ACCEPT,
+				account_partition=self._account_id or account_id or "account",
+				auth_partition="authenticated",
+				semantics="read",
+			),
+			collect,
+			priority=priority,
+			deduplicable=False,
+		)
+
+	async def fetch_game_summary(
+		self,
+		game_id: str,
+		*,
+		account_username: str = "",
+		account_id: str | None = None,
+		priority: RequestPriority = RequestPriority.RECONCILIATION,
+	) -> CompletedGameSummary:
+		"""Fetch structured JSON metadata for one completed game."""
+		if not isinstance(game_id, str) or re.fullmatch(r"[A-Za-z0-9]{8}", game_id) is None:
+			raise ValueError("Lichess game ID must be 8 alphanumeric characters")
+		path = _summary_export_path(game_id)
+
+		async def fetch() -> CompletedGameSummary:
+			# ``parse_user_game_ndjson_summary`` is the one validator for both
+			# models: it rejects a payload without a valid id, so the coroutine
+			# path cannot accept a shape the thread path refuses.
+			payload = await self._api.get_json(path)
+			return parse_user_game_ndjson_summary(
+				payload,
+				account_username=account_username,
+				account_id=account_id,
+			)
+
+		if self._gateway is None:
+			return await fetch()
+		return await self._gateway.execute(
+			RequestIdentity(
+				method="GET",
+				endpoint=f"/game/export/{game_id}",
+				params=(("clocks", "true"), ("moves", "false"), ("opening", "true"), ("pgnInJson", "false")),
+				accept=JSON_ACCEPT,
+				account_partition=self._account_id or account_id or "account",
+				auth_partition="authenticated",
+				semantics="read",
+			),
+			fetch,
+			priority=priority,
+			deduplicable=False,
+		)
+
+
+def _validate_summary_request(username: str, limit: int) -> str:
+	"""Validate the shared completed-games request inputs; return the clean username."""
+	if not username or not username.strip():
+		raise ValueError("username must not be empty")
+	if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= 500:
+		raise ValueError("limit must be from 1 to 500 games")
+	return username.strip()
+
+
+def _summary_params(
+	limit: int,
+	since_ms: int | None,
+	until_ms: int | None,
+) -> list[tuple[str, str]]:
+	"""Build the incremental window query shared by both completed-game clients."""
+	params: list[tuple[str, str]] = [
+		("max", str(limit)),
+		("finished", "true"),
+		("sort", "dateDesc"),
+		("clocks", "true"),
+		("opening", "true"),
+		("moves", "false"),
+		("pgnInJson", "false"),
+	]
+	if since_ms is not None:
+		params.append(("since", str(max(0, int(since_ms)))))
+	if until_ms is not None:
+		params.append(("until", str(max(0, int(until_ms)))))
+	return params
+
+
+def _summary_export_path(game_id: str) -> str:
+	"""The JSON summary query for one game, shared by both clients."""
+	return f"/game/export/{game_id}?clocks=true&opening=true&moves=false&pgnInJson=false"
