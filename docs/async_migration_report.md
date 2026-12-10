@@ -130,6 +130,16 @@ touch the UI thread, and that the process returns to its original thread count.
 
 ## 7. Test coverage added
 
+Static analysis: Pyright (`basic`, Python 3.13, Windows) is clean for the new
+modules — `application/runtime.py`, `application/lifecycle.py`,
+`lichess/async_transport.py`, `lichess/async_client.py`,
+`lichess/async_streams.py` report 0 errors, 0 warnings. The vendored packages are
+excluded from Pyright (as they already are from Ruff): they are pinned by hash
+and not ours to fix. The rest of the add-on still has a pre-existing Pyright
+baseline dominated by NVDA/wx modules that cannot be resolved outside NVDA
+(232 errors at the time of writing); reducing it is separate cleanup, not part of
+the concurrency migration, and it must not be reported as clean.
+
 * `tests/unit/test_application_runtime.py` — submission, refusal, essential
   work, cancellation, stubborn tasks, shared deadline, reload re-arm, generation
   retirement, shutdown hooks, default executor.

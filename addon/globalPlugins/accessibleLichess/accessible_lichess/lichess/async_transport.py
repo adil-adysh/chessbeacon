@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncGenerator, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -210,7 +210,7 @@ class AsyncLichessTransport:
 		headers: Mapping[str, str] | None = None,
 		content: bytes | None = None,
 		read_timeout: float | None = None,
-	) -> AsyncIterator[str]:
+	) -> AsyncGenerator[str, None]:
 		"""Yield decoded lines until the stream ends or the caller cancels.
 
 		Cancelling the consuming task interrupts the socket read and closes the

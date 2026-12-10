@@ -60,3 +60,5 @@ ignore = ["W191"]
 pythonPlatform = "Windows"
 typeCheckingMode = "basic"
 extraPaths = ["addon", "addon/globalPlugins/accessibleLichess/vendor"]
+# Vendored third-party code is pinned and verified by hash; it is not our code to fix.
+exclude = ["addon/globalPlugins/accessibleLichess/vendor"]

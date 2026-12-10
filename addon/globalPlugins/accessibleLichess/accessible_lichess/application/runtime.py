@@ -625,7 +625,7 @@ class ApplicationRuntime:
 
 	# -- shutdown hooks -------------------------------------------------
 
-	def add_shutdown_hook(self, name: str, close: Callable[[], Awaitable[object]]) -> None:
+	def add_shutdown_hook(self, name: str, close: Callable[[], Awaitable[object]]) -> bool:
 		"""Register an async cleanup callback to run on the loop during shutdown.
 
 		Hooks are awaited *after* tasks are cancelled and before the loop stops, in

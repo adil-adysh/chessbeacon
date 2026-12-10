@@ -77,11 +77,11 @@ def _event_stream_path(game_id: str) -> str:
 class AsyncEventStream:
 	"""An opened NDJSON stream: an async iterator plus its own close."""
 
-	def __init__(self, iterator: AsyncIterator[dict[str, Any]]) -> None:
+	def __init__(self, iterator: AsyncIterator[Any]) -> None:
 		self._iterator = iterator
 
 	@property
-	def iterator(self) -> AsyncIterator[dict[str, Any]]:
+	def iterator(self) -> AsyncIterator[Any]:
 		return self._iterator
 
 	async def aclose(self) -> None:
@@ -256,6 +256,10 @@ class AsyncAccountEventService:
 
 	def _set_state(self, state: AccountConnectionState) -> None:
 		with self._lock:
+			# CLOSED is final: a task that was already inside ``_open_stream`` when
+			# close() ran must not publish CONNECTED afterwards.
+			if self._closed and state is not AccountConnectionState.CLOSED:
+				return
 			changed = self._set_state_locked(state)
 		if changed:
 			self._notify_state_change(state)
@@ -375,7 +379,7 @@ class AsyncOnlineGameStreamService:
 			open_stream=self._open_stream,
 			consume=self._consume,
 			close_stream=lambda stream: stream.aclose(),
-			on_opened=self._session.begin_connection,
+			on_opened=self._on_opened,
 			on_retrying=lambda _attempt, _delay, _failure: self._session.mark_reconnecting(),
 			on_terminal=self._on_terminal,
 			sleep=asyncio.sleep,
@@ -385,6 +389,10 @@ class AsyncOnlineGameStreamService:
 	async def _open_stream(self) -> AsyncEventStream:
 		iterator = self._client.iter_ndjson(_event_stream_path(self._game_id)).__aiter__()
 		return AsyncEventStream(iterator)
+
+	def _on_opened(self) -> None:
+		"""Mark the session connection on the loop thread; returns nothing."""
+		self._session.begin_connection()
 
 	async def _consume(self, stream: AsyncEventStream) -> bool:
 		async for event in stream.iterator:
