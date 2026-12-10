@@ -84,6 +84,24 @@ were checked afterwards.
 | `httpx`, `httpcore`, `h11`, `anyio`, `sniffio` | **no** |
 | `queue.Queue.shutdown` | yes |
 
+### `queue.Queue.shutdown()` can be used, but is not the shutdown mechanism
+
+Python 3.13's `queue.Queue.shutdown()` / `queue.ShutDown` exists in the NVDA
+process (`hasattr(queue.Queue, "shutdown") == True`). It is a good fit for a
+dedicated synchronous worker that consumes a bounded queue, and would be the
+preferred stop mechanism for the database worker if that is introduced.
+
+It is *not* used for the stream-retirement pool, for two reasons:
+
+* the pool must keep running through teardown (a stream can be retired after the
+  application started shutting down), so "stop accepting work" is not the same
+  as "stop the pool" — that decision is made explicitly by
+  `retirement.shutdown()`;
+* `shutdown(immediate=False)` drains the queue but does not interrupt an
+  operation already executing, which is exactly the limitation that matters for
+  a blocking `close()`. The pool therefore uses explicit sentinels and reports
+  workers that are still busy instead of pretending they stopped.
+
 ### Behavioural probe (`scripts/nvda_asyncio_probe.py`)
 
 One owned background loop thread (`asyncio.new_event_loop()` +

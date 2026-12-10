@@ -94,7 +94,8 @@ This is a compatibility demonstration, not acceptance testing of the add-on.
    activity latency, long-session CPU/memory).
 4. **Pyright is not clean overall** (232 pre-existing errors); only the new
    modules are clean.
-5. **Remaining blocking readers**: the legacy online-play dialog still constructs
+5. **`queue.Queue.shutdown()`** is present in NVDA and documented in the runtime compatibility report, but the retirement pool deliberately uses explicit sentinels (see that document); no worker currently uses `Queue.shutdown()`.
+6. **Remaining blocking readers**: the legacy online-play dialog still constructs
    `OnlineGameStreamService` (thread) and `AccountEventService` (thread), the
    spectator stream still uses a thread, and the gateway still uses worker
    threads. The raw-thread budget in `scripts/check_architecture.py` records
