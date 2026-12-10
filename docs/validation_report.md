@@ -21,13 +21,13 @@ concurrency and Phase 3 stabilization work, and — just as importantly — what
 
 | Command | Result |
 | --- | --- |
-| `python -m pytest` | **1935 passed, 7 skipped** (30.31 s; includes 21 `test_phase3_regressions.py` + `test_real_transport_async.py` + 12 `test_interpreter_exit.py`; skipped are opt-in live Lichess tests + 1 in `test_board_workspace.py`) |
+| `python -m pytest` | **1931 passed, 7 skipped** (26.18 s; includes 21 `test_phase3_regressions.py` + `test_real_transport_async.py` + 12 `test_interpreter_exit.py`; skipped are opt-in live Lichess tests + 1 in `test_board_workspace.py`) |
 | `python -m ruff check addon/globalPlugins/accessibleLichess tests scripts` | All checks passed (0 errors) |
 | `python -m pyright addon/globalPlugins/accessibleLichess/accessible_lichess/application` | **0 errors, 0 warnings, 0 informations** (CI type-check gate) |
 | `python -m pyright addon/globalPlugins/accessibleLichess` | 254 errors, 3 warnings (missing NVDA/wx modules outside NVDA and pre-existing UI/core typing issues) |
 | `python scripts/check_architecture.py` | Architecture boundaries passed (includes Phase 3 UI/process-safety contracts) |
 | `python scripts/check_nvda_runtime_compatibility.py` | NVDA runtime compatibility check passed (`redb.pyd` x86_64 vs `C:\Program Files\NVDA`) |
-| `scons` | Built `accessibleLichess-0.1.0.nvda-addon` (3,692,086 bytes / 3.52 MiB) |
+| `scons` | Built `accessibleLichess-0.1.0.nvda-addon` (3,692,004 bytes / 3.52 MiB) |
 | `python scripts/validate_addon_package.py` | Validated `accessibleLichess-0.1.0.nvda-addon` |
 | Phase 3 scale benchmark + 30-cycle stability + 6 subprocess isolation experiments | Passed cleanly (see §3 and §4a) |
 | Live installed NVDA acceptance | Not run in this session (NVDA 2026.3.1 was running without authorization to reinstall/restart user's primary screen reader) |
@@ -88,7 +88,7 @@ Wait times and latency targets for live Lichess traffic and native wx rendering 
 | `tests/unit/test_phase3_regressions.py` (21) | Complete Phase 3 regression matrix covering CB-34..CB-53 (shutdown truth, DB owner lifecycle, physical worker bounds, exit signals, task-creation cancellation, dispatch cooldown, shared rate-limit authority, 50k bounded My Games projection & query supersession, deferred store/runtime startup, off-UI PGN review, non-blocking account creds, per-timestamp DST offsets, generation-fenced direct navigation, single shutdown deadline, scope isolation, lock-free listener publication) |
 | `tests/integration/test_real_transport_async.py` (1) | Real HTTPX loopback transport: finite JSON GET, chunked NDJSON streaming, <1 s silent-stream cancellation vs 10 s timeout, and HTTP 429 cooldown enforcement before subsequent dispatch |
 | `tests/integration/test_interpreter_exit.py` (12) | Fresh subprocess interpreter-exit verification across normal, silent-stream, pending request, `redb` store, account stream, repository sync, batch commit, broadcast index refresh, platform lifecycle, pending blocking work, failed shutdown hook, and `async finally` + 2-generation reload transitions |
-| Full suite | 1935 passed, 7 skipped |
+| Full suite | 1931 passed, 7 skipped |
 
 ## 5. Runtime evidence inside NVDA
 
@@ -388,41 +388,41 @@ reported a stale board. Findings:
 | add-on warnings during the session | none: no stream stop, no skipped update |
 | app snapshot | 52 plies at 21:26 and still 52 at 21:28 |
 | live round PGN afterwards | 56 plies |
-| `source_changed` / analysis starts per minute | 7–20 per minute while the user navigated at 20:59–21:24, then **0** at 21:26–21:28 |
-| user keys before the freeze | repeated `Shift+D` / `next_move`, plus `best 2`…`best 4` and Alt+number attempts |
+| `source_changed` / analysis starts per minute | 7–20 per minute while the user pressed `Shift+D` at 20:59–21:24, then **0** at 21:26–21:28 |
 
-So the stream was healthy and the app was receiving moves; the displayed cursor
-had stopped moving. Two defects explain that:
+The stream was healthy and the app was receiving moves, so the fix is about
+convergence, not delivery: broadcast application had silent drop paths and no
+recovery. `apply_broadcast_game` rejected a snapshot whose history could not
+extend the local one, and the watcher depended entirely on pushed snapshots, so
+a lost push or rejected update froze the board until another update happened to
+fit.
 
-1. `SpectatorCursor.next_move()` never cleared the reviewed ply. A user who
-   stepped back and then forward again to the newest move stayed pinned on that
-   ply, so every later move updated the snapshot but not the board. `End`
-   (`latest_position()`) pinned the same way when it landed on the live end.
-2. Broadcast application had no recovery path: a snapshot that could not extend
-   the local history was rejected silently, and the watcher depended entirely on
-   pushed snapshots, so a lost or rejected push froze the board until the next
-   move happened to fit.
+Fixed: the dialog timer reconciles against the round session's authoritative game
+every tick, so a lost push is applied within a tick; a snapshot that cannot
+extend the local history is adopted from the stream with a spoken correction
+instead of being dropped.
 
-Fixes: both navigation commands resume following live when they land on the live
-end (and say "Following the latest position."); the dialog timer reconciles
-against the round session's authoritative game every tick; and a snapshot that
-cannot extend the local history is adopted from the stream (with a spoken
-correction) instead of being dropped. Verified in-process in NVDA for the cursor
-rule: after `e4 e5`, `previous_move()` pins at ply 1, `next_move()` returns to
-following live at ply 2, and a subsequent snapshot moves the view to ply 3.
+**Clock behaviour restored.** The first version of this fix also made
+`next_move()`/`latest_position()` resume following live when they landed on the
+live end. That changed what the clock shows: a pinned history position uses the
+confirmed historical clock reading at that ply, while the following view uses
+the live/estimated clock. The user reported the clock behaviour as broken, and
+that part is reverted: history navigation always pins, `End` stays on the latest
+position confirmed by PGN history with its confirmed clocks, and `Home`/Return
+to Live is the explicit switch back to following with live clocks. The tests now
+assert that pinning (`test_history_navigation_stays_pinned_even_on_the_newest_move`,
+`test_latest_known_position_stays_pinned_for_confirmed_clock_readings`).
 
-Tests: `test_broadcast_freshness.py` (4) covers shorter-snapshot adoption, timer
-reconciliation of a lost push, the no-op case and the follow announcement;
-`test_spectator_session.py` gained five navigation tests (forward-to-live,
-latest-known, incomplete history, backwards pin, roll-back-and-forward).
-`1935 passed, 7 skipped`, Ruff clean, architecture check passed, package
-rebuilt (3,692,086 bytes) and validated. The installed build predates this fix
-until reinstalled.
+Tests for the freshness part: `test_broadcast_freshness.py` (3) covers
+shorter-snapshot adoption, timer reconciliation of a lost push and the no-op
+case. `1931 passed, 7 skipped`, Ruff clean, architecture check passed, package
+rebuilt and validated. The running build at the time of this report predates the
+revert until reinstalled.
 
 ## 6. Not verified (explicit gaps)
 1. **Installed NVDA acceptance has not been re-run on the Phase 3 build**
    (live NVDA 2026.3.1 was running without authorization to reinstall or restart):
-   while 1,935 pure-Python/integration/subprocess tests pass, interactive NVDA
+   while 1,931 pure-Python/integration/subprocess tests pass, interactive NVDA
    focus/speech, My Games live wx keyset browsing, Escape from live silent
    broadcasts, add-on reload, and quit/restart must be validated inside NVDA.
 2. **The `ucrtbase.dll 0xc0000409` abort (`0xa527e`) remains an open release

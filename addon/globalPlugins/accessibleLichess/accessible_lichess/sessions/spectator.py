@@ -629,18 +629,10 @@ class SpectatorCursor:
 			if current is None or current >= len(self._fens) - 1:
 				return False
 			before = self._current_position_id_locked()
-			target = current + 1
-			if (
-				target >= len(self._fens) - 1
-				and self._snapshot is not None
-				and self._fens[-1] == self._snapshot.fen
-			):
-				# Stepping onto the newest move resumes following live. Otherwise a
-				# reviewer who walked back and then forward to the end would stay
-				# pinned there and watch the board go stale as moves are played.
-				self._viewed_ply = None
-			else:
-				self._viewed_ply = target
+			# Stepping through history keeps the viewer pinned, even on the newest
+			# move: the pinned view is what shows confirmed historical clocks, and
+			# resuming live is an explicit Home/Return to Live action.
+			self._viewed_ply = current + 1
 			listeners = tuple(self._listeners) if before != self._current_position_id_locked() else ()
 			navigation_listeners = tuple(self._navigation_listeners)
 		self._notify(listeners)
@@ -665,11 +657,10 @@ class SpectatorCursor:
 				return False
 			ply = min(self._snapshot.turns, len(self._fens) - 1)
 			before = self._current_position_id_locked()
-			if ply == self._snapshot.turns and self._fens[ply] == self._snapshot.fen:
-				# The latest known position is the live end, so keep following it.
-				self._viewed_ply = None
-			else:
-				self._viewed_ply = ply
+			# End means the latest position confirmed by PGN history, which stays
+			# pinned so its clocks are the confirmed historical readings; Home is
+			# the explicit way back to the following, live-clock view.
+			self._viewed_ply = ply
 			listeners = tuple(self._listeners) if before != self._current_position_id_locked() else ()
 			navigation_listeners = tuple(self._navigation_listeners)
 		self._notify(listeners)

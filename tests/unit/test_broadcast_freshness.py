@@ -122,30 +122,6 @@ def test_the_timer_reconciles_a_broadcast_push_that_was_never_applied(monkeypatc
 	assert dialog.cursor.validated_history().moves == ("e2e4", "e7e5")
 
 
-def test_stepping_onto_the_newest_move_says_that_the_board_follows_live_again(monkeypatch) -> None:
-	monkeypatch.setitem(sys.modules, "config", type("Config", (), {"conf": {}})())
-	from globalPlugins.accessibleLichess.accessible_lichess.ui import spectator_dialogs
-
-	session = _round_session()
-	dialog = _dialog(session)
-	dialog._view_snapshot_override = None
-	dialog._suppress_auto_engine_speech = False
-	dialog._leave_variation = lambda: None
-	dialog._play_history_navigation_sound = lambda: None
-	dialog._render_position = lambda *_args, **_kwargs: None
-	dialog._announce_view = lambda **_kwargs: None
-	game = session.apply_confirmed_game(_game("1. e4 e5", revision=1))
-	assert game is not None
-	spectator_dialogs.WatchGameDialog.apply_broadcast_game(dialog, game)
-	assert dialog.cursor.previous_move() is True
-	dialog.spoken.clear()
-
-	spectator_dialogs.WatchGameDialog._next_move(dialog)
-
-	assert dialog.cursor.view.following_live is True
-	assert "Following the latest position." in dialog.spoken
-
-
 def test_reconciliation_does_nothing_when_the_dialog_already_has_the_latest(monkeypatch) -> None:
 	monkeypatch.setitem(sys.modules, "config", type("Config", (), {"conf": {}})())
 	from globalPlugins.accessibleLichess.accessible_lichess.ui import spectator_dialogs

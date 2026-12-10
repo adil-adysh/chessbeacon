@@ -20,9 +20,9 @@ In the official broadcast browser, Enter opens the highlighted event or round, a
 | K, Q, R, B, N, P | Move focus to the next matching piece; repeat to cycle. Uppercase with Shift searches backward. |
 | 1–8 | Move focus to that rank, keeping the current file. |
 | Shift+1–Shift+8 | Move focus to files a–h, keeping the current rank. |
-| Shift+A / Shift+D | Go to the previous / next PGN or online-game history move without announcing engine-analysed moves. Stepping forward onto the newest available move resumes following live, so later moves update the board again. Online history uses a separate review cursor; return to the latest position before submitting a move. |
+| Shift+A / Shift+D | Go to the previous / next PGN or online-game history move without announcing engine-analysed moves. Online history uses a separate review cursor; return to the latest position before submitting a move. |
 | Page Up / Page Down | Previous / next move in the current analysis branch, or in game history when no branch moves exist. |
-| Home / End (Watch Live or Official Broadcasts board) | Home returns to the latest available live position. End returns to the latest position confirmed by available PGN history; when that is the live end, the board keeps following live. |
+| Home / End (Watch Live or Official Broadcasts board) | Home returns to the latest available live position and its live clocks. End returns to the latest position confirmed by available PGN history, with that position's confirmed historical clocks; it stays pinned until you press Home or Return to Live. |
 | X / Alt+X | Read diagonal / rank-and-file rays from the focused square. Add Shift to scan in reverse order; repeat to continue around the board. |
 | I | Focus the command input. |
 | Ctrl+O | Open a PGN collection for review. This gesture passes through in Watch Game. |

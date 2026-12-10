@@ -2767,7 +2767,6 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 
 	def _next_move(self) -> bool:
 		self._view_snapshot_override = None
-		was_following = self.cursor.view.following_live
 		if not self.cursor.next_move():
 			self._announce("No later position is available in the exported game history.")
 			return False
@@ -2776,8 +2775,6 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 		self._play_history_navigation_sound()
 		self._render_position()
 		self._announce_view()
-		if not was_following and self.cursor.view.following_live:
-			self._announce("Following the latest position.", kind=FeedbackKind.STATE_CHANGE)
 		return True
 
 	def _first_position(self) -> bool:
@@ -2793,13 +2790,10 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 
 	def _latest_position(self) -> bool:
 		self._view_snapshot_override = None
-		was_following = self.cursor.view.following_live
 		if self.cursor.latest_position():
 			self._leave_variation()
 			self._render_position()
 			self._announce_view()
-			if not was_following and self.cursor.view.following_live:
-				self._announce("Following the latest position.", kind=FeedbackKind.STATE_CHANGE)
 			return True
 		else:
 			self._announce("Full move history is unavailable.")
