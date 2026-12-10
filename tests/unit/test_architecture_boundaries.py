@@ -288,3 +288,22 @@ def test_raw_thread_creation_above_the_budget_is_rejected() -> None:
 	assert ("raw-thread-budget", "workspace_dialog.py") in codes
 	assert ("raw-thread-budget", "new_service.py") in codes
 	assert ("raw-thread-budget", "main_thread_watchdog.py") not in codes
+
+
+def test_to_thread_use_above_the_budget_is_rejected() -> None:
+	allowed = "import asyncio\n" + "".join(
+		f"async def call{index}():\n    await asyncio.to_thread(work)\n" for index in range(4)
+	)
+	over_budget = allowed + "async def extra():\n    await asyncio.to_thread(work)\n"
+	sources = {
+		f"{PACKAGE}/lichess/repositories.py": allowed,
+		f"{PACKAGE}/lichess/new_service.py": "import asyncio\nasync def run():\n    await asyncio.to_thread(work)\n",
+	}
+	violations = check_concurrency_boundaries(sources)
+
+	codes = {(violation.code, violation.path.rsplit("/", 1)[-1]) for violation in violations}
+	assert ("to-thread-budget", "new_service.py") in codes
+	assert ("to-thread-budget", "repositories.py") not in codes
+
+	over = check_concurrency_boundaries({f"{PACKAGE}/lichess/repositories.py": over_budget})
+	assert any(violation.code == "to-thread-budget" for violation in over)

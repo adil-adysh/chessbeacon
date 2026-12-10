@@ -170,6 +170,15 @@ _RAW_THREAD_BUDGET: dict[str, int] = {
 
 }
 
+#: ``asyncio.to_thread`` calls: short, bounded native work that must not run on
+#: the loop. The runtime shuts the default executor down with a bounded wait, but
+#: a ``to_thread`` around a blocking read would still hide an uninterruptible
+#: call, so new uses are refused unless this budget (and the documentation in
+#: ``docs/async_runtime_architecture.md``) is updated deliberately.
+_TO_THREAD_BUDGET: dict[str, int] = {
+	"accessible_lichess/lichess/repositories.py": 4,
+}
+
 
 def _normalize_path(path: str | Path) -> str:
 	return str(path).replace("\\", "/").lstrip("./")
@@ -642,8 +651,26 @@ def _budget_key(path: str) -> str:
 	return normalized
 
 
+def _to_thread_count(source: str) -> int:
+	"""Count ``asyncio.to_thread(...)`` calls."""
+	tree = ast.parse(source)
+	total = 0
+	for node in ast.walk(tree):
+		if not isinstance(node, ast.Call):
+			continue
+		func = node.func
+		if (
+			isinstance(func, ast.Attribute)
+			and func.attr == "to_thread"
+			and isinstance(func.value, ast.Name)
+			and func.value.id == "asyncio"
+		):
+			total += 1
+	return total
+
+
 def check_concurrency_boundaries(sources: Mapping[str, str]) -> list[ArchitectureViolation]:
-	"""Enforce one owned event loop and a shrinking raw-thread budget."""
+	"""Enforce one owned event loop, a shrinking raw-thread budget and bounded ``to_thread`` use."""
 	violations: list[ArchitectureViolation] = []
 	for path, source in sources.items():
 		normalized = _normalize_path(path)
@@ -655,6 +682,7 @@ def check_concurrency_boundaries(sources: Mapping[str, str]) -> list[Architectur
 					line,
 				))
 			count = _raw_thread_count(source)
+			to_thread_count = _to_thread_count(source)
 		except SyntaxError:
 			continue
 		key = _budget_key(normalized)
@@ -664,6 +692,14 @@ def check_concurrency_boundaries(sources: Mapping[str, str]) -> list[Architectur
 				"raw-thread-budget", normalized,
 				f"Module creates {count} raw threads but the migration budget is {budget}. "
 				"Route new background work through application.runtime or application.lifecycle.",
+			))
+		to_thread_budget = _TO_THREAD_BUDGET.get(key, 0)
+		if to_thread_count > to_thread_budget:
+			violations.append(ArchitectureViolation(
+				"to-thread-budget", normalized,
+				f"Module uses asyncio.to_thread {to_thread_count} times but the budget is "
+				f"{to_thread_budget}. Only short, bounded native calls are allowed off the loop; "
+				"document the call and raise the budget deliberately (docs/async_runtime_architecture.md).",
 			))
 	return violations
 
