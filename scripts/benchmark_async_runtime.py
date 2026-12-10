@@ -46,7 +46,17 @@ from globalPlugins.accessibleLichess.accessible_lichess.lichess.async_tournament
 from globalPlugins.accessibleLichess.accessible_lichess.lichess.async_transport import (
 	AsyncLichessTransport,
 )
+from globalPlugins.accessibleLichess.accessible_lichess.lichess.broadcasts import (
+	AsyncLichessBroadcastClient,
+)
 from globalPlugins.accessibleLichess.accessible_lichess.lichess.cache import LichessDataCache
+from globalPlugins.accessibleLichess.accessible_lichess.lichess.game_history import (
+	AsyncLichessGameExport,
+)
+from globalPlugins.accessibleLichess.accessible_lichess.lichess.repositories import (
+	BroadcastRepository,
+	GameExportRepository,
+)
 
 RESULT_PATH = Path(os.environ.get("TEMP") or os.environ.get("TMP") or ".") / "cb_async_benchmark.json"
 
@@ -58,6 +68,15 @@ _TOURNAMENT_BODY = (
 )
 _STREAM_HEAD = (
 	b"HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nTransfer-Encoding: chunked\r\n\r\n"
+)
+_PGN_BODY = (
+	b'[Event "Benchmark"]\n[Site "https://lichess.org/game0001"]\n'
+	b'[White "Me"]\n[Black "Opponent"]\n[Result "1-0"]\n\n1. e4 e5 2. Nf3 Nc6 3. Bb5 a6 1-0\n'
+)
+_BROADCAST_NDJSON = (
+	b'{"tour": {"id": "abcd1234", "name": "Benchmark Broadcast", "slug": "bench", '
+	b'"url": "https://lichess.org/broadcast/bench/abcd1234", "description": "bench"}, '
+	b'"rounds": [], "defaultRoundId": null}\n'
 )
 
 
@@ -89,9 +108,19 @@ async def _serve(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> 
 			while await reader.read(1024):
 				pass
 			return
-		body = _TOURNAMENT_BODY if target == b"/api/tournament" else _JSON_BODY
+		if target.startswith(b"/game/export/"):
+			body = _PGN_BODY
+			content_type = b"application/x-chess-pgn"
+		elif target.startswith(b"/api/broadcast"):
+			body = _BROADCAST_NDJSON
+			content_type = b"application/x-ndjson"
+		else:
+			body = _TOURNAMENT_BODY if target == b"/api/tournament" else _JSON_BODY
+			content_type = b"application/json"
 		writer.write(
-			b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+			b"HTTP/1.1 200 OK\r\nContent-Type: "
+			+ content_type
+			+ b"\r\nContent-Length: "
 			+ str(len(body)).encode()
 			+ b"\r\nConnection: close\r\n\r\n"
 			+ body
@@ -342,6 +371,99 @@ def _scheduler_benchmark(runtime: ApplicationRuntime, port: int) -> dict[str, ob
 	return results
 
 
+def _repository_paths_benchmark(runtime: ApplicationRuntime, port: int) -> dict[str, object]:
+	"""Measure the migrated repository paths end to end over loopback.
+
+	Both numbers are "submit/refresh to published result", which is what the UI
+	actually experiences: the PGN export completes inside a coroutine, and the
+	broadcast index is published to its listeners.
+	"""
+	results: dict[str, object] = {}
+	finished = threading.Event()
+
+	class BenchStore:
+		def get_game_pgn(self, game_id, *, account_id=None):
+			return None
+
+		def save_game_pgn(self, game_id, pgn, *, account_id=None):
+			return None
+
+		def load_broadcast_index(self, *, namespace, dataset_key):
+			return None
+
+		def save_broadcast_index(self, **kwargs):
+			return None
+
+	async def scenario() -> None:
+		from types import SimpleNamespace
+
+		transport = AsyncLichessTransport(base_url=f"http://127.0.0.1:{port}", read_timeout=300.0)
+		public_client = AsyncLichessClient(transport)
+		store = BenchStore()
+		try:
+			exports = GameExportRepository(
+				SimpleNamespace(authenticated_client=lambda: None),
+				store,
+				SimpleNamespace(public_client=object()),
+				clock=time.perf_counter,
+				runtime=runtime,
+				async_client_factory=lambda token, account_id: AsyncLichessGameExport(public_client),
+			)
+			export_latencies: list[float] = []
+			for index in range(5):
+				began = time.perf_counter()
+				pgn = await exports.fetch_pgn_async(f"game{index:04d}", force_refresh=True)
+				export_latencies.append((time.perf_counter() - began) * 1000)
+				if not pgn.startswith("[Event"):
+					raise RuntimeError("loopback PGN export returned an unexpected body")
+			results["pgn_export_ms"] = {
+				"count": len(export_latencies),
+				"p50": round(statistics.median(export_latencies), 2),
+				"max": round(max(export_latencies), 2),
+			}
+
+			broadcasts = BroadcastRepository(
+				SimpleNamespace(account_id=None),
+				store,
+				SimpleNamespace(public_client=object()),
+				executor=lambda work, name: None,
+				dispatch=None,
+				wall_clock=time.perf_counter,
+				runtime=runtime,
+				async_index_factory=lambda: AsyncLichessBroadcastClient(public_client),
+			)
+			index_latencies: list[float] = []
+			for _ in range(5):
+				published: asyncio.Future = asyncio.get_running_loop().create_future()
+
+				def on_index(snapshot, published=published) -> None:
+					# The refresh publishes an in-progress snapshot first; the number
+					# we want is "ask -> result", so only the settled one counts.
+					if not published.done() and not snapshot.refresh_in_progress:
+						published.set_result(time.perf_counter())
+
+				unsubscribe = broadcasts.subscribe_official_index(on_index)
+				began = time.perf_counter()
+				broadcasts.refresh_official_index(force=True)
+				completed_at = await asyncio.wait_for(published, 10)
+				unsubscribe()
+				index_latencies.append((completed_at - began) * 1000)
+			results["broadcast_index_ms"] = {
+				"count": len(index_latencies),
+				"p50": round(statistics.median(index_latencies), 2),
+				"max": round(max(index_latencies), 2),
+			}
+			broadcasts.close()
+		finally:
+			await transport.aclose()
+			finished.set()
+
+	runtime.submit(scenario, name="bench-repositories", owner="benchmark")
+	if not finished.wait(60):
+		raise RuntimeError("repository benchmark did not finish")
+	return results
+
+
 def _network_benchmark(runtime: ApplicationRuntime, port: int) -> dict[str, object]:
 	results: dict[str, object] = {}
 	finished = threading.Event()
@@ -413,6 +535,7 @@ def run_benchmark() -> dict[str, object]:
 		results.update(_network_benchmark(runtime, server.port))
 		results.update(_discovery_benchmark(runtime, server.port))
 		results.update(_scheduler_benchmark(runtime, server.port))
+		results.update(_repository_paths_benchmark(runtime, server.port))
 	finally:
 		server.stop()
 

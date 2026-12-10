@@ -534,11 +534,70 @@ def test_an_active_repository_sync_does_not_delay_process_exit():
 	assert all("ExitProbeRuntime" not in name for name in result["threads"]), result["threads"]
 
 
+BROADCAST_INDEX_SYNC = """
+import asyncio, json, threading, time
+from types import SimpleNamespace
+from globalPlugins.accessibleLichess.accessible_lichess.application.runtime import ApplicationRuntime
+from globalPlugins.accessibleLichess.accessible_lichess.lichess.repositories import BroadcastRepository
+
+runtime = ApplicationRuntime(name="ExitProbeRuntime")
+runtime.start()
+
+class Store:
+    def load_broadcast_index(self, *, namespace, dataset_key):
+        return None
+    def save_broadcast_index(self, **kwargs):
+        raise AssertionError("a cancelled index refresh must not persist")
+
+started = threading.Event()
+
+class Index:
+    async def list_official(self, *, force_refresh=False, priority=None):
+        started.set()
+        await asyncio.sleep(30)
+        raise AssertionError("the pending index refresh must be cancelled")
+
+repository = BroadcastRepository(
+    SimpleNamespace(account_id="me"),
+    Store(),
+    SimpleNamespace(public_client=object()),
+    executor=lambda work, name: None,
+    dispatch=None,
+    wall_clock=lambda: 0.0,
+    runtime=runtime,
+    async_index_factory=lambda: Index(),
+)
+repository.refresh_official_index(force=True)
+started.wait(30)
+# Let the read reach its await, then exit while the index read is still open.
+time.sleep(0.2)
+report = runtime.shutdown(2.0)
+print("RESULT:" + json.dumps({
+    "started": started.is_set(),
+    "in_flight": repository.official_index_snapshot().refresh_in_progress,
+    "clean": report.clean,
+    "loop_exited": report.loop_thread_exited,
+    "survivors": len(report.survivors),
+    "threads": [t.name for t in threading.enumerate()],
+}))
+"""
+
+
 def test_an_active_completed_games_batch_does_not_delay_process_exit():
 	result = _parse_result(_run_child(COMPLETED_GAMES_BATCH_SYNC))
 	assert result["started"] is True, result
 	# The cancelled batch persists nothing and clears "refreshing"; the process
 	# exits without waiting for the deliberately endless stream.
+	assert result["clean"] is True, result
+	assert result["loop_exited"] is True
+	assert result["survivors"] == 0
+	assert all("ExitProbeRuntime" not in name for name in result["threads"]), result["threads"]
+
+
+def test_an_active_broadcast_index_refresh_does_not_delay_process_exit():
+	result = _parse_result(_run_child(BROADCAST_INDEX_SYNC))
+	assert result["started"] is True, result
+	# The cancelled index read withdraws "refreshing" and writes nothing.
 	assert result["clean"] is True, result
 	assert result["loop_exited"] is True
 	assert result["survivors"] == 0

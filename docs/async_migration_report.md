@@ -258,12 +258,16 @@ wx.CallAfter(apply_snapshot) <--publish-- immutable snapshot / event
 | Close a quiet Arena tournament-games stream | blocking read until the read timeout; the close itself handed to a second daemon thread | 0.79 ms median through the service (`cancel_games()` → `pending_requests == 0`), and the response closes inside the cancelled coroutine |
 | Arena tournament index refresh | daemon thread per refresh, no cancellation | runtime task: 1.43 ms median end to end over loopback (fetch → published event) |
 | Finite request through the coroutine scheduler (loopback) | one scheduler thread plus a blocking hand-off per request | 1.22 ms median end to end (schedule → HTTP → result); 10 concurrent identical reads collapse to 1 wire request |
+| PGN export through the repository coroutine (loopback) | daemon worker thread per download, no cancellation | 1.9–2.9 ms median from call to validated PGN (download → parse → store write, the last two on the default executor) |
+| Broadcast index refresh to the published snapshot (loopback) | daemon worker per refresh, no cancellation | 1.6–2.6 ms median from `refresh_official_index()` to the settled snapshot, measured through the repository's own subscription |
 | Process exit after runtime shutdown (subprocess) | n/a | exit 0, `clean=True`, 0 survivors, no `Task was destroyed` warning |
 | Process exit after cancelling a silent stream (subprocess) | n/a | exit 0, cancellation < 1 s, 0 survivors |
 | Process exit for a platform lifecycle with warm-up + close (subprocess) | n/a | exit 0, `clean=True`, 0 survivors |
 | Process exit with `redb` storage open/write/close (subprocess) | n/a | exit 0, backend `redb`, record read back, no ChessBeacon thread survives |
 | Process exit with account-event monitoring connected to a silent stream (subprocess) | n/a | exit 0, `clean=True`, state `closed`, 0 survivors |
 | Process exit with an active repository synchronization (subprocess) | n/a | exit 0, `clean=True`, 0 survivors: the in-flight challenges refresh is cancelled by the runtime, not awaited |
+| Process exit with an active completed-games batch (subprocess) | n/a | exit 0, `clean=True`, 0 survivors; the cancelled batch persists nothing |
+| Process exit with an active broadcast index refresh (subprocess) | n/a | exit 0, `clean=True`, 0 survivors; the cancelled read writes no dataset |
 
 ### Measured with `scripts/benchmark_async_runtime.py` (system Python 3.13.17, this machine)
 
