@@ -342,6 +342,8 @@ tasks through the coroutine client (see §3 and §7).
 | PGN export through the repository coroutine (loopback) | daemon worker thread per download, no cancellation | 1.56 ms median from call to validated PGN (download → loop, parse + store write → owned database context) |
 | Broadcast index refresh to the published snapshot (loopback) | daemon worker per refresh, no cancellation | 1.37 ms median from `refresh_official_index()` to the settled snapshot, measured through the repository's own subscription |
 | One native call through an owned blocking context | default executor: a thread per burst of work, no bounded admission, no cancellation of queued work | 0.034 ms median round trip (call → `ChessBeacon database` thread → result delivered to the loop), p95 0.059 ms, max 0.131 ms over 100 calls; close (drain + thread exit) 0.162 ms |
+| Broadcast round details through the browser | daemon thread per read, cancel by generation fence only | 2.18 ms median from `submit_round_load()` to the completion call (task hop + wire + parse + dispatch); 0.09 ms when the shared cache serves the round |
+| Broadcast round PGN / search through the coroutine client | daemon thread per read | 2.6 ms and 2.25 ms median end to end over loopback |
 | Process exit after runtime shutdown (subprocess) | n/a | exit 0, `clean=True`, 0 survivors, no `Task was destroyed` warning |
 | Process exit after cancelling a silent stream (subprocess) | n/a | exit 0, cancellation < 1 s, 0 survivors |
 | Process exit for a platform lifecycle with warm-up + close (subprocess) | n/a | exit 0, `clean=True`, 0 survivors |
@@ -360,6 +362,11 @@ tasks through the coroutine client (see §3 and §7).
 | Submission dispatch latency (100 tasks) | p50 0.04 ms, p95 0.16 ms, max 0.33 ms |
 | Native call through the owned database context (100 calls) | p50 0.034 ms, p95 0.059 ms, max 0.131 ms |
 | Close that context (drain + thread exit) | 0.162 ms |
+| Broadcast round details through the coroutine client (5 runs) | p50 2.28 ms, max 10.2 ms |
+| Broadcast round PGN through the coroutine client (5 runs) | p50 2.60 ms, max 2.91 ms |
+| Broadcast search through the coroutine client (5 runs) | p50 2.25 ms, max 2.75 ms |
+| Browser round load, submit → completion (5 uncached runs) | p50 2.18 ms, max 2.59 ms |
+| Browser round load served from the shared cache (6 runs) | p50 0.09 ms |
 | 200 concurrent 5 ms tasks | 16.7 ms wall |
 | Loopback HTTP request (20 requests) | p50 1.6 ms, p95 4.3 ms |
 | Loopback silent-stream cancellation (5 runs) | p50 0.49 ms, max 0.69 ms |

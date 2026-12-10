@@ -38,10 +38,20 @@ for _path in (str(REPO_ROOT), str(REPO_ROOT / "addon"), str(ADDON_ROOT), str(VEN
 from globalPlugins.accessibleLichess.accessible_lichess.application.blocking import (
 	BlockingContexts,
 )
+from globalPlugins.accessibleLichess.accessible_lichess.application.broadcast_browser import (
+	BroadcastAccountState,
+	BroadcastBrowserController,
+)
+from globalPlugins.accessibleLichess.accessible_lichess.application.operations import (
+	OperationCoordinator,
+)
 from globalPlugins.accessibleLichess.accessible_lichess.application.runtime import (
 	ApplicationRuntime,
 )
-from globalPlugins.accessibleLichess.accessible_lichess.lichess.async_client import AsyncLichessClient
+from globalPlugins.accessibleLichess.accessible_lichess.lichess.async_client import (
+	AsyncAuthenticatedLichessClient,
+	AsyncLichessClient,
+)
 from globalPlugins.accessibleLichess.accessible_lichess.lichess.async_tournament_watch import (
 	AsyncLichessTournamentClient,
 	AsyncTournamentDiscoveryService,
@@ -81,6 +91,30 @@ _BROADCAST_NDJSON = (
 	b'"url": "https://lichess.org/broadcast/bench/abcd1234", "description": "bench"}, '
 	b'"rounds": [], "defaultRoundId": null}\n'
 )
+_BROADCAST_ROUND_BODY = (
+	b'{"round": {"id": "round001", "name": "Round 1", "slug": "round-1", '
+	b'"url": "https://lichess.org/broadcast/bench/round-1/round001", "ongoing": true}, '
+	b'"games": [{"id": "game0001", "name": "A - B", "status": "*", '
+	b'"players": [{"name": "A"}, {"name": "B"}]}]}'
+)
+_BROADCAST_TOURNAMENT_BODY = (
+	b'{"tour": {"id": "abcd1234", "name": "Benchmark Broadcast", "slug": "bench", '
+	b'"url": "https://lichess.org/broadcast/bench/abcd1234", "dates": [1767225600000]}, '
+	b'"rounds": [{"id": "round001", "name": "Round 1", "slug": "round-1", '
+	b'"url": "https://lichess.org/broadcast/bench/round-1/round001", "ongoing": true}], '
+	b'"defaultRoundId": "round001"}'
+)
+_BROADCAST_SEARCH_BODY = (
+	b'{"currentPage": 1, "maxPerPage": 15, "previousPage": null, "nextPage": null, '
+	b'"currentPageResults": [{"tour": {"id": "abcd1234", '
+	b'"name": "Benchmark Broadcast", "url": "https://lichess.org/broadcast/bench/abcd1234"}, '
+	b'"round": null}]}'
+)
+_BROADCAST_ROUND_PGN_BODY = (
+	b'[Event "Round 1"]\n'
+	b'[Site "https://lichess.org/broadcast/bench/round-1/round001/game0001"]\n'
+	b'[White "A"]\n[Black "B"]\n\n1. e4 e5 *\n'
+)
 
 
 def _rss_bytes() -> int | None:
@@ -114,6 +148,18 @@ async def _serve(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> 
 		if target.startswith(b"/game/export/"):
 			body = _PGN_BODY
 			content_type = b"application/x-chess-pgn"
+		elif target.startswith(b"/api/broadcast/round/"):
+			body = _BROADCAST_ROUND_PGN_BODY
+			content_type = b"application/x-chess-pgn"
+		elif target.startswith(b"/api/broadcast/-/-/"):
+			body = _BROADCAST_ROUND_BODY
+			content_type = b"application/json"
+		elif target.startswith(b"/api/broadcast/search"):
+			body = _BROADCAST_SEARCH_BODY
+			content_type = b"application/json"
+		elif target.startswith(b"/api/broadcast/"):
+			body = _BROADCAST_TOURNAMENT_BODY
+			content_type = b"application/json"
 		elif target.startswith(b"/api/broadcast"):
 			body = _BROADCAST_NDJSON
 			content_type = b"application/x-ndjson"
@@ -568,6 +614,101 @@ def _blocking_context_benchmark(runtime: ApplicationRuntime) -> dict[str, object
 	return results
 
 
+def _broadcast_browser_benchmark(runtime: ApplicationRuntime, port: int) -> dict[str, object]:
+	"""Measure the browser's discovery reads as runtime tasks.
+
+	Every number is "ask -> result" over loopback, which is what the dialog
+	experiences: the detail read, the round PGN read, and the whole
+	submit-to-completion path through the controller (task hop plus dispatch).
+	"""
+	results: dict[str, object] = {}
+	finished = threading.Event()
+
+	async def scenario() -> None:
+		transport = AsyncLichessTransport(base_url=f"http://127.0.0.1:{port}", read_timeout=300.0)
+
+		client = AsyncLichessBroadcastClient(
+			AsyncLichessClient(transport),
+			authenticated_client=AsyncAuthenticatedLichessClient(transport, "bench-token"),
+			cache=LichessDataCache(capacity=16),
+			account_id="bench",
+		)
+		try:
+			for name, call in (
+				("broadcast_round_detail_ms", lambda: client.get_round("round001", force_refresh=True)),
+				("broadcast_round_pgn_ms", lambda: client.get_round_pgn("round001", force_refresh=True)),
+				("broadcast_search_ms", lambda: client.search("bench", force_refresh=True)),
+			):
+				latencies: list[float] = []
+				for _ in range(5):
+					began = time.perf_counter()
+					await call()
+					latencies.append((time.perf_counter() - began) * 1000)
+				results[name] = {
+					"count": len(latencies),
+					"p50": round(statistics.median(latencies), 2),
+					"max": round(max(latencies), 2),
+				}
+
+			# The dialog's own path: submit -> task -> dispatch -> completion.
+			controller = BroadcastBrowserController(
+				client,
+				OperationCoordinator("benchmark-broadcast-browser"),
+				account=_bench_account_state(),
+				runtime=runtime,
+				dispatch=lambda callback: callback(),
+				async_discovery_factory=lambda _client, _account_id: client,
+			)
+			loop = asyncio.get_running_loop()
+
+			async def measure(round_ids: list[str]) -> list[float]:
+				latencies: list[float] = []
+				for round_id in round_ids:
+					done: asyncio.Future[float] = loop.create_future()
+
+					def complete(_result, error, done=done) -> None:
+						if error is None and not done.done():
+							done.set_result(time.perf_counter())
+
+					began = time.perf_counter()
+					if controller.submit_round_load(round_id, complete) is None:
+						raise RuntimeError("the benchmark controller could not submit a read")
+					await asyncio.wait_for(done, 10)
+					latencies.append((done.result() - began) * 1000)
+				return latencies
+
+			try:
+				# Unique ids hit the wire; the repeated id is served from the shared
+				# memory cache, which is the latency a returning user sees.
+				uncached = [f"round{index:03d}" for index in range(1, 6)]
+				for key, round_ids in (
+					("broadcast_browser_uncached_ms", uncached),
+					("broadcast_browser_cached_ms", ["round000"] * 6),
+				):
+					latencies = await measure(round_ids)
+					results[key] = {
+						"count": len(latencies),
+						"p50": round(statistics.median(latencies), 2),
+						"max": round(max(latencies), 2),
+					}
+			finally:
+				controller.close()
+		finally:
+			await transport.aclose()
+			finished.set()
+
+	runtime.submit(scenario, name="bench-broadcast-browser", owner="benchmark")
+	if not finished.wait(60):
+		raise RuntimeError("broadcast browser benchmark did not finish")
+	return results
+
+
+def _bench_account_state() -> BroadcastAccountState:
+	from types import SimpleNamespace
+
+	return BroadcastAccountState(account_id="bench", client=SimpleNamespace(token="bench-token"))
+
+
 def run_benchmark() -> dict[str, object]:
 	results: dict[str, object] = {}
 	threads_before = threading.active_count()
@@ -591,6 +732,7 @@ def run_benchmark() -> dict[str, object]:
 		results.update(_discovery_benchmark(runtime, server.port))
 		results.update(_scheduler_benchmark(runtime, server.port))
 		results.update(_repository_paths_benchmark(runtime, server.port))
+		results.update(_broadcast_browser_benchmark(runtime, server.port))
 	finally:
 		server.stop()
 

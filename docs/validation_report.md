@@ -21,7 +21,7 @@ on Windows 11 (`feat/redb-persistent-storage`).
 
 | Command | Result |
 | --- | --- |
-| `python -m pytest` | **1792 passed, 6 skipped** (3 skipped are opt-in live network tests) |
+| `python -m pytest` | **1793 passed, 6 skipped** (3 skipped are opt-in live network tests) |
 | `$env:CHESSBEACON_LIVE_LICHESS_TESTS="1"; python -m pytest tests/integration/test_async_lichess_live.py` | **3 passed** against lichess.org over TLS |
 | `python -m ruff check addon/globalPlugins/accessibleLichess tests scripts` | clean |
 | `python -m pyright <new async modules>` | 0 errors, 0 warnings |
@@ -43,6 +43,8 @@ on Windows 11 (`feat/redb-persistent-storage`).
 | Dispatch latency (100 tasks) | p50 0.04 ms, p95 0.16 ms, max 0.33 ms |
 | Native call through the owned database context (100 calls) | p50 0.034 ms, p95 0.059 ms, max 0.131 ms |
 | Close the database context (drain + thread exit) | 0.16 ms |
+| Broadcast round details / PGN / search through the coroutine client (5 runs each) | p50 2.28 / 2.60 / 2.25 ms |
+| Browser round load, submit → completion | p50 2.18 ms uncached, 0.09 ms from cache |
 | 200 concurrent 5 ms tasks | 16.7 ms |
 | Loopback HTTP request | p50 1.6 ms, p95 4.3 ms |
 | Silent-stream cancellation | p50 0.54 ms, max 0.85 ms |
@@ -79,6 +81,7 @@ traffic. Those require the installed build.
 | `tests/unit/test_broadcast_client_async.py` (9) | the coroutine broadcast client's authenticated reads: round and tournament details scheduled through the coroutine gateway with the account partition and the `study:read` credential, the payloads parsed into the same models as the thread client, one wire request for two calls (shared memory cache), the round PGN export's `clocks=1` request and validated games, a body that parses into no game rejected, the search query and page, a `get_json`/`get_text` failure propagated unwrapped, and cancellation that leaves nothing cached |
 | `tests/unit/test_broadcast_browser_async.py` (9) | the browser's discovery reads as runtime tasks: a round load completes through the injected dispatch, a failure reaches the completion instead of raising, a newer request supersedes the older one which is cancelled and reports nothing, closing the browser cancels pending reads, a completed-round PGN load returns its games, the export writes its file and refuses to write on an empty round, and both fallback reasons (no runtime, no credential) report that the browser cannot submit |
 | `tests/unit/test_architecture_boundaries.py` (21) | import boundaries, event-loop ownership, raw-thread budget ratchet, the to_thread budget (now exactly the blocking fallback and the bounded PGN file write, so a repository that regresses to the default executor is rejected) and the thread-pool budget |
+| `tests/integration/test_broadcast_discovery_stability.py` (1) | 12 cycles of complete / supersede / close-mid-read through the real runtime at the browser boundary: the superseded read reports nothing, the newest read delivers exactly one result per cycle, a parked read is cancelled on request, the runtime returns to idle after every cycle, the thread count never moves, the thread executor is never reached (so every read really was a coroutine), and the final shutdown is clean with 0 survivors and no ChessBeacon thread left |
 | `tests/unit/test_stream_interrupt.py` (4), `test_main_thread_watchdog.py` (5) | the original freeze and the watchdog regressions |
 | `tests/unit/test_async_gateway.py` (14) | coroutine scheduler: result delivery, single-flight reads (one wire call for two waiters), mutations never deduplicated, priority order with a blocked worker, priority upgrade when a reader joins a queued call, bounded concurrency, fail-fast 429 from a cooldown and from the work, cancelling the last waiter cancels the work while cancelling one waiter does not, bounded queue refusal, cross-thread `close()` cancels in-flight work and refuses new requests, clean runtime shutdown with no surviving task |
 | `tests/unit/test_async_tournament_watch.py` (13) | Arena discovery as runtime tasks: cache-first index (one request, shared 15 s freshness), the index read scheduled through the gateway, superseding a refresh (only the newest result is published), deduplicated game events and 50-event progress, quiet-stream cancel in < 0.5 s with the response closed, non-blocking close, one error event per failure, no events after `cancel_games()`, invalid tournament id rejected without a submission, drop-oldest publishing that never blocks the loop, and rollback when the runtime refuses the submission |
@@ -93,7 +96,7 @@ traffic. Those require the installed build.
 | `tests/unit/test_broadcast_index_async.py` (6) | the official broadcast index on the runtime: a refresh publishes and persists from a task, a superseded refresh cannot publish, a failure keeps the rows and records the error, `close()` cancels and withdraws "refreshing", a runtime-less repository keeps the executor path, and the coroutine index client reuses the shared memory cache (one wire request for two calls) |
 | `tests/unit/test_account_service_sign_out_async.py` (5) | signing out as a runtime task: the revocation runs on the loop and reports completion, a failed revocation still signs out locally with the local-only message, a refused sign-out (active game) never starts a task, `close()` cancels an in-flight sign-out and still clears the saved token, and a runtime-less service keeps the executor path |
 | `tests/unit/test_account_service_restore_async.py` (5) | saved-account restoration as a runtime task: the verified account is committed (id, username, scopes), a transient failure keeps the cached identity for offline viewing, a revoked token is reported without an identity, `close()` cancels the restore without fabricating a signed-in state, and a runtime-less service keeps the executor path |
-| Full suite | 1792 passed, 6 skipped |
+| Full suite | 1793 passed, 6 skipped |
 
 ## 5. Runtime evidence inside NVDA
 
