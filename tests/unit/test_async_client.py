@@ -13,6 +13,7 @@ from globalPlugins.accessibleLichess.accessible_lichess.lichess.async_client imp
 )
 from globalPlugins.accessibleLichess.accessible_lichess.lichess.async_transport import (
 	AsyncHttpResponse,
+	HttpTransportRejected,
 	HttpTransportTimeout,
 	HttpTransportUnavailable,
 )
@@ -195,3 +196,16 @@ def test_cancelling_an_ndjson_consumer_cancels_the_stream():
 	received, transport = run(scenario())
 	assert received == []
 	assert transport.closed is True, "the stream's cleanup must run when the consumer is cancelled"
+
+
+def test_stream_rejection_is_terminal_and_not_retried():
+    transport = FakeTransport(stream_errors=[HttpTransportRejected(404)])
+
+    async def collect():
+        client = AsyncLichessClient(transport)
+        return [event async for event in client.iter_ndjson("/api/stream/game/x", max_reconnects=3, reconnect_delay=0)]
+
+    with pytest.raises(LichessHTTPError) as info:
+        run(collect())
+    assert info.value.status_code == 404
+    assert len(transport.stream_calls) == 1, "a 404 stream must not be retried"

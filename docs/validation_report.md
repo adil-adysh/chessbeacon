@@ -21,7 +21,8 @@ on Windows 11 (`feat/redb-persistent-storage`).
 
 | Command | Result |
 | --- | --- |
-| `python -m pytest` | **1638 passed, 3 skipped** |
+| `python -m pytest` | **1639 passed, 6 skipped** (3 skipped are opt-in live network tests) |
+| `$env:CHESSBEACON_LIVE_LICHESS_TESTS="1"; python -m pytest tests/integration/test_async_lichess_live.py` | **3 passed** against lichess.org over TLS |
 | `python -m ruff check addon/globalPlugins/accessibleLichess tests scripts` | clean |
 | `python -m pyright <new async modules>` | 0 errors, 0 warnings |
 | `python -m pyright addon/globalPlugins/accessibleLichess` | 228 errors — pre-existing baseline, dominated by NVDA/wx modules unresolvable outside NVDA; not caused by this work (see §4) |
@@ -58,7 +59,8 @@ traffic. Those require the installed build.
 | --- | --- |
 | `tests/unit/test_application_runtime.py` (17) | admission, refusal without creating coroutines, essential work, cancellation, stubborn tasks, one deadline, reload re-arm, generation retirement, shutdown hooks, default executor |
 | `tests/unit/test_async_transport.py` (7) | real loopback HTTP: finite request, 404 passthrough, credential isolation, chunked NDJSON, silent-stream cancellation < 500 ms, read-timeout mapping, client lifecycle |
-| `tests/unit/test_async_client.py` (12) | payload parsing, error vocabulary mapping, 429/Retry-After, reconnect policy, cancellation cleanup |
+| `tests/unit/test_async_client.py` (13) | payload parsing, error vocabulary mapping, 429/Retry-After, reconnect policy, cancellation cleanup |
+| `tests/integration/test_async_lichess_live.py` (3, opt-in) | the production async stack against the real Lichess API: TLS user lookup, broadcast index JSON, and cancelling a live game stream in under 2 s |
 | `tests/unit/test_async_streams.py` (16) | account events ordering/dedupe/terminal auth, retry-then-success, non-blocking close, game snapshots and game-id rejection, broadcast completion/dedupe/cancel/404 |
 | `tests/unit/test_platform_runtime.py` (2) | platform creates the async transport only with a runtime, registers it as a shutdown hook, builds the async event service from the token |
 | `tests/unit/test_retirement_pool.py` (6) | pool registration, off-thread close, join on shutdown, dropped work after shutdown, idempotent and bounded shutdown |

@@ -26,6 +26,7 @@ from urllib.parse import quote, urlencode
 from .async_transport import (
 	AsyncHttpResponse,
 	AsyncLichessTransport,
+	HttpTransportRejected,
 	HttpTransportTimeout,
 	HttpTransportUnavailable,
 )
@@ -132,6 +133,10 @@ class AsyncLichessClient:
 						if event is not None:
 							yield event
 				return
+			except HttpTransportRejected as error:
+				# 401/403/404 cannot be fixed by reconnecting; the stream runner
+				# classifies LichessHTTPError as a terminal failure.
+				raise LichessHTTPError(error.status_code) from error
 			except (HttpTransportTimeout, HttpTransportUnavailable) as error:
 				if attempt >= max_reconnects:
 					raise LichessTimeoutError("Lichess stream connection failed") from error
@@ -259,6 +264,8 @@ class AsyncAuthenticatedLichessClient:
 						if event is not None:
 							yield event
 				return
+			except HttpTransportRejected as error:
+				raise LichessHTTPError(error.status_code) from error
 			except (HttpTransportTimeout, HttpTransportUnavailable) as error:
 				if attempt >= max_reconnects:
 					raise LichessTimeoutError("Lichess stream connection failed") from error

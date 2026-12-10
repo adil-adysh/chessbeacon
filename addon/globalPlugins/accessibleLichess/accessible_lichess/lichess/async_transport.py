@@ -34,6 +34,7 @@ log = logging.getLogger(__name__)
 __all__ = [
 	"AsyncHttpResponse",
 	"AsyncLichessTransport",
+	"HttpTransportRejected",
 	"HttpTransportTimeout",
 	"HttpTransportUnavailable",
 ]
@@ -51,6 +52,14 @@ class HttpTransportUnavailable(OSError):
 
 class HttpTransportTimeout(TimeoutError):
 	"""The request or the stream read exceeded its timeout — retryable."""
+
+
+class HttpTransportRejected(OSError):
+	"""The server refused the stream outright (401/403/404); retrying cannot help."""
+
+	def __init__(self, status_code: int) -> None:
+		super().__init__(f"stream rejected with HTTP {status_code}")
+		self.status_code = status_code
 
 
 @dataclass(frozen=True)
@@ -256,6 +265,4 @@ class AsyncLichessTransport:
 		retry and rate-limit policy.
 		"""
 		if response.status_code in (401, 403, 404):
-			raise HttpTransportUnavailable(
-				f"stream rejected with HTTP {response.status_code}",
-			)
+			raise HttpTransportRejected(response.status_code)
