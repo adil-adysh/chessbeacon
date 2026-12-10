@@ -281,6 +281,8 @@ class ApplicationRuntime:
 		self._thread_exited = threading.Event()
 		self._drain_deadline = 0.0
 		self._drain_task: asyncio.Task[None] | None = None
+		self._hooks: list[tuple[str, Callable[[], Awaitable[object]]]] = []
+		self._hooks_closed = False
 		self._default_executor_stopped = False
 		self._started_at: float | None = None
 
@@ -330,6 +332,9 @@ class ApplicationRuntime:
 				self._default_executor_stopped = False
 				self._drain_task = None
 				self._drain_deadline = 0.0
+				# The lock is already held by start(); never re-acquire it here.
+				self._hooks.clear()
+				self._hooks_closed = False
 			self._phase = RuntimePhase.STARTING
 			loop = asyncio.new_event_loop()
 			thread = threading.Thread(
@@ -618,6 +623,40 @@ class ApplicationRuntime:
 			)
 		return len(targets)
 
+	# -- shutdown hooks -------------------------------------------------
+
+	def add_shutdown_hook(self, name: str, close: Callable[[], Awaitable[object]]) -> None:
+		"""Register an async cleanup callback to run on the loop during shutdown.
+
+		Hooks are awaited *after* tasks are cancelled and before the loop stops, in
+		reverse registration order, so a shared HTTP client outlives the tasks that
+		use it. Register from the loop thread (inside a task) or through
+		:meth:`call_soon_threadsafe`; registration after the hook phase started is
+		refused and returns False.
+		"""
+		if not name:
+			raise ValueError("shutdown hook name is required")
+		with self._lock:
+			if self._hooks_closed:
+				return False
+			self._hooks.append((name, close))
+		return True
+
+	async def _run_shutdown_hooks(self, deadline: float) -> None:
+		with self._lock:
+			self._hooks_closed = True
+			hooks = list(reversed(self._hooks))
+			self._hooks.clear()
+		for name, close in hooks:
+			budget = max(0.05, deadline - monotonic())
+			try:
+				async with asyncio.timeout(budget):
+					await close()
+			except TimeoutError:
+				log.warning("ChessBeacon runtime: shutdown hook %r exceeded the deadline", name)
+			except Exception:
+				log.exception("ChessBeacon runtime: shutdown hook %r failed", name)
+
 	# -- observation ----------------------------------------------------
 
 	def snapshot(self, *, include_stacks: bool = False) -> tuple[TaskSnapshot, ...]:
@@ -798,6 +837,9 @@ class ApplicationRuntime:
 					len(pending),
 					budget,
 				)
+		# Ownership-ordered cleanup: shared clients (HTTP) close before the
+		# executor and async generators they may use.
+		await self._run_shutdown_hooks(deadline)
 		try:
 			async with asyncio.timeout(max(0.02, remaining())):
 				await loop.shutdown_default_executor()

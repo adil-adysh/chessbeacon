@@ -269,3 +269,52 @@ def test_default_executor_is_shut_down(runtime):
 
 	report = runtime.shutdown(timeout=2.0)
 	assert report.default_executor_shutdown is True, report.summary()
+
+
+def test_shutdown_hooks_run_in_reverse_registration_order():
+	instance = ApplicationRuntime(name="ChessBeaconHookRuntime")
+	instance.start()
+	order: list[str] = []
+
+	def hook(name: str):
+		async def run() -> None:
+			order.append(name)
+
+		return run
+
+	assert instance.add_shutdown_hook("first", hook("first")) is True
+	assert instance.add_shutdown_hook("second", hook("second")) is True
+
+	report = instance.shutdown(timeout=2.0)
+	assert report.loop_thread_exited is True
+	assert order == ["second", "first"], "resources must be released in reverse ownership order"
+
+
+def test_failing_shutdown_hook_does_not_skip_the_others():
+	instance = ApplicationRuntime(name="ChessBeaconHookFailureRuntime")
+	instance.start()
+	released: list[str] = []
+
+	async def failing() -> None:
+		raise ValueError("deliberate hook failure")
+
+	async def release() -> None:
+		released.append("client")
+
+	assert instance.add_shutdown_hook("failing", failing) is True
+	assert instance.add_shutdown_hook("release", release) is True
+
+	report = instance.shutdown(timeout=2.0)
+	assert released == ["client"], "a failing hook must not prevent resource release"
+	assert report.loop_thread_exited is True
+
+
+def test_shutdown_hooks_are_refused_after_the_hook_phase_started():
+	instance = ApplicationRuntime(name="ChessBeaconHookClosedRuntime")
+	instance.start()
+	instance.shutdown(timeout=1.0)
+
+	async def release() -> None:  # pragma: no cover - must be refused
+		return None
+
+	assert instance.add_shutdown_hook("late", release) is False
