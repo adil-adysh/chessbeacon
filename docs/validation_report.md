@@ -1,0 +1,116 @@
+# Validation report — asynchronous migration
+
+This is the reproducible record of what has been checked for the structured
+concurrency work, and — just as importantly — what has **not**. It is updated as
+the migration proceeds; numbers below are from the latest run in this repository
+on Windows 11 (`feat/redb-persistent-storage`).
+
+## 1. Environment
+
+| Item | Value |
+| --- | --- |
+| NVDA | 2026.3.1 (installed, `C:\Program Files\NVDA`) |
+| NVDA embedded CPython | 3.13.17 (`python313.dll`) |
+| Development Python | 3.13.17 (scoop) |
+| Platform | win_amd64 |
+| Test framework | pytest 9.0.2 (+ anyio plugin), `pythonpath = ["addon"]` |
+| Static analysis | Ruff (`line-length 110`, target py3.11), Pyright 1.1.414 (basic) |
+| Build | SCons 4.10.1 |
+
+## 2. Commands and results
+
+| Command | Result |
+| --- | --- |
+| `python -m pytest` | **1633 passed, 3 skipped** |
+| `python -m ruff check addon/globalPlugins/accessibleLichess tests scripts` | clean |
+| `python -m pyright <new async modules>` | 0 errors, 0 warnings |
+| `python -m pyright addon/globalPlugins/accessibleLichess` | 232 errors — pre-existing baseline, dominated by NVDA/wx modules unresolvable outside NVDA; not caused by this work (see §4) |
+| `python scripts/check_architecture.py` | passed |
+| `python scripts/check_nvda_runtime_compatibility.py` | passed (native extension x86_64, no missing DLLs, no missing imports, asyncio modules present, vendored async packages present in tree and archive) |
+| `python scripts/vendor_async_dependencies.py` | verified anyio 4.16.0, h11 0.16.0, httpcore 1.0.9, httpx 0.29.0, sniffio 1.3.1 (121 files, 1160 KiB) |
+| `python scripts/vendor_dependencies.py` | verified redb 0.6.0, pytz 2026.6 (11 files) |
+| `scons` | built `accessibleLichess-0.1.0.nvda-addon` (3.65 MB) |
+| `python scripts/validate_addon_package.py` | validated archive |
+| `python scripts/benchmark_async_runtime.py` | see §3 |
+| `python scripts/nvda_asyncio_probe.py` | passed outside NVDA; passed **inside** NVDA via the Python console (see §5) |
+
+## 3. Benchmark (system Python 3.13.17)
+
+| Metric | Value |
+| --- | --- |
+| Runtime start | 1.7 ms, 1 loop thread |
+| Dispatch latency (100 tasks) | p50 0.04 ms, p95 0.16 ms, max 0.33 ms |
+| 200 concurrent 5 ms tasks | 16.7 ms |
+| Loopback HTTP request | p50 1.6 ms, p95 4.3 ms |
+| Silent-stream cancellation | p50 0.49 ms, max 0.69 ms |
+| Shutdown with 4 live tasks | 1.5 ms, clean, 0 survivors |
+| Threads before / after | 1 / 1 |
+| RSS growth (imports + loop) | ~8 MB |
+| Package size | 3.65 MB (vendored async stack ≈ +0.18 MB compressed) |
+
+Not measured yet: main-menu latency and cached-activity latency inside NVDA,
+CPU usage over a long session, stream-event delivery latency with real Lichess
+traffic. Those require the installed build.
+
+## 4. Test suites
+
+| Suite | What it proves |
+| --- | --- |
+| `tests/unit/test_application_runtime.py` (17) | admission, refusal without creating coroutines, essential work, cancellation, stubborn tasks, one deadline, reload re-arm, generation retirement, shutdown hooks, default executor |
+| `tests/unit/test_async_transport.py` (7) | real loopback HTTP: finite request, 404 passthrough, credential isolation, chunked NDJSON, silent-stream cancellation < 500 ms, read-timeout mapping, client lifecycle |
+| `tests/unit/test_async_client.py` (12) | payload parsing, error vocabulary mapping, 429/Retry-After, reconnect policy, cancellation cleanup |
+| `tests/unit/test_async_streams.py` (13) | account events ordering/dedupe/terminal auth, retry-then-success, non-blocking close, game snapshots and game-id rejection, broadcast completion/dedupe/cancel/404 |
+| `tests/unit/test_platform_runtime.py` (2) | platform creates the async transport only with a runtime, registers it as a shutdown hook, builds the async event service from the token |
+| `tests/unit/test_retirement_pool.py` (6) | pool registration, off-thread close, join on shutdown, dropped work after shutdown, idempotent and bounded shutdown |
+| `tests/integration/test_interpreter_exit.py` (3) | **subprocess** exit: runtime only, cancelled silent stream, platform lifecycle — exit 0, clean, 0 survivors |
+| `tests/unit/test_architecture_boundaries.py` (19) | import boundaries, event-loop ownership, raw-thread budget ratchet |
+| `tests/unit/test_stream_interrupt.py` (4), `test_main_thread_watchdog.py` (5) | the original freeze and the watchdog regressions |
+| Full suite | 1633 passed, 3 skipped |
+
+## 5. Runtime evidence inside NVDA
+
+Recorded in `docs/nvda_runtime_compatibility.md`: module availability was checked
+with `importlib.util.find_spec` **inside the running NVDA process**, and
+`scripts/nvda_asyncio_probe.py` ran there on a background loop — TaskGroup,
+`except*` propagation, `asyncio.timeout`, loopback HTTP, chunked NDJSON, silent
+stream cancellation in 0.6 ms, client close in 0.0 ms, loop thread exit with 0
+pending tasks. The Windows Application log showed no crash for that period.
+
+This is a compatibility demonstration, not acceptance testing of the add-on.
+
+## 6. Not verified (explicit gaps)
+
+1. **Installed NVDA acceptance has not run.** The installed add-on is still the
+   previous build; installing and restarting NVDA requires authorization that has
+   not been given. Everything above is either headless or a probe, not the
+   product behaviour inside NVDA.
+2. **The `ucrtbase.dll 0xc0000409` abort is unresolved.** It has not been
+   reproduced during the probes and has not been shown to be fixed. No claim of
+   resolution is made anywhere in this repository.
+3. **UI responsiveness under real use is unmeasured** (menu latency, cached
+   activity latency, long-session CPU/memory).
+4. **Pyright is not clean overall** (232 pre-existing errors); only the new
+   modules are clean.
+5. **Remaining blocking readers**: the legacy online-play dialog still constructs
+   `OnlineGameStreamService` (thread) and `AccountEventService` (thread), the
+   spectator stream still uses a thread, and the gateway still uses worker
+   threads. The raw-thread budget in `scripts/check_architecture.py` records
+   exactly how many.
+
+## 7. How to reproduce
+
+```powershell
+python -m pytest
+python -m ruff check addon/globalPlugins/accessibleLichess tests scripts
+python -m pyright addon/globalPlugins/accessibleLichess
+python scripts/check_architecture.py
+python scripts/check_nvda_runtime_compatibility.py
+python scripts/vendor_async_dependencies.py
+python scripts/vendor_dependencies.py
+scons
+python scripts/validate_addon_package.py
+python scripts/benchmark_async_runtime.py
+```
+
+Inside NVDA: open Tools → Python console and run the one-liner in
+`docs/nvda_runtime_compatibility.md` §3.
