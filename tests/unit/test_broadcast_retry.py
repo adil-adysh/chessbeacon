@@ -2820,3 +2820,82 @@ def test_save_pgn_runs_as_a_runtime_task(monkeypatch, tmp_path):
 		dlg._online_worker_slots.release()
 	finally:
 		runtime.shutdown(timeout=2.0)
+
+def test_engine_controls_accept_the_float_durations_the_model_stores(monkeypatch):
+	"""A wx.SpinCtrl takes ints; the options and budgets store whole-second floats.
+
+	The installed build raised ``TypeError: SpinCtrl.SetValue(): arguments did not
+	match any overloaded call`` inside ``_refresh_engine_controls_from_store`` and
+	aborted opening the activity. The fake controls below reject a float exactly
+	like wx does, so this fails if the conversion is dropped again.
+	"""
+	monkeypatch.setitem(sys.modules, "config", SimpleNamespace(conf={}))
+	from accessible_lichess.engine.models import EngineOptions, ExplorationBudgets
+	from accessible_lichess.ui import workspace_dialog
+
+	class StrictSpin:
+		def __init__(self, name: str) -> None:
+			self.name = name
+			self.values: list[int] = []
+			self.last = None
+
+		def SetValue(self, value) -> None:
+			if isinstance(value, bool) or not isinstance(value, int):
+				raise TypeError(
+					f"SpinCtrl.SetValue(): arguments did not match any overloaded call: "
+					f"{self.name} got {type(value).__name__}"
+				)
+			self.values.append(value)
+
+	class StrictText:
+		last = None
+
+		def ChangeValue(self, value) -> None:
+			self.last = value
+
+	class StrictCheck:
+		last = None
+
+		def SetValue(self, value) -> None:
+			self.last = value
+
+	class StrictChoice:
+		last = None
+
+		def SetSelection(self, value) -> None:
+			self.last = value
+
+	spins = {
+		name: StrictSpin(name)
+		for name in (
+			"engine_threads",
+			"engine_hash",
+			"engine_multipv",
+			"engine_time",
+			"engine_depth",
+			"engine_nodes",
+			"engine_pv_length",
+			"engine_exploration_stage",
+			"engine_exploration_overall",
+		)
+	}
+	options = EngineOptions(time_limit=2.0, depth_limit=None, node_limit=None)
+	budgets = ExplorationBudgets(per_stage_seconds=10.0, overall_seconds=60.0)
+	dlg = SimpleNamespace(
+		engine_path=StrictText(),
+		engine_verbosity=StrictChoice(),
+		engine_prefetch=StrictCheck(),
+		engine_settings=SimpleNamespace(
+			current=lambda: SimpleNamespace(options=options, exploration_budgets=budgets)
+		),
+		**spins,
+	)
+
+	workspace_dialog.ChessDialog._refresh_engine_controls_from_store(dlg)
+
+	assert spins["engine_time"].values == [2]
+	assert spins["engine_exploration_stage"].values == [10]
+	assert spins["engine_exploration_overall"].values == [60]
+	assert spins["engine_depth"].values == [0]
+	assert spins["engine_nodes"].values == [0]
+	assert dlg.engine_path.last == ""

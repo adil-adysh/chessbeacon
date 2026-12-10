@@ -3231,12 +3231,16 @@ class ChessDialog(wx.Dialog):
 		self.engine_threads.SetValue(opts.threads)
 		self.engine_hash.SetValue(opts.hash_mb)
 		self.engine_multipv.SetValue(opts.multipv)
-		self.engine_time.SetValue(opts.time_limit)
+		# The model keeps the three durations as floats, but a wx.SpinCtrl only
+		# accepts an int: passing 2.0 raises TypeError and used to abort opening
+		# the whole activity with "SpinCtrl.SetValue(): arguments did not match any
+		# overloaded call". The values are whole seconds by validation.
+		self.engine_time.SetValue(round(opts.time_limit))
 		self.engine_depth.SetValue(opts.depth_limit or 0)
 		self.engine_nodes.SetValue(opts.node_limit or 0)
 		self.engine_pv_length.SetValue(opts.pv_length)
-		self.engine_exploration_stage.SetValue(budgets.per_stage_seconds)
-		self.engine_exploration_overall.SetValue(budgets.overall_seconds)
+		self.engine_exploration_stage.SetValue(round(budgets.per_stage_seconds))
+		self.engine_exploration_overall.SetValue(round(budgets.overall_seconds))
 		self.engine_verbosity.SetSelection(
 			{"minimal": 0, "standard": 1, "detailed": 2}.get(opts.verbosity, 1)
 		)
