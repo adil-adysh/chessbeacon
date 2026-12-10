@@ -244,7 +244,22 @@ def _restore_modal_focus(owner: wx.Window, initiating: wx.Window | None, fallbac
 
 
 
-class WatchLiveDialog(wx.Dialog):
+class _EngineOptionsSource:
+	"""Engine-option lookup shared by the dialogs that analyse a spectator position.
+
+	Both dialogs hold ``_engine_settings`` and an optional ``_engine_selection``;
+	keeping the lookup in one place stops one dialog from drifting away from the
+	other, which is how ``WatchGameDialog`` ended up calling a helper that only
+	``WatchLiveDialog`` defined.
+	"""
+
+	def _current_engine_options(self) -> EngineOptions:
+		if self._engine_selection is not None:
+			return self._engine_selection.resolve_options(EngineRole.ANALYSIS)
+		return self._engine_settings.current().options
+
+
+class WatchLiveDialog(_EngineOptionsSource, wx.Dialog):
 	"""Browse live Arena tournaments and open one of their ongoing games."""
 
 	def __init__(
@@ -513,22 +528,6 @@ class WatchLiveDialog(wx.Dialog):
 			return None
 		return self._game_ids[index]
 
-	def _current_engine_options(self) -> EngineOptions:
-		if self._engine_selection is not None:
-			return self._engine_selection.resolve_options(EngineRole.ANALYSIS)
-		return self._engine_settings.current().options
-
-	def _create_spectator_stream(self, game_id: str):
-		"""Create the spectator stream through the injected factory when present.
-
-		The factory comes from the Lichess platform, which knows whether to run the
-		stream as a coroutine task or on a worker thread. Without it the dialog
-		falls back to the thread implementation.
-		"""
-		if self._spectator_stream_factory is not None:
-			return self._spectator_stream_factory(self.session, game_id)
-		return SpectatorStreamService(self._client, self.session, game_id)
-
 	def _watch_selected_game(self) -> None:
 		game_id = self._selected_game_id()
 		if game_id is None:
@@ -622,7 +621,7 @@ class WatchLiveDialog(wx.Dialog):
 		self._dismiss()
 
 
-class WatchGameDialog(wx.Dialog):
+class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 	"""Read-only viewer for the public Lichess game stream."""
 
 	def __init__(
@@ -949,6 +948,17 @@ class WatchGameDialog(wx.Dialog):
 		else:
 			self._request_history_reconciliation()
 		wx.CallAfter(self.square_buttons[self._focused_square].SetFocus)
+
+	def _create_spectator_stream(self, game_id: str):
+		"""Create the spectator stream through the injected factory when present.
+
+		The factory comes from the Lichess platform, which knows whether to run the
+		stream as a coroutine task or on a worker thread. Without it the dialog
+		falls back to the thread implementation.
+		"""
+		if self._spectator_stream_factory is not None:
+			return self._spectator_stream_factory(self.session, game_id)
+		return SpectatorStreamService(self._client, self.session, game_id)
 
 	def _on_broadcast_round_snapshot(self, snapshot: BroadcastRoundSnapshot) -> None:
 		game = snapshot.games.get(self.session.game_id)
@@ -2841,6 +2851,11 @@ class WatchGameDialog(wx.Dialog):
 
 	def _start_analysis(self, _event: wx.CommandEvent | None = None) -> None:
 		try:
+			options = self._current_engine_options()
+			if options.path is None:
+				self._update_engine_analysis_controls()
+				self._announce("Choose an installed UCI engine executable first.")
+				return
 			self._analysis_result = None
 			self._pending_engine_action = None
 			self.engine_results.Clear()

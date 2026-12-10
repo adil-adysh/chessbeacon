@@ -21,13 +21,13 @@ concurrency and Phase 3 stabilization work, and — just as importantly — what
 
 | Command | Result |
 | --- | --- |
-| `python -m pytest` | **1878 passed, 7 skipped** (25.48 s; includes 21 `test_phase3_regressions.py` + `test_real_transport_async.py` + 12 `test_interpreter_exit.py`; skipped are opt-in live Lichess tests + 1 in `test_board_workspace.py`) |
+| `python -m pytest` | **1885 passed, 7 skipped** (26.27 s; includes 21 `test_phase3_regressions.py` + `test_real_transport_async.py` + 12 `test_interpreter_exit.py`; skipped are opt-in live Lichess tests + 1 in `test_board_workspace.py`) |
 | `python -m ruff check addon/globalPlugins/accessibleLichess tests scripts` | All checks passed (0 errors) |
 | `python -m pyright addon/globalPlugins/accessibleLichess/accessible_lichess/application` | **0 errors, 0 warnings, 0 informations** (CI type-check gate) |
 | `python -m pyright addon/globalPlugins/accessibleLichess` | 254 errors, 3 warnings (missing NVDA/wx modules outside NVDA and pre-existing UI/core typing issues) |
 | `python scripts/check_architecture.py` | Architecture boundaries passed (includes Phase 3 UI/process-safety contracts) |
 | `python scripts/check_nvda_runtime_compatibility.py` | NVDA runtime compatibility check passed (`redb.pyd` x86_64 vs `C:\Program Files\NVDA`) |
-| `scons` | Built `accessibleLichess-0.1.0.nvda-addon` (3,683,311 bytes / 3.51 MiB) |
+| `scons` | Built `accessibleLichess-0.1.0.nvda-addon` (3,683,540 bytes / 3.51 MiB) |
 | `python scripts/validate_addon_package.py` | Validated `accessibleLichess-0.1.0.nvda-addon` |
 | Phase 3 scale benchmark + 30-cycle stability + 6 subprocess isolation experiments | Passed cleanly (see §3 and §4a) |
 | Live installed NVDA acceptance | Not run in this session (NVDA 2026.3.1 was running without authorization to reinstall/restart user's primary screen reader) |
@@ -88,7 +88,7 @@ Wait times and latency targets for live Lichess traffic and native wx rendering 
 | `tests/unit/test_phase3_regressions.py` (21) | Complete Phase 3 regression matrix covering CB-34..CB-53 (shutdown truth, DB owner lifecycle, physical worker bounds, exit signals, task-creation cancellation, dispatch cooldown, shared rate-limit authority, 50k bounded My Games projection & query supersession, deferred store/runtime startup, off-UI PGN review, non-blocking account creds, per-timestamp DST offsets, generation-fenced direct navigation, single shutdown deadline, scope isolation, lock-free listener publication) |
 | `tests/integration/test_real_transport_async.py` (1) | Real HTTPX loopback transport: finite JSON GET, chunked NDJSON streaming, <1 s silent-stream cancellation vs 10 s timeout, and HTTP 429 cooldown enforcement before subsequent dispatch |
 | `tests/integration/test_interpreter_exit.py` (12) | Fresh subprocess interpreter-exit verification across normal, silent-stream, pending request, `redb` store, account stream, repository sync, batch commit, broadcast index refresh, platform lifecycle, pending blocking work, failed shutdown hook, and `async finally` + 2-generation reload transitions |
-| Full suite | 1878 passed, 7 skipped |
+| Full suite | 1885 passed, 7 skipped |
 
 ## 5. Runtime evidence inside NVDA
 
@@ -223,11 +223,49 @@ the whole 3 s window, stream still open) and the framer test sees an empty
 result. The dialog's already-open stream needed one round reload to pick the
 new code up; a restart loads it from disk.
 
+### Engine analysis crashed in the watched game (2026-12-10, 19:52–19:58 session)
+
+Three identical errors in `nvda.log` while the broadcast game window was open:
+
+```
+ERROR - unhandled exception (19:52:37.106) - MainThread:
+  File "...\ui\spectator_dialogs.py", line 2006, in _on_key
+    self._run_workspace_command(command)
+  ...
+  File "...\ui\spectator_dialogs.py", line 2850, in _start_analysis
+    self._current_engine_options,
+AttributeError: 'WatchGameDialog' object has no attribute '_current_engine_options'
+```
+
+The engine refactor had put `_current_engine_options` on `WatchLiveDialog` only,
+while `WatchGameDialog` calls it from `_start_analysis`, `_start_exploration`,
+`_analyze_branch_position` and the presenter's verbosity lambda — so every
+analyse request in a watched game died before the engine started. Both dialogs
+now inherit the lookup from one `_EngineOptionsSource` mixin.
+
+An AST audit of both dialogs found a second casualty of the same refactor:
+`_create_spectator_stream` was defined on the browser dialog but called by
+`WatchGameDialog.__init__` for a non-broadcast game, so opening a Lichess Arena
+game would have raised `AttributeError` during construction. It moved to the
+dialog that owns `self.stream`. A missing-engine guard now matches the main
+board window ("Choose an installed UCI engine executable first.").
+
+Verified live inside the running NVDA with the fixed class patched into the
+open window: the engine (Stockfish 19, resolved through the selection service)
+started and completed `analysis_job_completed outcome=succeeded`, `depth 22`,
+1,904,971 nodes, three variations; after returning the cursor to the live
+position the automatic analysis re-ran and analysed the live FEN (`best move
+dxe5`, depth 21). The earlier "move 1" announcement was correct: the log shows
+23 "Back" steps in 1.2 s (key auto-repeat), so the viewed position really was
+move 1. Regression tests: `test_spectator_dialog_engine_options.py` (4) and
+`test_spectator_dialog_wiring.py` (3); dropping the mixin reproduces the exact
+live `AttributeError`. The installed build predates this fix until reinstalled.
+
 ## 6. Not verified (explicit gaps)
 
 1. **Installed NVDA acceptance has not been re-run on the Phase 3 build**
    (live NVDA 2026.3.1 was running without authorization to reinstall or restart):
-   while 1,878 pure-Python/integration/subprocess tests pass, interactive NVDA
+   while 1,885 pure-Python/integration/subprocess tests pass, interactive NVDA
    focus/speech, My Games live wx keyset browsing, Escape from live silent
    broadcasts, add-on reload, and quit/restart must be validated inside NVDA.
 2. **The `ucrtbase.dll 0xc0000409` abort (`0xa527e`) remains an open release
