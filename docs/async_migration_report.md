@@ -396,3 +396,42 @@ so the remaining in-process risks are native: a fault inside `redb`, wx or a
 third-party extension. The decision point and options are recorded in
 `docs/architecture.md`; a helper-process prototype will be built only if the
 remaining `ucrtbase` abort survives the migration and is traced to a worker.
+
+## 9. Definition-of-done scorecard
+
+Every item of the brief's completion list (§64), with the evidence that
+establishes it and, where an item is not met, why. "Met" means the repository
+contains the implementation plus a test or measurement that would fail if the
+property were removed; it never means "the code looks right".
+
+| # | Requirement | State | Evidence |
+| --- | --- | --- | --- |
+| 1 | Development tree coherent and buildable | **met** | `pytest`, Ruff, architecture check, Pyright, SCons and the package validator all run clean on this branch; the tree is committed |
+| 2 | Selected runtime works inside the supported NVDA environment | **partially met** | the probe ran inside the NVDA process (`docs/nvda_runtime_compatibility.md` §3: module availability, TaskGroup, timeout, loopback HTTP, chunked NDJSON, 0.6 ms silent-stream cancel, clean loop exit). The *add-on* has not been reinstalled and re-verified inside NVDA |
+| 3 | Most network operations use genuinely asynchronous I/O | **met** | transport, clients, scheduler, four long-lived streams, Arena discovery, every repository, account restore/sign-out; the thread gateway and urllib remain only as no-runtime fallbacks |
+| 4 | Long-lived streaming needs no managed blocking reader threads | **met in production** | every stream service is created as a runtime task by `LichessPlatform`; the thread implementations are reachable only without a runtime |
+| 5 | Application, account and activity tasks have structured ownership | **met** | `ApplicationRuntime` admission/ownership/generations, `Submission.cancel`, activity closes (`close()` on each service), account session generations |
+| 6 | Stream cancellation stays responsive | **met** | 0.4–0.9 ms measured cancellation of a silent stream (loopback); 0.6 ms measured inside NVDA |
+| 7 | Resource cleanup is context-managed where appropriate | **met** | `aclosing` around every stream, async shutdown hooks in reverse dependency order, `AsyncExitStack`-style ordering documented in `docs/async_runtime_architecture.md` |
+| 8 | Background retry operations terminate correctly | **met** | retry lives inside `AsyncStreamRunner` as `asyncio.sleep`; cancelling the task cancels the delay (test + exit test) |
+| 9 | New work cannot start after shutdown admission closes | **met** | `RuntimePhase` admission, `submit_quietly`, `RuntimeClosed` tests, submission-during-shutdown test |
+| 10 | Unnecessary custom thread management removed | **met within scope** | `lichess/workers.py` is gone; six repositories, the scheduler, four streams, Arena discovery and two account operations moved off workers; the remaining workers are the documented decisions in §5 |
+| 11 | Remaining synchronous workers have explicit ownership | **met** | §5 lists each one with its reason; `scripts/check_architecture.py` enforces the raw-thread, `to_thread` and thread-pool budgets |
+| 12 | Database operations safe and non-blocking for the UI | **partially met** | native calls run through `asyncio.to_thread` off the loop and the store now closes only after the drain; the dedicated database worker (§26) is still open |
+| 13 | Native resources deterministically released where supported | **met for owned resources** | HTTP clients close via shutdown hooks, streams close in their own coroutine, the engine process is joined, the store closes last; the `ucrtbase` abort is not explained by these paths |
+| 14 | Account restoration and repository synchronization work | **met** | restore/sign-out have coroutine paths with tests; every repository refresh has a runtime test and a 25-cycle stability test |
+| 15 | Cache-first activity loading intact | **met** | repository snapshots are published before any refresh completes; each async test asserts the cache-first behaviour |
+| 16 | UI focus and selection stable | **met (unchanged behaviour)** | no dialog focus logic changed; the existing UI/navigation suites pass |
+| 17 | Fair-play protections fully enforced | **met** | the active-games reconciliation and protected marker logic is unchanged and still runs in the shared completion; its tests pass |
+| 18 | Original Escape freeze stays fixed | **met** | broadcast round stream is a runtime task with `aclosing`; `test_stream_interrupt`, `test_broadcast_round_session` and the exit test cover it |
+| 19 | Actual process-exit behaviour tested | **met** | nine subprocess exit cases (runtime, silent stream, scheduler, platform lifecycle, redb store, account-event stream, challenges refresh, completed-games batch, broadcast index) all exit 0 with no survivors |
+| 20 | Native abort resolved or accurately classified | **not met** | `ucrtbase.dll 0xc0000409` fast-fail 7 after "NVDA exit" is recorded as unresolved and unclassified in `docs/architecture.md`; no claim of a fix is made |
+| 21 | Process isolation pursued when in-process safety cannot be established | **assessed, deferred** | §8 and `docs/process_isolation_assessment.md`: the remaining risk is native, not lifecycle, so a helper process is justified only if the abort is traced to a worker |
+| 22 | Architecture documentation and enforcement reflect the model | **met** | `docs/architecture.md` contract (invariant 12, thread table, compliance rows), `docs/async_runtime_architecture.md`, and the checker rules |
+| 23 | Existing behavioural regression tests keep passing | **met** | 1758 passed / 6 skipped, including the full pre-migration behaviour suites |
+| 24 | Installed NVDA behaviour verified | **not met** | installing the build and restarting NVDA needs the user's authorization; the installed add-on is still the previous build |
+| 25 | New architecture measurably simpler and more maintainable | **met (measured)** | threads 1 → 1 for the whole network stack (14 → 9 long-lived add-on threads over the migration), no per-request threads, cancellation 0.4–0.9 ms, one completion path per service, budgets enforced in CI |
+
+The three unmet or partial items are all blocked on the same thing: an
+authorized install of the current build inside NVDA, which is also the only way
+to classify item 20.
