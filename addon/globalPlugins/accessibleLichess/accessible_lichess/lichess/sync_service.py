@@ -26,6 +26,7 @@ from .async_streams import (
 from .async_tournament_watch import AsyncLichessTournamentClient, AsyncTournamentDiscoveryService
 from .async_transport import AsyncLichessTransport
 from .auth import LichessOAuth
+from .broadcasts import AsyncLichessBroadcastClient
 from .cache import LichessDataCache
 from .challenges import AsyncLichessChallenges
 from .credentials import WindowsCredentialStore
@@ -243,6 +244,7 @@ class LichessPlatform:
 		arena_async_factory = None
 		history_async_factory = None
 		export_async_factory = None
+		broadcast_index_async_factory = None
 		if self.async_transport is not None and self.async_gateway is not None:
 			transport = self.async_transport
 			async_gateway = self.async_gateway
@@ -291,11 +293,19 @@ class LichessPlatform:
 					gateway=async_gateway,
 				)
 
+			def make_broadcast_index() -> AsyncLichessBroadcastClient:
+				return AsyncLichessBroadcastClient(
+					AsyncLichessClient(transport),
+					cache=memory_cache,
+					gateway=async_gateway,
+				)
+
 			challenges_async_factory = make_challenges
 			games_async_factory = make_games
 			history_async_factory = make_history
 			export_async_factory = make_export
 			arena_async_factory = make_arena
+			broadcast_index_async_factory = make_broadcast_index
 
 		self.account_service = LichessAccountService(
 			oauth=oauth,
@@ -367,6 +377,8 @@ class LichessPlatform:
 			executor=repo_exec,
 			dispatch=dispatch,
 			wall_clock=effective_wall_clock,
+			runtime=runtime,
+			async_index_factory=broadcast_index_async_factory,
 		)
 		self.sync_service = LichessSynchronizationService(
 			account_service=self.account_service,
@@ -447,6 +459,7 @@ class LichessPlatform:
 		self.challenges.close()
 		self.completed_games.close()
 		self.arena.close()
+		self.broadcasts.close()
 		self.account_service.close()
 		if self.async_gateway is not None:
 			self.async_gateway.close()

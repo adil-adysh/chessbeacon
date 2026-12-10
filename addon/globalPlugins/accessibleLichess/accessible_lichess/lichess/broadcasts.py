@@ -27,6 +27,7 @@ from ..application.broadcast_models import (
 )
 from ..application.clock_models import ClockHistoryEntry
 from ..application.lichess_platform import RequestPriority
+from .async_gateway import AsyncLichessApiGateway
 from .cache import LichessDataCache
 from .client import AuthenticatedLichessClient, LichessClient
 from .gateway import LichessApiGateway, RequestIdentity
@@ -549,6 +550,74 @@ class LichessBroadcastClient:
 	def _detail_cache_key(self, kind: str, identity: str) -> tuple[str, ...]:
 		account = self._account_id or f"client:{id(self._authenticated_client)}"
 		return ("account", account, "broadcast", kind, identity)
+
+
+class AsyncLichessBroadcastClient:
+	"""Coroutine official-broadcast index read for the repository refresh.
+
+	Only the public index read exists here: the authenticated detail and search
+	reads still run on worker threads because the broadcast browser drives them
+	synchronously. The cache is the platform's shared memory cache, so the
+	coroutine and thread clients cannot disagree about freshness.
+	"""
+
+	_OFFICIAL_CACHE_KEY = ("public", "official-broadcasts")
+	_OFFICIAL_TTL_SECONDS = 300.0
+
+	def __init__(
+		self,
+		public_client,
+		*,
+		cache: LichessDataCache | None = None,
+		gateway: AsyncLichessApiGateway | None = None,
+	):
+		self._public_client = public_client
+		self._cache = cache or LichessDataCache()
+		self._gateway = gateway
+
+	async def list_official(
+		self,
+		*,
+		force_refresh: bool = False,
+		priority: RequestPriority = RequestPriority.FOREGROUND,
+	) -> tuple[BroadcastTournament, ...]:
+		"""Read the public official-broadcast index."""
+		cached = self._cache.get_fresh(self._OFFICIAL_CACHE_KEY)
+		if cached is not None and not force_refresh:
+			return cached.value
+		generation = self._cache.begin_refresh(self._OFFICIAL_CACHE_KEY)
+		path = "/api/broadcast?nb=100"
+
+		async def read() -> tuple[BroadcastTournament, ...]:
+			items = []
+			async for payload in self._public_client.iter_ndjson(path):
+				items.append(parse_official_broadcast(payload))
+			return tuple(items)
+
+		if self._gateway is None:
+			result = await read()
+		else:
+			result = await self._gateway.execute(
+				RequestIdentity(
+					method="GET",
+					endpoint="/api/broadcast",
+					params=(("nb", "100"),),
+					accept="application/x-ndjson",
+					account_partition="public",
+					auth_partition="public",
+					semantics="read",
+				),
+				read,
+				priority=priority,
+				deduplicable=True,
+			)
+		self._cache.put_if_current(
+			self._OFFICIAL_CACHE_KEY,
+			generation,
+			result,
+			ttl_seconds=self._OFFICIAL_TTL_SECONDS,
+		)
+		return result
 
 
 def _parse_buffer(lines: list[str]) -> BroadcastGame | None:

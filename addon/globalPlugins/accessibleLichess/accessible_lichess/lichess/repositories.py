@@ -2019,6 +2019,17 @@ class ArenaRepository:
 				listener(snap)
 
 
+class _AsyncBroadcastIndexSource(Protocol):
+	"""Minimal coroutine broadcast client the index refresh needs."""
+
+	async def list_official(
+		self,
+		*,
+		force_refresh: bool = False,
+		priority: RequestPriority = RequestPriority.FOREGROUND,
+	) -> tuple[BroadcastTournament, ...]: ...
+
+
 class BroadcastRepository:
 	"""Normalized, persistent repository for official broadcast index, details, and completed rounds."""
 
@@ -2032,6 +2043,8 @@ class BroadcastRepository:
 		executor: Callable[[Callable[[], None], str], None] = _default_executor,
 		dispatch: Callable[[Callable[[], None]], None] | None = None,
 		wall_clock: Callable[[], float] | None = None,
+		runtime: ApplicationRuntime | None = None,
+		async_index_factory: Callable[[], _AsyncBroadcastIndexSource] | None = None,
 	) -> None:
 		self._account = account_service
 		self._store = store
@@ -2040,6 +2053,9 @@ class BroadcastRepository:
 		self._executor = executor
 		self._dispatch = dispatch
 		self._wall_clock = wall_clock or (lambda: 0.0)
+		self._runtime = runtime
+		self._async_index_factory = async_index_factory
+		self._submission: Submission | None = None
 		self._index_policy = DEFAULT_DATASET_POLICIES["official_broadcast_index"]
 		self._detail_policy = DEFAULT_DATASET_POLICIES["broadcast_tournament_details"]
 		self._round_policy = DEFAULT_DATASET_POLICIES["broadcast_round_details"]
@@ -2146,58 +2162,120 @@ class BroadcastRepository:
 				error_msg = str(error)
 				offline = _is_network_unavailable(error)
 
-			with self._lock:
-				self._index_refresh_in_flight = False
-				if gen != self._index_generation:
-					return
-				if events is not None:
-					now = self._wall_clock()
-					rev = self._index_snapshot.revision + 1
-					self._store.save_broadcast_index(
-						namespace="public",
-						dataset_key="official_broadcast_index",
-						dataset_kind=self._index_policy.dataset_kind,
-						events=events,
-						revision=rev,
-						ttl_seconds=self._index_policy.fresh_ttl_seconds,
-						max_retention_seconds=self._index_policy.max_retention_seconds,
-					)
-					self._index_snapshot = DataSnapshot(
-						items=events,
-						has_value=True,
-						dataset_identity="official_broadcast_index",
-						revision=rev,
-						fetched_at=now,
-						freshness=DataFreshness.FRESH,
-						synchronization_state=SynchronizationState.FRESH,
-						completeness="complete",
-						refresh_in_progress=False,
-						next_refresh_eligible_at=now + self._index_policy.fresh_ttl_seconds,
-						last_error=None,
-						source="network",
-					)
-				else:
-					self._index_snapshot = DataSnapshot(
-						items=self._index_snapshot.items,
-						has_value=self._index_snapshot.has_value,
-						dataset_identity="official_broadcast_index",
-						revision=self._index_snapshot.revision + 1,
-						fetched_at=self._index_snapshot.fetched_at,
-						freshness=DataFreshness.STALE if self._index_snapshot.has_value else DataFreshness.MISSING,
-						synchronization_state=(
-							SynchronizationState.OFFLINE
-							if (offline and self._index_snapshot.has_value)
-							else SynchronizationState.STALE
-							if self._index_snapshot.has_value
-							else SynchronizationState.UNAVAILABLE
-						),
-						refresh_in_progress=False,
-						last_error=error_msg,
-						source=self._index_snapshot.source,
-					)
-				self._publish_index_locked()
+			self._complete_index_refresh(gen, events, error_msg, offline)
 
+		if self._runtime is not None and self._async_index_factory is not None:
+			self._submission = self._runtime.submit(
+				lambda: self._refresh_index_async(gen, priority),
+				name="ChessBeaconBroadcastIndexSync",
+				owner="lichess.repositories",
+			)
+			return
 		self._executor(work, "ChessBeaconBroadcastIndexSync")
+
+	async def _refresh_index_async(self, gen: int, priority: RequestPriority) -> None:
+		"""Read the public index on the loop, then persist it off the loop."""
+		assert self._async_index_factory is not None
+		client = self._async_index_factory()
+		events: tuple[BroadcastTournament, ...] | None = None
+		error_msg: str | None = None
+		offline = False
+		try:
+			events = await client.list_official(force_refresh=True, priority=priority)
+		except asyncio.CancelledError:
+			self._abandon_index_refresh(gen)
+			raise
+		except (LichessAPIError, OSError, TimeoutError, ValueError) as error:
+			error_msg = str(error)
+			offline = _is_network_unavailable(error)
+		await asyncio.to_thread(self._complete_index_refresh, gen, events, error_msg, offline)
+
+	def _abandon_index_refresh(self, gen: int) -> None:
+		"""Withdraw the "refreshing" flag for a cancelled index read, keeping the rows."""
+		with self._lock:
+			self._index_refresh_in_flight = False
+			if gen != self._index_generation:
+				return
+			self._index_snapshot = DataSnapshot(
+				items=self._index_snapshot.items,
+				has_value=self._index_snapshot.has_value,
+				dataset_identity="official_broadcast_index",
+				revision=self._index_snapshot.revision + 1,
+				fetched_at=self._index_snapshot.fetched_at,
+				freshness=self._index_snapshot.freshness,
+				synchronization_state=self._index_snapshot.synchronization_state,
+				completeness=self._index_snapshot.completeness,
+				refresh_in_progress=False,
+				last_error=self._index_snapshot.last_error,
+				source=self._index_snapshot.source,
+			)
+			self._publish_index_locked()
+
+	def _complete_index_refresh(
+		self,
+		gen: int,
+		events: tuple[BroadcastTournament, ...] | None,
+		error_msg: str | None,
+		offline: bool,
+	) -> None:
+		"""Persist and publish one index outcome under the generation fence."""
+		with self._lock:
+			self._index_refresh_in_flight = False
+			if gen != self._index_generation:
+				return
+			if events is not None:
+				now = self._wall_clock()
+				rev = self._index_snapshot.revision + 1
+				self._store.save_broadcast_index(
+					namespace="public",
+					dataset_key="official_broadcast_index",
+					dataset_kind=self._index_policy.dataset_kind,
+					events=events,
+					revision=rev,
+					ttl_seconds=self._index_policy.fresh_ttl_seconds,
+					max_retention_seconds=self._index_policy.max_retention_seconds,
+				)
+				self._index_snapshot = DataSnapshot(
+					items=events,
+					has_value=True,
+					dataset_identity="official_broadcast_index",
+					revision=rev,
+					fetched_at=now,
+					freshness=DataFreshness.FRESH,
+					synchronization_state=SynchronizationState.FRESH,
+					completeness="complete",
+					refresh_in_progress=False,
+					next_refresh_eligible_at=now + self._index_policy.fresh_ttl_seconds,
+					last_error=None,
+					source="network",
+				)
+			else:
+				self._index_snapshot = DataSnapshot(
+					items=self._index_snapshot.items,
+					has_value=self._index_snapshot.has_value,
+					dataset_identity="official_broadcast_index",
+					revision=self._index_snapshot.revision + 1,
+					fetched_at=self._index_snapshot.fetched_at,
+					freshness=DataFreshness.STALE if self._index_snapshot.has_value else DataFreshness.MISSING,
+					synchronization_state=(
+						SynchronizationState.OFFLINE
+						if (offline and self._index_snapshot.has_value)
+						else SynchronizationState.STALE
+						if self._index_snapshot.has_value
+						else SynchronizationState.UNAVAILABLE
+					),
+					refresh_in_progress=False,
+					last_error=error_msg,
+					source=self._index_snapshot.source,
+				)
+			self._publish_index_locked()
+
+	def close(self) -> None:
+		"""Cancel an in-flight index read; safe from any thread."""
+		submission = self._submission
+		self._submission = None
+		if submission is not None:
+			submission.cancel()
 
 	def cached_tournament(self, tournament_id: str) -> BroadcastTournament | None:
 		return self._store.get_broadcast_event(tournament_id)
