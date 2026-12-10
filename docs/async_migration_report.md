@@ -1,0 +1,126 @@
+# Asynchronous migration report
+
+Status: in progress. This document is the before-and-after inventory required by
+the migration, kept current as services move.
+
+## 1. Decision
+
+| Option | Verdict | Reason |
+| --- | --- | --- |
+| Keep manual threads per operation | rejected | unbounded thread growth, no cancellation, shutdown cannot enumerate surviving work, and the original NVDA freeze came from closing a socket reader from another thread |
+| `ThreadPoolExecutor` for network work | rejected | cancelling a future does not stop a running function; a blocked `recv` keeps its thread alive to the read timeout |
+| **asyncio on one owned loop** | **selected** | present in NVDA's embedded CPython 3.13.17; `TaskGroup`, `timeout`, `Queue`, `Runner` and the Windows Proactor loop are all available; cancellation of a task parked on a quiet socket is immediate |
+| AnyIO used directly | rejected | it is HTTPX's internal dependency; exposing a second structured-concurrency API in product code would duplicate what `asyncio` already provides |
+| Trio | rejected | not shipped by NVDA, and it would be a second concurrency framework for no additional guarantee |
+| Process isolation now | deferred | see `docs/architecture.md` ("Long-term fault isolation") and §8 below; no evidence yet distinguishes a native worker fault from a lifecycle fault |
+
+Stack: `asyncio` + `asyncio.TaskGroup` (activity scopes) + `asyncio.timeout` +
+`asyncio.Queue` + `contextlib.AsyncExitStack`-style reverse-order shutdown hooks +
+HTTPX `AsyncClient`. Evidence for every claim about the NVDA runtime is in
+`docs/nvda_runtime_compatibility.md`.
+
+## 2. Execution model
+
+```text
+NVDA UI thread                         application.runtime loop
+--------------                         ------------------------
+wx, speech, focus, local state         tasks: HTTP, streams, sync, retries
+runtime.submit(factory) --threadsafe--> asyncio.Task (named, owned, generation-tagged)
+wx.CallAfter(apply_snapshot) <--publish-- immutable snapshot / event
+```
+
+* One loop, one thread, started once for the process and re-armed after a
+  reload; never started per activity or per request.
+* Admission closes on quiesce; ordinary submissions raise `RuntimeClosed`,
+  cleanup work may pass `essential=True`.
+* Tasks are cancelled by ownership: activity scope, account generation, or the
+  root scope at shutdown.
+* Shutdown order: close admission → cancel tasks → await cleanup within one
+  deadline → run shutdown hooks in reverse order (HTTP clients) → shut down
+  async generators and the default executor → stop and close the loop.
+* `nvda_integration.terminate()` then joins the remaining OS threads through
+  `application.lifecycle` and logs a degraded outcome, with stacks, if anything
+  survives.
+
+## 3. Inventory
+
+### Migrated to the runtime or tracked by the lifecycle registry
+
+| Creation site | Purpose | Old model | Now | Cancellation | Shutdown guarantee |
+| --- | --- | --- | --- | --- | --- |
+| `lichess/repositories.py::_default_executor` (8 call sites) | background repository refresh | daemon thread per refresh | tracked worker via `application.lifecycle` | token + registry | joined within the teardown deadline; admission refused after close |
+| `lichess/account_service.py::_default_executor` (4 call sites) | restore, sign-in, sign-out, old-stream close | daemon thread | tracked worker | token + registry | as above |
+| HTTP requests (finite) | Lichess API | `urllib` on a worker thread | `AsyncLichessTransport.request` on the runtime | task cancel | response closed in the coroutine |
+| HTTP streams (new code) | NDJSON / PGN | blocked `recv` in a thread | `AsyncLichessTransport.stream_lines` | task cancel (measured 0.6 ms in NVDA) | response closed by its `async with` |
+| Stream/response retirement | close after a blocked reader | ad-hoc daemon threads per close | `streaming.retirement` pool, 4 bounded workers | n/a | pool drained before exit (follow-up item) |
+| UI watchdog | stall detection | daemon thread | `ui.main_thread_watchdog`, registered with the lifecycle registry | stop event | joined in `terminate()` |
+
+### Still to migrate (tracked)
+
+| Creation site | Purpose | Current model | Target |
+| --- | --- | --- | --- |
+| `lichess/streams.py` (`AccountEventService`, game stream) | account events, live game state | daemon thread + blocking NDJSON | coroutine task per stream on the runtime |
+| `lichess/broadcast_stream.py`, `lichess/spectator_stream.py` | official broadcast / spectator streams | daemon thread + blocking read | coroutine task, cancelled with the activity scope |
+| `lichess/tournament_watch.py` | arena discovery polling | daemon thread + timers | scheduled coroutine with cancellation-aware backoff |
+| `lichess/gateway.py` (4 workers) | request scheduler, rate limiting | threads + lock | `asyncio.Queue`/`Semaphore` scheduler on the runtime |
+| `lichess/sync_service.py` | warm-up and account sync orchestration | callbacks + worker threads | task scopes: public-data scope, account scope |
+| `sessions/broadcast_round.py`, `sessions/spectator.py` | round/spectator lifetime | close-on-thread | activity task scope |
+| `ui/*` (~20 `threading.Thread` sites) | dialog-local jobs | one thread per job | `runtime.submit` where the work is network/IO; keep synchronous only for short local work |
+| `ui/sound_player.py` | audio scheduling | daemon thread + queue | retained dedicated worker (native audio ownership) |
+| `engine/service.py`, `engine/exploration.py` | UCI I/O, analysis timers | `ThreadPoolExecutor(1)` + `threading.Timer` | decision pending: managed subprocess or retained bounded executor |
+| `lichess/auth.py` callback server | OAuth callback | local HTTP server thread | retained dedicated server; stop on sign-out/shutdown |
+| `nvda_integration._run_bounded_teardown` | bounded close of the platform | untracked daemon thread | tracked worker with `essential=True` |
+
+## 4. Shutdown guarantees
+
+| Trigger | Guarantee |
+| --- | --- |
+| Escape / close a broadcast browser | activity scope cancelled; response closed by its coroutine; UI returns immediately |
+| Return to the main menu | activity scope cancelled; account and public scopes stay alive |
+| Sign-out | account generation retired; account tasks cancelled; HTTP client for that token closed |
+| Add-on reload | admission closed, tasks cancelled, runtime re-armed with a new loop; old worker records remain visible to diagnostics |
+| NVDA quit/restart | admission closed, tasks cancelled and awaited within the deadline, HTTP clients closed, loop thread joined, remaining OS threads joined with stacks logged if they survive |
+
+## 5. Remaining synchronous workers and why
+
+* **Retirement pool** — only exists because a reader blocked in `recv` cannot be
+  woken on Windows; it disappears once every stream reader is a coroutine.
+* **UI watchdog** — must not depend on the async runtime it is observing.
+* **Sound sink** — owns native audio playback; must not run on the loop.
+* **Engine workers** — a UCI engine is a subprocess with synchronous pipes;
+  moving it to asyncio subprocesses needs a separate decision and test pass.
+* **Credential Manager** — Win32 calls are synchronous by nature; they are short
+  and run on a bounded worker, never on the UI thread.
+* **Not-yet-migrated stream readers** — see §3; they are the remaining source of
+  long-lived blocking threads.
+
+## 6. Measured behaviour so far
+
+| Measurement | Before | After |
+| --- | --- | --- |
+| Cancel a silent HTTP stream | not possible; waits for the read timeout (300 s for broadcast PGN) | 0.6 ms (HTTPX task cancellation, measured inside NVDA) |
+| Close an HTTP client | per-request opener | 0.0 ms `aclose()` |
+| Loop thread exit | n/a | exits with 0 pending tasks |
+| Long-lived ChessBeacon threads in a running NVDA (installed build) | 5 (`ChessBeacon-LichessEvents`, `ChessBeaconApiGateway-0`, `ChessBeaconEngine_0`, `ChessBeaconSounds`, `ChessBeaconUiWatchdog`) | not yet asserted for the migrated build |
+
+## 7. Test coverage added
+
+* `tests/unit/test_application_runtime.py` — submission, refusal, essential
+  work, cancellation, stubborn tasks, shared deadline, reload re-arm, generation
+  retirement, shutdown hooks, default executor.
+* `tests/unit/test_async_transport.py` — real loopback HTTP server: finite
+  request, 404 passthrough, credential isolation, chunked NDJSON, silent-stream
+  cancellation latency, read-timeout mapping, client lifecycle.
+* `tests/unit/test_async_client.py` — payload parsing, error vocabulary mapping,
+  rate limits, reconnect policy, cancellation cleanup.
+* `tests/unit/test_stream_interrupt.py`, `tests/unit/test_main_thread_watchdog.py`
+  — the freeze and watchdog regressions.
+
+## 8. Process isolation
+
+Not adopted yet. The runtime removes the lifecycle classes of failure the
+investigation identified (untracked workers, blocking closes, unbounded joins),
+so the remaining in-process risks are native: a fault inside `redb`, wx or a
+third-party extension. The decision point and options are recorded in
+`docs/architecture.md`; a helper-process prototype will be built only if the
+remaining `ucrtbase` abort survives the migration and is traced to a worker.

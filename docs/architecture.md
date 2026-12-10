@@ -44,8 +44,9 @@ ChessBeacon runs inside NVDA's process. A blocked UI thread is indistinguishable
 | Thread | Responsibilities | Current owners |
 | --- | --- | --- |
 | NVDA UI thread | Keyboard handling, wx rendering, focus, speech dispatch, lightweight immutable state transitions | `nvda_integration`, `ui.*` dialogs, `ui.navigation` |
-| Network workers | HTTP requests, stream reading and parsing, bounded event queues | `lichess` clients/services, `streaming.StreamRunner`, `sessions.*` |
-| Lifecycle coordinator | Cancellation, interruption, resource retirement, generation fencing | `streaming.lifecycle`, `streaming.retirement`, session `close()`/`deactivate()` |
+| Async runtime loop | All network, streaming, synchronization and retry work as structured tasks | `application.runtime`, `lichess.async_transport`, `lichess.async_client`, `lichess.sync_service` |
+| Logically asynchronous, still on a thread | Stream readers not yet migrated to coroutines | `streaming.StreamRunner`, `lichess.streams`, `sessions.*` |
+| Lifecycle coordinator | Cancellation, interruption, resource retirement, generation fencing | `application.lifecycle`, `streaming.retirement`, session `close()`/`deactivate()` |
 | Database worker | Persistent storage operations and cache maintenance | `lichess.persistent_store` (thread-safe API; see compliance) |
 | Engine workers | UCI I/O, analysis scheduling, engine process lifecycle | `engine.service`, `engine.exploration`, `application.analysis_*` |
 | Diagnostic watchdog | UI stall detection and bounded diagnostic collection | `ui.main_thread_watchdog` |
@@ -63,6 +64,7 @@ ChessBeacon runs inside NVDA's process. A blocked UI thread is indistinguishable
 9. **Storage does not run heavy work on the UI thread.** `PersistentLichessStore` uses ACID transactions and a write lock; callers hand it small, already-computed values from workers. Opening the store is the documented startup exception below.
 10. **Shutdown signals before it retires.** Add-on termination stops timers and the watchdog, invalidates speech, signals every worker and closes retained windows, but never blocks on a worker from the UI thread. Resources whose close can block are retired asynchronously.
 11. **Diagnostics are always available.** The watchdog beats from a wx timer and, if the UI thread misses its heartbeat, writes one bounded stack report per stall episode to the NVDA log. The report contains thread names and Python frames only, never credentials or user data.
+12. **Network work is structured, not ad hoc.** ChessBeacon owns exactly one asyncio event loop, in one background thread (`application.runtime`). No other code creates an event loop or runs one on the UI thread. Network and synchronization work is submitted as a task with a name, an owner and an application generation; cancellation follows ownership (activity closes its scope, sign-out retires the account generation, shutdown cancels the root scope). No synchronous `Future.result()` or task join runs on the UI thread, and a background coroutine never touches wx. Shutdown closes admission, cancels tasks, awaits their cleanup within one monotonic deadline, then closes the shared HTTP clients and stops the loop; a task that ignores cancellation is reported with its stack instead of being silently abandoned.
 
 ### Compliance status
 
@@ -80,6 +82,9 @@ ChessBeacon runs inside NVDA's process. A blocked UI thread is indistinguishable
 | `wx.Accessible` adapter lifetime | Adapters retained for the dialog lifetime instead of a local list |
 | Database worker separation | Not yet implemented; the store is thread-safe but store opens still occur synchronously at startup/warm-up. Tracked as follow-up, not as a blocker for the current contract |
 | Native wx crash isolation | Partially evidenced: the shutdown-with-modal path was reproduced and captured in a minidump (faulting module `wxbase32u_vc140_x64.dll`, `0xc0000005`). The separate historical `wxmsw32u_core` `0xc000041d` signature is still unexplained |
+| Structured asynchronous runtime | Implemented (`application.runtime`): one owned loop, task admission control, generation retirement, bounded shutdown with cancellation, default-executor and async-generator finalisation, reverse-order shutdown hooks, and surviving-task stacks. Verified inside a running NVDA process (`docs/nvda_runtime_compatibility.md`) |
+| Asynchronous Lichess transport | Implemented (`lichess.async_transport`, `lichess.async_client`) on vendored HTTPX; silent-stream cancellation measured at 0.6 ms in NVDA against a 300 s socket read timeout in the old design. Not yet adopted by the streaming services |
+| Remaining manually managed threads | Retirement pool, UI watchdog, sound sink, engine workers, credential work and the not-yet-migrated stream readers. All are registered with `application.lifecycle` or owned by the runtime; the per-service inventory is in `docs/async_migration_report.md` |
 
 ### Long-term fault isolation
 
