@@ -183,7 +183,10 @@ class DownloadEngineDialog(wx.Dialog):
 
 	def _on_controller_update(self, _snapshot: EngineManagerSnapshot) -> None:
 		def apply() -> None:
-			if self.IsBeingDeleted():
+			try:
+				if not self or self.IsBeingDeleted():
+					return
+			except RuntimeError:
 				return
 			self._load_provider_releases()
 
@@ -202,7 +205,10 @@ class DownloadEngineDialog(wx.Dialog):
 			self._announce(str(error))
 
 	def _on_refresh_done(self, error: Exception | None) -> None:
-		if self.IsBeingDeleted():
+		try:
+			if not self or self.IsBeingDeleted():
+				return
+		except RuntimeError:
 			return
 		if error is not None:
 			self._announce(str(error))
@@ -338,7 +344,10 @@ class EngineManagerDialog(wx.Dialog):
 		wx.CallAfter(self._apply_snapshot_safe, snapshot)
 
 	def _apply_snapshot_safe(self, snapshot: EngineManagerSnapshot) -> None:
-		if self._closing or self.IsBeingDeleted():
+		try:
+			if not self or self._closing or self.IsBeingDeleted():
+				return
+		except RuntimeError:
 			return
 		self._apply_snapshot(snapshot, speak=True)
 
@@ -516,7 +525,10 @@ class EngineManagerDialog(wx.Dialog):
 			self._announce(str(error))
 
 	def _after_update_check(self, installation_id: str, error: Exception | None) -> None:
-		if self._closing or self.IsBeingDeleted():
+		try:
+			if not self or self._closing or self.IsBeingDeleted():
+				return
+		except RuntimeError:
 			return
 		if error is not None:
 			self._announce(str(error))

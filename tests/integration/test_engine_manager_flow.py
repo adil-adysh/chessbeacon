@@ -277,3 +277,13 @@ def test_live_stockfish_download_install_and_uci(tmp_path: Path):
 		runtime.add_shutdown_hook("http", http_client.aclose)
 		runtime.add_shutdown_hook("worker", worker.aclose)
 		runtime.shutdown(timeout=5.0)
+
+
+def test_policy_service_active_competitive_game_ids_probe_guard():
+	from globalPlugins.accessibleLichess.accessible_lichess.policies.service import PolicyService
+
+	policy = PolicyService()
+	# Property access (not method call) must work when empty and when active.
+	assert not policy.active_competitive_game_ids
+	policy.register_active_competitive_game("game123")
+	assert bool(policy.active_competitive_game_ids) is True

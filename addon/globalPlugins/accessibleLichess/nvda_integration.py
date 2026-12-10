@@ -379,7 +379,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 
 	def _authorize_engine_probe(self) -> None:
 		policy = self._account_policy()
-		if policy.active_competitive_game_ids():
+		if policy.active_competitive_game_ids:
 			raise PolicyError("Engine probing is deferred while an active competitive game is in progress.")
 
 	def _retire_engine_across_dialogs(self, installation_id: str, executable_path: str) -> None:
