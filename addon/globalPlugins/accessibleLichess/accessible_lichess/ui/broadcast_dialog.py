@@ -645,43 +645,46 @@ class OfficialBroadcastsDialog(wx.Dialog):
 
 	def _run_broadcast_command(self, _event: wx.CommandEvent | None = None) -> None:
 		try:
-			command = parse_broadcast_command(self.command_input.GetValue())
-		except ValueError as error:
-			self._set_status(str(error), announce=True)
-			return
-		if command.kind is BroadcastCommandKind.EVENT_FILTER and command.event_filter is not None:
-			self._event_filter = command.event_filter
-			self.event_filter_input.SetValue(command.event_filter.text)
-			self.event_status_choice.SetSelection({None: 0, "live": 1, "upcoming": 2, "completed": 3}.get(
-				command.event_filter.status, 0
-			))
-			self.event_sort_choice.SetSelection({
-				EventSortOrder.LIVE_FIRST: 0,
-				EventSortOrder.DATE_ASCENDING: 1,
-				EventSortOrder.DATE_DESCENDING: 2,
-				EventSortOrder.NAME: 3,
-			}.get(command.event_filter.sort_order, 0))
-			self._controller.set_event_filter(command.event_filter)
-			self._apply_local_filter()
-		elif command.kind is BroadcastCommandKind.GAME_FILTER and command.game_filter is not None:
-			self._game_filter = command.game_filter
-			self.game_filter_input.SetValue(command.game_filter.player)
-			self.game_status_choice.SetSelection({
-				None: 0,
-				"unfinished": 1,
-				"white_won": 2,
-				"black_won": 3,
-				"draw": 4,
-			}.get(command.game_filter.status, 0))
-			self._controller.set_game_filter(command.game_filter)
-			self._render_game_projection()
-		elif command.kind is BroadcastCommandKind.OPEN_URL:
 			try:
-				self._open_broadcast_link(self._controller.parse_broadcast_url(command.value))
+				command = parse_broadcast_command(self.command_input.GetValue())
 			except ValueError as error:
 				self._set_status(str(error), announce=True)
-		elif command.kind is BroadcastCommandKind.OPEN_ROUND:
-			self._open_round_command(command.value)
+				return
+			if command.kind is BroadcastCommandKind.EVENT_FILTER and command.event_filter is not None:
+				self._event_filter = command.event_filter
+				self.event_filter_input.SetValue(command.event_filter.text)
+				self.event_status_choice.SetSelection({None: 0, "live": 1, "upcoming": 2, "completed": 3}.get(
+					command.event_filter.status, 0
+				))
+				self.event_sort_choice.SetSelection({
+					EventSortOrder.LIVE_FIRST: 0,
+					EventSortOrder.DATE_ASCENDING: 1,
+					EventSortOrder.DATE_DESCENDING: 2,
+					EventSortOrder.NAME: 3,
+				}.get(command.event_filter.sort_order, 0))
+				self._controller.set_event_filter(command.event_filter)
+				self._apply_local_filter()
+			elif command.kind is BroadcastCommandKind.GAME_FILTER and command.game_filter is not None:
+				self._game_filter = command.game_filter
+				self.game_filter_input.SetValue(command.game_filter.player)
+				self.game_status_choice.SetSelection({
+					None: 0,
+					"unfinished": 1,
+					"white_won": 2,
+					"black_won": 3,
+					"draw": 4,
+				}.get(command.game_filter.status, 0))
+				self._controller.set_game_filter(command.game_filter)
+				self._render_game_projection()
+			elif command.kind is BroadcastCommandKind.OPEN_URL:
+				try:
+					self._open_broadcast_link(self._controller.parse_broadcast_url(command.value))
+				except ValueError as error:
+					self._set_status(str(error), announce=True)
+			elif command.kind is BroadcastCommandKind.OPEN_ROUND:
+				self._open_round_command(command.value)
+		finally:
+			self.command_input.ChangeValue("")
 
 	def _open_round_command(self, value: str) -> None:
 		index = resolve_broadcast_round(self._rounds, value)

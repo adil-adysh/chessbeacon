@@ -177,7 +177,7 @@ def test_workspace_stop_uses_the_existing_engine_stop_handler():
 	)
 
 
-def test_shared_command_field_preserves_rejected_input_and_restores_focus(monkeypatch):
+def test_shared_command_field_clears_input_after_execution_or_failure(monkeypatch):
 	from importlib import import_module
 	from sys import modules
 	from types import SimpleNamespace
@@ -218,18 +218,28 @@ def test_shared_command_field_preserves_rejected_input_and_restores_focus(monkey
 
 		def dispatch(command):
 			commands.append(command.name)
+			if command.name == "analysis_eval":
+				raise RuntimeError("boom")
 			return module.CommandResult(command.name == "move", False, "Command result")
 
 		adapter = module.CommandField(field, dispatch, lambda: None, messages.append)
 		event = SimpleNamespace(StopPropagation=lambda: None)
-		for value in ("e4", "eval", "definitely unknown"):
+		for value in ("e4", "definitely unknown"):
 			field.value = value
 			field.focused = False
 			field.enter(event)
-			assert field.value == value and field.focused
+			assert field.value == "" and field.focused
+
+		field.value = "eval"
+		field.focused = False
+		try:
+			field.enter(event)
+		except RuntimeError:
+			pass
+		assert field.value == "" and field.focused
 
 		assert commands == ["move", "analysis_eval"]
-		assert len(messages) == 3
+		assert len(messages) == 2
 		assert adapter._history.recall("", previous=True) == "e4"
 		assert field.name == "Command input"
 	finally:
@@ -312,9 +322,74 @@ def test_command_field_transfers_focus_only_for_board_target(monkeypatch):
 				assert field.value == ""
 				assert len(dispatched) == 1
 			else:
-				assert field.value == text
+				assert field.value == ""
 				assert dispatched == []
 
 		assert adapter._history.recall("", previous=True) == "e4"
 	finally:
 		modules.pop(module_name, None)
+
+
+def test_broadcast_dialog_clears_command_input_after_success_or_failure(monkeypatch):
+	from sys import modules
+	from types import SimpleNamespace
+
+	from tests.unit.test_broadcast_retry import _ensure_fake_wx_and_nvda
+
+	before = set(modules)
+	_ensure_fake_wx_and_nvda()
+	from accessible_lichess.ui import broadcast_dialog
+
+	try:
+		dlg = broadcast_dialog.OfficialBroadcastsDialog.__new__(broadcast_dialog.OfficialBroadcastsDialog)
+		statuses = []
+		dlg._set_status = lambda msg, **_k: statuses.append(msg)
+		dlg._rounds = ()
+		dlg._games = {}
+		dlg._controller = SimpleNamespace(
+			set_event_filter=lambda _f: None,
+			set_game_filter=lambda _f: None,
+			parse_broadcast_url=lambda _u: (_ for _ in ()).throw(ValueError("bad url")),
+		)
+		dlg._apply_local_filter = lambda: None
+		dlg._render_game_projection = lambda: None
+
+		class _TextBox:
+			def __init__(self, initial=""):
+				self.value = initial
+
+			def GetValue(self):
+				return self.value
+
+			def SetValue(self, v):
+				self.value = v
+
+			def ChangeValue(self, v):
+				self.value = v
+
+		class _Choice:
+			def SetSelection(self, _idx):
+				pass
+
+		dlg.command_input = _TextBox("events live")
+		dlg.event_filter_input = _TextBox()
+		dlg.event_status_choice = _Choice()
+		dlg.event_sort_choice = _Choice()
+		dlg.game_filter_input = _TextBox()
+		dlg.game_status_choice = _Choice()
+
+		dlg._run_broadcast_command()
+		assert dlg.command_input.value == ""
+
+		dlg.command_input.value = "definitely invalid command"
+		dlg._run_broadcast_command()
+		assert dlg.command_input.value == ""
+		assert statuses
+
+		dlg.command_input.value = "open https://lichess.org/broadcast/not-real"
+		dlg._run_broadcast_command()
+		assert dlg.command_input.value == ""
+	finally:
+		for mod_name in list(modules):
+			if mod_name not in before and mod_name.startswith("accessible_lichess.ui."):
+				modules.pop(mod_name, None)

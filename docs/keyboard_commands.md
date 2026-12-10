@@ -53,7 +53,7 @@ The New Game dialog gives each choice and text/spin control an accessible name. 
 
 ## Command input
 
-Press **I**, type one command, then press Enter. Escape returns to the selected board square.
+Press **I**, type one command, then press Enter. Pressing Enter clears the command input box after either success or failure (Alt+Up recalls previously accepted commands). Escape clears the box and returns to the selected board square.
 
 | Command | Action |
 | --- | --- |

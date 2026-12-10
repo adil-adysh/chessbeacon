@@ -51,11 +51,7 @@ class CommandField:
 			if result.accepted:
 				self._history.remember(text)
 		finally:
-			if result.accepted and result.clear_input:
-				self.control.ChangeValue("")
-			elif not result.accepted:
-				self.control.ChangeValue(text)
-				self.control.SetInsertionPointEnd()
+			self.control.ChangeValue("")
 			if result.accepted and result.focus_target == "board":
 				self._focus_board()
 			else:
