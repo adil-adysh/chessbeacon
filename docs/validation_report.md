@@ -21,7 +21,7 @@ on Windows 11 (`feat/redb-persistent-storage`).
 
 | Command | Result |
 | --- | --- |
-| `python -m pytest` | **1644 passed, 6 skipped** (3 skipped are opt-in live network tests) |
+| `python -m pytest` | **1657 passed, 6 skipped** (3 skipped are opt-in live network tests) |
 | `$env:CHESSBEACON_LIVE_LICHESS_TESTS="1"; python -m pytest tests/integration/test_async_lichess_live.py` | **3 passed** against lichess.org over TLS |
 | `python -m ruff check addon/globalPlugins/accessibleLichess tests scripts` | clean |
 | `python -m pyright <new async modules>` | 0 errors, 0 warnings |
@@ -44,6 +44,8 @@ on Windows 11 (`feat/redb-persistent-storage`).
 | 200 concurrent 5 ms tasks | 16.7 ms |
 | Loopback HTTP request | p50 1.6 ms, p95 4.3 ms |
 | Silent-stream cancellation | p50 0.49 ms, max 0.69 ms |
+| Arena index refresh through the discovery service | p50 1.43 ms, max 6.99 ms |
+| Quiet Arena games stream cancelled through the service | p50 0.79 ms, max 1.05 ms |
 | Shutdown with 4 live tasks | 1.5 ms, clean, 0 survivors |
 | Threads before / after | 1 / 1 |
 | RSS growth (imports + loop) | ~8 MB |
@@ -62,13 +64,14 @@ traffic. Those require the installed build.
 | `tests/unit/test_async_client.py` (13) | payload parsing, error vocabulary mapping, 429/Retry-After, reconnect policy, cancellation cleanup |
 | `tests/integration/test_async_lichess_live.py` (3, opt-in) | the production async stack against the real Lichess API: TLS user lookup, broadcast index JSON, and cancelling a live game stream in under 2 s |
 | `tests/unit/test_async_streams.py` (16) | account events ordering/dedupe/terminal auth, retry-then-success, non-blocking close, game snapshots and game-id rejection, broadcast completion/dedupe/cancel/404 |
-| `tests/unit/test_platform_runtime.py` (2) | platform creates the async transport only with a runtime, registers it as a shutdown hook, builds the async event service from the token |
+| `tests/unit/test_platform_runtime.py` (5) | platform creates the async transport only with a runtime, registers it as a shutdown hook, builds the async event service from the token, and chooses the async tournament-discovery implementation (with the shared memory cache) only when a runtime exists |
 | `tests/unit/test_retirement_pool.py` (6) | pool registration, off-thread close, join on shutdown, dropped work after shutdown, idempotent and bounded shutdown |
 | `tests/integration/test_async_stream_stability.py` (1) | 15 cycles x 3 stream kinds against a loopback server: every close returns the runtime to idle, thread count stays flat, 45 tasks finished, median close-to-idle 14 ms (includes the idle-poll granularity; raw cancellation is 0.5 ms in the transport tests) |
 | `tests/integration/test_interpreter_exit.py` (3) | **subprocess** exit: runtime only, cancelled silent stream, platform lifecycle — exit 0, clean, 0 survivors |
 | `tests/unit/test_architecture_boundaries.py` (19) | import boundaries, event-loop ownership, raw-thread budget ratchet |
 | `tests/unit/test_stream_interrupt.py` (4), `test_main_thread_watchdog.py` (5) | the original freeze and the watchdog regressions |
-| Full suite | 1633 passed, 3 skipped |
+| `tests/unit/test_async_tournament_watch.py` (12) | Arena discovery as runtime tasks: cache-first index (one request, shared 15 s freshness), superseding a refresh (only the newest result is published), deduplicated game events and 50-event progress, quiet-stream cancel in < 0.5 s with the response closed, non-blocking close, one error event per failure, no events after `cancel_games()`, invalid tournament id rejected without a submission, drop-oldest publishing that never blocks the loop, and rollback when the runtime refuses the submission |
+| Full suite | 1657 passed, 6 skipped |
 
 ## 5. Runtime evidence inside NVDA
 

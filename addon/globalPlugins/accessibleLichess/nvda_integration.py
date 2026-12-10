@@ -564,6 +564,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 				arena_repository=platform.arena,
 				game_exports=platform.game_exports,
 				spectator_stream_factory=platform.spectator_stream,
+				tournament_discovery=platform.tournament_discovery,
 			)
 			self._watch_live_window = browser
 			try:

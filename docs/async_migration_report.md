@@ -20,6 +20,10 @@ Migrated and verified:
   cycles;
 * a process-wide worker registry for the remaining OS threads, and the last
   untracked production thread removed;
+* Arena discovery (Watch Live): the tournament index and the live-game NDJSON
+  stream run as runtime tasks through `lichess/async_tournament_watch.py`, so a
+  refresh no longer starts a thread and a quiet arena stream cancels in under a
+  millisecond instead of waiting for the read timeout (benchmark in §6);
 * architecture enforcement (one event loop, shrinking raw-thread budget) and
   subprocess interpreter-exit tests.
 
@@ -28,8 +32,7 @@ Still to migrate (see §3 for the per-site table):
 * `lichess/gateway.py` — the last threaded network component; turning
   `execute()` into a coroutine rewrites the repository, sync-service and account
   service callers together;
-* `lichess/tournament_watch.py`, `lichess/sync_service.py` orchestration, and
-  the session close paths;
+* `lichess/sync_service.py` orchestration, and the session close paths;
 * `engine/service.py`, `engine/exploration.py` (executor + timers) and
   `ui/sound_player.py` — decisions recorded in §5;
 * the database execution model (§26 of the brief): `redb` calls are still made
@@ -90,6 +93,7 @@ wx.CallAfter(apply_snapshot) <--publish-- immutable snapshot / event
 | `nvda_integration._run_bounded_teardown` | bounded close of the sound sink and the Lichess platform | untracked daemon thread | tracked worker via `lifecycle.start(..., essential=True)`, so teardown can still start after admission closes and the thread appears in the inventory | joined with the step's own budget | reported by `join_all` if it overruns |
 | Stream/response retirement | close after a blocked reader | ad-hoc daemon threads per close | `streaming.retirement` pool, 4 bounded workers registered with the lifecycle registry and stopped by `retirement.shutdown()` during teardown | `retire()` enqueues only | pool joined within its deadline; busy workers reported |
 | UI watchdog | stall detection | daemon thread | `ui.main_thread_watchdog`, registered with the lifecycle registry | stop event | joined in `terminate()` |
+| `lichess/tournament_watch.py` | arena discovery (tournament index + live-game NDJSON) | a daemon thread per refresh, a daemon thread per stream close | `lichess/async_tournament_watch.AsyncTournamentDiscoveryService`: one runtime task per request with the same request-id/event contract, cache-first index, `cancel_games()` → `submission.cancel()`. The dialog consumes a `TournamentDiscoveryPort` and calls `close()` inline when `nonblocking_close` is true | task cancel | responses closed by their `aclosing` in the owning coroutine; pending requests are cancelled by `close()` |
 
 ### Still to migrate (tracked)
 
@@ -99,7 +103,6 @@ wx.CallAfter(apply_snapshot) <--publish-- immutable snapshot / event
 | `lichess/streams.py::OnlineGameStreamService` | per-game board stream | daemon thread | `lichess/async_streams.AsyncOnlineGameStreamService`: the platform creates it when a runtime and async transport exist, and the dialog falls back to the thread version only without a platform; the six "spawn a thread to call `close()`" sites became one non-blocking close (thread count 14 → 9) | `task.cancel()` | as above |
 | `lichess/broadcast_stream.py::BroadcastRoundStreamService` | official broadcast round PGN stream (the original Escape freeze) | daemon thread + blocking PGN read + retirement of the response close | `lichess/async_streams.AsyncBroadcastRoundStreamService`: one runtime task, `AsyncStreamRunner`, shared `BroadcastPgnFramer`; the plugin uses it whenever a runtime and async transport exist | `task.cancel()` from `close(join_timeout=0)` | cancelled within the runtime deadline; the response closes inside the coroutine |
 | `lichess/spectator_stream.py` | public spectator game stream | daemon thread + blocking read | `lichess/async_streams.AsyncSpectatorStreamService`: the platform creates it when a runtime and async transport exist (`platform.spectator_stream`), and `WatchLiveDialog` injects that factory into the game viewer; the thread service remains as the no-runtime fallback | `task.cancel()` from a non-blocking `close()` | cancelled within the runtime deadline; the response closes inside the coroutine |
-| `lichess/tournament_watch.py` | arena discovery polling | daemon thread + timers | scheduled coroutine with cancellation-aware backoff |
 | `lichess/gateway.py` (4 workers) | request scheduler, rate limiting | threads + lock | `asyncio.Queue`/`Semaphore` scheduler on the runtime |
 | `lichess/sync_service.py` | warm-up and account sync orchestration | callbacks + worker threads | task scopes: public-data scope, account scope |
 | `sessions/broadcast_round.py`, `sessions/spectator.py` | round/spectator lifetime | close-on-thread | activity task scope |
@@ -140,6 +143,8 @@ wx.CallAfter(apply_snapshot) <--publish-- immutable snapshot / event
 | Loop thread exit | n/a | exits with 0 pending tasks |
 | Long-lived ChessBeacon threads in a running NVDA (installed build) | 5 (`ChessBeacon-LichessEvents`, `ChessBeaconApiGateway-0`, `ChessBeaconEngine_0`, `ChessBeaconSounds`, `ChessBeaconUiWatchdog`) | not yet asserted for the migrated build |
 | Account-event stream close | `thread.join(2.0)` after closing the socket from the caller's thread | task cancellation; `close()` returns immediately |
+| Close a quiet Arena tournament-games stream | blocking read until the read timeout; the close itself handed to a second daemon thread | 0.79 ms median through the service (`cancel_games()` → `pending_requests == 0`), and the response closes inside the cancelled coroutine |
+| Arena tournament index refresh | daemon thread per refresh, no cancellation | runtime task: 1.43 ms median end to end over loopback (fetch → published event) |
 | Process exit after runtime shutdown (subprocess) | n/a | exit 0, `clean=True`, 0 survivors, no `Task was destroyed` warning |
 | Process exit after cancelling a silent stream (subprocess) | n/a | exit 0, cancellation < 1 s, 0 survivors |
 | Process exit for a platform lifecycle with warm-up + close (subprocess) | n/a | exit 0, `clean=True`, 0 survivors |
@@ -154,6 +159,8 @@ wx.CallAfter(apply_snapshot) <--publish-- immutable snapshot / event
 | 200 concurrent 5 ms tasks | 16.7 ms wall |
 | Loopback HTTP request (20 requests) | p50 1.6 ms, p95 4.3 ms |
 | Loopback silent-stream cancellation (5 runs) | p50 0.49 ms, max 0.69 ms |
+| Arena index refresh through the discovery service (5 runs) | p50 1.43 ms, max 6.99 ms |
+| Quiet Arena games stream cancelled through the service (5 runs) | p50 0.79 ms, max 1.05 ms, 0 events dropped |
 | Shutdown with 4 live tasks | 1.5 ms, `clean=True`, 0 survivors |
 | Threads before / after the whole run | 1 / 1 (0 runtime threads after) |
 | RSS growth for runtime + HTTPX imports | ~8 MB |

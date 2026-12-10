@@ -64,7 +64,12 @@ from ..lichess.spectator_stream import (
 	SpectatorStreamService,
 )
 from ..lichess.streaming.rate_limit import rate_limit_cooldown
-from ..lichess.tournament_watch import LichessTournamentClient, TournamentDiscoveryService, TournamentGame
+from ..lichess.tournament_watch import (
+	LichessTournamentClient,
+	TournamentDiscoveryPort,
+	TournamentDiscoveryService,
+	TournamentGame,
+)
 from ..offline.persistence import write_pgn_atomically
 from ..policies.capabilities import Capability, GameContext, PolicyAction, PolicyError, PolicyReasonCode
 from ..policies.service import PolicyRequest
@@ -253,6 +258,7 @@ class WatchLiveDialog(wx.Dialog):
 		arena_repository: ArenaRepository | None = None,
 		game_exports: GameExportRepository | None = None,
 		spectator_stream_factory: Callable[[object, str], object] | None = None,
+		tournament_discovery: Callable[[], TournamentDiscoveryPort] | None = None,
 	):
 		super().__init__(parent, title="ChessBeacon — Watch Live", size=(760, 640))
 		self._account_guard = account_guard
@@ -263,8 +269,17 @@ class WatchLiveDialog(wx.Dialog):
 		self._arena_repository = arena_repository
 		self._game_exports = game_exports
 		self._spectator_stream_factory = spectator_stream_factory
-		client = arena_repository.client if arena_repository is not None else LichessTournamentClient(cache=cache)
-		self._service = TournamentDiscoveryService(client)
+		if tournament_discovery is not None:
+			# The composition root knows whether discovery runs as runtime tasks or
+			# on worker threads; the dialog only consumes the port.
+			self._service: TournamentDiscoveryPort = tournament_discovery()
+		else:
+			client = (
+				arena_repository.client
+				if arena_repository is not None
+				else LichessTournamentClient(cache=cache)
+			)
+			self._service = TournamentDiscoveryService(client)
 		self._tournaments = []
 		self._games: list[TournamentGame] = []
 		self._game_ids: list[str] = []
@@ -565,7 +580,17 @@ class WatchLiveDialog(wx.Dialog):
 				self._auto_load_timer.Stop()
 				self._auto_load_timer = None
 			self._timer.Stop()
-			threading.Thread(target=self._service.close, name="ChessBeaconTournamentShutdown", daemon=True).start()
+			service = self._service
+			if service.nonblocking_close:
+				# Cancelling runtime tasks returns immediately; the owning coroutines
+				# close their HTTP responses, so no close thread is needed.
+				service.close()
+			else:
+				threading.Thread(
+					target=service.close,
+					name="ChessBeaconTournamentShutdown",
+					daemon=True,
+				).start()
 
 	def _on_close(self, event: wx.CloseEvent) -> None:
 		self._begin_close()

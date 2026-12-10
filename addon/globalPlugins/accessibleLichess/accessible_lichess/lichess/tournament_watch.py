@@ -5,6 +5,7 @@ import re
 import threading
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
+from typing import Protocol
 from urllib.parse import quote
 
 from ..application.lichess_platform import RequestPriority
@@ -141,6 +142,28 @@ def parse_live_tournament_game(payload: object) -> TournamentGame | None:
 	return TournamentGame(game_id, white, black, variant, speed, rated)
 
 
+class TournamentDiscoveryPort(Protocol):
+	"""What the Watch Live dialog needs from a discovery implementation.
+
+	Both ``TournamentDiscoveryService`` (daemon threads) and
+	``AsyncTournamentDiscoveryService`` (runtime tasks) satisfy this, so the UI
+	never branches on the execution model. ``nonblocking_close`` says whether
+	``close()`` may be called inline on NVDA's UI thread.
+	"""
+
+	nonblocking_close: bool
+
+	def refresh_tournaments(self, *, force_refresh: bool = False) -> int: ...
+
+	def refresh_games(self, tournament_id: str) -> int: ...
+
+	def cancel_games(self) -> None: ...
+
+	def drain_events(self, limit: int = 64) -> tuple[TournamentWatchEvent, ...]: ...
+
+	def close(self) -> None: ...
+
+
 class LichessTournamentClient:
 	"""Public tournament API wrapper. Call methods from worker threads."""
 
@@ -210,6 +233,8 @@ class LichessTournamentClient:
 
 class TournamentDiscoveryService:
 	"""Fetch tournament lists and games away from the UI thread."""
+
+	nonblocking_close = False
 
 	def __init__(self, client: LichessTournamentClient, *, queue_limit: int = 64, join_timeout: float = 2.0):
 		import queue

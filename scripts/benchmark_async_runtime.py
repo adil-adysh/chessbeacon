@@ -7,7 +7,8 @@ Run from the repository root::
 It prints a table and writes ``%TEMP%\\cb_async_benchmark.json``. Everything is
 measured, not estimated: per-submission dispatch latency, task throughput,
 loopback HTTP request latency, cancellation latency of a *silent* stream,
-shutdown duration, thread counts before/after and (when ``psutil`` is available)
+Arena discovery index latency and quiet-game-stream cancellation, shutdown
+duration, thread counts before/after and (when ``psutil`` is available)
 resident-memory growth. The package size is read from the built add-on if one
 exists.
 
@@ -37,13 +38,24 @@ for _path in (str(REPO_ROOT), str(REPO_ROOT / "addon"), str(ADDON_ROOT), str(VEN
 from globalPlugins.accessibleLichess.accessible_lichess.application.runtime import (
 	ApplicationRuntime,
 )
+from globalPlugins.accessibleLichess.accessible_lichess.lichess.async_client import AsyncLichessClient
+from globalPlugins.accessibleLichess.accessible_lichess.lichess.async_tournament_watch import (
+	AsyncLichessTournamentClient,
+	AsyncTournamentDiscoveryService,
+)
 from globalPlugins.accessibleLichess.accessible_lichess.lichess.async_transport import (
 	AsyncLichessTransport,
 )
+from globalPlugins.accessibleLichess.accessible_lichess.lichess.cache import LichessDataCache
 
 RESULT_PATH = Path(os.environ.get("TEMP") or os.environ.get("TMP") or ".") / "cb_async_benchmark.json"
 
 _JSON_BODY = b'{"ok": true}'
+_TOURNAMENT_BODY = (
+	b'{"started": [{"id": "abcd1234", "fullName": "Benchmark Arena", '
+	b'"variant": {"name": "Standard"}, "nbPlayers": 8, '
+	b'"clock": {"limit": 3, "increment": 0}}]}'
+)
 _STREAM_HEAD = (
 	b"HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nTransfer-Encoding: chunked\r\n\r\n"
 )
@@ -71,17 +83,18 @@ async def _serve(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> 
 			if line in (b"\r\n", b"\n", b""):
 				break
 		target = request_line.split(b" ")[1] if b" " in request_line else b"/"
-		if target.startswith(b"/silent"):
+		if target.startswith((b"/silent", b"/api/tournament/")):
 			writer.write(_STREAM_HEAD)
 			await writer.drain()
 			while await reader.read(1024):
 				pass
 			return
+		body = _TOURNAMENT_BODY if target == b"/api/tournament" else _JSON_BODY
 		writer.write(
 			b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
-			+ str(len(_JSON_BODY)).encode()
+			+ str(len(body)).encode()
 			+ b"\r\nConnection: close\r\n\r\n"
-			+ _JSON_BODY
+			+ body
 		)
 		await writer.drain()
 	finally:
@@ -188,6 +201,89 @@ def _throughput_benchmark(runtime: ApplicationRuntime) -> dict[str, object]:
 	return {"tasks": 200, "wall_ms": round((time.perf_counter() - started) * 1000, 2)}
 
 
+async def _wait_until(predicate, timeout: float = 30.0) -> bool:
+	"""Spin the loop until ``predicate`` holds, without timer granularity.
+
+	``asyncio.sleep(0.001)`` on Windows waits for the next default timer tick
+	(~15.6 ms), which would swamp the sub-millisecond latency being measured.
+	``sleep(0)`` yields to ready callbacks only, so the loop stays responsive and
+	the measurement keeps microsecond resolution.
+	"""
+	deadline = time.monotonic() + timeout
+	while time.monotonic() < deadline:
+		if predicate():
+			return True
+		await asyncio.sleep(0)
+	return False
+
+
+def _discovery_benchmark(runtime: ApplicationRuntime, port: int) -> dict[str, object]:
+	"""Measure the Arena discovery service end to end over loopback."""
+	results: dict[str, object] = {}
+	finished = threading.Event()
+
+	async def scenario() -> None:
+		transport = AsyncLichessTransport(base_url=f"http://127.0.0.1:{port}", read_timeout=300.0)
+		service = AsyncTournamentDiscoveryService(
+			AsyncLichessTournamentClient(
+				AsyncLichessClient(transport),
+				cache=LichessDataCache(),
+			),
+			runtime,
+		)
+
+		async def wait_for_event(kind: str, timeout: float = 30.0) -> bool:
+			def seen() -> bool:
+				return any(event.kind == kind for event in service.drain_events())
+
+			return await _wait_until(seen, timeout=timeout)
+
+		try:
+			index_latencies: list[float] = []
+			for _ in range(5):
+				service.drain_events()
+				began = time.perf_counter()
+				# force_refresh keeps every iteration on the network path.
+				service.refresh_tournaments(force_refresh=True)
+				if not await wait_for_event("tournaments_complete"):
+					raise RuntimeError("arena index benchmark did not publish a result")
+				index_latencies.append((time.perf_counter() - began) * 1000)
+			results["arena_index_ms"] = {
+				"count": len(index_latencies),
+				"p50": round(statistics.median(index_latencies), 2),
+				"max": round(max(index_latencies), 2),
+			}
+
+			cancel_latencies: list[float] = []
+			for _ in range(5):
+				service.refresh_games("abcd1234")
+				# Let the stream connect so cancellation is measured against a quiet,
+				# open response rather than against a pending connection.
+				await asyncio.sleep(0.15)
+				if service.pending_requests != 1:
+					raise RuntimeError("the benchmark games request did not stay open")
+				began = time.perf_counter()
+				service.cancel_games()
+				if not await _wait_until(lambda: service.pending_requests == 0, timeout=10):
+					raise RuntimeError("the benchmark games request did not cancel")
+				cancel_latencies.append((time.perf_counter() - began) * 1000)
+			results["arena_games_cancel_ms"] = {
+				"count": len(cancel_latencies),
+				"p50": round(statistics.median(cancel_latencies), 2),
+				"max": round(max(cancel_latencies), 2),
+			}
+			results["arena_events_dropped"] = service.dropped_events
+		finally:
+			service.close()
+			await transport.aclose()
+			finished.set()
+
+	runtime.submit(scenario, name="bench-discovery", owner="benchmark")
+	if not finished.wait(90):
+		raise RuntimeError("discovery benchmark did not finish")
+	return results
+
+
 def _network_benchmark(runtime: ApplicationRuntime, port: int) -> dict[str, object]:
 	results: dict[str, object] = {}
 	finished = threading.Event()
@@ -257,6 +353,7 @@ def run_benchmark() -> dict[str, object]:
 	server = _LoopbackServer().start()
 	try:
 		results.update(_network_benchmark(runtime, server.port))
+		results.update(_discovery_benchmark(runtime, server.port))
 	finally:
 		server.stop()
 

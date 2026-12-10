@@ -22,6 +22,7 @@ from .async_streams import (
 	AsyncOnlineGameStreamService,
 	AsyncSpectatorStreamService,
 )
+from .async_tournament_watch import AsyncLichessTournamentClient, AsyncTournamentDiscoveryService
 from .async_transport import AsyncLichessTransport
 from .auth import LichessOAuth
 from .cache import LichessDataCache
@@ -339,6 +340,26 @@ class LichessPlatform:
 		from .spectator_stream import SpectatorStreamService
 
 		return SpectatorStreamService(LichessSpectator(), session, game_id)
+
+	def tournament_discovery(self):
+		"""Create the Arena discovery service for the Watch Live dialog.
+
+		With a runtime and an asynchronous transport, the tournament index and the
+		live-game NDJSON stream are runtime tasks sharing the platform memory cache;
+		otherwise the thread implementation serves the same dialog contract. The UI
+		never chooses between them.
+		"""
+		if self.runtime is not None and self.async_transport is not None:
+			return AsyncTournamentDiscoveryService(
+				AsyncLichessTournamentClient(
+					AsyncLichessClient(self.async_transport),
+					cache=self.memory_cache,
+				),
+				self.runtime,
+			)
+		from .tournament_watch import TournamentDiscoveryService
+
+		return TournamentDiscoveryService(self.arena.client)
 
 	def close(self) -> None:
 		self.sync_service.close()

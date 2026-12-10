@@ -94,6 +94,41 @@ def test_platform_chooses_the_spectator_stream_implementation():
 		runtime.shutdown(timeout=2.0)
 
 
+def test_platform_chooses_the_tournament_discovery_implementation():
+	from globalPlugins.accessibleLichess.accessible_lichess.lichess.async_tournament_watch import (
+		AsyncTournamentDiscoveryService,
+	)
+	from globalPlugins.accessibleLichess.accessible_lichess.lichess.tournament_watch import (
+		TournamentDiscoveryService,
+	)
+
+	sync_platform = LichessPlatform(db_path=None)
+	try:
+		service = sync_platform.tournament_discovery()
+		assert isinstance(service, TournamentDiscoveryService)
+		# A thread-backed close joins its workers, so the dialog must not call it
+		# inline on the UI thread.
+		assert service.nonblocking_close is False
+		service.close()
+	finally:
+		sync_platform.close()
+
+	runtime = ApplicationRuntime(name="ChessBeaconTournamentDiscoveryTestRuntime")
+	runtime.start()
+	async_platform = LichessPlatform(db_path=None, runtime=runtime)
+	try:
+		service = async_platform.tournament_discovery()
+		assert isinstance(service, AsyncTournamentDiscoveryService)
+		assert service.nonblocking_close is True
+		# The coroutine client shares the platform memory cache, so a list fetched
+		# by either implementation is reused within its freshness window.
+		assert service._client._cache is async_platform.memory_cache
+		service.close()
+	finally:
+		async_platform.close()
+		runtime.shutdown(timeout=2.0)
+
+
 def test_platform_with_a_runtime_owns_the_async_transport_and_event_service():
 	runtime = ApplicationRuntime(name="ChessBeaconPlatformTestRuntime")
 	runtime.start()
