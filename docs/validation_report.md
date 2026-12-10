@@ -21,7 +21,7 @@ on Windows 11 (`feat/redb-persistent-storage`).
 
 | Command | Result |
 | --- | --- |
-| `python -m pytest` | **1699 passed, 6 skipped** (3 skipped are opt-in live network tests) |
+| `python -m pytest` | **1701 passed, 6 skipped** (3 skipped are opt-in live network tests) |
 | `$env:CHESSBEACON_LIVE_LICHESS_TESTS="1"; python -m pytest tests/integration/test_async_lichess_live.py` | **3 passed** against lichess.org over TLS |
 | `python -m ruff check addon/globalPlugins/accessibleLichess tests scripts` | clean |
 | `python -m pyright <new async modules>` | 0 errors, 0 warnings |
@@ -69,7 +69,8 @@ traffic. Those require the installed build.
 | `tests/unit/test_platform_runtime.py` (6) | platform creates the async transport only with a runtime, registers it as a shutdown hook, builds the async event service from the token, and chooses the async tournament-discovery implementation (with the shared memory cache) only when a runtime exists |
 | `tests/unit/test_retirement_pool.py` (6) | pool registration, off-thread close, join on shutdown, dropped work after shutdown, idempotent and bounded shutdown |
 | `tests/integration/test_async_stream_stability.py` (1) | 15 cycles x 3 stream kinds against a loopback server: every close returns the runtime to idle, thread count stays flat, 45 tasks finished, median close-to-idle 14 ms (includes the idle-poll granularity; raw cancellation is 0.5 ms in the transport tests) |
-| `tests/integration/test_interpreter_exit.py` (6) | **subprocess** exit: runtime only, cancelled silent stream, a pending request inside the coroutine gateway scheduler, a platform lifecycle (which owns the scheduler), a `redb` store opened/written/closed, and account-event monitoring connected to a silent stream — every case exit 0, clean, 0 survivors |
+| `tests/integration/test_interpreter_exit.py` (7) | **subprocess** exit: runtime only, cancelled silent stream, a pending request inside the coroutine gateway scheduler, a platform lifecycle (which owns the scheduler), a `redb` store opened/written/closed, account-event monitoring connected to a silent stream, and an active repository synchronization (challenges refresh pending when shutdown begins) — every case exit 0, clean, 0 survivors |
+| `tests/integration/test_repository_sync_stability.py` (1) | 25 consecutive challenges refreshes on a real runtime: every cycle publishes fresh state, `wait_for_idle` succeeds, `active_count()` is 0, the thread count does not grow, the bounded submission history stays under its limit, and the final shutdown is clean with no survivors |
 | `tests/unit/test_architecture_boundaries.py` (19) | import boundaries, event-loop ownership, raw-thread budget ratchet |
 | `tests/unit/test_stream_interrupt.py` (4), `test_main_thread_watchdog.py` (5) | the original freeze and the watchdog regressions |
 | `tests/unit/test_async_gateway.py` (14) | coroutine scheduler: result delivery, single-flight reads (one wire call for two waiters), mutations never deduplicated, priority order with a blocked worker, priority upgrade when a reader joins a queued call, bounded concurrency, fail-fast 429 from a cooldown and from the work, cancelling the last waiter cancels the work while cancelling one waiter does not, bounded queue refusal, cross-thread `close()` cancels in-flight work and refuses new requests, clean runtime shutdown with no surviving task |
@@ -79,7 +80,7 @@ traffic. Those require the installed build.
 | `tests/unit/test_active_games_repository_async.py` (6) | the fair-play reconciliation read on the runtime: an authoritative success publishes the rows and reconciles the protected active-game set, `reconcile_policy=False` leaves policy and marker untouched, a failure marks activity unknown, persists the marker and keeps the rows, a superseded refresh cannot publish or reconcile, `close()` cancels and clears the flag, and a runtime-less repository keeps the executor path |
 | `tests/unit/test_lichess_games.py` (4) | ongoing-games parsing (shared parser), malformed entries rejected, and the coroutine client: scheduled through the gateway with `nb` params and the account partition, never deduplicated |
 | `tests/unit/test_arena_repository_async.py` (7) | the public Arena index on the runtime: a refresh publishes and persists the *current* `ArenaTournament` payload, a restored dataset round-trips through that same shape, an old payload shape restores as empty rather than failing, a failure keeps the rows without a second write, a superseded refresh cannot publish or persist, `close()` cancels, and a runtime-less repository keeps the executor path |
-| Full suite | 1699 passed, 6 skipped |
+| Full suite | 1701 passed, 6 skipped |
 
 ## 5. Runtime evidence inside NVDA
 

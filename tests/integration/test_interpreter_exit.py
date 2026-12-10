@@ -345,6 +345,71 @@ print("RESULT:" + json.dumps({
 """
 
 
+ACTIVE_REPOSITORY_SYNC = """
+import asyncio, json, threading, time
+from types import SimpleNamespace
+from globalPlugins.accessibleLichess.accessible_lichess.application.lichess_platform import (
+    AccountAuthStatus,
+    AccountStateSnapshot,
+)
+from globalPlugins.accessibleLichess.accessible_lichess.application.runtime import ApplicationRuntime
+from globalPlugins.accessibleLichess.accessible_lichess.lichess.repositories import ChallengesRepository
+
+runtime = ApplicationRuntime(name="ExitProbeRuntime")
+runtime.start()
+
+class Account:
+    def __init__(self):
+        self._snapshot = AccountStateSnapshot(
+            status=AccountAuthStatus.VERIFIED,
+            account_id="me",
+            username="me",
+        )
+    def state(self):
+        return self._snapshot
+    @property
+    def account_id(self):
+        return "me"
+    def authenticated_client(self):
+        return SimpleNamespace(token="test-token")
+    def subscribe(self, listener):
+        return lambda: None
+    def subscribe_events(self, listener):
+        return lambda: None
+
+started = threading.Event()
+
+class Api:
+    async def list_challenges(self, *, force_refresh=False):
+        started.set()
+        await asyncio.sleep(30)
+        raise AssertionError("the pending refresh must be cancelled")
+
+repository = ChallengesRepository(
+    Account(),
+    None,
+    executor=lambda work, name: None,
+    dispatch=None,
+    wall_clock=lambda: 0.0,
+    runtime=runtime,
+    async_api_factory=lambda token, account_id: Api(),
+)
+repository.refresh(force=True)
+started.wait(30)
+# Let the refresh reach its await, then exit while it is still in flight.
+time.sleep(0.2)
+report = runtime.shutdown(2.0)
+print("RESULT:" + json.dumps({
+    "started": started.is_set(),
+    "in_flight": repository.snapshot().refresh_in_progress,
+    "clean": report.clean,
+    "loop_exited": report.loop_thread_exited,
+    "survivors": len(report.survivors),
+    "threads": [t.name for t in threading.enumerate()],
+}))
+"""
+
+
 def test_redb_store_process_exits_cleanly(tmp_path):
 	result = _parse_result(_run_child(REDB_STORE, str(tmp_path / "cache.redb")))
 	assert result["backend"] == "redb", result
@@ -377,6 +442,17 @@ def test_account_event_monitoring_process_exits_cleanly():
 	assert result["survivors"] == 0
 	assert all("ExitProbeRuntime" not in name for name in result["threads"]), result["threads"]
 	assert elapsed < 60.0, f"child took {elapsed:.1f}s to exit"
+
+
+def test_an_active_repository_sync_does_not_delay_process_exit():
+	result = _parse_result(_run_child(ACTIVE_REPOSITORY_SYNC))
+	assert result["started"] is True, result
+	# The runtime cancels the in-flight refresh during shutdown, so the process
+	# exits without waiting for the (deliberately endless) request.
+	assert result["clean"] is True, result
+	assert result["loop_exited"] is True
+	assert result["survivors"] == 0
+	assert all("ExitProbeRuntime" not in name for name in result["threads"]), result["threads"]
 
 
 def test_platform_lifecycle_process_exits_cleanly():

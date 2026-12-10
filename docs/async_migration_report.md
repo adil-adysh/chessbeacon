@@ -187,6 +187,7 @@ wx.CallAfter(apply_snapshot) <--publish-- immutable snapshot / event
 | Process exit for a platform lifecycle with warm-up + close (subprocess) | n/a | exit 0, `clean=True`, 0 survivors |
 | Process exit with `redb` storage open/write/close (subprocess) | n/a | exit 0, backend `redb`, record read back, no ChessBeacon thread survives |
 | Process exit with account-event monitoring connected to a silent stream (subprocess) | n/a | exit 0, `clean=True`, state `closed`, 0 survivors |
+| Process exit with an active repository synchronization (subprocess) | n/a | exit 0, `clean=True`, 0 survivors: the in-flight challenges refresh is cancelled by the runtime, not awaited |
 
 ### Measured with `scripts/benchmark_async_runtime.py` (system Python 3.13.17, this machine)
 
