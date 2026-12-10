@@ -86,6 +86,13 @@ def _is_network_unavailable(error: Exception) -> bool:
 	)
 
 
+def _optional_int(value: object) -> int | None:
+	"""Read an optional non-negative integer from a persisted dataset payload."""
+	if value is None or isinstance(value, bool) or not isinstance(value, int) or value < 0:
+		return None
+	return value
+
+
 class _AsyncGamesSource(Protocol):
 	"""Minimal coroutine games API the active-games refresh needs."""
 
@@ -1361,6 +1368,17 @@ class GameExportRepository:
 		self._memory.clear()
 
 
+class _AsyncTournamentSource(Protocol):
+	"""Minimal coroutine arena-index API the repository refresh needs."""
+
+	async def current_tournaments(
+		self,
+		*,
+		force_refresh: bool = False,
+		refresh_generation: int | None = None,
+	) -> tuple[ArenaTournament, ...]: ...
+
+
 class ArenaRepository:
 	"""Shared public repository for Arena tournament index and short-lived game discovery."""
 
@@ -1374,6 +1392,8 @@ class ArenaRepository:
 		dispatch: Callable[[Callable[[], None]], None] | None = None,
 		clock: Callable[[], float] = monotonic,
 		wall_clock: Callable[[], float] | None = None,
+		runtime: ApplicationRuntime | None = None,
+		async_client_factory: Callable[[], _AsyncTournamentSource] | None = None,
 	) -> None:
 		self._store = store
 		self._gateway = gateway
@@ -1381,6 +1401,9 @@ class ArenaRepository:
 		self._executor = executor
 		self._dispatch = dispatch
 		self._wall_clock = wall_clock or (lambda: 0.0)
+		self._runtime = runtime
+		self._async_client_factory = async_client_factory
+		self._submission: Submission | None = None
 		self._policy = DEFAULT_DATASET_POLICIES["arena_tournaments"]
 		self._client = LichessTournamentClient(
 			transport=gateway.transport,
@@ -1407,12 +1430,10 @@ class ArenaRepository:
 				ArenaTournament(
 					id=str(item["id"]),
 					name=str(item["name"]),
-					status=str(item["status"]),
-					variant=str(item["variant"]),
-					rated=bool(item["rated"]),
-					players=int(item["players"]),
-					minutes=int(item["minutes"]),
-					seconds_to_finish=int(item["seconds_to_finish"]) if item.get("seconds_to_finish") is not None else None,
+					variant=str(item["variant"]) if item.get("variant") is not None else None,
+					players=_optional_int(item.get("players")),
+					clock_seconds=_optional_int(item.get("clock_seconds")),
+					increment_seconds=_optional_int(item.get("increment_seconds")),
 				)
 				for item in record.payload
 				if isinstance(item, dict)
@@ -1521,80 +1542,122 @@ class ArenaRepository:
 			)
 			self._publish_locked()
 
-		def work() -> None:
-			tournaments: tuple[ArenaTournament, ...] | None = None
-			error_msg: str | None = None
-			offline = False
-			try:
-				tournaments = self._client.current_tournaments(force_refresh=True)
-			except (LichessAPIError, OSError, TimeoutError, ValueError) as error:
-				error_msg = str(error)
-				offline = _is_network_unavailable(error)
+		if self._runtime is not None and self._async_client_factory is not None:
+			# The completion writes the persistent dataset, so it runs on the default
+			# executor rather than on the loop (see the active-games marker write).
+			self._submission = self._runtime.submit(
+				lambda: self._refresh_async(gen),
+				name="ChessBeaconArenaIndexSync",
+				owner="lichess.repositories",
+			)
+			return
+		self._executor(lambda: self._refresh_inline(gen), "ChessBeaconArenaIndexSync")
 
-			with self._lock:
-				self._refresh_in_flight = False
-				if gen != self._generation:
-					return
-				if tournaments is not None:
-					now = self._wall_clock()
-					rev = self._snapshot.revision + 1
-					self._store.put_dataset(
-						namespace="public",
-						dataset_key="arena_tournaments",
-						dataset_kind=self._policy.dataset_kind,
-						payload=[
-							{
-								"id": t.id,
-								"name": t.name,
-								"status": t.status,
-								"variant": t.variant,
-								"rated": t.rated,
-								"players": t.players,
-								"minutes": t.minutes,
-								"seconds_to_finish": t.seconds_to_finish,
-							}
-							for t in tournaments
-						],
-						revision=rev,
-						ttl_seconds=self._policy.fresh_ttl_seconds,
-						max_retention_seconds=self._policy.max_retention_seconds,
-					)
-					self._snapshot = DataSnapshot(
-						items=tournaments,
-						has_value=True,
-						dataset_identity="arena_tournaments",
-						revision=rev,
-						fetched_at=now,
-						freshness=DataFreshness.FRESH,
-						synchronization_state=SynchronizationState.FRESH,
-						completeness="complete",
-						refresh_in_progress=False,
-						next_refresh_eligible_at=now + self._policy.fresh_ttl_seconds,
-						last_error=None,
-						source="network",
-					)
-				else:
-					self._snapshot = DataSnapshot(
-						items=self._snapshot.items,
-						has_value=self._snapshot.has_value,
-						dataset_identity="arena_tournaments",
-						revision=self._snapshot.revision + 1,
-						fetched_at=self._snapshot.fetched_at,
-						freshness=DataFreshness.STALE if self._snapshot.has_value else DataFreshness.MISSING,
-						synchronization_state=(
-							SynchronizationState.OFFLINE
-							if (offline and self._snapshot.has_value)
-							else SynchronizationState.STALE
-							if self._snapshot.has_value
-							else SynchronizationState.UNAVAILABLE
-						),
-						refresh_in_progress=False,
-						last_error=error_msg,
-						source=self._snapshot.source,
-					)
-				self._publish_locked()
+	def _refresh_inline(self, gen: int) -> None:
+		tournaments: tuple[ArenaTournament, ...] | None = None
+		error_msg: str | None = None
+		offline = False
+		try:
+			tournaments = self._client.current_tournaments(force_refresh=True)
+		except (LichessAPIError, OSError, TimeoutError, ValueError) as error:
+			error_msg = str(error)
+			offline = _is_network_unavailable(error)
+		self._complete_refresh(gen, tournaments, error_msg, offline)
 
-		self._executor(work, "ChessBeaconArenaIndexSync")
+	async def _refresh_async(self, gen: int) -> None:
+		assert self._async_client_factory is not None
+		api = self._async_client_factory()
+		tournaments: tuple[ArenaTournament, ...] | None = None
+		error_msg: str | None = None
+		offline = False
+		try:
+			tournaments = await api.current_tournaments(force_refresh=True)
+		except asyncio.CancelledError:
+			await asyncio.to_thread(self._complete_refresh, gen, None, None, False)
+			raise
+		except (LichessAPIError, OSError, TimeoutError, ValueError) as error:
+			error_msg = str(error)
+			offline = _is_network_unavailable(error)
+		await asyncio.to_thread(self._complete_refresh, gen, tournaments, error_msg, offline)
+
+	def _complete_refresh(
+		self,
+		gen: int,
+		tournaments: tuple[ArenaTournament, ...] | None,
+		error_msg: str | None,
+		offline: bool,
+	) -> None:
+		"""Apply one index refresh under the generation fence.
+
+		Runs on the executor (or on the default executor for the coroutine path)
+		because it writes the persistent dataset.
+		"""
+		with self._lock:
+			self._refresh_in_flight = False
+			if gen != self._generation:
+				return
+			if tournaments is not None:
+				now = self._wall_clock()
+				rev = self._snapshot.revision + 1
+				self._store.put_dataset(
+					namespace="public",
+					dataset_key="arena_tournaments",
+					dataset_kind=self._policy.dataset_kind,
+					payload=[
+						{
+							"id": tournament.id,
+							"name": tournament.name,
+							"variant": tournament.variant,
+							"players": tournament.players,
+							"clock_seconds": tournament.clock_seconds,
+							"increment_seconds": tournament.increment_seconds,
+						}
+						for tournament in tournaments
+					],
+					revision=rev,
+					ttl_seconds=self._policy.fresh_ttl_seconds,
+					max_retention_seconds=self._policy.max_retention_seconds,
+				)
+				self._snapshot = DataSnapshot(
+					items=tournaments,
+					has_value=True,
+					dataset_identity="arena_tournaments",
+					revision=rev,
+					fetched_at=now,
+					freshness=DataFreshness.FRESH,
+					synchronization_state=SynchronizationState.FRESH,
+					completeness="complete",
+					refresh_in_progress=False,
+					next_refresh_eligible_at=now + self._policy.fresh_ttl_seconds,
+					last_error=None,
+					source="network",
+				)
+			else:
+				self._snapshot = DataSnapshot(
+					items=self._snapshot.items,
+					has_value=self._snapshot.has_value,
+					dataset_identity="arena_tournaments",
+					revision=self._snapshot.revision + 1,
+					fetched_at=self._snapshot.fetched_at,
+					freshness=DataFreshness.STALE if self._snapshot.has_value else DataFreshness.MISSING,
+					synchronization_state=(
+						SynchronizationState.OFFLINE
+						if (offline and self._snapshot.has_value)
+						else SynchronizationState.STALE
+						if self._snapshot.has_value
+						else SynchronizationState.UNAVAILABLE
+					),
+					refresh_in_progress=False,
+					last_error=error_msg,
+					source=self._snapshot.source,
+				)
+			self._publish_locked()
+
+	def close(self) -> None:
+		submission = self._submission
+		self._submission = None
+		if submission is not None:
+			submission.cancel()
 
 	def _publish_locked(self) -> None:
 		snap = self._snapshot

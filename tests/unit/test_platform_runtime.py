@@ -138,6 +138,8 @@ def test_platform_chooses_the_challenges_repository_execution_model():
 		assert sync_platform.challenges._async_api_factory is None
 		assert sync_platform.active_games._runtime is None
 		assert sync_platform.active_games._async_api_factory is None
+		assert sync_platform.arena._runtime is None
+		assert sync_platform.arena._async_client_factory is None
 	finally:
 		sync_platform.close()
 
@@ -149,6 +151,8 @@ def test_platform_chooses_the_challenges_repository_execution_model():
 		assert async_platform.challenges._async_api_factory is not None
 		assert async_platform.active_games._runtime is runtime
 		assert async_platform.active_games._async_api_factory is not None
+		assert async_platform.arena._runtime is runtime
+		assert async_platform.arena._async_client_factory is not None
 	finally:
 		async_platform.close()
 		runtime.shutdown(timeout=2.0)

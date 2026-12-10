@@ -239,26 +239,36 @@ class LichessPlatform:
 
 		challenges_async_factory = None
 		games_async_factory = None
+		arena_async_factory = None
 		if self.async_transport is not None and self.async_gateway is not None:
 			transport = self.async_transport
-			gateway = self.async_gateway
+			async_gateway = self.async_gateway
+			memory_cache = self.memory_cache
 
 			def make_challenges(token: str, account_id: str) -> AsyncLichessChallenges:
 				return AsyncLichessChallenges(
 					AsyncAuthenticatedLichessClient(transport, token),
-					gateway=gateway,
+					gateway=async_gateway,
 					account_id=account_id,
 				)
 
 			def make_games(token: str, account_id: str) -> AsyncLichessGames:
 				return AsyncLichessGames(
 					AsyncAuthenticatedLichessClient(transport, token),
-					gateway=gateway,
+					gateway=async_gateway,
 					account_id=account_id,
+				)
+
+			def make_arena() -> AsyncLichessTournamentClient:
+				return AsyncLichessTournamentClient(
+					AsyncLichessClient(transport),
+					cache=memory_cache,
+					gateway=async_gateway,
 				)
 
 			challenges_async_factory = make_challenges
 			games_async_factory = make_games
+			arena_async_factory = make_arena
 
 		self.account_service = LichessAccountService(
 			oauth=oauth,
@@ -315,6 +325,8 @@ class LichessPlatform:
 			dispatch=dispatch,
 			clock=clock,
 			wall_clock=effective_wall_clock,
+			runtime=runtime,
+			async_client_factory=arena_async_factory,
 		)
 		self.broadcasts = BroadcastRepository(
 			self.account_service,
@@ -403,6 +415,7 @@ class LichessPlatform:
 		self.active_games.close()
 		self.challenges.close()
 		self.completed_games.close()
+		self.arena.close()
 		self.account_service.close()
 		if self.async_gateway is not None:
 			self.async_gateway.close()

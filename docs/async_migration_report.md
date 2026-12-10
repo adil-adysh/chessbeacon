@@ -45,6 +45,16 @@ Migrated and verified:
   down with a bounded, reported wait. Fair-play semantics are unchanged: only a
   non-stale authoritative success reconciles, and a failure marks account
   activity unknown before the snapshot is republished;
+* the public Arena index: `ArenaRepository` runs its refresh as a runtime task
+  with `AsyncLichessTournamentClient` (shared memory cache and async gateway), and
+  its completion — which writes the persistent dataset — runs on the default
+  executor so the native store write never blocks the loop. The migration also
+  fixed a latent schema bug: the dataset was persisted with fields
+  (`status`/`rated`/`minutes`/`seconds_to_finish`) that the current
+  `ArenaTournament` model no longer has, so a successful refresh would have
+  raised `AttributeError` and the restore path could never read what refresh
+  wrote. Write and restore now share the current model, and an old payload
+  restores as empty instead of failing;
 * architecture enforcement (one event loop, shrinking raw-thread budget) and
   subprocess interpreter-exit tests.
 
@@ -118,6 +128,7 @@ wx.CallAfter(apply_snapshot) <--publish-- immutable snapshot / event
 | `lichess/tournament_watch.py` | arena discovery (tournament index + live-game NDJSON) | a daemon thread per refresh, a daemon thread per stream close | `lichess/async_tournament_watch.AsyncTournamentDiscoveryService`: one runtime task per request with the same request-id/event contract, cache-first index, `cancel_games()` → `submission.cancel()`. The dialog consumes a `TournamentDiscoveryPort` and calls `close()` inline when `nonblocking_close` is true | task cancel | responses closed by their `aclosing` in the owning coroutine; pending requests are cancelled by `close()` |
 | `lichess/repositories.py::ChallengesRepository` | account challenge list refresh | daemon worker per refresh via `executor` | runtime task via `ChallengesRepository(runtime=..., async_api_factory=...)`; `ChallengesRepository._complete_refresh` is the single completion path for both models, and `close()` cancels the in-flight submission | `submission.cancel()` from `close()`, or account/generation fencing | a cancelled refresh keeps the previous rows, clears `refresh_in_progress` and re-raises |
 | `lichess/repositories.py::ActiveGamesRepository` | authoritative `/api/account/playing` reconciliation | daemon worker per refresh via `executor` | runtime task via `ActiveGamesRepository(runtime=..., async_api_factory=...)`; `_complete_refresh` keeps the policy reconcile, the generation/session fence and the publish in one place, and the protected-marker write is awaited with `asyncio.to_thread` instead of running on the loop | `submission.cancel()` from `close()`, or account/generation fencing | a cancelled refresh keeps the rows and clears `refresh_in_progress`; the marker write is short and bounded by the default executor's shutdown wait |
+| `lichess/repositories.py::ArenaRepository` | public Arena tournament index (persistent) | daemon worker per refresh via `executor` | runtime task via `ArenaRepository(runtime=..., async_client_factory=...)`; the fetch is `AsyncLichessTournamentClient.current_tournaments` on the loop, and the completion (dataset write + snapshot) runs with `asyncio.to_thread` so the native write stays off the loop. The persisted payload now matches `ArenaTournament`, so write and restore agree | `submission.cancel()` from `close()` | a cancelled refresh keeps the rows; the dataset write is short and bounded by the default executor's shutdown wait |
 | `lichess/gateway.py::LichessApiGateway` | finite-request scheduler: priorities, single-flight reads, 429 cooldown | one scheduler thread + `threading.Condition` + per-waiter events | `lichess/async_gateway.AsyncLichessApiGateway`: one supervisor runtime task owning a bounded `asyncio.PriorityQueue` and `max_concurrent_finite` worker coroutines; same metrics, priority upgrade when a reader joins a queued call, fail-fast 429, and cancelling the last waiter cancels the work. Created by `LichessPlatform` with the runtime and registered as a shutdown hook after the HTTP clients, so it stops first. The Arena index is the first caller; the remaining thread-gateway call sites are listed in §0 | task cancel through `close()`/`aclose()` | queued work fails fast; the scheduler task is awaited within the runtime deadline |
 
 ### Still to migrate (tracked)
