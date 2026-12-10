@@ -246,13 +246,13 @@ wx.CallAfter(apply_snapshot) <--publish-- immutable snapshot / event
 | `lichess/streams.py::OnlineGameStreamService` | per-game board stream | daemon thread | `lichess/async_streams.AsyncOnlineGameStreamService`: the platform creates it when a runtime and async transport exist, and the dialog falls back to the thread version only without a platform; the six "spawn a thread to call `close()`" sites became one non-blocking close (thread count 14 → 9) | `task.cancel()` | as above |
 | `lichess/broadcast_stream.py::BroadcastRoundStreamService` | official broadcast round PGN stream (the original Escape freeze) | daemon thread + blocking PGN read + retirement of the response close | `lichess/async_streams.AsyncBroadcastRoundStreamService`: one runtime task, `AsyncStreamRunner`, shared `BroadcastPgnFramer`; the plugin uses it whenever a runtime and async transport exist | `task.cancel()` from `close(join_timeout=0)` | cancelled within the runtime deadline; the response closes inside the coroutine |
 | `lichess/spectator_stream.py` | public spectator game stream | daemon thread + blocking read | `lichess/async_streams.AsyncSpectatorStreamService`: the platform creates it when a runtime and async transport exist (`platform.spectator_stream`), and `WatchLiveDialog` injects that factory into the game viewer; the thread service remains as the no-runtime fallback | `task.cancel()` from a non-blocking `close()` | cancelled within the runtime deadline; the response closes inside the coroutine |
-| `lichess/gateway.py` call sites: `repositories.py`, `account_service.py`, `game_history.py`, `games.py`, `challenges.py`, `broadcasts.py`, `tournament_watch.py` | finite API reads and mutations | synchronous methods executed on executor worker threads calling `LichessApiGateway.execute` | async methods on runtime tasks calling `AsyncLichessApiGateway.execute`; cache-first snapshots and dataset policies stay unchanged. `ChallengesRepository`, `ActiveGamesRepository`, `ArenaRepository`, `CompletedGamesRepository`, `GameExportRepository` and the broadcast index are migrated; the broadcast discovery port, the account service and the sync service follow the same pattern |
+| `lichess/gateway.py` call sites: `repositories.py`, `account_service.py`, `game_history.py`, `games.py`, `challenges.py`, `broadcasts.py`, `tournament_watch.py` | finite API reads and mutations | synchronous methods executed on executor worker threads calling `LichessApiGateway.execute` | async methods on runtime tasks calling `AsyncLichessApiGateway.execute`; cache-first snapshots and dataset policies stay unchanged. Every repository (challenges, active games, Arena, completed games, PGN export, broadcast index) and both account operations (restore, sign-out) are migrated; the broadcast browser's discovery port and the sync-service orchestration follow the same pattern |
 | `lichess/sync_service.py` | warm-up and account sync orchestration | callbacks + worker threads | task scopes: public-data scope, account scope |
 | `sessions/broadcast_round.py`, `sessions/spectator.py` | round/spectator lifetime | close-on-thread | activity task scope |
 | `ui/*` (~20 `threading.Thread` sites) | dialog-local jobs | one thread per job | `runtime.submit` where the work is network/IO; keep synchronous only for short local work |
 | `ui/sound_player.py` | audio scheduling | daemon thread + queue | retained dedicated worker (native audio ownership) |
-| `engine/service.py`, `engine/exploration.py` | UCI I/O, analysis timers | `ThreadPoolExecutor(1)` + `threading.Timer` | decision pending: managed subprocess or retained bounded executor |
-| `lichess/auth.py` callback server | OAuth callback | local HTTP server thread | retained dedicated server; stop on sign-out/shutdown |
+| `engine/service.py`, `engine/exploration.py` | UCI I/O, analysis timers | `ThreadPoolExecutor(1)` + `threading.Timer` | retained: the engine is a subprocess with blocking pipes, and an asyncio rewrite would move a third-party library (`python-chess` ``SimpleEngine``) onto our loop for no responsiveness gain (see §5) |
+| `lichess/auth.py` callback server | OAuth callback | local HTTP server thread | retained by decision (see §5): a synchronous loopback server with a bounded timeout, already off the UI thread |
 
 ## 4. Shutdown guarantees
 
@@ -275,8 +275,24 @@ wx.CallAfter(apply_snapshot) <--publish-- immutable snapshot / event
 * **Credential Manager** — Win32 calls are synchronous by nature; they are short
   and run on a bounded worker, never on the UI thread.
 * **Default executor (`asyncio.to_thread`)** — used by the migrated repository completions for the protected fair-play marker write, the Arena dataset write, the completed-game cursor read / rows+cursor write / game-finish insert (redb is a synchronous native binding), the PGN export's parse+persist step, the broadcast index dataset write, and the coroutine sign-out's two Win32 Credential Manager calls plus its completion; bounded by the runtime's default-executor shutdown and enforced with a per-module budget. See §3 and `docs/async_runtime_architecture.md`.
-* **Not-yet-migrated stream readers** — see §3; they are the remaining source of
-  long-lived blocking threads.
+* **Not-yet-migrated stream readers** — the thread implementations are now
+  no-runtime fallbacks only: in production every stream, the scheduler, every
+  repository and both account operations run on the runtime.
+* **Retained by decision — browser sign-in.** The OAuth flow is a loopback
+  `http.server` with a bounded timeout plus one token POST, already off the UI
+  thread and cancellable through its own cancel event. Rewriting it as an
+  `asyncio` server would add a second implementation of a delicate, working
+  security flow for no responsiveness gain, which §25 of the brief explicitly
+  says not to do. It stays a tracked worker and is stopped by `close()`.
+* **Retained by decision — the engine executor.** The single-thread executor
+  around the `python-chess` engine (a subprocess with blocking pipes) and the
+  exploration timers stay: moving them to `asyncio` subprocesses would put a
+  third-party blocking library on our loop and require re-validating every
+  analysis path, while the thread is bounded, owned and joined at shutdown. The
+  thread-pool budget in `scripts/check_architecture.py` keeps it the only pool.
+* **Retained by decision — audio and the diagnostic watchdog.** Both must not
+  depend on the loop they serve (native playback; deadlock observation), so they
+  stay dedicated workers with explicit ownership and shutdown.
 
 ## 6. Measured behaviour so far
 
@@ -290,8 +306,8 @@ wx.CallAfter(apply_snapshot) <--publish-- immutable snapshot / event
 | Close a quiet Arena tournament-games stream | blocking read until the read timeout; the close itself handed to a second daemon thread | 0.79 ms median through the service (`cancel_games()` → `pending_requests == 0`), and the response closes inside the cancelled coroutine |
 | Arena tournament index refresh | daemon thread per refresh, no cancellation | runtime task: 1.43 ms median end to end over loopback (fetch → published event) |
 | Finite request through the coroutine scheduler (loopback) | one scheduler thread plus a blocking hand-off per request | 1.22 ms median end to end (schedule → HTTP → result); 10 concurrent identical reads collapse to 1 wire request |
-| PGN export through the repository coroutine (loopback) | daemon worker thread per download, no cancellation | 1.9–2.9 ms median from call to validated PGN (download → parse → store write, the last two on the default executor) |
-| Broadcast index refresh to the published snapshot (loopback) | daemon worker per refresh, no cancellation | 1.6–2.6 ms median from `refresh_official_index()` to the settled snapshot, measured through the repository's own subscription |
+| PGN export through the repository coroutine (loopback) | daemon worker thread per download, no cancellation | 1.5–2.9 ms median from call to validated PGN (download → parse → store write, the last two on the default executor) |
+| Broadcast index refresh to the published snapshot (loopback) | daemon worker per refresh, no cancellation | 1.3–2.6 ms median from `refresh_official_index()` to the settled snapshot, measured through the repository's own subscription |
 | Process exit after runtime shutdown (subprocess) | n/a | exit 0, `clean=True`, 0 survivors, no `Task was destroyed` warning |
 | Process exit after cancelling a silent stream (subprocess) | n/a | exit 0, cancellation < 1 s, 0 survivors |
 | Process exit for a platform lifecycle with warm-up + close (subprocess) | n/a | exit 0, `clean=True`, 0 survivors |

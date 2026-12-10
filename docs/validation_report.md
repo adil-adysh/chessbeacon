@@ -47,8 +47,8 @@ on Windows 11 (`feat/redb-persistent-storage`).
 | Arena index refresh through the discovery service | p50 1.45 ms, max 6.65 ms |
 | Quiet Arena games stream cancelled through the service | p50 0.71 ms, max 0.92 ms |
 | Scheduled finite request through the coroutine gateway | p50 1.21 ms, p95 6.56 ms |
-| PGN export through `GameExportRepository.fetch_pgn_async` (download + PGN parse + store write off the loop) | p50 1.9–2.9 ms, max 14 ms |
-| Broadcast index refresh to the published snapshot | p50 1.6–2.6 ms, max 2.7 ms |
+| PGN export through `GameExportRepository.fetch_pgn_async` (download + PGN parse + store write off the loop) | p50 1.5–2.9 ms, max 14 ms |
+| Broadcast index refresh to the published snapshot | p50 1.3–2.6 ms, max 2.7 ms |
 | Ten identical concurrent reads through the gateway | 1 wire request, 9 deduplicated |
 | Shutdown with 4 live tasks | 1.16 ms, clean, 0 survivors |
 | Threads before / after | 1 / 1 |
