@@ -2,6 +2,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from ..application.lichess_platform import RequestPriority
+from .gateway import LichessApiGateway, RequestIdentity
+
 
 @dataclass(frozen=True)
 class OngoingGame:
@@ -17,13 +20,42 @@ class OngoingGame:
 class LichessGames:
 	"""Small authenticated account-game discovery API."""
 
-	def __init__(self, api):
+	def __init__(
+		self,
+		api,
+		*,
+		gateway: LichessApiGateway | None = None,
+		account_id: str | None = None,
+	):
 		self._api = api
+		self._gateway = gateway
+		self._account_id = account_id
 
-	def list_ongoing(self, *, limit: int = 10) -> tuple[OngoingGame, ...]:
+	def list_ongoing(
+		self,
+		*,
+		limit: int = 10,
+		priority: RequestPriority = RequestPriority.RECONCILIATION,
+	) -> tuple[OngoingGame, ...]:
 		if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= 50:
 			raise ValueError("limit must be from 1 to 50 games")
-		data = self._api.get_json(f"/api/account/playing?nb={limit}")
+		path = f"/api/account/playing?nb={limit}"
+		if self._gateway is not None:
+			data = self._gateway.execute(
+				RequestIdentity(
+					method="GET",
+					endpoint="/api/account/playing",
+					params=(("nb", str(limit)),),
+					account_partition=self._account_id or "account",
+					auth_partition="authenticated",
+					semantics="read",
+				),
+				lambda: self._api.get_json(path),
+				priority=priority,
+				deduplicable=False,
+			)
+		else:
+			data = self._api.get_json(path)
 		if not isinstance(data, dict) or not isinstance(data.get("nowPlaying"), list):
 			raise ValueError("Lichess ongoing games response is malformed")
 		games = []

@@ -7,8 +7,10 @@ from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from urllib.parse import quote
 
+from ..application.lichess_platform import RequestPriority
 from .cache import LichessDataCache
 from .client import LichessClient, LichessStream
+from .gateway import LichessApiGateway, RequestIdentity
 from .transport import Transport, urllib_transport
 
 _TOURNAMENT_ID = re.compile(r"^[A-Za-z0-9]{8}$")
@@ -148,9 +150,11 @@ class LichessTournamentClient:
 		transport: Transport = urllib_transport,
 		timeout: float = 10.0,
 		cache: LichessDataCache | None = None,
+		gateway: LichessApiGateway | None = None,
 	):
 		self._client = LichessClient(transport=transport, timeout=timeout)
 		self._cache = cache or LichessDataCache()
+		self._gateway = gateway
 
 	def current_tournaments(
 		self,
@@ -166,7 +170,22 @@ class LichessTournamentClient:
 		if generation is None:
 			generation = self._cache.begin_refresh(cache_key)
 		try:
-			payload = json.loads(self._client.get_text("/api/tournament", accept="application/json"))
+			if self._gateway is not None:
+				raw = self._gateway.execute(
+					RequestIdentity(
+						method="GET",
+						endpoint="/api/tournament",
+						accept="application/json",
+						account_partition="public",
+						auth_partition="public",
+						semantics="read",
+					),
+					lambda: self._client.get_text("/api/tournament", accept="application/json"),
+					priority=RequestPriority.FOREGROUND,
+				)
+			else:
+				raw = self._client.get_text("/api/tournament", accept="application/json")
+			payload = json.loads(raw)
 		except json.JSONDecodeError as error:
 			raise ValueError("Lichess tournament list contains invalid JSON") from error
 		tournaments = parse_active_tournaments(payload)

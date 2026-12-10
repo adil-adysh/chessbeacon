@@ -5,7 +5,9 @@ from time import monotonic
 from typing import Any
 from urllib.parse import quote, urlencode
 
+from ..application.lichess_platform import RequestPriority
 from .cache import LichessDataCache
+from .gateway import LichessApiGateway, RequestIdentity
 
 _REALTIME_LIMITS = {0, 15, 30, 45, 60, 90}
 _DECLINE_REASONS = {
@@ -40,18 +42,44 @@ class ChallengeLists:
 class LichessChallenges:
 	"""Board API challenge operations. Call from a worker, not NVDA UI callbacks."""
 
-	def __init__(self, api, *, clock=monotonic, cache_ttl_seconds: float = 15):
+	def __init__(
+		self,
+		api,
+		*,
+		clock=monotonic,
+		cache_ttl_seconds: float = 15,
+		cache: LichessDataCache | None = None,
+		account_id: str | None = None,
+		gateway: LichessApiGateway | None = None,
+	):
 		self._api = api
-		self._cache = LichessDataCache(capacity=1, clock=clock)
+		self._cache = cache or LichessDataCache(capacity=1, clock=clock)
 		self._cache_ttl_seconds = cache_ttl_seconds
-		self._cache_key = ("account", "challenges")
+		self._account_id = account_id
+		self._gateway = gateway
+		self._cache_key = (
+			("account", account_id, "challenges") if account_id else ("account", "challenges")
+		)
 
 	def list_challenges(self, *, force_refresh: bool = False) -> ChallengeLists:
 		cached = self._cache.get_fresh(self._cache_key)
 		if cached is not None and not force_refresh:
 			return cached.value
 		generation = self._cache.begin_refresh(self._cache_key)
-		data: Any = self._api.get_json("/api/challenge")
+		if self._gateway is not None:
+			data: Any = self._gateway.execute(
+				RequestIdentity(
+					method="GET",
+					endpoint="/api/challenge",
+					account_partition=self._account_id or "account",
+					auth_partition="challenge:read",
+					semantics="read",
+				),
+				lambda: self._api.get_json("/api/challenge"),
+				priority=RequestPriority.FOREGROUND,
+			)
+		else:
+			data = self._api.get_json("/api/challenge")
 		if not isinstance(data, dict):
 			raise ValueError("Lichess challenge list response must be an object")
 		result = ChallengeLists(

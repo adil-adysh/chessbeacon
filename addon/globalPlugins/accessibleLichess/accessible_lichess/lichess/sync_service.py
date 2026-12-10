@@ -1,0 +1,273 @@
+"""Application-level Lichess platform composition, warm-up, and synchronization."""
+
+from __future__ import annotations
+
+import threading
+from collections.abc import Callable
+from pathlib import Path
+from time import monotonic
+
+from ..application.lichess_platform import (
+	AccountAuthStatus,
+	AccountStateSnapshot,
+	PlatformMetricsSnapshot,
+	RequestPriority,
+)
+from ..policies.service import PolicyService
+from .account_service import LichessAccountService
+from .auth import LichessOAuth
+from .cache import LichessDataCache
+from .credentials import WindowsCredentialStore
+from .gateway import LichessApiGateway
+from .persistent_store import PersistentLichessStore
+from .repositories import (
+	ActiveGamesRepository,
+	ArenaRepository,
+	BroadcastRepository,
+	ChallengesRepository,
+	CompletedGamesRepository,
+	GameExportRepository,
+)
+from .streams import AccountConnectionState
+
+
+class LichessSynchronizationService:
+	"""Coordinates startup warm-up, account-verified sync, reconnect reconciliation, and cache clearing."""
+
+	def __init__(
+		self,
+		*,
+		account_service: LichessAccountService,
+		store: PersistentLichessStore,
+		gateway: LichessApiGateway,
+		memory_cache: LichessDataCache,
+		active_games: ActiveGamesRepository,
+		challenges: ChallengesRepository,
+		completed_games: CompletedGamesRepository,
+		game_exports: GameExportRepository,
+		arena: ArenaRepository,
+		broadcasts: BroadcastRepository,
+	) -> None:
+		self._account = account_service
+		self._store = store
+		self._gateway = gateway
+		self._memory = memory_cache
+		self._active_games = active_games
+		self._challenges = challenges
+		self._completed_games = completed_games
+		self._game_exports = game_exports
+		self._arena = arena
+		self._broadcasts = broadcasts
+		self._lock = threading.RLock()
+		self._closed = False
+		self._warmed_up = False
+		self._last_synced_generation: int | None = None
+		self._last_stream_state: AccountConnectionState | None = None
+		self._unsub_account = account_service.subscribe(self._on_account_state)
+		self._unsub_stream = account_service.subscribe_stream_state(self._on_stream_state)
+
+	def warm_up_startup(self) -> None:
+		"""Non-blocking startup warm-up: restore credentials and schedule low-priority public index refresh."""
+		with self._lock:
+			if self._closed or self._warmed_up:
+				return
+			self._warmed_up = True
+		self._account.restore_saved_account_async()
+		if self._account.state().is_verified:
+			self.schedule_account_sync(force=False)
+		# Only refresh official broadcast index in background when missing or expired and not cooling down.
+		index_snap = self._broadcasts.official_index_snapshot()
+		if (
+			not index_snap.has_value or index_snap.freshness.value != "fresh"
+		) and self._gateway.cooldown_remaining_seconds() <= 0:
+			self._broadcasts.refresh_official_index(force=False, priority=RequestPriority.WARMUP)
+
+	def schedule_account_sync(self, *, force: bool = False) -> None:
+		"""Reconcile active games first, then warm up challenges and recent completed games."""
+		if self._closed:
+			return
+		state = self._account.state()
+		if not state.is_verified:
+			return
+		self._active_games.refresh(
+			force=True,
+			priority=RequestPriority.RECONCILIATION,
+			reconcile_policy=True,
+		)
+		self._challenges.refresh(force=force, priority=RequestPriority.WARMUP)
+		self._completed_games.refresh_recent(force=force, priority=RequestPriority.WARMUP)
+
+	def clear_downloaded_data(self, *, include_game_library: bool = False) -> int:
+		"""Clear disposable API cache (and optionally downloaded game history) without relaxing policy."""
+		removed = self._store.clear_downloaded_data(include_game_library=include_game_library)
+		self._memory.clear()
+		self._game_exports.invalidate_memory()
+		self._arena.invalidate_after_clear()
+		self._broadcasts.invalidate_after_clear()
+		if include_game_library:
+			self._completed_games.invalidate()
+		return removed
+
+	def metrics(self) -> PlatformMetricsSnapshot:
+		hits, misses, stale_hits = self._memory.stats()
+		gw = self._gateway.metrics()
+		return PlatformMetricsSnapshot(
+			cache_hits=hits,
+			cache_misses=misses,
+			stale_cache_hits=stale_hits,
+			persistent_restores=(
+				1 if self._broadcasts.official_index_snapshot().source == "persistent" else 0
+			) + (
+				1 if self._completed_games.snapshot().source == "persistent" else 0
+			),
+			network_requests=int(gw["network_requests"]),  # type: ignore[arg-type]
+			deduplicated_requests=int(gw["deduplicated_requests"]),  # type: ignore[arg-type]
+			refresh_operations=0,
+			rate_limit_events=int(gw["rate_limit_events"]),  # type: ignore[arg-type]
+			failed_refreshes=int(gw["failed_requests"]),  # type: ignore[arg-type]
+			background_queue_length=int(gw["background_queue_length"]),  # type: ignore[arg-type]
+			active_subscriptions=1 if self._account.account_events is not None else 0,
+			storage_size_bytes=self._store.storage_size_bytes(),
+			last_request_duration_ms=(
+				float(gw["last_request_duration_ms"])
+				if gw["last_request_duration_ms"] is not None
+				else None
+			),
+		)
+
+	def _on_account_state(self, state: AccountStateSnapshot) -> None:
+		with self._lock:
+			if self._closed:
+				return
+			if state.status is AccountAuthStatus.VERIFIED and state.session_generation != self._last_synced_generation:
+				self._last_synced_generation = state.session_generation
+				should_sync = True
+			else:
+				should_sync = False
+		if should_sync:
+			self.schedule_account_sync(force=False)
+
+	def _on_stream_state(self, stream_state: AccountConnectionState) -> None:
+		with self._lock:
+			if self._closed:
+				return
+			prev = self._last_stream_state
+			self._last_stream_state = stream_state
+		if stream_state is AccountConnectionState.CONNECTED and prev is AccountConnectionState.RECONNECTING:
+			# Connectivity recovered (including clean EOF): reconcile active policy and stale lists.
+			self.schedule_account_sync(force=False)
+
+	def close(self) -> None:
+		with self._lock:
+			if self._closed:
+				return
+			self._closed = True
+		self._unsub_account()
+		self._unsub_stream()
+
+
+class LichessPlatform:
+	"""Application-level composition root owning all shared Lichess services and repositories."""
+
+	def __init__(
+		self,
+		*,
+		db_path: Path | str | None = None,
+		policy_service: PolicyService | None = None,
+		oauth: LichessOAuth | None = None,
+		active_game_guard: WindowsCredentialStore | None = None,
+		gateway: LichessApiGateway | None = None,
+		dispatch: Callable[[Callable[[], None]], None] | None = None,
+		executor: Callable[[Callable[[], None], str], None] | None = None,
+		clock: Callable[[], float] = monotonic,
+		wall_clock: Callable[[], float] | None = None,
+		can_sign_out_check: Callable[[], str | None] | None = None,
+	) -> None:
+		import time
+
+		effective_wall_clock = wall_clock or time.time
+		self.policy_service = policy_service or PolicyService()
+		self.memory_cache = LichessDataCache(capacity=256, clock=clock)
+		self.store = PersistentLichessStore(db_path, wall_clock=effective_wall_clock)
+		self.gateway = gateway or LichessApiGateway(clock=clock)
+		self.account_service = LichessAccountService(
+			oauth=oauth,
+			gateway=self.gateway,
+			store=self.store,
+			policy_service=self.policy_service,
+			active_game_guard=active_game_guard,
+			dispatch=dispatch,
+			executor=executor,
+			clock=clock,
+			wall_clock=effective_wall_clock,
+			can_sign_out_check=can_sign_out_check,
+		)
+		repo_exec = executor or LichessAccountService._default_executor
+		self.active_games = ActiveGamesRepository(
+			self.account_service,
+			self.gateway,
+			executor=repo_exec,
+			dispatch=dispatch,
+			clock=clock,
+			wall_clock=effective_wall_clock,
+		)
+		self.challenges = ChallengesRepository(
+			self.account_service,
+			self.gateway,
+			executor=repo_exec,
+			dispatch=dispatch,
+			wall_clock=effective_wall_clock,
+		)
+		self.completed_games = CompletedGamesRepository(
+			self.account_service,
+			self.store,
+			self.gateway,
+			executor=repo_exec,
+			dispatch=dispatch,
+			wall_clock=effective_wall_clock,
+		)
+		self.game_exports = GameExportRepository(
+			self.account_service,
+			self.store,
+			self.gateway,
+			clock=clock,
+		)
+		self.arena = ArenaRepository(
+			self.store,
+			self.gateway,
+			memory_cache=self.memory_cache,
+			executor=repo_exec,
+			dispatch=dispatch,
+			clock=clock,
+			wall_clock=effective_wall_clock,
+		)
+		self.broadcasts = BroadcastRepository(
+			self.account_service,
+			self.store,
+			self.gateway,
+			memory_cache=self.memory_cache,
+			executor=repo_exec,
+			dispatch=dispatch,
+			wall_clock=effective_wall_clock,
+		)
+		self.sync_service = LichessSynchronizationService(
+			account_service=self.account_service,
+			store=self.store,
+			gateway=self.gateway,
+			memory_cache=self.memory_cache,
+			active_games=self.active_games,
+			challenges=self.challenges,
+			completed_games=self.completed_games,
+			game_exports=self.game_exports,
+			arena=self.arena,
+			broadcasts=self.broadcasts,
+		)
+
+	def close(self) -> None:
+		self.sync_service.close()
+		self.active_games.close()
+		self.challenges.close()
+		self.completed_games.close()
+		self.account_service.close()
+		self.gateway.close()
+		self.store.close()

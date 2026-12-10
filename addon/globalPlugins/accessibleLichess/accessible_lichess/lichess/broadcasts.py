@@ -26,8 +26,10 @@ from ..application.broadcast_models import (
 	parse_broadcast_url,  # noqa: F401 - compatibility re-export
 )
 from ..application.clock_models import ClockHistoryEntry
+from ..application.lichess_platform import RequestPriority
 from .cache import LichessDataCache
 from .client import AuthenticatedLichessClient, LichessClient
+from .gateway import LichessApiGateway, RequestIdentity
 from .spectator import SpectatorPlayer
 from .spectator_stream import SpectatorSnapshot
 
@@ -360,21 +362,66 @@ class LichessBroadcastClient:
 		*,
 		cache: LichessDataCache | None = None,
 		account_id: str | None = None,
+		gateway: LichessApiGateway | None = None,
 	):
 		self._public_client = public_client
 		self._authenticated_client = authenticated_client
 		self._cache = cache or LichessDataCache()
 		self._account_id = account_id
+		self._gateway = gateway
+
+	def _run_read(
+		self,
+		*,
+		endpoint: str,
+		params: tuple[tuple[str, str], ...] = (),
+		accept: str = "application/json",
+		auth_partition: str = "public",
+		work,
+		priority: RequestPriority = RequestPriority.FOREGROUND,
+		cancel_event=None,
+	):
+		if self._gateway is None:
+			return work()
+		account_partition = (
+			self._account_id
+			if auth_partition != "public" and self._account_id
+			else "public"
+		)
+		identity = RequestIdentity(
+			method="GET",
+			endpoint=endpoint,
+			params=params,
+			accept=accept,
+			account_partition=account_partition,
+			auth_partition=auth_partition,
+			semantics="read",
+		)
+		return self._gateway.execute(
+			identity,
+			work,
+			priority=priority,
+			deduplicable=True,
+			cancel_event=cancel_event,
+		)
 
 	def list_official(self, cancel_event, *, force_refresh: bool = False) -> tuple[BroadcastTournament, ...]:
 		cache_key = ("public", "official-broadcasts")
 		cached = self._cache.get_fresh(cache_key)
 		if cached is not None and not force_refresh:
 			return cached.value
-		items = self._public_client.iter_ndjson("/api/broadcast?nb=100", cancel_event)
+		generation = self._cache.begin_refresh(cache_key)
+		items = self._run_read(
+			endpoint="/api/broadcast",
+			params=(("nb", "100"),),
+			accept="application/x-ndjson",
+			auth_partition="public",
+			work=lambda: tuple(self._public_client.iter_ndjson("/api/broadcast?nb=100", cancel_event)),
+			cancel_event=cancel_event,
+		)
 		result = tuple(parse_official_broadcast(item) for item in items)
 		if not cancel_event.is_set():
-			self._cache.put(cache_key, result, ttl_seconds=300)
+			self._cache.put_if_current(cache_key, generation, result, ttl_seconds=300)
 		return result
 
 	def get_tournament(self, tournament_id: str, *, force_refresh: bool = False) -> BroadcastTournament:
@@ -386,8 +433,14 @@ class LichessBroadcastClient:
 		cached = self._cache.get_fresh(cache_key)
 		if cached is not None and not force_refresh:
 			return cached.value
-		result = parse_official_broadcast(client.get_json(f"/api/broadcast/{tournament_id}"))
-		self._cache.put(cache_key, result, ttl_seconds=300)
+		generation = self._cache.begin_refresh(cache_key)
+		payload = self._run_read(
+			endpoint=f"/api/broadcast/{tournament_id}",
+			auth_partition="study:read",
+			work=lambda: client.get_json(f"/api/broadcast/{tournament_id}"),
+		)
+		result = parse_official_broadcast(payload)
+		self._cache.put_if_current(cache_key, generation, result, ttl_seconds=300)
 		return result
 
 	def get_round(self, round_id: str, *, force_refresh: bool = False) -> BroadcastRoundDetails:
@@ -399,9 +452,15 @@ class LichessBroadcastClient:
 		cached = self._cache.get_fresh(cache_key)
 		if cached is not None and not force_refresh:
 			return cached.value
+		generation = self._cache.begin_refresh(cache_key)
 		path = f"/api/broadcast/-/-/{round_id}"
-		result = parse_broadcast_round_details(client.get_json(path))
-		self._cache.put(cache_key, result, ttl_seconds=120)
+		payload = self._run_read(
+			endpoint=path,
+			auth_partition="study:read",
+			work=lambda: client.get_json(path),
+		)
+		result = parse_broadcast_round_details(payload)
+		self._cache.put_if_current(cache_key, generation, result, ttl_seconds=120)
 		return result
 
 	def get_round_pgn(self, round_id: str, *, force_refresh: bool = False) -> tuple[BroadcastGame, ...]:
@@ -413,12 +472,19 @@ class LichessBroadcastClient:
 		cached = self._cache.get_fresh(cache_key)
 		if cached is not None and not force_refresh:
 			return cached.value
+		generation = self._cache.begin_refresh(cache_key)
 		path = f"/api/broadcast/round/{round_id}.pgn?clocks=1"
-		text = client.get_text(path, accept="application/x-chess-pgn")
+		text = self._run_read(
+			endpoint=f"/api/broadcast/round/{round_id}.pgn",
+			params=(("clocks", "1"),),
+			accept="application/x-chess-pgn",
+			auth_partition="study:read",
+			work=lambda: client.get_text(path, accept="application/x-chess-pgn"),
+		)
 		games = tuple(iter_broadcast_pgn_games(text.splitlines()))
 		if text.strip() and not games:
 			raise ValueError("Lichess broadcast round PGN contains no valid games")
-		self._cache.put(cache_key, games, ttl_seconds=120)
+		self._cache.put_if_current(cache_key, generation, games, ttl_seconds=120)
 		return games
 
 	def search(
@@ -446,9 +512,17 @@ class LichessBroadcastClient:
 		cached = self._cache.get_fresh(cache_key)
 		if cached is not None and not force_refresh:
 			return cached.value
+		generation = self._cache.begin_refresh(cache_key)
 		path = "/api/broadcast/search?" + urlencode({"q": normalized_query, "page": page})
-		result = parse_broadcast_search_page(self._authenticated_client.get_json(path), query=normalized_query)
-		self._cache.put(cache_key, result, ttl_seconds=60)
+		client = self._authenticated_client
+		payload = self._run_read(
+			endpoint="/api/broadcast/search",
+			params=(("page", str(page)), ("q", normalized_query)),
+			auth_partition="study:read",
+			work=lambda: client.get_json(path),
+		)
+		result = parse_broadcast_search_page(payload, query=normalized_query)
+		self._cache.put_if_current(cache_key, generation, result, ttl_seconds=60)
 		return result
 
 	def _detail_cache_key(self, kind: str, identity: str) -> tuple[str, ...]:
