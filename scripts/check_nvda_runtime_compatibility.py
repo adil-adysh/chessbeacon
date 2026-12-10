@@ -64,6 +64,26 @@ BASELINE_NVDA_OMITTED_STDLIB: frozenset[str] = frozenset({
 	"zoneinfo",
 })
 
+# Third-party packages NVDA ships inside ``library.zip`` (available to add-ons at runtime).
+BASELINE_NVDA_PROVIDED: frozenset[str] = frozenset({
+	"certifi",
+	"charset_normalizer",
+	"idna",
+	"typing_extensions",
+	"urllib3",
+})
+
+# ``asyncio`` features the asynchronous architecture depends on.
+REQUIRED_ASYNCIO_MODULES: tuple[str, ...] = (
+	"asyncio",
+	"asyncio.runners",
+	"asyncio.taskgroups",
+	"asyncio.timeouts",
+	"asyncio.queues",
+	"asyncio.streams",
+	"asyncio.windows_events",
+)
+
 # Non-Windows runtime DLLs known to be supplied inside NVDA 2026.x's install directory.
 BASELINE_NVDA_RUNTIME_DLLS: frozenset[str] = frozenset({
 	"python3.dll",
@@ -142,12 +162,14 @@ class CompatibilityReport:
 	optional_missing: tuple[ImportRecord, ...]
 	native_extensions: tuple[NativeExtensionReport, ...]
 	addon_issues: tuple[str, ...]
+	asyncio_missing: tuple[str, ...] = ()
 
 	@property
 	def ok(self) -> bool:
 		return (
 			not self.mandatory_missing
 			and not self.addon_issues
+			and not self.asyncio_missing
 			and all(not ext.missing_dlls and ext.machine == 0x8664 for ext in self.native_extensions)
 		)
 
@@ -258,7 +280,15 @@ def inspect_pe_imports(pyd_path: Path) -> tuple[int, tuple[str, ...]]:
 	return machine, tuple(dlls)
 
 
-def _discover_nvda_omitted_stdlib(nvda_dir: Path | None) -> tuple[frozenset[str], set[str], str, str | None]:
+def _discover_nvda_runtime_modules(
+	nvda_dir: Path | None,
+) -> tuple[frozenset[str], frozenset[str], set[str], str]:
+	"""Return (omitted stdlib, provided modules, native DLL names, source description).
+
+	``provided`` is every importable top-level name in the NVDA runtime: bundled
+	``library.zip`` modules (stdlib *and* vendored third-party packages such as
+	``certifi``), native extension modules, and builtins.
+	"""
 	if nvda_dir is not None and (nvda_dir / "library.zip").is_file() and (nvda_dir / "nvda.exe").is_file():
 		with zipfile.ZipFile(nvda_dir / "library.zip") as archive:
 			zip_mods = {name.split("/")[0].removesuffix(".pyc") for name in archive.namelist()}
@@ -267,9 +297,33 @@ def _discover_nvda_omitted_stdlib(nvda_dir: Path | None) -> tuple[frozenset[str]
 		available = zip_mods | pyds | builtins
 		omitted = frozenset(m for m in sys.stdlib_module_names if m not in available)
 		dlls = {path.name.lower() for path in nvda_dir.glob("*.dll")}
-		return omitted, dlls, f"installed NVDA ({nvda_dir})", None
+		return omitted, frozenset(available), dlls, f"installed NVDA ({nvda_dir})"
 	dlls = {name.lower() for name in BASELINE_NVDA_RUNTIME_DLLS}
-	return BASELINE_NVDA_OMITTED_STDLIB, dlls, "baseline NVDA 2026.x manifest", None
+	provided = frozenset(sys.stdlib_module_names) | BASELINE_NVDA_PROVIDED | set(sys.builtin_module_names)
+	provided = provided.difference(BASELINE_NVDA_OMITTED_STDLIB)
+	return BASELINE_NVDA_OMITTED_STDLIB, provided, dlls, "baseline NVDA 2026.x manifest"
+
+
+def check_asyncio_support(nvda_dir: Path | None) -> tuple[str, ...]:
+	"""List required ``asyncio`` modules that the runtime does not actually provide."""
+	if nvda_dir is None or not (nvda_dir / "library.zip").is_file():
+		# The baseline manifest is Python 3.13's stdlib, which contains all of them.
+		return ()
+	with zipfile.ZipFile(nvda_dir / "library.zip") as archive:
+		entries = set(archive.namelist())
+	missing: list[str] = []
+	for module in REQUIRED_ASYNCIO_MODULES:
+		if "." in module:
+			relative = module.replace(".", "/") + ".pyc"
+		else:
+			relative = f"{module}/__init__.pyc"
+		if relative in entries:
+			continue
+		# C-accelerated modules live beside library.zip as ``*.pyd``.
+		if any(module == name for name in (p.split(".")[0] for p in entries)):
+			continue
+		missing.append(module)
+	return tuple(missing)
 
 
 def check_runtime_compatibility(
@@ -278,19 +332,24 @@ def check_runtime_compatibility(
 	nvda_dir: Path | None = _NVDA_DEFAULT_DIR,
 	addon_path: Path | None = None,
 ) -> CompatibilityReport:
-	omitted_stdlib, nvda_dlls, runtime_source, nvda_version = _discover_nvda_omitted_stdlib(nvda_dir)
+	omitted_stdlib, provided_modules, nvda_dlls, runtime_source = _discover_nvda_runtime_modules(nvda_dir)
 	plugin_root = repo_root / "addon/globalPlugins/accessibleLichess"
+	vendor_dir = plugin_root / "vendor"
 	vendor_packages = {
-		p.name
-		for p in (plugin_root / "vendor").iterdir()
-		if p.is_dir() and not p.name.startswith("__")
-	} if (plugin_root / "vendor").is_dir() else set()
-	stdlib = sys.stdlib_module_names
+		p.name for p in vendor_dir.iterdir() if p.is_dir() and not p.name.startswith("__")
+	} if vendor_dir.is_dir() else set()
 
 	mandatory_missing: list[ImportRecord] = []
 	optional_missing: list[ImportRecord] = []
+	vendor_prefix = vendor_dir.relative_to(plugin_root)
 	for py_file in sorted(plugin_root.rglob("*.py")):
 		if "__pycache__" in py_file.parts:
+			continue
+		relative_parts = py_file.relative_to(plugin_root).parts
+		if relative_parts[: len(vendor_prefix.parts)] == vendor_prefix.parts:
+			# Vendored third-party code is pinned and exercised by importing it at
+			# runtime; its optional backends (trio, h2, socksio, pytest) are not
+			# part of ChessBeacon's import graph.
 			continue
 		rel = py_file.relative_to(repo_root).as_posix()
 		for rec in collect_imports(py_file.read_text(encoding="utf-8"), rel):
@@ -299,7 +358,7 @@ def check_runtime_compatibility(
 				mod in omitted_stdlib
 				or (mod in {"redb", "chess"} and mod not in vendor_packages)
 				or (
-					mod not in stdlib
+					mod not in provided_modules
 					and mod not in _NVDA_RUNTIME_MODULES
 					and mod not in vendor_packages
 					and mod not in {"accessible_lichess", "nvda_integration"}
@@ -322,6 +381,7 @@ def check_runtime_compatibility(
 		native_reports.append(NativeExtensionReport(rel, machine, dlls, missing_dlls))
 
 	addon_issues: list[str] = []
+	vendored_async_stack = ("httpx", "httpcore", "h11", "anyio", "sniffio")
 	if addon_path is not None and addon_path.is_file():
 		with zipfile.ZipFile(addon_path) as archive:
 			names = set(archive.namelist())
@@ -333,19 +393,27 @@ def check_runtime_compatibility(
 				addon_issues.append("Built archive is missing globalPlugins/accessibleLichess/vendor/pytz/__init__.py")
 			if "globalPlugins/accessibleLichess/vendor/pytz/zoneinfo/Asia/Kolkata" not in names:
 				addon_issues.append("Built archive is missing bundled pytz timezone data files")
+			for package in vendored_async_stack:
+				entry = f"globalPlugins/accessibleLichess/vendor/{package}/__init__.py"
+				if entry not in names:
+					addon_issues.append(f"Built archive is missing vendored async package: {entry}")
 	elif not any(
 		ext.path.endswith("vendor/redb/redb.pyd") for ext in native_reports
 	):
 		addon_issues.append("Source tree is missing vendored addon/globalPlugins/accessibleLichess/vendor/redb/redb.pyd")
+	for package in vendored_async_stack:
+		if package not in vendor_packages:
+			addon_issues.append(f"Source tree is missing vendored async package: vendor/{package}")
 
 	return CompatibilityReport(
-		nvda_version=nvda_version,
+		nvda_version=None,
 		python_arch="win_amd64 (x86_64)",
 		runtime_source=runtime_source,
 		mandatory_missing=tuple(mandatory_missing),
 		optional_missing=tuple(optional_missing),
 		native_extensions=tuple(native_reports),
 		addon_issues=tuple(addon_issues),
+		asyncio_missing=check_asyncio_support(nvda_dir),
 	)
 
 
@@ -374,6 +442,8 @@ def main(argv: list[str] | None = None) -> int:
 		print(f"  Optional/guarded unavailable import: {rec.path}:{rec.line} -> {rec.module} ({rec.reason})")
 	for rec in report.mandatory_missing:
 		print(f"  MANDATORY MISSING IMPORT: {rec.path}:{rec.line} -> {rec.module}", file=sys.stderr)
+	for module in report.asyncio_missing:
+		print(f"  MISSING ASYNCIO MODULE: {module}", file=sys.stderr)
 	for issue in report.addon_issues:
 		print(f"  PACKAGE ISSUE: {issue}", file=sys.stderr)
 	if not report.ok:
