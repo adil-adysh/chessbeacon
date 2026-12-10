@@ -37,7 +37,7 @@ from .credentials import WindowsCredentialStore
 from .game_history import AsyncLichessGameExport, AsyncLichessGameHistory
 from .games import AsyncLichessGames
 from .gateway import LichessApiGateway
-from .persistent_store import PersistentLichessStore
+from .persistent_store import PersistentLichessStore, StorageNotReadyError, StorageReadiness
 from .repositories import (
 	ActiveGamesRepository,
 	ArenaRepository,
@@ -46,6 +46,7 @@ from .repositories import (
 	CompletedGamesRepository,
 	GameExportRepository,
 )
+from .streaming.rate_limit import RateLimitAuthority
 from .streams import AccountConnectionState
 
 log = logging.getLogger(__name__)
@@ -79,10 +80,14 @@ class LichessSynchronizationService:
 		runtime: ApplicationRuntime | None = None,
 		dispatch: Callable[[Callable[[], None]], None] | None = None,
 		blocking: BlockingContexts = EMPTY_CONTEXTS,
+		async_gateway: AsyncLichessApiGateway | None = None,
+		rate_limit_authority: RateLimitAuthority | None = None,
 	) -> None:
 		self._account = account_service
 		self._store = store
 		self._gateway = gateway
+		self._async_gateway = async_gateway
+		self._rate_limit_authority = rate_limit_authority
 		self._memory = memory_cache
 		self._active_games = active_games
 		self._challenges = challenges
@@ -111,10 +116,15 @@ class LichessSynchronizationService:
 		if self._account.state().is_verified:
 			self.schedule_account_sync(force=False)
 		# Only refresh official broadcast index in background when missing or expired and not cooling down.
+		cooldown = (
+			self._rate_limit_authority.cooldown_remaining_seconds()
+			if self._rate_limit_authority is not None
+			else self._gateway.cooldown_remaining_seconds()
+		)
 		index_snap = self._broadcasts.official_index_snapshot()
 		if (
 			not index_snap.has_value or index_snap.freshness.value != "fresh"
-		) and self._gateway.cooldown_remaining_seconds() <= 0:
+		) and cooldown <= 0:
 			self._broadcasts.refresh_official_index(force=False, priority=RequestPriority.WARMUP)
 
 	def schedule_account_sync(self, *, force: bool = False) -> None:
@@ -193,6 +203,16 @@ class LichessSynchronizationService:
 	def metrics(self) -> PlatformMetricsSnapshot:
 		hits, misses, stale_hits = self._memory.stats()
 		gw = self._gateway.metrics()
+		async_gw = self._async_gateway.metrics() if self._async_gateway is not None else None
+		authority_metrics = (
+			self._rate_limit_authority.metrics_snapshot()
+			if self._rate_limit_authority is not None
+			else None
+		)
+		net_source = authority_metrics or async_gw or gw
+		bg_queue = int(gw.get("background_queue_length", 0))  # type: ignore[arg-type]
+		if async_gw is not None:
+			bg_queue += int(async_gw.get("background_queue_length", 0))  # type: ignore[arg-type]
 		return PlatformMetricsSnapshot(
 			cache_hits=hits,
 			cache_misses=misses,
@@ -202,15 +222,15 @@ class LichessSynchronizationService:
 			) + (
 				1 if self._completed_games.snapshot().source == "persistent" else 0
 			),
-			network_requests=int(gw["network_requests"]),  # type: ignore[arg-type]
-			deduplicated_requests=int(gw["deduplicated_requests"]),  # type: ignore[arg-type]
+			network_requests=int(net_source["network_requests"]),  # type: ignore[arg-type]
+			deduplicated_requests=int(net_source["deduplicated_requests"]),  # type: ignore[arg-type]
 			refresh_operations=0,
-			rate_limit_events=int(gw["rate_limit_events"]),  # type: ignore[arg-type]
-			failed_refreshes=int(gw["failed_requests"]),  # type: ignore[arg-type]
-			background_queue_length=int(gw["background_queue_length"]),  # type: ignore[arg-type]
+			rate_limit_events=int(net_source["rate_limit_events"]),  # type: ignore[arg-type]
+			failed_refreshes=int(net_source["failed_requests"]),  # type: ignore[arg-type]
+			background_queue_length=bg_queue,
 			active_subscriptions=1 if self._account.account_events is not None else 0,
 			storage_size_bytes=self._store.storage_size_bytes(),
-			last_request_duration_ms=_last_request_duration(gw.get("last_request_duration_ms")),
+			last_request_duration_ms=_last_request_duration(net_source.get("last_request_duration_ms")),
 			storage_backend=self._store.backend_kind,
 			storage_degraded_reason=self._store.degraded_reason,
 		)
@@ -263,23 +283,43 @@ class LichessPlatform:
 		wall_clock: Callable[[], float] | None = None,
 		can_sign_out_check: Callable[[], str | None] | None = None,
 		runtime: ApplicationRuntime | None = None,
+		defer_store_open: bool = False,
+		rate_limit_authority: RateLimitAuthority | None = None,
 	) -> None:
 		import time
 
 		effective_wall_clock = wall_clock or time.time
 		self.policy_service = policy_service or PolicyService()
 		self.memory_cache = LichessDataCache(capacity=256, clock=clock)
-		self.store = PersistentLichessStore(db_path, wall_clock=effective_wall_clock)
-		self.gateway = gateway or LichessApiGateway(clock=clock)
+		self.rate_limit_authority = rate_limit_authority or (
+			getattr(gateway, "rate_limit_authority", None) if gateway is not None else None
+		) or RateLimitAuthority(clock=clock)
+		self.store = PersistentLichessStore(
+			db_path,
+			wall_clock=effective_wall_clock,
+			defer_open=defer_store_open,
+		)
+		self.gateway = gateway or LichessApiGateway(
+			clock=clock,
+			rate_limit_authority=self.rate_limit_authority,
+			lazy_workers=(runtime is not None),
+		)
 		self.runtime = runtime
+		self._defer_store_open = defer_store_open
+		self._init_lock = threading.Lock()
+		self._init_started = not defer_store_open
+		self._init_completed = not defer_store_open
+		self._readiness_listeners: list[Callable[[StorageReadiness], None]] = []
 		# Synchronous execution contexts: one owned thread for the persistent store
 		# and one for the Windows credential guard, created through the runtime so
 		# they are registered as shutdown hooks *first* and therefore retired last.
 		# Nothing here runs native work on NVDA's thread or on the event loop.
 		self.blocking = EMPTY_CONTEXTS
 		if runtime is not None:
+			database_worker = runtime.blocking_worker("ChessBeacon database", capacity=8)
+			database_worker.set_on_close(self._close_store_on_owner)
 			self.blocking = BlockingContexts(
-				database=runtime.blocking_worker("ChessBeacon database", capacity=8),
+				database=database_worker,
 				credentials=runtime.blocking_worker("ChessBeacon credentials", capacity=4),
 			)
 		# The asynchronous transport exists only when an application runtime does:
@@ -294,7 +334,10 @@ class LichessPlatform:
 			runtime.add_shutdown_hook("lichess-http-clients", transport.aclose)
 			# Shutdown hooks run in reverse order, so the scheduler stops (and
 			# cancels its requests) before the clients it uses are closed.
-			self.async_gateway = AsyncLichessApiGateway(runtime)
+			self.async_gateway = AsyncLichessApiGateway(
+				runtime,
+				rate_limit_authority=self.rate_limit_authority,
+			)
 			self.async_gateway.start()
 			runtime.add_shutdown_hook("lichess-async-gateway", self.async_gateway.aclose)
 
@@ -304,6 +347,7 @@ class LichessPlatform:
 					runtime,
 					on_publish=on_event,
 					on_state_change=on_state,
+					rate_limit_authority=self.rate_limit_authority,
 				)
 
 			account_events_factory = _make_account_events
@@ -413,6 +457,7 @@ class LichessPlatform:
 			async_logout_factory=logout_async_factory,
 			async_validation_factory=validation_async_factory,
 			blocking=self.blocking,
+			defer_init=defer_store_open,
 		)
 		repo_exec = executor or LichessAccountService._default_executor
 		self.active_games = ActiveGamesRepository(
@@ -446,6 +491,7 @@ class LichessPlatform:
 			runtime=runtime,
 			blocking=self.blocking,
 			async_history_factory=history_async_factory,
+			defer_restore=defer_store_open,
 		)
 		self.game_exports = GameExportRepository(
 			self.account_service,
@@ -467,6 +513,7 @@ class LichessPlatform:
 			runtime=runtime,
 			blocking=self.blocking,
 			async_client_factory=arena_async_factory,
+			defer_restore=defer_store_open,
 		)
 		self.broadcasts = BroadcastRepository(
 			self.account_service,
@@ -479,6 +526,7 @@ class LichessPlatform:
 			runtime=runtime,
 			blocking=self.blocking,
 			async_index_factory=broadcast_index_async_factory,
+			defer_restore=defer_store_open,
 		)
 		self.sync_service = LichessSynchronizationService(
 			account_service=self.account_service,
@@ -494,6 +542,91 @@ class LichessPlatform:
 			runtime=runtime,
 			dispatch=dispatch,
 			blocking=self.blocking,
+			async_gateway=self.async_gateway,
+			rate_limit_authority=self.rate_limit_authority,
+		)
+
+	def storage_readiness(self) -> StorageReadiness:
+		return self.store.readiness
+
+	def subscribe_storage_readiness(self, listener: Callable[[StorageReadiness], None]) -> Callable[[], None]:
+		with self._init_lock:
+			self._readiness_listeners.append(listener)
+			current = self.store.readiness
+
+		def unsubscribe() -> None:
+			with self._init_lock:
+				try:
+					self._readiness_listeners.remove(listener)
+				except ValueError:
+					pass
+
+		listener(current)
+		return unsubscribe
+
+	def _emit_storage_readiness(self, readiness: StorageReadiness) -> None:
+		with self._init_lock:
+			listeners = list(self._readiness_listeners)
+		for listener in listeners:
+			try:
+				listener(readiness)
+			except Exception:
+				log.exception("ChessBeacon: storage readiness listener failed")
+
+	async def initialize_async(self) -> StorageReadiness:
+		"""Initialize persistent storage on the DB worker and restore projections asynchronously."""
+		with self._init_lock:
+			if self._init_completed:
+				return self.store.readiness
+			self._init_started = True
+		self._emit_storage_readiness(self.store.readiness)
+		try:
+			readiness = await self.blocking.run_database(self.store.initialize)
+		except asyncio.CancelledError:
+			raise
+		except StorageNotReadyError:
+			readiness = self.store.readiness
+		except Exception:
+			log.exception("ChessBeacon: asynchronous persistent store initialization failed")
+			readiness = self.store.readiness
+		self._emit_storage_readiness(readiness)
+		for restore_fn in (
+			getattr(self.completed_games, "restore_from_store_async", None),
+			getattr(self.arena, "restore_from_store_async", None),
+			getattr(self.broadcasts, "restore_from_store_async", None),
+		):
+			if callable(restore_fn):
+				try:
+					await restore_fn()
+				except asyncio.CancelledError:
+					raise
+				except Exception:
+					log.exception("ChessBeacon: deferred repository restore failed")
+		init_account = getattr(self.account_service, "initialize_async", None)
+		if callable(init_account):
+			try:
+				await init_account()
+			except asyncio.CancelledError:
+				raise
+			except Exception:
+				log.exception("ChessBeacon: deferred account initialization failed")
+		with self._init_lock:
+			self._init_completed = True
+		self.sync_service.warm_up_startup()
+		return readiness
+
+	def start_background_initialization(self) -> Submission | None:
+		"""Schedule asynchronous platform initialization without blocking the UI thread."""
+		if self.runtime is None:
+			return None
+		with self._init_lock:
+			if self._init_completed:
+				return None
+			self._init_started = True
+		return self.runtime.submit_quietly(
+			self.initialize_async,
+			name="ChessBeaconPlatformInitialize",
+			owner="lichess.sync_service",
 		)
 
 	def async_broadcast_discovery(
@@ -538,6 +671,7 @@ class LichessPlatform:
 					session,
 					game_id,
 					self.runtime,
+					rate_limit_authority=self.rate_limit_authority,
 				)
 		from .streams import OnlineGameStreamService
 
@@ -555,6 +689,7 @@ class LichessPlatform:
 				session,
 				game_id,
 				self.runtime,
+				rate_limit_authority=self.rate_limit_authority,
 			)
 		from .spectator import LichessSpectator
 		from .spectator_stream import SpectatorStreamService
@@ -607,18 +742,25 @@ class LichessPlatform:
 			# owned loop, so the store can close with the platform.
 			self.store.close()
 
-	def close_store(self) -> None:
-		"""Close the persistent store; call after the runtime has stopped.
+	def _close_store_on_owner(self) -> None:
+		"""Close the persistent store physically on the database worker thread."""
+		if not self.store.is_closed:
+			self.store.close()
 
-		The database worker is closed by a runtime shutdown hook, so by the time
-		this runs no thread can be inside a redb transaction. The check below
-		turns that ordering into an observation: if a native call is somehow
-		still in flight, the log records it instead of the store being closed
-		underneath it silently.
+	def close_store(self) -> bool:
+		"""Close the persistent store safely after verifying no database worker survives.
+
+		When the runtime's database worker ran its on-close hook cleanly, the
+		store is already closed and this call is an idempotent no-op. If the
+		database worker survived shutdown, closing the store underneath it is
+		refused so native handles are never destroyed while active.
 		"""
 		database = self.blocking.database
-		if database is not None and not getattr(database, "closed", True):
+		if database is not None and not database.closed:
 			log.warning(
-				"ChessBeacon: closing the persistent store while its database worker is alive"
+				"ChessBeacon: refusing to close persistent store while database worker remains active"
 			)
-		self.store.close()
+			return False
+		if not self.store.is_closed:
+			self.store.close()
+		return True

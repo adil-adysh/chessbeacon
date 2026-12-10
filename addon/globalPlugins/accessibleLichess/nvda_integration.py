@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 from collections.abc import Callable
 from pathlib import Path
+from time import monotonic
 
 import globalPluginHandler
 import gui
@@ -30,6 +31,7 @@ from .accessible_lichess.lichess.async_client import AsyncAuthenticatedLichessCl
 from .accessible_lichess.lichess.async_streams import AsyncBroadcastRoundStreamService
 from .accessible_lichess.lichess.broadcast_stream import BroadcastRoundStreamService
 from .accessible_lichess.lichess.credentials import WindowsCredentialStore
+from .accessible_lichess.lichess.persistent_store import StorageReadiness
 from .accessible_lichess.lichess.streaming import retirement
 from .accessible_lichess.lichess.sync_service import LichessPlatform
 from .accessible_lichess.policies.capabilities import PolicyError
@@ -109,39 +111,52 @@ def _persistent_cache_db_path() -> Path | None:
 	return Path(base) / "ChessBeacon" / "lichess_cache.redb"
 
 
-def _close_quietly(name: str, close: Callable[[], None]) -> None:
-	"""Run one teardown step and contain its failure."""
-	try:
-		close()
-	except Exception:
-		log.exception("Could not close %s during add-on termination", name)
+_TOTAL_SHUTDOWN_BUDGET_SECONDS = 3.0
 
 
-def _run_bounded_teardown(name: str, close: Callable[[], None], budget_seconds: float = 2.0) -> None:
-	"""Run one teardown step and wait a bounded budget for it to finish.
+def _remaining_budget(deadline: float, *, cap: float | None = None) -> float:
+	remaining = max(0.0, deadline - monotonic())
+	if cap is not None:
+		return min(remaining, cap)
+	return remaining
 
-	The wait matters: if a daemon worker is still inside the native storage
-	module while Python finalizes, the process can abort after NVDA has already
-	logged its exit. Waiting here means the store is closed before finalization.
+
+def _run_bounded_teardown(name: str, close: Callable[[], object], budget_seconds: float = 2.0) -> bool:
+	"""Run one teardown step and wait at most ``budget_seconds`` for it to finish.
+
+	Returns ``True`` only when teardown ran to completion inside the budget.
 	"""
+	if budget_seconds <= 0.0:
+		log.warning("ChessBeacon shutdown: no remaining budget for %s", name)
+		return False
+	finished_cleanly = False
+
+	def _runner() -> None:
+		nonlocal finished_cleanly
+		try:
+			close()
+			finished_cleanly = True
+		except Exception:
+			log.exception("Could not close %s during add-on termination", name)
+
 	try:
 		thread = lifecycle.start(
-			lambda: _close_quietly(name, close),
+			_runner,
 			name=f"ChessBeaconTeardown-{name}",
 			owner="nvda.terminate",
 			essential=True,
 		)
 	except lifecycle.LifecycleClosed:
-		# Admission is already closed for every kind of work, including cleanup:
-		# the application lifecycle will not accept this thread at all.
 		log.warning("ChessBeacon shutdown: %s teardown could not start; lifecycle closed", name)
-		return
+		return False
 	except Exception:
 		log.exception("Could not start teardown for %s", name)
-		return
+		return False
 	thread.join(timeout=budget_seconds)
 	if thread.is_alive():
-		log.warning("ChessBeacon shutdown: %s did not finish within %.1f seconds", name, budget_seconds)
+		log.warning("ChessBeacon shutdown: %s did not finish within %.2f seconds", name, budget_seconds)
+		return False
+	return finished_cleanly
 
 
 def _destroy_window_quietly(window) -> None:
@@ -222,6 +237,9 @@ class _BroadcastAccountPortAdapter:
 	def disconnect_account(self) -> None:
 		self._account.sign_out()
 
+	def subscribe(self, listener: Callable[[], None]) -> Callable[[], None]:
+		return self._account.subscribe(lambda _snapshot: listener())
+
 
 class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 	"""Register the ChessBeacon main menu and own shared application services."""
@@ -249,27 +267,25 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		self._sound_feedback = SoundFeedbackService(SoundCoordinator(self._sound_sink), self._sound_preferences)
 		self._diagnostics = LoggingDiagnosticSink()
 		self._account_policy_service: PolicyService | None = None
+		self._policy_initial_unknown_rev: int | None = None
+		self._policy_marker_loaded = False
 		self._engine_settings: EngineSettingsStore | None = None
 		self._analysis_job_manager = None
 		self._spectator_guard: ChessController | None = None
 		self._platform: LichessPlatform | None = None
 		self._menu_account_unsubscribe = None
+		self._storage_readiness_unsub = None
+		self._runtime_readiness_unsub = None
 		self._coordinator: ApplicationCoordinator | None = None
 		self._terminated = False
 		self._runtime = runtime_module.runtime()
 		self._lifecycle_generation = 1
 		self._runtime_generation = 1
 		try:
-			# Runtime diagnostics go through the same privacy-minimised sink as the
-			# rest of the application, so a task failure or a degraded shutdown is
-			# visible in the log with its category, never with credentials.
 			self._runtime.set_diagnostic_sink(self._diagnostics)
-			# One owned event loop for all ChessBeacon background work. An add-on
-			# reload re-arms the same process-wide runtime instead of starting a
-			# second loop, and a new application generation keeps old worker
-			# records visible to shutdown diagnostics.
+			self._runtime_readiness_unsub = self._runtime.subscribe_readiness(self._on_runtime_readiness)
 			self._lifecycle_generation = lifecycle.begin_application_generation()
-			self._runtime.start()
+			self._runtime.start(wait=False)
 			self._runtime_generation = self._runtime.begin_generation()
 			log.info(
 				"ChessBeacon startup: lifecycle_generation=%d runtime_generation=%d %s",
@@ -287,6 +303,10 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			wx.CallAfter(self._warmup_platform_on_idle)
 		except RuntimeError:
 			pass
+
+	def _on_runtime_readiness(self, snap) -> None:
+		if snap.phase.value == "failed" and not self._terminated:
+			log.error("ChessBeacon runtime failed to start: %s", snap.error or "unknown error")
 
 	def _schedule_ui_heartbeat(self) -> None:
 		"""Prove on a wx timer that the UI thread still dispatches work."""
@@ -332,32 +352,77 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			return "Finish or resign from the active game before signing out."
 		return None
 
+	async def _load_policy_marker_async(
+		self,
+		platform: LichessPlatform,
+		policy: PolicyService,
+		expected_rev: int | None,
+	) -> None:
+		"""Load the Windows Credential Manager active-game marker off NVDA's UI thread."""
+		try:
+			stored = await platform.blocking.run_credential(
+				WindowsCredentialStore("ChessBeacon/Lichess/ActiveGame").load
+			)
+			activity = decode_protected_account_marker(stored)
+		except (OSError, ValueError):
+			policy.mark_account_activity_unknown()
+			return
+		if activity.relevant:
+			policy.restore_active_games(activity.active_game_ids)
+		elif expected_rev is not None:
+			policy.restore_never_connected_if_unchanged(expected_rev)
+
+	def _on_storage_readiness(self, readiness: StorageReadiness) -> None:
+		platform = self._platform
+		if platform is None or self._terminated:
+			return
+		if readiness in {StorageReadiness.READY, StorageReadiness.DEGRADED_TO_MEMORY, StorageReadiness.FAILED}:
+			log.info(
+				"ChessBeacon persistent storage status=%s backend=%s degraded=%s",
+				readiness.value,
+				platform.store.backend_kind,
+				platform.store.degraded_reason is not None,
+			)
+		if (
+			readiness is StorageReadiness.DEGRADED_TO_MEMORY
+			and platform.store.degraded_reason is not None
+			and not getattr(self, "_cache_degraded_announced", False)
+		):
+			self._cache_degraded_announced = True
+			log.warning("ChessBeacon cache degraded to memory: %s", platform.store.degraded_reason)
+			try:
+				wx.CallAfter(
+					self._announce_application,
+					"Local cache is unavailable. ChessBeacon will continue without saved online data.",
+				)
+			except RuntimeError:
+				pass
+
 	def _ensure_platform(self) -> LichessPlatform:
 		if self._platform is None:
 			db_path = _persistent_cache_db_path()
+			policy = self._account_policy()
 			self._platform = LichessPlatform(
 				db_path=db_path,
-				policy_service=self._account_policy(),
+				policy_service=policy,
 				dispatch=lambda callback: wx.CallAfter(callback),
 				can_sign_out_check=self._can_sign_out_message,
 				runtime=self._runtime,
+				defer_store_open=True,
 			)
-			log.info(
-				"ChessBeacon persistent storage initialized: backend=%s degraded=%s path=%s",
-				self._platform.store.backend_kind,
-				self._platform.store.degraded_reason is not None,
-				str(db_path),
+			self._storage_readiness_unsub = self._platform.subscribe_storage_readiness(
+				self._on_storage_readiness
 			)
-			if (
-				self._platform.store.degraded_reason is not None
-				and not getattr(self, "_cache_degraded_announced", False)
-			):
-				self._cache_degraded_announced = True
-				log.warning("ChessBeacon cache degraded to memory: %s", self._platform.store.degraded_reason)
-				self._announce_application(
-					"Local cache is unavailable. ChessBeacon will continue without saved online data."
+			if not self._policy_marker_loaded:
+				self._policy_marker_loaded = True
+				expected_rev = self._policy_initial_unknown_rev
+				platform = self._platform
+				self._runtime.submit_quietly(
+					lambda: self._load_policy_marker_async(platform, policy, expected_rev),
+					name="ChessBeaconPolicyMarkerLoad",
+					owner="nvda.startup",
 				)
-			self._platform.sync_service.warm_up_startup()
+			self._platform.start_background_initialization()
 		return self._platform
 
 	@script(description="Open the ChessBeacon main menu", gesture="kb:NVDA+alt+c")
@@ -440,14 +505,9 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 	def _account_policy(self) -> PolicyService:
 		if self._account_policy_service is None:
 			policy = PolicyService(diagnostic_sink=self._diagnostics)
-			try:
-				stored = WindowsCredentialStore("ChessBeacon/Lichess/ActiveGame").load()
-				activity = decode_protected_account_marker(stored)
-			except (OSError, ValueError):
-				policy.mark_account_activity_unknown()
-			else:
-				if activity.relevant:
-					policy.restore_active_games(activity.active_game_ids)
+			# Conservative placeholder until the credential worker reads any persisted active-game marker.
+			policy.mark_account_activity_unknown()
+			self._policy_initial_unknown_rev = policy.revision
 			self._account_policy_service = policy
 		return self._account_policy_service
 
@@ -500,13 +560,8 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 				dispatch=lambda callback: wx.CallAfter(callback),
 			)
 
-			def open_game_for_review(_game_id: str, pgn_text: str) -> None:
+			def _open_parsed_review(review: PGNReview) -> None:
 				nonlocal opened_review
-				try:
-					review = PGNReview.from_text(pgn_text)
-				except ValueError as error:
-					self._announce_application(f"Could not parse game PGN: {error}")
-					return
 				if not self._show_workspace(Activity.REVIEW_ANALYZE, setup_new_game=False):
 					return
 				if self._review_dialog is not None:
@@ -521,11 +576,23 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 					self._review_dialog.focus_selected_square()
 					opened_review = True
 
+			def open_game_for_review(_game_id: str, pgn_text: str) -> None:
+				try:
+					review = PGNReview.from_text(pgn_text)
+				except ValueError as error:
+					self._announce_application(f"Could not parse game PGN: {error}")
+					return
+				_open_parsed_review(review)
+
+			def open_review_for_review(_game_id: str, _pgn_text: str, review: PGNReview) -> None:
+				_open_parsed_review(review)
+
 			dialog = MyGamesDialog(
 				gui.mainFrame,
 				controller,
 				self._speech,
 				on_open_pgn=open_game_for_review,
+				on_open_review=open_review_for_review,
 				on_open_account=self._open_lichess_account,
 			)
 			self._my_games_window = dialog
@@ -912,6 +979,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			),
 		)
 		self._terminated = True
+		deadline = monotonic() + _TOTAL_SHUTDOWN_BUDGET_SECONDS
 		# Close admission first: no new background work may start while teardown is
 		# stopping services that such work would depend on.
 		lifecycle.close_admission("addonTerminate")
@@ -919,8 +987,6 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		heartbeat = self._ui_heartbeat
 		self._ui_heartbeat = None
 		if heartbeat is not None:
-			# wx.CallLater is a wx.Timer: the API is Stop(), not Cancel().
-			# A wrong method name here used to abort teardown and crash NVDA.
 			try:
 				heartbeat.Stop()
 			except Exception:
@@ -929,20 +995,20 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			self._ui_watchdog.stop()
 		except Exception:
 			log.exception("Could not stop the UI watchdog during add-on termination")
-		if self._menu_account_unsubscribe is not None:
-			try:
-				self._menu_account_unsubscribe()
-			except Exception:
-				log.exception("Could not unsubscribe the menu account listener during add-on termination")
-			self._menu_account_unsubscribe = None
-		_run_bounded_teardown("the sound sink", self._sound_sink.close)
+		for unsub_attr in ("_menu_account_unsubscribe", "_storage_readiness_unsub", "_runtime_readiness_unsub"):
+			unsub = getattr(self, unsub_attr, None)
+			if unsub is not None:
+				setattr(self, unsub_attr, None)
+				try:
+					unsub()
+				except Exception:
+					log.exception("Could not unsubscribe %s during add-on termination", unsub_attr)
+		sound_closed = _run_bounded_teardown(
+			"the sound sink",
+			self._sound_sink.close,
+			budget_seconds=_remaining_budget(deadline, cap=0.5),
+		)
 		self._navigation.close_chessbeacon()
-		# Stop view-local work, but do not end the modal loop from here. NVDA's
-		# own exit path ends and destroys modal dialogs ("ending modal ... during
-		# exit process"); calling EndModal as well raises
-		# "Use ScheduleExit() on not running loop" and used to fault during exit.
-		# On add-on disable the app keeps running, so a fresh wx event closes the
-		# window normally through its EVT_CLOSE handler.
 		for attribute in ("_account_window", "_my_games_window", "_watch_live_window", "_broadcast_window"):
 			window = getattr(self, attribute, None)
 			if window is None:
@@ -976,30 +1042,55 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		self._review_dialog = None
 		self._offline_dialog = None
 		platform = None
+		platform_closed = True
 		if self._platform is not None:
 			platform, self._platform = self._platform, None
-			# platform.close() stops streams and retires in-flight work; some services
-			# join their workers. It deliberately leaves the persistent store open while
-			# the runtime may still be finishing a native write, so the store is closed
-			# below, after the runtime has stopped. The bounded waits matter: a daemon
-			# worker still inside the native storage module at finalization can abort the
-			# exiting process after NVDA has logged "NVDA exit".
-			_run_bounded_teardown("the Lichess platform", platform.close)
+			platform_closed = _run_bounded_teardown(
+				"the Lichess platform",
+				platform.close,
+				budget_seconds=_remaining_budget(deadline, cap=0.8),
+			)
 		lifecycle.begin_termination()
-		# Streams retired during window/platform teardown finish here: the pool is
-		# the only place a blocking response close may run. Stopping it before the
-		# runtime and the worker join keeps every thread accounted for.
 		try:
-			retirement.shutdown(0.5)
+			retirement.shutdown(_remaining_budget(deadline, cap=0.4))
 		except Exception:
 			log.exception("Could not stop the stream retirement pool during add-on termination")
-		runtime_report = self._runtime.shutdown(1.5)
+		runtime_report = self._runtime.shutdown(_remaining_budget(deadline, cap=1.5))
+		db_closed = True
 		if platform is not None:
-			# Only now can no repository task hold the store.
-			_run_bounded_teardown("the Lichess store", platform.close_store)
-		lifecycle_report = lifecycle.join_all(1.5, context="addonTerminate")
+			db_worker = platform.blocking.database
+			stats_fn = getattr(db_worker, "stats", None) if db_worker is not None else None
+			db_stats = stats_fn() if callable(stats_fn) else None
+			if db_worker is not None and not (
+				getattr(db_stats, "closed", False) or getattr(db_worker, "closed", False)
+			):
+				db_closed = False
+				log.warning(
+					"ChessBeacon shutdown: persistent store was not closed because its database worker remains active"
+				)
+			elif not platform.store.is_closed:
+				db_closed = _run_bounded_teardown(
+					"the Lichess store",
+					platform.close_store,
+					budget_seconds=_remaining_budget(deadline, cap=0.6),
+				)
+		lifecycle_report = lifecycle.join_all(_remaining_budget(deadline), context="addonTerminate")
 		lifecycle.mark_terminated()
-		clean = runtime_report.clean and lifecycle_report.all_terminated
+		budget_exhausted = _remaining_budget(deadline) <= 0.0 and not (
+			runtime_report.clean and lifecycle_report.all_terminated and db_closed and sound_closed and platform_closed
+		)
+		runtime_report = runtime_report.with_external_outcomes(
+			database_closed=db_closed,
+			native_resources_closed=sound_closed and db_closed,
+			deadline_exceeded=runtime_report.deadline_exceeded or budget_exhausted,
+		)
+		clean = (
+			runtime_report.clean
+			and lifecycle_report.all_terminated
+			and db_closed
+			and sound_closed
+			and platform_closed
+		)
 		if clean:
 			log.info(
 				"ChessBeacon shutdown: add-on teardown complete; %s; %s",
@@ -1007,8 +1098,6 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 				lifecycle_report.summary(),
 			)
 		else:
-			# A degraded shutdown is never reported as success. The surviving
-			# stacks below are the only evidence a frozen worker leaves behind.
 			log.warning(
 				"ChessBeacon shutdown: add-on teardown incomplete; %s; %s",
 				runtime_report.summary(),

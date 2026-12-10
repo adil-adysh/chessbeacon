@@ -189,7 +189,10 @@ def _matches_date_range(timestamps: tuple[int, ...], date_range: DateRange, time
 	for timestamp in timestamps:
 		if isinstance(timestamp, bool) or not isinstance(timestamp, int):
 			continue
-		local_date = datetime.fromtimestamp(timestamp / 1000, tz=UTC).astimezone(timezone_info).date()
+		utc_dt = datetime.fromtimestamp(timestamp / 1000, tz=UTC)
+		local_date = (
+			utc_dt.astimezone() if timezone_info is _SYSTEM_LOCAL else utc_dt.astimezone(timezone_info)
+		).date()
 		if (date_range.start is None or local_date >= date_range.start) and (
 			date_range.end is None or local_date <= date_range.end
 		):
@@ -229,9 +232,10 @@ def _natural_round_key(name: str) -> tuple[int, int | str, str]:
 
 
 _FIXED_OFFSET_RE = re.compile(r"^(?:UTC)?([+-])(\d{1,2})(?::?(\d{2}))?$", re.IGNORECASE)
+_SYSTEM_LOCAL = object()
 
 
-def _resolve_timezone(timezone_spec: tzinfo | str) -> tzinfo:
+def _resolve_timezone(timezone_spec: tzinfo | str) -> tzinfo | object:
 	if isinstance(timezone_spec, tzinfo):
 		return timezone_spec
 	if not isinstance(timezone_spec, str) or not timezone_spec.strip():
@@ -241,10 +245,9 @@ def _resolve_timezone(timezone_spec: tzinfo | str) -> tzinfo:
 	if upper in {"UTC", "Z"}:
 		return UTC
 	if upper == "LOCAL":
-		local_tz = datetime.now().astimezone().tzinfo
-		if local_tz is None:
+		if datetime.now().astimezone().tzinfo is None:
 			raise ValueError("Local system timezone is unavailable")
-		return local_tz
+		return _SYSTEM_LOCAL
 	match = _FIXED_OFFSET_RE.fullmatch(raw)
 	if match is not None:
 		sign = 1 if match.group(1) == "+" else -1

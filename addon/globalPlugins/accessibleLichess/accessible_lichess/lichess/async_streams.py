@@ -115,6 +115,7 @@ class AsyncAccountEventService:
 		on_publish: Callable[[AccountEvent], None] | None = None,
 		on_state_change: Callable[[AccountConnectionState], None] | None = None,
 		task_name: str = "ChessBeaconAccountEvents",
+		rate_limit_authority: Any = None,
 	) -> None:
 		if queue_limit < 1 or reconnect_delay < 0 or dedupe_limit < 1:
 			raise ValueError("invalid account stream limits")
@@ -128,6 +129,7 @@ class AsyncAccountEventService:
 		self._on_publish = on_publish
 		self._on_state_change = on_state_change
 		self._task_name = task_name
+		self._authority = rate_limit_authority
 		self._seen: deque[tuple[AccountEventKind, str, str]] = deque(maxlen=dedupe_limit)
 		self._seen_set: set[tuple[AccountEventKind, str, str]] = set()
 		self._lock = threading.Lock()
@@ -200,7 +202,7 @@ class AsyncAccountEventService:
 			base_delay=self._reconnect_delay,
 			max_delay=max(60.0, self._reconnect_delay),
 			backoff=Backoff.EXPONENTIAL,
-			rate_limit_floor=1.0,
+			rate_limit_floor=60.0,
 		)
 		runner = AsyncStreamRunner(
 			policy=policy,
@@ -211,6 +213,7 @@ class AsyncAccountEventService:
 			on_retrying=self._on_retrying,
 			on_terminal=self._on_terminal,
 			sleep=asyncio.sleep,
+			rate_limit_authority=self._authority,
 		)
 		# The runner's terminal callback owns the final state: a terminal failure
 		# must stay FAILED, and cancellation is reported by close() as CLOSED.
@@ -313,6 +316,7 @@ class AsyncOnlineGameStreamService:
 		reconnect_delay: float = 1.0,
 		max_reconnects: int | None = None,
 		task_name: str = "ChessBeaconGameStream",
+		rate_limit_authority: Any = None,
 	) -> None:
 		if not game_id or queue_limit < 1 or reconnect_delay < 0:
 			raise ValueError("invalid game stream settings")
@@ -326,6 +330,7 @@ class AsyncOnlineGameStreamService:
 		self._reconnect_delay = reconnect_delay
 		self._max_reconnects = max_reconnects
 		self._task_name = task_name
+		self._authority = rate_limit_authority
 		self._lock = threading.Lock()
 		self._terminal_reason: StreamTerminalReason | None = None
 		self._submission: Submission | None = None
@@ -374,7 +379,7 @@ class AsyncOnlineGameStreamService:
 			base_delay=self._reconnect_delay,
 			max_delay=max(30.0, self._reconnect_delay),
 			backoff=Backoff.EXPONENTIAL,
-			rate_limit_floor=1.0,
+			rate_limit_floor=60.0,
 		)
 		runner = AsyncStreamRunner(
 			policy=policy,
@@ -385,6 +390,7 @@ class AsyncOnlineGameStreamService:
 			on_retrying=lambda _attempt, _delay, _failure: self._session.mark_reconnecting(),
 			on_terminal=self._on_terminal,
 			sleep=asyncio.sleep,
+			rate_limit_authority=self._authority,
 		)
 		await runner.run()
 
@@ -438,6 +444,7 @@ class AsyncBroadcastRoundStreamService:
 		retry_delay_seconds: float = 1.0,
 		max_retry_delay_seconds: float = 8.0,
 		read_timeout_seconds: float = BROADCAST_STREAM_READ_TIMEOUT_SECONDS,
+		rate_limit_authority: Any = None,
 	) -> None:
 		if not isinstance(round_id, str) or not _BROADCAST_ID.fullmatch(round_id):
 			raise ValueError("Lichess broadcast round id is invalid")
@@ -451,6 +458,7 @@ class AsyncBroadcastRoundStreamService:
 			raise ValueError("read_timeout_seconds must be greater than zero")
 		self._client = client
 		self._runtime = runtime
+		self._authority = rate_limit_authority
 		self.round_id = round_id
 		self._queue: queue.Queue[BroadcastStreamEvent] = queue.Queue(queue_capacity)
 		self._lock = threading.Lock()
@@ -536,6 +544,7 @@ class AsyncBroadcastRoundStreamService:
 			on_retrying=self._on_retrying,
 			on_terminal=self._on_terminal,
 			sleep=asyncio.sleep,
+			rate_limit_authority=self._authority,
 		)
 		try:
 			await runner.run()
@@ -655,6 +664,7 @@ class AsyncSpectatorStreamService:
 		reconnect_delay: float = 1.0,
 		max_reconnects: int | None = None,
 		task_name: str = "ChessBeaconSpectatorStream",
+		rate_limit_authority: Any = None,
 	) -> None:
 		if queue_limit < 1 or reconnect_delay < 0:
 			raise ValueError("invalid spectator stream settings")
@@ -664,6 +674,7 @@ class AsyncSpectatorStreamService:
 		self.session = session
 		self._game_id = parse_game_id(game_id)
 		self._runtime = runtime
+		self._authority = rate_limit_authority
 		self._queue: queue.Queue[Any] = queue.Queue(maxsize=queue_limit)
 		self._reconnect_delay = reconnect_delay
 		self._max_reconnects = max_reconnects
@@ -730,6 +741,7 @@ class AsyncSpectatorStreamService:
 			on_retrying=lambda _attempt, _delay, _failure: self.session.mark_reconnecting(),
 			on_terminal=self._on_terminal,
 			sleep=asyncio.sleep,
+			rate_limit_authority=self._authority,
 		)
 		try:
 			await runner.run()

@@ -136,6 +136,7 @@ class EngineService:
 			self._deliver(callback, result)
 			return search_id
 		queued_group = None
+		shutdown_rejected = False
 		with self._lock:
 			if only_if_idle and (
 				options is None or self._shutdown or self._active_search_id is not None
@@ -144,51 +145,56 @@ class EngineService:
 			):
 				return None
 			if self._shutdown:
-				result = self._error_result(fen, search_id, position_id, "shutdown", "Engine service is shut down")
-				self._deliver(callback, result)
-				return search_id
-			selected_options = options or self._options
-			share_key = (
-				self._cache_key(board, selected_options)
-				if use_cache and not progressive and not only_if_idle
-				and request_current is None and selected_options is not None
-				else None
-			)
-			subscribers = self._subscribers
-			if (
-				share_key is not None and callback is not None and subscribers is not None
-				and subscribers.search_id == self._active_search_id and subscribers.key == share_key
-				and subscribers.search_id not in self._cancelled_searches
-			):
-				if len(subscribers.callbacks) >= _MAX_SUBSCRIBERS:
-					raise ValueError("Too many callers are waiting for this engine search")
-				subscribers.callbacks[search_id] = (position_id, callback)
-				return search_id
-			if not only_if_idle:
-				self.stop_analysis()
-			if self._latest_analysis_future is not None and self._latest_analysis_future.cancel():
-				if self._latest_analysis_id is not None:
-					self._cancelled_searches.discard(self._latest_analysis_id)
-				queued_group = subscribers
-			self._subscribers = None
-			if share_key is not None and callback is not None:
-				group = _AnalysisSubscribers(search_id, fen, share_key, {search_id: (position_id, callback)})
-				self._subscribers = group
-				callback = lambda result: self._deliver_subscribers(group, result)
-			self._active_search_id = search_id
-			self._latest_analysis_id = search_id
-			self._status = AnalysisStatus.STARTING
-			try:
-				self._latest_analysis_future = self._executor.submit(
-					self._run_analysis, board, fen, selected_options, search_id, position_id,
-					callback, use_cache, request_current, progressive,
-				)
-			except RuntimeError:
-				self._active_search_id = None
-				self._status = AnalysisStatus.ERROR
-				rejected = True
+				shutdown_rejected = True
 			else:
-				rejected = False
+				selected_options = options or self._options
+				share_key = (
+					self._cache_key(board, selected_options)
+					if use_cache and not progressive and not only_if_idle
+					and request_current is None and selected_options is not None
+					else None
+				)
+				subscribers = self._subscribers
+				if (
+					share_key is not None and callback is not None and subscribers is not None
+					and subscribers.search_id == self._active_search_id and subscribers.key == share_key
+					and subscribers.search_id not in self._cancelled_searches
+				):
+					if len(subscribers.callbacks) >= _MAX_SUBSCRIBERS:
+						raise ValueError("Too many callers are waiting for this engine search")
+					subscribers.callbacks[search_id] = (position_id, callback)
+					return search_id
+				if not only_if_idle:
+					self.stop_analysis()
+				if self._latest_analysis_future is not None and self._latest_analysis_future.cancel():
+					if self._latest_analysis_id is not None:
+						self._cancelled_searches.discard(self._latest_analysis_id)
+					queued_group = subscribers
+				self._subscribers = None
+				if share_key is not None and callback is not None:
+					group = _AnalysisSubscribers(search_id, fen, share_key, {search_id: (position_id, callback)})
+					self._subscribers = group
+					callback = lambda result: self._deliver_subscribers(group, result)
+				self._active_search_id = search_id
+				self._latest_analysis_id = search_id
+				self._status = AnalysisStatus.STARTING
+				try:
+					self._latest_analysis_future = self._executor.submit(
+						self._run_analysis, board, fen, selected_options, search_id, position_id,
+						callback, use_cache, request_current, progressive,
+					)
+				except RuntimeError:
+					self._active_search_id = None
+					self._status = AnalysisStatus.ERROR
+					rejected = True
+				else:
+					rejected = False
+		if shutdown_rejected:
+			self._deliver(
+				callback,
+				self._error_result(fen, search_id, position_id, "shutdown", "Engine service is shut down"),
+			)
+			return search_id
 		if queued_group is not None:
 			self._deliver_subscribers(queued_group, AnalysisResult(
 				queued_group.fen, queued_group.search_id, "", None, 0, None, (), AnalysisStatus.CANCELLED,
@@ -297,16 +303,23 @@ class EngineService:
 				session_id, request_id, position_revision, None, "Unavailable", str(error)
 			))
 			return request_id
+		shutdown_rejected = False
 		with self._lock:
 			if self._shutdown:
-				self._deliver_opponent(callback, OpponentMoveResult(
+				shutdown_rejected = True
+			else:
+				self.stop_analysis()
+				self._latest_analysis_id = None
+				self._active_search_id = request_id
+				self._status = AnalysisStatus.STARTING
+		if shutdown_rejected:
+			self._deliver_opponent(
+				callback,
+				OpponentMoveResult(
 					session_id, request_id, position_revision, None, "Unavailable", "Engine service is shut down"
-				))
-				return request_id
-			self.stop_analysis()
-			self._latest_analysis_id = None
-			self._active_search_id = request_id
-			self._status = AnalysisStatus.STARTING
+				),
+			)
+			return request_id
 		self._executor.submit(
 			self._run_opponent_move,
 			board,

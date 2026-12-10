@@ -13,6 +13,7 @@ import config
 import logHandler
 import wx
 
+from ..application import lifecycle
 from ..application.analysis_jobs import (
 	AnalysisJobManager,
 )
@@ -5445,12 +5446,16 @@ class ChessDialog(wx.Dialog):
 			except Exception:
 				log.exception("Could not shut down the chess engine")
 
-		self._engine_shutdown_thread = threading.Thread(
-			target=shutdown_engine,
-			name="ChessBeaconEngineShutdown",
-			daemon=True,
-		)
-		self._engine_shutdown_thread.start()
+		try:
+			self._engine_shutdown_thread = lifecycle.start(
+				shutdown_engine,
+				name="ChessBeaconEngineShutdown",
+				owner="ui.workspace_dialog",
+				essential=True,
+			)
+		except lifecycle.LifecycleClosed:
+			self._engine_shutdown_thread = None
+			shutdown_engine()
 		self._shutdown_online()
 
 	def _shutdown_online(self) -> None:

@@ -48,11 +48,41 @@ from .client import LichessAPIError, LichessRateLimitError
 from .game_history import PGN_ACCEPT, LichessGameHistory
 from .games import LichessGames, OngoingGame
 from .gateway import LichessApiGateway, RequestIdentity
-from .persistent_store import PersistentLichessStore, _account_namespace
+from .persistent_store import (
+	CompletedGamesPage,
+	GamePageCursor,
+	PersistentLichessStore,
+	StorageNotReadyError,
+	_account_namespace,
+)
 from .streams import AccountEvent, AccountEventKind
 from .tournament_watch import ArenaTournament, LichessTournamentClient
 
 log = logging.getLogger(__name__)
+
+
+def _store_ready(store: object) -> bool:
+	"""Return whether a store (real PersistentLichessStore or minimal test double) is ready."""
+	return bool(getattr(store, "is_ready", True))
+
+
+def _emit_snapshot(
+	snapshot: object,
+	listeners: tuple[Callable[[object], None], ...],
+	dispatch: Callable[[Callable[[], None]], None] | None,
+) -> None:
+	"""Notify subscribers outside any repository state lock."""
+	for listener in listeners:
+		if dispatch is not None:
+			try:
+				dispatch(lambda cb=listener, s=snapshot: cb(s))
+			except RuntimeError:
+				pass
+		else:
+			try:
+				listener(snapshot)
+			except Exception:
+				log.exception("ChessBeacon repositories: listener failed during snapshot notification")
 
 DEFAULT_DATASET_POLICIES: dict[str, DatasetPolicy] = {
 	"account_profile": DatasetPolicy("account_profile", 1800.0, 30 * 86400.0, persistent=True, account_partitioned=True),
@@ -183,7 +213,9 @@ class ActiveGamesRepository:
 				last_error=self._snapshot.last_error,
 				source=self._snapshot.source,
 			)
-			self._publish_locked()
+			snap = self._snapshot
+			listeners = tuple(self._listeners)
+		_emit_snapshot(snap, listeners, self._dispatch)
 
 	def refresh(
 		self,
@@ -233,7 +265,9 @@ class ActiveGamesRepository:
 				last_error=None,
 				source=self._snapshot.source,
 			)
-			self._publish_locked()
+			snap = self._snapshot
+			listeners = tuple(self._listeners)
+		_emit_snapshot(snap, listeners, self._dispatch)
 
 		token = getattr(client, "token", None)
 		if self._runtime is not None and self._async_api_factory is not None and token:
@@ -348,6 +382,8 @@ class ActiveGamesRepository:
 		"""
 		run_again = False
 		should_persist_marker = False
+		emit_snap: DataSnapshot[tuple[OngoingGame, ...]] | None = None
+		emit_listeners: tuple[Callable[[DataSnapshot[tuple[OngoingGame, ...]]], None], ...] = ()
 		current_account = self._account.state()
 		with self._lock:
 			self._refresh_in_flight = False
@@ -400,15 +436,20 @@ class ActiveGamesRepository:
 						last_error=error_msg,
 						source=self._snapshot.source,
 					)
-				self._publish_locked()
+				emit_snap = self._snapshot
+				emit_listeners = tuple(self._listeners)
 			if allow_rerun and self._pending_reconcile:
 				self._pending_reconcile = False
 				run_again = True
 			elif not allow_rerun:
 				self._pending_reconcile = False
+		if emit_snap is not None:
+			_emit_snapshot(emit_snap, emit_listeners, self._dispatch)
 		return should_persist_marker, run_again
 
 	def _on_account_changed(self, state: AccountStateSnapshot) -> None:
+		emit_snap: DataSnapshot[tuple[OngoingGame, ...]] | None = None
+		emit_listeners: tuple[Callable[[DataSnapshot[tuple[OngoingGame, ...]]], None], ...] = ()
 		with self._lock:
 			if state.account_id != self._snapshot.account_identity or not state.has_usable_identity:
 				self._generation += 1
@@ -425,10 +466,15 @@ class ActiveGamesRepository:
 						else SynchronizationState.UNLOADED
 					),
 				)
-				self._publish_locked()
+				emit_snap = self._snapshot
+				emit_listeners = tuple(self._listeners)
+		if emit_snap is not None:
+			_emit_snapshot(emit_snap, emit_listeners, self._dispatch)
 
 	def _on_account_event(self, event: AccountEvent) -> None:
 		if event.kind is AccountEventKind.GAME_FINISH:
+			emit_snap: DataSnapshot[tuple[OngoingGame, ...]] | None = None
+			emit_listeners: tuple[Callable[[DataSnapshot[tuple[OngoingGame, ...]]], None], ...] = ()
 			with self._lock:
 				# Advance generation so an older in-flight /account/playing cannot resurrect this finished game.
 				self._generation += 1
@@ -447,24 +493,15 @@ class ActiveGamesRepository:
 						refresh_in_progress=self._refresh_in_flight,
 						source="event",
 					)
-					self._publish_locked()
+					emit_snap = self._snapshot
+					emit_listeners = tuple(self._listeners)
+			if emit_snap is not None:
+				_emit_snapshot(emit_snap, emit_listeners, self._dispatch)
 			self.refresh(force=True, priority=RequestPriority.RECONCILIATION, reconcile_policy=True)
 		elif event.kind is AccountEventKind.GAME_START:
 			with self._lock:
 				self._generation += 1
 			self.refresh(force=True, priority=RequestPriority.RECONCILIATION, reconcile_policy=True)
-
-	def _publish_locked(self) -> None:
-		snap = self._snapshot
-		listeners = tuple(self._listeners)
-		for listener in listeners:
-			if self._dispatch is not None:
-				try:
-					self._dispatch(lambda cb=listener, s=snap: cb(s))
-				except RuntimeError:
-					pass
-			else:
-				listener(snap)
 
 	def close(self) -> None:
 		self._unsub_account()
@@ -554,7 +591,9 @@ class ChallengesRepository:
 				last_error=self._snapshot.last_error,
 				source=self._snapshot.source,
 			)
-			self._publish_locked()
+			snap = self._snapshot
+			listeners = tuple(self._listeners)
+		_emit_snapshot(snap, listeners, self._dispatch)
 
 	def note_mutation(self) -> None:
 		"""Advance generation fence after create/accept/decline/cancel so older fetches cannot resurrect rows."""
@@ -605,7 +644,9 @@ class ChallengesRepository:
 				last_error=None,
 				source=self._snapshot.source,
 			)
-			self._publish_locked()
+			snap = self._snapshot
+			listeners = tuple(self._listeners)
+		_emit_snapshot(snap, listeners, self._dispatch)
 
 		token = getattr(client, "token", None)
 		if self._runtime is not None and self._async_api_factory is not None and token:
@@ -667,6 +708,8 @@ class ChallengesRepository:
 	) -> None:
 		"""Apply one refresh outcome under the generation/account/session fence."""
 		run_again = False
+		emit_snap: DataSnapshot[ChallengeLists] | None = None
+		emit_listeners: tuple[Callable[[DataSnapshot[ChallengeLists]], None], ...] = ()
 		with self._lock:
 			self._refresh_in_flight = False
 			current = self._account.state()
@@ -713,16 +756,21 @@ class ChallengesRepository:
 						last_error=error_msg,
 						source=self._snapshot.source,
 					)
-				self._publish_locked()
+				emit_snap = self._snapshot
+				emit_listeners = tuple(self._listeners)
 			if allow_rerun and self._pending_refresh:
 				self._pending_refresh = False
 				run_again = True
 			elif not allow_rerun:
 				self._pending_refresh = False
+		if emit_snap is not None:
+			_emit_snapshot(emit_snap, emit_listeners, self._dispatch)
 		if run_again:
 			self.refresh(force=True, priority=priority)
 
 	def _on_account_changed(self, state: AccountStateSnapshot) -> None:
+		emit_snap: DataSnapshot[ChallengeLists] | None = None
+		emit_listeners: tuple[Callable[[DataSnapshot[ChallengeLists]], None], ...] = ()
 		with self._lock:
 			if state.account_id != self._snapshot.account_identity or not state.has_usable_identity:
 				self._generation += 1
@@ -739,7 +787,10 @@ class ChallengesRepository:
 						else SynchronizationState.UNLOADED
 					),
 				)
-				self._publish_locked()
+				emit_snap = self._snapshot
+				emit_listeners = tuple(self._listeners)
+		if emit_snap is not None:
+			_emit_snapshot(emit_snap, emit_listeners, self._dispatch)
 
 	def _on_account_event(self, event: AccountEvent) -> None:
 		if event.kind in {
@@ -750,18 +801,6 @@ class ChallengesRepository:
 		}:
 			self.invalidate()
 			self.refresh(force=True, priority=RequestPriority.RECONCILIATION)
-
-	def _publish_locked(self) -> None:
-		snap = self._snapshot
-		listeners = tuple(self._listeners)
-		for listener in listeners:
-			if self._dispatch is not None:
-				try:
-					self._dispatch(lambda cb=listener, s=snap: cb(s))
-				except RuntimeError:
-					pass
-			else:
-				listener(snap)
 
 	def close(self) -> None:
 		self._unsub_account()
@@ -812,6 +851,8 @@ class CompletedGamesRepository:
 		dispatch: Callable[[Callable[[], None]], None] | None = None,
 		wall_clock: Callable[[], float] | None = None,
 		initial_batch_size: int = 50,
+		page_size: int = 50,
+		defer_restore: bool = False,
 		runtime: ApplicationRuntime | None = None,
 		blocking: BlockingContexts = EMPTY_CONTEXTS,
 		async_history_factory: Callable[[str, str], _AsyncHistorySource] | None = None,
@@ -823,15 +864,19 @@ class CompletedGamesRepository:
 		self._dispatch = dispatch
 		self._wall_clock = wall_clock or (lambda: 0.0)
 		self._initial_batch_size = initial_batch_size
+		self._page_size = max(1, int(page_size))
 		self._runtime = runtime
 		self._blocking = blocking
 		self._async_history_factory = async_history_factory
 		self._submission: Submission | None = None
+		self._restore_submission: Submission | None = None
 		self._policy = DEFAULT_DATASET_POLICIES["completed_games_recent"]
 		self._lock = threading.RLock()
 		self._generation = 0
 		self._sync_in_flight = False
 		self._pending_refresh = False
+		self._total_downloaded = 0
+		self._sync_cursor: CompletedGameSyncCursor | None = None
 		self._listeners: list[Callable[[DataSnapshot[tuple[CompletedGameSummary, ...]]], None]] = []
 		self._snapshot = DataSnapshot[tuple[CompletedGameSummary, ...]](
 			items=(),
@@ -839,7 +884,21 @@ class CompletedGamesRepository:
 			dataset_identity="completed_games",
 			account_identity=None,
 		)
-		self._restore_for_account(account_service.state())
+		if not defer_restore and _store_ready(self._store):
+			self._restore_for_account(account_service.state())
+		else:
+			state = account_service.state()
+			self._snapshot = DataSnapshot(
+				items=(),
+				has_value=False,
+				dataset_identity="completed_games",
+				account_identity=state.account_id if state.has_usable_identity else None,
+				synchronization_state=(
+					SynchronizationState.AUTHORIZATION_REQUIRED
+					if not state.has_usable_identity
+					else SynchronizationState.UNLOADED
+				),
+			)
 		self._unsub_account = account_service.subscribe(self._on_account_changed)
 		self._unsub_events = account_service.subscribe_events(self._on_account_event)
 
@@ -847,11 +906,9 @@ class CompletedGamesRepository:
 		with self._lock:
 			return self._snapshot
 
-	def sync_cursor(self) -> CompletedGameSyncCursor | None:
-		account_id = self._snapshot.account_identity
-		if not account_id:
-			return None
-		return self._store.get_game_sync_cursor(account_id)
+	def total_downloaded(self) -> int:
+		with self._lock:
+			return self._total_downloaded
 
 	def subscribe(
 		self,
@@ -868,6 +925,141 @@ class CompletedGamesRepository:
 
 		return unsubscribe
 
+	def sync_cursor(self) -> CompletedGameSyncCursor | None:
+		with self._lock:
+			account_id = self._snapshot.account_identity
+			cached = self._sync_cursor
+		if not account_id:
+			return None
+		if cached is not None and cached.account_id == account_id:
+			return cached
+		if not _store_ready(self._store) or self._blocking.database is not None:
+			return None
+		return self._store.get_game_sync_cursor(account_id)
+
+	def _query_store_page(
+		self,
+		account_id: str,
+		criteria: CompletedGameFilter | None = None,
+		sort: CompletedGameSort = CompletedGameSort.RECENT,
+		*,
+		limit: int = 50,
+		offset: int = 0,
+		cursor: GamePageCursor | None = None,
+	) -> CompletedGamesPage:
+		query_page_fn = getattr(self._store, "query_completed_games_page", None)
+		if callable(query_page_fn):
+			return query_page_fn(
+				account_id,
+				criteria,
+				sort,
+				limit=limit,
+				offset=offset,
+				cursor=cursor,
+			)
+		try:
+			rows = self._store.query_completed_games(
+				account_id,
+				criteria or CompletedGameFilter(),
+				sort,
+				limit=limit + 1,
+				offset=offset,
+			)
+		except TypeError:
+			rows = tuple(self._store.query_completed_games(account_id))[offset : offset + limit + 1]
+		has_more = len(rows) > limit
+		page_items = tuple(rows[:limit])
+		count_fn = getattr(self._store, "count_completed_games", None)
+		total = int(count_fn(account_id)) if callable(count_fn) else len(page_items)
+		return CompletedGamesPage(
+			items=page_items,
+			total_downloaded=max(total, len(page_items)),
+			has_more_local=has_more,
+			offset=offset,
+		)
+
+	def query_page(
+		self,
+		criteria: CompletedGameFilter | None = None,
+		sort: CompletedGameSort = CompletedGameSort.RECENT,
+		*,
+		limit: int | None = None,
+		offset: int = 0,
+		cursor: GamePageCursor | None = None,
+	) -> CompletedGamesPage:
+		criteria = criteria or CompletedGameFilter()
+		account_id = self._snapshot.account_identity
+		page_limit = self._page_size if limit is None else max(1, int(limit))
+		if not account_id or not _store_ready(self._store):
+			return CompletedGamesPage(items=(), total_downloaded=0, has_more_local=False, offset=max(0, offset))
+		return self._query_store_page(
+			account_id,
+			criteria,
+			sort,
+			limit=page_limit,
+			offset=offset,
+			cursor=cursor,
+		)
+
+	async def query_page_async(
+		self,
+		criteria: CompletedGameFilter | None = None,
+		sort: CompletedGameSort = CompletedGameSort.RECENT,
+		*,
+		limit: int | None = None,
+		offset: int = 0,
+		cursor: GamePageCursor | None = None,
+		account_id: str | None = None,
+	) -> CompletedGamesPage:
+		"""Query one bounded page through the owned database worker."""
+		target_account = account_id if account_id is not None else self._snapshot.account_identity
+		page_limit = self._page_size if limit is None else max(1, int(limit))
+		if not target_account or not _store_ready(self._store):
+			return CompletedGamesPage(items=(), total_downloaded=0, has_more_local=False, offset=max(0, offset))
+		return await self._blocking.run_database(
+			self._query_store_page,
+			target_account,
+			criteria or CompletedGameFilter(),
+			sort,
+			limit=page_limit,
+			offset=offset,
+			cursor=cursor,
+		)
+
+	async def restore_from_store_async(self) -> None:
+		"""Restore the bounded initial page and sync cursor on the database worker."""
+		if not _store_ready(self._store):
+			return
+		state = self._account.state()
+		with self._lock:
+			gen = self._generation
+		if not state.has_usable_identity or not state.account_id:
+			snap, listeners = self._apply_unauthenticated_restore(gen)
+			if snap is not None:
+				_emit_snapshot(snap, listeners, self._dispatch)
+			return
+		account_id = state.account_id
+		try:
+			page, cursor = await self._blocking.run_database(
+				self._read_restore_projection,
+				account_id,
+				self._page_size,
+			)
+		except StorageNotReadyError:
+			return
+		snap, listeners = self._commit_restore_projection(gen, account_id, page, cursor, stale=False)
+		if snap is not None:
+			_emit_snapshot(snap, listeners, self._dispatch)
+
+	def _read_restore_projection(
+		self,
+		account_id: str,
+		page_size: int,
+	) -> tuple[CompletedGamesPage, CompletedGameSyncCursor | None]:
+		page = self._query_store_page(account_id, limit=page_size)
+		cursor = self._store.get_game_sync_cursor(account_id)
+		return page, cursor
+
 	def query(
 		self,
 		criteria: CompletedGameFilter | None = None,
@@ -878,21 +1070,21 @@ class CompletedGamesRepository:
 	) -> tuple[CompletedGameSummary, ...]:
 		criteria = criteria or CompletedGameFilter()
 		account_id = self._snapshot.account_identity
-		if not account_id:
+		if not account_id or not _store_ready(self._store):
 			return ()
+		effective_limit = self._page_size if limit is None else max(1, int(limit))
 		return self._store.query_completed_games(
 			account_id,
 			criteria,
 			sort,
-			limit=limit,
+			limit=effective_limit,
 			offset=offset,
 		)
 
 	def invalidate(self) -> None:
-		with self._lock:
-			self._generation += 1
-			self._pending_refresh = False
-			self._restore_for_account(self._account.state(), stale=True)
+		snap, listeners = self._restore_for_account(self._account.state(), stale=True, bump_generation=True)
+		if snap is not None:
+			_emit_snapshot(snap, listeners, self._dispatch)
 
 	def refresh_recent(
 		self,
@@ -904,6 +1096,8 @@ class CompletedGamesRepository:
 		client = self._account.authenticated_client()
 		if not state.is_verified or client is None or not state.account_id or not state.username:
 			return
+		snap: DataSnapshot[tuple[CompletedGameSummary, ...]] | None = None
+		listeners: tuple[Callable[[DataSnapshot[tuple[CompletedGameSummary, ...]]], None], ...] = ()
 		with self._lock:
 			if self._sync_in_flight:
 				# A forced refresh that arrives mid-batch is remembered, not lost:
@@ -911,7 +1105,10 @@ class CompletedGamesRepository:
 				if force:
 					self._pending_refresh = True
 				return
-			cursor = self._store.get_game_sync_cursor(state.account_id)
+			cursor = self._sync_cursor
+			if cursor is None and _store_ready(self._store) and self._blocking.database is None:
+				cursor = self._store.get_game_sync_cursor(state.account_id)
+				self._sync_cursor = cursor
 			if (
 				not force
 				and cursor is not None
@@ -942,7 +1139,10 @@ class CompletedGamesRepository:
 				last_error=None,
 				source=self._snapshot.source,
 			)
-			self._publish_locked()
+			snap = self._snapshot
+			listeners = tuple(self._listeners)
+		if snap is not None:
+			_emit_snapshot(snap, listeners, self._dispatch)
 
 		def work() -> None:
 			self._execute_sync_batch(
@@ -983,7 +1183,10 @@ class CompletedGamesRepository:
 		with self._lock:
 			if self._sync_in_flight:
 				return
-			cursor = self._store.get_game_sync_cursor(state.account_id)
+			cursor = self._sync_cursor
+			if cursor is None and _store_ready(self._store) and self._blocking.database is None:
+				cursor = self._store.get_game_sync_cursor(state.account_id)
+				self._sync_cursor = cursor
 			if cursor is not None and cursor.exhausted_older:
 				return
 			self._sync_in_flight = True
@@ -1005,7 +1208,9 @@ class CompletedGamesRepository:
 				last_error=None,
 				source=self._snapshot.source,
 			)
-			self._publish_locked()
+			snap = self._snapshot
+			listeners = tuple(self._listeners)
+		_emit_snapshot(snap, listeners, self._dispatch)
 
 		def work() -> None:
 			self._execute_sync_batch(
@@ -1229,6 +1434,71 @@ class CompletedGamesRepository:
 		the batch from inside its own completion.
 		"""
 		with self._lock:
+			current = self._account.state()
+			if (
+				generation != self._generation
+				or current.account_id != account_id
+				or current.session_generation != session_gen
+			):
+				self._sync_in_flight = False
+				return False
+
+		if error_msg is None:
+			now = self._wall_clock()
+			commit_batch_fn = getattr(self._store, "commit_completed_game_batch", None)
+			if callable(commit_batch_fn):
+				new_cursor, page = commit_batch_fn(
+					account_id,
+					batch,
+					older=older,
+					batch_size=batch_size,
+					now=now,
+					previous_cursor=cursor,
+					page_limit=self._page_size,
+				)
+			else:
+				existing_before = int(self._store.count_completed_games(account_id))
+				if batch:
+					self._store.upsert_completed_games(account_id, batch)
+				total_now = int(self._store.count_completed_games(account_id))
+				newest_candidates = [g.last_move_at_ms for g in batch if g.last_move_at_ms > 0]
+				if cursor is not None and cursor.newest_ms is not None:
+					newest_candidates.append(cursor.newest_ms)
+				oldest_candidates = [g.last_move_at_ms for g in batch if g.last_move_at_ms > 0]
+				if cursor is not None and cursor.oldest_ms is not None:
+					oldest_candidates.append(cursor.oldest_ms)
+				exhausted_val = cursor.exhausted_older if cursor is not None else False
+				if older:
+					if len(batch) < batch_size or total_now == existing_before:
+						exhausted_val = True
+				elif cursor is None and len(batch) < batch_size:
+					exhausted_val = True
+				new_cursor = CompletedGameSyncCursor(
+					account_id=account_id,
+					newest_ms=max(newest_candidates) if newest_candidates else None,
+					oldest_ms=min(oldest_candidates) if oldest_candidates else None,
+					exhausted_older=exhausted_val,
+					total_synced=total_now,
+					last_sync_at=now,
+				)
+				self._store.save_game_sync_cursor(new_cursor)
+				page = self._query_store_page(account_id, limit=self._page_size)
+			exhausted = new_cursor.exhausted_older
+			page_items = page.items
+			total_after = page.total_downloaded
+		else:
+			if batch:
+				self._store.upsert_completed_games(account_id, batch)
+			page = self._query_store_page(account_id, limit=self._page_size)
+			new_cursor = cursor
+			exhausted = cursor.exhausted_older if cursor is not None else False
+			page_items = page.items
+			total_after = page.total_downloaded
+
+		emit_snap: DataSnapshot[tuple[CompletedGameSummary, ...]] | None = None
+		emit_listeners: tuple[Callable[[DataSnapshot[tuple[CompletedGameSummary, ...]]], None], ...] = ()
+		run_again = False
+		with self._lock:
 			self._sync_in_flight = False
 			current = self._account.state()
 			if (
@@ -1239,37 +1509,11 @@ class CompletedGamesRepository:
 				return False
 			run_again = self._pending_refresh
 			self._pending_refresh = False
-
+			self._total_downloaded = total_after
+			self._sync_cursor = new_cursor
 			if error_msg is None:
-				existing_before = self._store.count_completed_games(account_id)
-				if batch:
-					self._store.upsert_completed_games(account_id, batch)
-				total_after = self._store.count_completed_games(account_id)
-				newest_candidates = [g.last_move_at_ms for g in batch if g.last_move_at_ms > 0]
-				if cursor is not None and cursor.newest_ms is not None:
-					newest_candidates.append(cursor.newest_ms)
-				oldest_candidates = [g.last_move_at_ms for g in batch if g.last_move_at_ms > 0]
-				if cursor is not None and cursor.oldest_ms is not None:
-					oldest_candidates.append(cursor.oldest_ms)
-				exhausted = cursor.exhausted_older if cursor is not None else False
-				if older:
-					if len(batch) < batch_size or total_after == existing_before:
-						exhausted = True
-				elif cursor is None and len(batch) < batch_size:
-					exhausted = True
-				now = self._wall_clock()
-				new_cursor = CompletedGameSyncCursor(
-					account_id=account_id,
-					newest_ms=max(newest_candidates) if newest_candidates else None,
-					oldest_ms=min(oldest_candidates) if oldest_candidates else None,
-					exhausted_older=exhausted,
-					total_synced=total_after,
-					last_sync_at=now,
-				)
-				self._store.save_game_sync_cursor(new_cursor)
-				all_games = self._store.query_completed_games(account_id)
 				self._snapshot = DataSnapshot(
-					items=all_games,
+					items=page_items,
 					has_value=True,
 					dataset_identity="completed_games",
 					account_identity=account_id,
@@ -1286,13 +1530,9 @@ class CompletedGamesRepository:
 					source="network",
 				)
 			else:
-				# Interrupted partial batch? Persist any validated rows we received before error!
-				if batch:
-					self._store.upsert_completed_games(account_id, batch)
-				all_games = self._store.query_completed_games(account_id)
-				has_val = bool(all_games) or self._snapshot.has_value
+				has_val = bool(page_items) or total_after > 0 or self._snapshot.has_value
 				self._snapshot = DataSnapshot(
-					items=all_games,
+					items=page_items,
 					has_value=has_val,
 					dataset_identity="completed_games",
 					account_identity=account_id,
@@ -1311,8 +1551,11 @@ class CompletedGamesRepository:
 					last_error=error_msg,
 					source="persistent" if has_val else self._snapshot.source,
 				)
-			self._publish_locked()
-			return run_again
+			emit_snap = self._snapshot
+			emit_listeners = tuple(self._listeners)
+		if emit_snap is not None:
+			_emit_snapshot(emit_snap, emit_listeners, self._dispatch)
+		return run_again
 
 	def _abandon_batch(self, generation: int, account_id: str, session_gen: int) -> None:
 		"""Clear an abandoned batch without persisting anything it had not applied.
@@ -1321,6 +1564,8 @@ class CompletedGamesRepository:
 		the cursor keeps its boundary, and a later refresh re-reads the same window.
 		Only the "refreshing" flag must be withdrawn so the UI stops waiting.
 		"""
+		emit_snap: DataSnapshot[tuple[CompletedGameSummary, ...]] | None = None
+		emit_listeners: tuple[Callable[[DataSnapshot[tuple[CompletedGameSummary, ...]]], None], ...] = ()
 		with self._lock:
 			self._sync_in_flight = False
 			# A cancelled batch must not start its deferred refresh: the work was
@@ -1347,7 +1592,10 @@ class CompletedGamesRepository:
 				last_error=self._snapshot.last_error,
 				source=self._snapshot.source,
 			)
-			self._publish_locked()
+			emit_snap = self._snapshot
+			emit_listeners = tuple(self._listeners)
+		if emit_snap is not None:
+			_emit_snapshot(emit_snap, emit_listeners, self._dispatch)
 
 	def ingest_finished_game(self, game_id: str) -> None:
 		"""Fetch and insert one newly completed game triggered by GAME_FINISH."""
@@ -1444,7 +1692,7 @@ class CompletedGamesRepository:
 		session_gen: int,
 		summary: CompletedGameSummary,
 	) -> None:
-		"""Insert one finished game and advance the sync boundary under the fence."""
+		"""Insert one finished game and advance the sync boundary atomically under the fence."""
 		with self._lock:
 			current = self._account.state()
 			if (
@@ -1453,9 +1701,19 @@ class CompletedGamesRepository:
 				or current.session_generation != session_gen
 			):
 				return
+		now = self._wall_clock()
+		commit_finished_fn = getattr(self._store, "commit_finished_game", None)
+		if callable(commit_finished_fn):
+			new_cursor, page = commit_finished_fn(
+				account_id,
+				summary,
+				now=now,
+				page_limit=self._page_size,
+			)
+		else:
 			self._store.upsert_completed_games(account_id, (summary,))
 			cursor = self._store.get_game_sync_cursor(account_id)
-			total = self._store.count_completed_games(account_id)
+			total = int(self._store.count_completed_games(account_id))
 			newest = max(
 				filter(None, [summary.last_move_at_ms, cursor.newest_ms if cursor else None]),
 				default=None,
@@ -1464,20 +1722,30 @@ class CompletedGamesRepository:
 				filter(None, [summary.last_move_at_ms, cursor.oldest_ms if cursor else None]),
 				default=None,
 			)
-			now = self._wall_clock()
-			self._store.save_game_sync_cursor(
-				CompletedGameSyncCursor(
-					account_id=account_id,
-					newest_ms=newest,
-					oldest_ms=oldest,
-					exhausted_older=cursor.exhausted_older if cursor else False,
-					total_synced=total,
-					last_sync_at=now,
-				)
+			new_cursor = CompletedGameSyncCursor(
+				account_id=account_id,
+				newest_ms=newest,
+				oldest_ms=oldest,
+				exhausted_older=cursor.exhausted_older if cursor else False,
+				total_synced=total,
+				last_sync_at=now,
 			)
-			all_games = self._store.query_completed_games(account_id)
+			self._store.save_game_sync_cursor(new_cursor)
+			page = self._query_store_page(account_id, limit=self._page_size)
+		emit_snap: DataSnapshot[tuple[CompletedGameSummary, ...]] | None = None
+		emit_listeners: tuple[Callable[[DataSnapshot[tuple[CompletedGameSummary, ...]]], None], ...] = ()
+		with self._lock:
+			current = self._account.state()
+			if (
+				generation != self._generation
+				or current.account_id != account_id
+				or current.session_generation != session_gen
+			):
+				return
+			self._sync_cursor = new_cursor
+			self._total_downloaded = page.total_downloaded
 			self._snapshot = DataSnapshot(
-				items=all_games,
+				items=page.items,
 				has_value=True,
 				dataset_identity="completed_games",
 				account_identity=account_id,
@@ -1489,37 +1757,65 @@ class CompletedGamesRepository:
 				refresh_in_progress=self._sync_in_flight,
 				source="event",
 			)
-			self._publish_locked()
+			emit_snap = self._snapshot
+			emit_listeners = tuple(self._listeners)
+		if emit_snap is not None:
+			_emit_snapshot(emit_snap, emit_listeners, self._dispatch)
 
-	def _restore_for_account(self, state: AccountStateSnapshot, *, stale: bool = False) -> None:
+	def _apply_unauthenticated_restore(
+		self,
+		generation: int,
+	) -> tuple[
+		DataSnapshot[tuple[CompletedGameSummary, ...]] | None,
+		tuple[Callable[[DataSnapshot[tuple[CompletedGameSummary, ...]]], None], ...],
+	]:
 		with self._lock:
-			if not state.has_usable_identity or not state.account_id:
-				self._snapshot = DataSnapshot(
-					items=(),
-					has_value=False,
-					dataset_identity="completed_games",
-					account_identity=None,
-					revision=self._snapshot.revision + 1,
-					synchronization_state=SynchronizationState.AUTHORIZATION_REQUIRED,
-				)
-				self._publish_locked()
-				return
-			account_id = state.account_id
-			games = self._store.query_completed_games(account_id)
-			cursor = self._store.get_game_sync_cursor(account_id)
-			has_val = bool(games) or (cursor is not None)
-			now = self._wall_clock()
-			is_fresh = (
-				not stale
-				and cursor is not None
-				and cursor.last_sync_at is not None
-				and (now - cursor.last_sync_at) < self._policy.fresh_ttl_seconds
-			)
-			sync_state = SynchronizationState.UNLOADED
-			if has_val:
-				sync_state = SynchronizationState.FRESH if is_fresh else SynchronizationState.STALE
+			if generation != self._generation:
+				return None, ()
+			self._sync_cursor = None
+			self._total_downloaded = 0
 			self._snapshot = DataSnapshot(
-				items=games,
+				items=(),
+				has_value=False,
+				dataset_identity="completed_games",
+				account_identity=None,
+				revision=self._snapshot.revision + 1,
+				synchronization_state=SynchronizationState.AUTHORIZATION_REQUIRED,
+			)
+			return self._snapshot, tuple(self._listeners)
+
+	def _commit_restore_projection(
+		self,
+		generation: int,
+		account_id: str,
+		page: CompletedGamesPage,
+		cursor: CompletedGameSyncCursor | None,
+		*,
+		stale: bool,
+	) -> tuple[
+		DataSnapshot[tuple[CompletedGameSummary, ...]] | None,
+		tuple[Callable[[DataSnapshot[tuple[CompletedGameSummary, ...]]], None], ...],
+	]:
+		now = self._wall_clock()
+		has_val = bool(page.items) or page.total_downloaded > 0 or (cursor is not None)
+		is_fresh = (
+			not stale
+			and cursor is not None
+			and cursor.last_sync_at is not None
+			and (now - cursor.last_sync_at) < self._policy.fresh_ttl_seconds
+		)
+		sync_state = SynchronizationState.UNLOADED
+		if has_val:
+			sync_state = SynchronizationState.FRESH if is_fresh else SynchronizationState.STALE
+		with self._lock:
+			state = self._account.state()
+			target_id = state.account_id if state.has_usable_identity else None
+			if generation != self._generation or target_id != account_id:
+				return None, ()
+			self._sync_cursor = cursor
+			self._total_downloaded = max(page.total_downloaded, cursor.total_synced if cursor else 0)
+			self._snapshot = DataSnapshot(
+				items=page.items,
 				has_value=has_val,
 				dataset_identity="completed_games",
 				account_identity=account_id,
@@ -1542,32 +1838,112 @@ class CompletedGamesRepository:
 				),
 				source="persistent" if has_val else "none",
 			)
-			self._publish_locked()
+			return self._snapshot, tuple(self._listeners)
+
+	def _restore_for_account(
+		self,
+		state: AccountStateSnapshot,
+		*,
+		stale: bool = False,
+		bump_generation: bool = False,
+	) -> tuple[
+		DataSnapshot[tuple[CompletedGameSummary, ...]] | None,
+		tuple[Callable[[DataSnapshot[tuple[CompletedGameSummary, ...]]], None], ...],
+	]:
+		with self._lock:
+			if bump_generation:
+				self._generation += 1
+				self._pending_refresh = False
+			if not state.has_usable_identity or not state.account_id:
+				self._sync_cursor = None
+				self._total_downloaded = 0
+				self._snapshot = DataSnapshot(
+					items=(),
+					has_value=False,
+					dataset_identity="completed_games",
+					account_identity=None,
+					revision=self._snapshot.revision + 1,
+					synchronization_state=SynchronizationState.AUTHORIZATION_REQUIRED,
+				)
+				return self._snapshot, tuple(self._listeners)
+			account_id = state.account_id
+			gen = self._generation
+			if not _store_ready(self._store) or (bump_generation and self._blocking.database is not None and self._runtime is not None):
+				self._sync_cursor = None
+				self._total_downloaded = 0
+				self._snapshot = DataSnapshot(
+					items=(),
+					has_value=False,
+					dataset_identity="completed_games",
+					account_identity=account_id,
+					revision=self._snapshot.revision + 1,
+					synchronization_state=SynchronizationState.UNLOADED,
+				)
+				if _store_ready(self._store) and self._runtime is not None:
+					self._restore_submission = self._runtime.submit_quietly(
+						self.restore_from_store_async,
+						name="ChessBeaconCompletedGamesRestore",
+						owner="lichess.repositories",
+					)
+				return self._snapshot, tuple(self._listeners)
+		try:
+			page, cursor = self._read_restore_projection(account_id, self._page_size)
+		except StorageNotReadyError:
+			return None, ()
+		return self._commit_restore_projection(gen, account_id, page, cursor, stale=stale)
 
 	def _on_account_changed(self, state: AccountStateSnapshot) -> None:
+		emit_snap: DataSnapshot[tuple[CompletedGameSummary, ...]] | None = None
+		emit_listeners: tuple[Callable[[DataSnapshot[tuple[CompletedGameSummary, ...]]], None], ...] = ()
+		schedule_async_restore = False
 		with self._lock:
 			target_id = state.account_id if state.has_usable_identity else None
-			if target_id != self._snapshot.account_identity:
-				self._generation += 1
-				self._sync_in_flight = False
-				self._pending_refresh = False
-				self._restore_for_account(state)
+			if target_id == self._snapshot.account_identity:
+				return
+			self._generation += 1
+			self._sync_in_flight = False
+			self._pending_refresh = False
+			if target_id is None:
+				self._sync_cursor = None
+				self._total_downloaded = 0
+				self._snapshot = DataSnapshot(
+					items=(),
+					has_value=False,
+					dataset_identity="completed_games",
+					account_identity=None,
+					revision=self._snapshot.revision + 1,
+					synchronization_state=SynchronizationState.AUTHORIZATION_REQUIRED,
+				)
+				emit_snap = self._snapshot
+				emit_listeners = tuple(self._listeners)
+			elif self._runtime is not None and self._blocking.database is not None and _store_ready(self._store):
+				self._sync_cursor = None
+				self._total_downloaded = 0
+				self._snapshot = DataSnapshot(
+					items=(),
+					has_value=False,
+					dataset_identity="completed_games",
+					account_identity=target_id,
+					revision=self._snapshot.revision + 1,
+					synchronization_state=SynchronizationState.UNLOADED,
+				)
+				emit_snap = self._snapshot
+				emit_listeners = tuple(self._listeners)
+				schedule_async_restore = True
+		if schedule_async_restore and self._runtime is not None:
+			self._restore_submission = self._runtime.submit_quietly(
+				self.restore_from_store_async,
+				name="ChessBeaconCompletedGamesRestore",
+				owner="lichess.repositories",
+			)
+		elif target_id is not None and not schedule_async_restore:
+			emit_snap, emit_listeners = self._restore_for_account(state)
+		if emit_snap is not None:
+			_emit_snapshot(emit_snap, emit_listeners, self._dispatch)
 
 	def _on_account_event(self, event: AccountEvent) -> None:
 		if event.kind is AccountEventKind.GAME_FINISH:
 			self.ingest_finished_game(event.entity_id)
-
-	def _publish_locked(self) -> None:
-		snap = self._snapshot
-		listeners = tuple(self._listeners)
-		for listener in listeners:
-			if self._dispatch is not None:
-				try:
-					self._dispatch(lambda cb=listener, s=snap: cb(s))
-				except RuntimeError:
-					pass
-			else:
-				listener(snap)
 
 	def close(self) -> None:
 		self._unsub_account()
@@ -1576,6 +1952,10 @@ class CompletedGamesRepository:
 		self._submission = None
 		if submission is not None:
 			submission.cancel()
+		restore_submission = self._restore_submission
+		self._restore_submission = None
+		if restore_submission is not None:
+			restore_submission.cancel()
 
 
 class _AsyncPgnSource(Protocol):
@@ -1617,6 +1997,13 @@ class GameExportRepository:
 		"""True when a download can run as a task on the application runtime."""
 		return self._runtime is not None and self._async_client_factory is not None
 
+	def get_memory_cached_pgn(self, game_id: str, *, account_id: str | None = None) -> str | None:
+		"""Return a fresh PGN from the process memory cache only (never touches native DB)."""
+		cleaned = validate_completed_game_id(game_id)
+		namespace = _account_namespace(account_id)
+		mem = self._memory.get_fresh((namespace, "game-pgn", cleaned))
+		return mem.value if mem is not None else None
+
 	def get_cached_pgn(self, game_id: str, *, account_id: str | None = None) -> str | None:
 		cleaned = validate_completed_game_id(game_id)
 		namespace = _account_namespace(account_id)
@@ -1624,16 +2011,32 @@ class GameExportRepository:
 		mem = self._memory.get_fresh(key)
 		if mem is not None:
 			return mem.value
-		stored = self._store.get_game_pgn(cleaned, account_id=account_id)
-		if stored is not None:
-			pgn_text, _fetched_at = stored
-			try:
-				PGNReview.from_text(pgn_text)
-			except ValueError:
-				return None
-			self._memory.put(key, pgn_text, ttl_seconds=self._policy.fresh_ttl_seconds)
-			return pgn_text
-		return None
+		if not _store_ready(self._store):
+			return None
+		return self._load_and_validate_stored_pgn(cleaned, account_id, key)
+
+	def _load_and_validate_stored_pgn(
+		self,
+		cleaned: str,
+		account_id: str | None,
+		key: tuple[str, str, str],
+	) -> str | None:
+		"""Read and validate one cached PGN from persistent storage outside the UI thread."""
+		if not _store_ready(self._store):
+			return None
+		try:
+			stored = self._store.get_game_pgn(cleaned, account_id=account_id)
+		except StorageNotReadyError:
+			return None
+		if stored is None:
+			return None
+		pgn_text, _fetched_at = stored
+		try:
+			PGNReview.from_text(pgn_text)
+		except ValueError:
+			return None
+		self._memory.put(key, pgn_text, ttl_seconds=self._policy.fresh_ttl_seconds)
+		return pgn_text
 
 	def fetch_pgn(
 		self,
@@ -1688,21 +2091,24 @@ class GameExportRepository:
 		force_refresh: bool = False,
 		priority: RequestPriority = RequestPriority.FOREGROUND,
 	) -> str:
-		"""Coroutine twin of :meth:`fetch_pgn`, for a runtime task.
-
-		The cache-first check is the same short, bounded single-key read the UI
-		already performs on this repository, so it stays on the caller's thread;
-		validation and the persistent write move to the default executor, because
-		parsing a long PGN and a redb write must not run on the loop.
-		"""
+		"""Coroutine twin of :meth:`fetch_pgn`, executing persistent reads/validation on the DB worker."""
 		cleaned = validate_completed_game_id(game_id)
-		if not force_refresh:
-			cached = self.get_cached_pgn(cleaned, account_id=account_id)
-			if cached is not None:
-				return cached
-
 		namespace = _account_namespace(account_id)
 		key = (namespace, "game-pgn", cleaned)
+		if not force_refresh:
+			mem_cached = self.get_memory_cached_pgn(cleaned, account_id=account_id)
+			if mem_cached is not None:
+				return mem_cached
+			if _store_ready(self._store):
+				stored = await self._blocking.run_database(
+					self._load_and_validate_stored_pgn,
+					cleaned,
+					account_id,
+					key,
+				)
+				if stored is not None:
+					return stored
+
 		gen = self._memory.begin_refresh(key)
 		client = self._account.authenticated_client() if account_id else None
 		token = getattr(client, "token", None)
@@ -1710,6 +2116,24 @@ class GameExportRepository:
 		pgn = await api.fetch_pgn(cleaned, priority=priority)
 		await self._blocking.run_database(self._commit_download, cleaned, account_id, key, gen, pgn)
 		return pgn
+
+	async def fetch_review_async(
+		self,
+		game_id: str,
+		*,
+		account_id: str | None = None,
+		force_refresh: bool = False,
+		priority: RequestPriority = RequestPriority.FOREGROUND,
+	) -> tuple[str, PGNReview]:
+		"""Fetch/load, validate, and build PGNReview off the UI thread."""
+		pgn = await self.fetch_pgn_async(
+			game_id,
+			account_id=account_id,
+			force_refresh=force_refresh,
+			priority=priority,
+		)
+		review = await self._blocking.run_database(PGNReview.from_text, pgn)
+		return pgn, review
 
 	async def save_pgn_async(
 		self,
@@ -1779,6 +2203,7 @@ class ArenaRepository:
 		runtime: ApplicationRuntime | None = None,
 		blocking: BlockingContexts = EMPTY_CONTEXTS,
 		async_client_factory: Callable[[], _AsyncTournamentSource] | None = None,
+		defer_restore: bool = False,
 	) -> None:
 		self._store = store
 		self._gateway = gateway
@@ -1800,9 +2225,44 @@ class ArenaRepository:
 		self._generation = 0
 		self._refresh_in_flight = False
 		self._listeners: list[Callable[[DataSnapshot[tuple[ArenaTournament, ...]]], None]] = []
-		self._snapshot = self._restore_initial_snapshot()
+		if not defer_restore and _store_ready(self._store):
+			self._snapshot = self._restore_initial_snapshot()
+		else:
+			self._snapshot = DataSnapshot(
+				items=(),
+				has_value=False,
+				dataset_identity="arena_tournaments",
+				account_identity=None,
+			)
+
+	async def restore_from_store_async(self) -> None:
+		if not _store_ready(self._store):
+			return
+		with self._lock:
+			gen = self._generation
+		try:
+			restored = await self._blocking.run_database(self._restore_initial_snapshot)
+		except StorageNotReadyError:
+			return
+		emit_snap: DataSnapshot[tuple[ArenaTournament, ...]] | None = None
+		emit_listeners: tuple[Callable[[DataSnapshot[tuple[ArenaTournament, ...]]], None], ...] = ()
+		with self._lock:
+			if gen != self._generation or self._snapshot.source == "network":
+				return
+			self._snapshot = restored
+			emit_snap = self._snapshot
+			emit_listeners = tuple(self._listeners)
+		if emit_snap is not None:
+			_emit_snapshot(emit_snap, emit_listeners, self._dispatch)
 
 	def _restore_initial_snapshot(self) -> DataSnapshot[tuple[ArenaTournament, ...]]:
+		if not _store_ready(self._store):
+			return DataSnapshot(
+				items=(),
+				has_value=False,
+				dataset_identity="arena_tournaments",
+				account_identity=None,
+			)
 		record = self._store.get_dataset(namespace="public", dataset_key="arena_tournaments")
 		if record is None or not isinstance(record.payload, list):
 			return DataSnapshot(
@@ -1877,7 +2337,9 @@ class ArenaRepository:
 				synchronization_state=SynchronizationState.STALE if self._snapshot.has_value else SynchronizationState.UNLOADED,
 				source=self._snapshot.source,
 			)
-			self._publish_locked()
+			snap = self._snapshot
+			listeners = tuple(self._listeners)
+		_emit_snapshot(snap, listeners, self._dispatch)
 
 	def invalidate_after_clear(self) -> None:
 		with self._lock:
@@ -1889,7 +2351,9 @@ class ArenaRepository:
 				dataset_identity="arena_tournaments",
 				revision=self._snapshot.revision + 1,
 			)
-			self._publish_locked()
+			snap = self._snapshot
+			listeners = tuple(self._listeners)
+		_emit_snapshot(snap, listeners, self._dispatch)
 
 	def refresh(
 		self,
@@ -1926,7 +2390,9 @@ class ArenaRepository:
 				last_error=None,
 				source=self._snapshot.source,
 			)
-			self._publish_locked()
+			snap = self._snapshot
+			listeners = tuple(self._listeners)
+		_emit_snapshot(snap, listeners, self._dispatch)
 
 		if self._runtime is not None and self._async_client_factory is not None:
 			# The completion writes the persistent dataset, so it runs on the default
@@ -1980,6 +2446,8 @@ class ArenaRepository:
 		Runs on the executor (or on the default executor for the coroutine path)
 		because it writes the persistent dataset.
 		"""
+		emit_snap: DataSnapshot[tuple[ArenaTournament, ...]] | None = None
+		emit_listeners: tuple[Callable[[DataSnapshot[tuple[ArenaTournament, ...]]], None], ...] = ()
 		with self._lock:
 			self._refresh_in_flight = False
 			if gen != self._generation:
@@ -1987,25 +2455,26 @@ class ArenaRepository:
 			if tournaments is not None:
 				now = self._wall_clock()
 				rev = self._snapshot.revision + 1
-				self._store.put_dataset(
-					namespace="public",
-					dataset_key="arena_tournaments",
-					dataset_kind=self._policy.dataset_kind,
-					payload=[
-						{
-							"id": tournament.id,
-							"name": tournament.name,
-							"variant": tournament.variant,
-							"players": tournament.players,
-							"clock_seconds": tournament.clock_seconds,
-							"increment_seconds": tournament.increment_seconds,
-						}
-						for tournament in tournaments
-					],
-					revision=rev,
-					ttl_seconds=self._policy.fresh_ttl_seconds,
-					max_retention_seconds=self._policy.max_retention_seconds,
-				)
+				if _store_ready(self._store):
+					self._store.put_dataset(
+						namespace="public",
+						dataset_key="arena_tournaments",
+						dataset_kind=self._policy.dataset_kind,
+						payload=[
+							{
+								"id": tournament.id,
+								"name": tournament.name,
+								"variant": tournament.variant,
+								"players": tournament.players,
+								"clock_seconds": tournament.clock_seconds,
+								"increment_seconds": tournament.increment_seconds,
+							}
+							for tournament in tournaments
+						],
+						revision=rev,
+						ttl_seconds=self._policy.fresh_ttl_seconds,
+						max_retention_seconds=self._policy.max_retention_seconds,
+					)
 				self._snapshot = DataSnapshot(
 					items=tournaments,
 					has_value=True,
@@ -2039,25 +2508,16 @@ class ArenaRepository:
 					last_error=error_msg,
 					source=self._snapshot.source,
 				)
-			self._publish_locked()
+			emit_snap = self._snapshot
+			emit_listeners = tuple(self._listeners)
+		if emit_snap is not None:
+			_emit_snapshot(emit_snap, emit_listeners, self._dispatch)
 
 	def close(self) -> None:
 		submission = self._submission
 		self._submission = None
 		if submission is not None:
 			submission.cancel()
-
-	def _publish_locked(self) -> None:
-		snap = self._snapshot
-		listeners = tuple(self._listeners)
-		for listener in listeners:
-			if self._dispatch is not None:
-				try:
-					self._dispatch(lambda cb=listener, s=snap: cb(s))
-				except RuntimeError:
-					pass
-			else:
-				listener(snap)
 
 
 class _AsyncBroadcastIndexSource(Protocol):
@@ -2087,6 +2547,7 @@ class BroadcastRepository:
 		runtime: ApplicationRuntime | None = None,
 		blocking: BlockingContexts = EMPTY_CONTEXTS,
 		async_index_factory: Callable[[], _AsyncBroadcastIndexSource] | None = None,
+		defer_restore: bool = False,
 	) -> None:
 		self._account = account_service
 		self._store = store
@@ -2108,9 +2569,42 @@ class BroadcastRepository:
 		self._index_generation = 0
 		self._index_refresh_in_flight = False
 		self._listeners: list[Callable[[DataSnapshot[tuple[BroadcastTournament, ...]]], None]] = []
-		self._index_snapshot = self._restore_official_index()
+		if not defer_restore and _store_ready(self._store):
+			self._index_snapshot = self._restore_official_index()
+		else:
+			self._index_snapshot = DataSnapshot(
+				items=(),
+				has_value=False,
+				dataset_identity="official_broadcast_index",
+			)
+
+	async def restore_from_store_async(self) -> None:
+		if not _store_ready(self._store):
+			return
+		with self._lock:
+			gen = self._index_generation
+		try:
+			restored = await self._blocking.run_database(self._restore_official_index)
+		except StorageNotReadyError:
+			return
+		emit_snap: DataSnapshot[tuple[BroadcastTournament, ...]] | None = None
+		emit_listeners: tuple[Callable[[DataSnapshot[tuple[BroadcastTournament, ...]]], None], ...] = ()
+		with self._lock:
+			if gen != self._index_generation or self._index_snapshot.source == "network":
+				return
+			self._index_snapshot = restored
+			emit_snap = self._index_snapshot
+			emit_listeners = tuple(self._listeners)
+		if emit_snap is not None:
+			_emit_snapshot(emit_snap, emit_listeners, self._dispatch)
 
 	def _restore_official_index(self) -> DataSnapshot[tuple[BroadcastTournament, ...]]:
+		if not _store_ready(self._store):
+			return DataSnapshot(
+				items=(),
+				has_value=False,
+				dataset_identity="official_broadcast_index",
+			)
 		loaded = self._store.load_broadcast_index(namespace="public", dataset_key="official_broadcast_index")
 		if loaded is None:
 			return DataSnapshot(
@@ -2187,7 +2681,9 @@ class BroadcastRepository:
 				last_error=None,
 				source=self._index_snapshot.source,
 			)
-			self._publish_index_locked()
+			snap = self._index_snapshot
+			listeners = tuple(self._listeners)
+		_emit_snapshot(snap, listeners, self._dispatch)
 
 		def work() -> None:
 			client = LichessBroadcastClient(
@@ -2237,6 +2733,8 @@ class BroadcastRepository:
 
 	def _abandon_index_refresh(self, gen: int) -> None:
 		"""Withdraw the "refreshing" flag for a cancelled index read, keeping the rows."""
+		emit_snap: DataSnapshot[tuple[BroadcastTournament, ...]] | None = None
+		emit_listeners: tuple[Callable[[DataSnapshot[tuple[BroadcastTournament, ...]]], None], ...] = ()
 		with self._lock:
 			self._index_refresh_in_flight = False
 			if gen != self._index_generation:
@@ -2254,7 +2752,10 @@ class BroadcastRepository:
 				last_error=self._index_snapshot.last_error,
 				source=self._index_snapshot.source,
 			)
-			self._publish_index_locked()
+			emit_snap = self._index_snapshot
+			emit_listeners = tuple(self._listeners)
+		if emit_snap is not None:
+			_emit_snapshot(emit_snap, emit_listeners, self._dispatch)
 
 	def _complete_index_refresh(
 		self,
@@ -2264,6 +2765,8 @@ class BroadcastRepository:
 		offline: bool,
 	) -> None:
 		"""Persist and publish one index outcome under the generation fence."""
+		emit_snap: DataSnapshot[tuple[BroadcastTournament, ...]] | None = None
+		emit_listeners: tuple[Callable[[DataSnapshot[tuple[BroadcastTournament, ...]]], None], ...] = ()
 		with self._lock:
 			self._index_refresh_in_flight = False
 			if gen != self._index_generation:
@@ -2271,15 +2774,16 @@ class BroadcastRepository:
 			if events is not None:
 				now = self._wall_clock()
 				rev = self._index_snapshot.revision + 1
-				self._store.save_broadcast_index(
-					namespace="public",
-					dataset_key="official_broadcast_index",
-					dataset_kind=self._index_policy.dataset_kind,
-					events=events,
-					revision=rev,
-					ttl_seconds=self._index_policy.fresh_ttl_seconds,
-					max_retention_seconds=self._index_policy.max_retention_seconds,
-				)
+				if _store_ready(self._store):
+					self._store.save_broadcast_index(
+						namespace="public",
+						dataset_key="official_broadcast_index",
+						dataset_kind=self._index_policy.dataset_kind,
+						events=events,
+						revision=rev,
+						ttl_seconds=self._index_policy.fresh_ttl_seconds,
+						max_retention_seconds=self._index_policy.max_retention_seconds,
+					)
 				self._index_snapshot = DataSnapshot(
 					items=events,
 					has_value=True,
@@ -2313,7 +2817,10 @@ class BroadcastRepository:
 					last_error=error_msg,
 					source=self._index_snapshot.source,
 				)
-			self._publish_index_locked()
+			emit_snap = self._index_snapshot
+			emit_listeners = tuple(self._listeners)
+		if emit_snap is not None:
+			_emit_snapshot(emit_snap, emit_listeners, self._dispatch)
 
 	def close(self) -> None:
 		"""Cancel an in-flight index read; safe from any thread."""
@@ -2323,16 +2830,18 @@ class BroadcastRepository:
 			submission.cancel()
 
 	def cached_tournament(self, tournament_id: str) -> BroadcastTournament | None:
-		return self._store.get_broadcast_event(tournament_id)
+		return self._store.get_broadcast_event(tournament_id) if _store_ready(self._store) else None
 
 	def cached_round_details(self, round_id: str) -> BroadcastRoundDetails | None:
-		return self._store.get_broadcast_round_details(round_id)
+		return self._store.get_broadcast_round_details(round_id) if _store_ready(self._store) else None
 
 	def cached_round(self, round_id: str) -> BroadcastRound | None:
-		details = self._store.get_broadcast_round_details(round_id)
+		details = self.cached_round_details(round_id)
 		return details.round if details is not None else None
 
 	def cached_search(self, query: str, page: int = 1) -> BroadcastSearchPage | None:
+		if not _store_ready(self._store):
+			return None
 		account_id = self._account.account_id
 		namespace = _account_namespace(account_id)
 		key = f"broadcast_search:{query.strip().casefold()}:{page}"
@@ -2352,19 +2861,9 @@ class BroadcastRepository:
 				dataset_identity="official_broadcast_index",
 				revision=self._index_snapshot.revision + 1,
 			)
-			self._publish_index_locked()
-
-	def _publish_index_locked(self) -> None:
-		snap = self._index_snapshot
-		listeners = tuple(self._listeners)
-		for listener in listeners:
-			if self._dispatch is not None:
-				try:
-					self._dispatch(lambda cb=listener, s=snap: cb(s))
-				except RuntimeError:
-					pass
-			else:
-				listener(snap)
+			snap = self._index_snapshot
+			listeners = tuple(self._listeners)
+		_emit_snapshot(snap, listeners, self._dispatch)
 
 
 class _RepositoryBroadcastDiscoveryPort:

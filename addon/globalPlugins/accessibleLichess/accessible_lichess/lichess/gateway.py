@@ -20,7 +20,7 @@ from .client import (
 	LichessRateLimitError,
 	LichessTimeoutError,
 )
-from .streaming.rate_limit import rate_limit_cooldown
+from .streaming.rate_limit import RateLimitAuthority
 from .transport import RequestTransport, urllib_request_transport
 
 _T = TypeVar("_T")
@@ -94,6 +94,8 @@ class LichessApiGateway:
 		clock: Callable[[], float] = monotonic,
 		timeout: float = 10.0,
 		max_concurrent_finite: int = 1,
+		rate_limit_authority: RateLimitAuthority | None = None,
+		lazy_workers: bool = False,
 	) -> None:
 		if max_concurrent_finite < 1:
 			raise ValueError("max_concurrent_finite must be at least 1")
@@ -102,27 +104,27 @@ class LichessApiGateway:
 		self._clock = clock
 		self._timeout = timeout
 		self._max_concurrent_finite = max_concurrent_finite
+		self._authority = rate_limit_authority or RateLimitAuthority(clock=clock)
+		self._lazy_workers = lazy_workers
 		self._lock = threading.Condition()
 		self._queue: list[tuple[int, int, _InFlightCall]] = []
 		self._in_flight_by_key: dict[RequestIdentity, _InFlightCall] = {}
 		self._active_calls = 0
 		self._next_seq = 0
-		self._cooldown_until: float | None = None
 		self._closed = False
 		self._public_client = LichessClient(
 			transport=lambda url, timeout, headers: self._transport(url, timeout, headers, "GET", None),
 			timeout=timeout,
 		)
 
-		# Sanitized metrics
-		self._network_requests = 0
-		self._deduplicated_requests = 0
-		self._rate_limit_events = 0
-		self._failed_requests = 0
-		self._last_request_duration_ms: float | None = None
-
 		self._workers: list[threading.Thread] = []
-		for index in range(max_concurrent_finite):
+		if not lazy_workers:
+			self._ensure_workers_locked()
+
+	def _ensure_workers_locked(self) -> None:
+		if self._workers or self._closed:
+			return
+		for index in range(self._max_concurrent_finite):
 			worker = threading.Thread(
 				target=self._scheduler_loop,
 				name=f"ChessBeaconApiGateway-{index}",
@@ -130,6 +132,10 @@ class LichessApiGateway:
 			)
 			worker.start()
 			self._workers.append(worker)
+
+	@property
+	def rate_limit_authority(self) -> RateLimitAuthority:
+		return self._authority
 
 	@property
 	def public_client(self) -> LichessClient:
@@ -153,23 +159,10 @@ class LichessApiGateway:
 		)
 
 	def cooldown_remaining_seconds(self) -> float:
-		with self._lock:
-			if self._cooldown_until is None:
-				return 0.0
-			remaining = self._cooldown_until - self._clock()
-			if remaining <= 0:
-				self._cooldown_until = None
-				return 0.0
-			return remaining
+		return self._authority.cooldown_remaining_seconds()
 
 	def record_rate_limit(self, retry_after: str | None) -> float:
-		delay = rate_limit_cooldown(retry_after, floor=1.0)
-		with self._lock:
-			until = self._clock() + delay
-			if self._cooldown_until is None or until > self._cooldown_until:
-				self._cooldown_until = until
-			self._rate_limit_events += 1
-		return delay
+		return self._authority.record_rate_limit(retry_after)
 
 	def execute(
 		self,
@@ -196,13 +189,14 @@ class LichessApiGateway:
 		with self._lock:
 			if self._closed:
 				raise LichessRequestCancelledError("The Lichess API gateway is closed.")
-			remaining = self._cooldown_remaining_locked()
+			remaining = self._authority.cooldown_remaining_seconds()
 			if remaining > 0:
 				raise LichessRateLimitError(str(max(1, math.ceil(remaining))))
+			self._ensure_workers_locked()
 
 			call: _InFlightCall | None = self._in_flight_by_key.get(identity) if can_dedupe else None
 			if call is not None and not call.finished and not call.aborted:
-				self._deduplicated_requests += 1
+				self._authority.record_deduplicated_request()
 				call.waiters.append(waiter)
 				if int(priority) < call.priority and not call.started:
 					call.priority = int(priority)
@@ -244,23 +238,19 @@ class LichessApiGateway:
 			return call.result  # type: ignore[return-value]
 
 	def metrics(self) -> dict[str, object]:
+		base = self._authority.metrics_snapshot()
 		with self._lock:
 			background_count = sum(
 				1
 				for _prio, _seq, call in self._queue
 				if not call.started and not call.aborted and call.priority >= int(RequestPriority.WARMUP)
 			)
-			return {
-				"network_requests": self._network_requests,
-				"deduplicated_requests": self._deduplicated_requests,
-				"rate_limit_events": self._rate_limit_events,
-				"failed_requests": self._failed_requests,
-				"background_queue_length": background_count,
-				"last_request_duration_ms": self._last_request_duration_ms,
-				"cooldown_remaining_seconds": self._cooldown_remaining_locked(),
-			}
+		return {
+			**base,
+			"background_queue_length": background_count,
+		}
 
-	def close(self) -> None:
+	def close(self, *, timeout: float = 1.0) -> None:
 		with self._lock:
 			if self._closed:
 				return
@@ -277,17 +267,10 @@ class LichessApiGateway:
 				call.worker_cancel.set()
 			self._in_flight_by_key.clear()
 			self._lock.notify_all()
-		for worker in self._workers:
-			worker.join(timeout=1.0)
-
-	def _cooldown_remaining_locked(self) -> float:
-		if self._cooldown_until is None:
-			return 0.0
-		remaining = self._cooldown_until - self._clock()
-		if remaining <= 0:
-			self._cooldown_until = None
-			return 0.0
-		return remaining
+			workers = list(self._workers)
+		deadline = monotonic() + max(0.0, timeout)
+		for worker in workers:
+			worker.join(timeout=max(0.0, deadline - monotonic()))
 
 	def _scheduler_loop(self) -> None:
 		while True:
@@ -329,27 +312,23 @@ class LichessApiGateway:
 			remaining = self.cooldown_remaining_seconds()
 			if remaining > 0:
 				raise LichessRateLimitError(str(max(1, math.ceil(remaining))))
-			with self._lock:
-				self._network_requests += 1
+			self._authority.record_network_request()
 			result = call.work(call.worker_cancel)
 		except LichessRateLimitError as exc:
 			error = exc
 			self.record_rate_limit(exc.retry_after)
-			with self._lock:
-				self._failed_requests += 1
+			self._authority.record_failed_request()
 		except (LichessAPIError, LichessConnectionError, LichessHTTPError, LichessTimeoutError, OSError, TimeoutError, ValueError) as exc:
 			error = exc
-			with self._lock:
-				self._failed_requests += 1
+			self._authority.record_failed_request()
 		except Exception as exc:  # noqa: BLE001 - forward any worker failure to waiters and release scheduler slot
 			error = exc
-			with self._lock:
-				self._failed_requests += 1
+			self._authority.record_failed_request()
 		finally:
 			duration_ms = max(0.0, (self._clock() - started_at) * 1000.0)
+			self._authority.record_duration_ms(duration_ms)
 			with self._lock:
 				self._active_calls = max(0, self._active_calls - 1)
-				self._last_request_duration_ms = duration_ms
 				call.result = result
 				call.error = error
 				call.finished = True

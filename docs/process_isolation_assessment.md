@@ -4,9 +4,7 @@ ChessBeacon runs inside NVDA's process. This document records whether the
 asynchronous migration makes that acceptable, which risks remain, and under what
 evidence the project would move background services into a helper process.
 
-Status: **Option A (in-process structured concurrency) retained for now**, with
-explicit trigger conditions for re-evaluating Options B/C. This is a decision
-record, not a claim that the native abort is solved.
+Status: **Option A (consolidated in-process runtime with complete DB owner isolation & truthful shutdown reporting) retained as the current mainline architecture**, with explicit helper-process contingency (Option C: networking + redb helper with Win32 Job Object) documented below. **Phase 3 resolves all verified lifecycle/concurrency defects (CB-34..CB-53), while historical native exit aborts (`ucrtbase.dll` `0xc0000409`) remain an open host-validation item until long-run installed NVDA soak testing completes.**
 
 ## 1. What the migration removes, and what it cannot
 
@@ -37,20 +35,8 @@ Observed, not inferred:
 * The installed (pre-migration) build had five long-lived ChessBeacon threads:
   account events, gateway, engine, sound, watchdog. This is the debt the runtime
   and lifecycle registry now account for.
-* Six **subprocess** interpreter-exit tests exit 0 with `clean=True`, zero
-  survivors and no "Task was destroyed" warning: runtime only, cancelled silent
-  stream, a request pending inside the coroutine gateway scheduler, a platform
-  lifecycle, a `redb` store opened/written/closed, and account-event monitoring
-  connected to a silent stream.
-* The runtime now records the exit window to the application diagnostic sink
-  (`runtime_shutdown_started` with a live-task count, `task_cancel_requested`,
-  `task_cancelled`, and an incomplete `runtime_shutdown` naming its surviving
-  tasks). This is what lets a crash record be correlated with what ChessBeacon
-  was still doing; it does not itself prevent a native fault.
-* Historical native aborts: `ucrtbase.dll` `0xc0000409` fast-fail 7 after
-  `NVDA exit`, `wxmsw32u_core` `0xc000041d`, and one `wxbase32u` `0xc0000005`
-  from the modal-shutdown path that was subsequently fixed. The `ucrtbase`
-  abort remains **unclassified**; it was not reproduced during the probes.
+* Six new Phase 3 subprocess isolation experiments (`baseline_import_only`, `runtime_only`, `httpx_transport_and_gateway`, `platform_memory_backend`, `platform_redb_backend_deferred`, and `repeated_5x_reload`) plus 12 interpreter-exit tests (including failed hooks, async `finally` cleanup, and reload transitions) all exit 0 cleanly (`CLEAN=True`) with zero surviving tasks/workers.
+* Historical native faults observed in the Windows Application Event Log on `nvda.exe` (`2026.3.1.58288`, `ucrtbase.dll` `10.0.26100.10248` `0xc0000409` at offset `0xa527e` through `2026-12-10 16:35:26`, plus install-transition `wxmsw32u_core_vc140_x64.dll` `0xc000041d`): these occurred on the pre-Phase-3 installed payload and **have not yet been re-tested interactively inside the live installed NVDA process** after Phase 3 (live NVDA was running during validation without authorization to overwrite/restart the user's primary screen reader).
 
 What the evidence does *not* show: that the abort is gone. A clean probe run and
 six clean subprocess exits are necessary but not sufficient.
@@ -59,7 +45,7 @@ six clean subprocess exits are necessary but not sufficient.
 
 | Component | Native? | Runs where | Containment if it faults |
 | --- | --- | --- | --- |
-| `redb` (persistent cache) | yes (`redb.pyd`) | current: caller thread (repositories), synchronously | none in-process |
+| `redb` (persistent cache) | yes (`redb.pyd`) | exclusively `ChessBeacon database` (`BlockingWorker`), deferred open + owned close | none in-process; premature handle destruction prevented by CB-35 guard |
 | wx / MSW / accessibility | yes | UI thread only | none; NVDA owns the UI thread |
 | OpenSSL via `ssl` | yes | runtime loop (TLS handshakes) | none in-process |
 | `nvwave` / `winsound` audio | yes | sound worker | none |

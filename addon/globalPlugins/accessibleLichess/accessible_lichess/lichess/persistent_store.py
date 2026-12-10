@@ -10,6 +10,7 @@ import threading
 import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
 from typing import Any
 
@@ -63,6 +64,44 @@ class StoredAccountProfile:
 
 class _SchemaVersionMismatchError(RuntimeError):
 	"""Raised when an existing redb file declares a newer unsupported schema version."""
+
+
+class StorageNotReadyError(RuntimeError):
+	"""Raised when storage is accessed before initialization completes."""
+
+
+class StorageReadiness(str, Enum):
+	"""Explicit initialization and shutdown readiness states for persistent storage."""
+
+	NOT_INITIALIZED = "notInitialized"
+	INITIALIZING = "initializing"
+	READY = "ready"
+	DEGRADED_TO_MEMORY = "degradedToMemory"
+	FAILED = "failed"
+	CLOSING = "closing"
+	CLOSED = "closed"
+
+
+@dataclass(frozen=True)
+class GamePageCursor:
+	"""Stable keyset boundary for local completed-game pagination."""
+
+	sort: CompletedGameSort
+	last_move_at_ms: int
+	created_at_ms: int
+	opponent_name: str
+	game_id: str
+
+
+@dataclass(frozen=True)
+class CompletedGamesPage:
+	"""Bounded local query page from PersistentLichessStore."""
+
+	items: tuple[CompletedGameSummary, ...]
+	total_downloaded: int
+	has_more_local: bool
+	next_cursor: GamePageCursor | None = None
+	offset: int = 0
 
 
 def _account_namespace(account_id: str | None) -> str:
@@ -523,6 +562,7 @@ class PersistentLichessStore:
 		max_bytes: int = _DEFAULT_MAX_BYTES,
 		wall_clock: Callable[[], float] = time.time,
 		redb_loader: Callable[[], Any] | None = None,
+		defer_open: bool = False,
 	) -> None:
 		if max_bytes < 1024:
 			raise ValueError("max_bytes must be at least 1024 bytes")
@@ -534,13 +574,30 @@ class PersistentLichessStore:
 		self._lifecycle_lock = threading.RLock()
 		self._write_lock = threading.RLock()
 		self._closed = False
+		self._readiness = StorageReadiness.NOT_INITIALIZED
 		self._db: Any = None
 		self._redb: Any = None
 		self._tables: _RedbTables | None = None
 		self._mem: _MemoryState | None = None
 		self._backend_kind = "memory"
 		self._degraded_reason: str | None = None
-		self._open_and_initialize()
+		if not defer_open:
+			self.initialize()
+
+	@property
+	def readiness(self) -> StorageReadiness:
+		with self._lifecycle_lock:
+			return self._readiness
+
+	@property
+	def is_ready(self) -> bool:
+		with self._lifecycle_lock:
+			return self._readiness in (StorageReadiness.READY, StorageReadiness.DEGRADED_TO_MEMORY)
+
+	@property
+	def is_closed(self) -> bool:
+		with self._lifecycle_lock:
+			return self._closed
 
 	@property
 	def backend_kind(self) -> str:
@@ -558,6 +615,21 @@ class PersistentLichessStore:
 	def db_path(self) -> Path | None:
 		return self._db_path
 
+	def initialize(self) -> StorageReadiness:
+		"""Open redb, inspect/migrate schema, or fall back to memory. Idempotent."""
+		with self._lifecycle_lock:
+			if self._closed:
+				return self._readiness
+			if self._readiness in (
+				StorageReadiness.READY,
+				StorageReadiness.DEGRADED_TO_MEMORY,
+				StorageReadiness.FAILED,
+			):
+				return self._readiness
+			self._readiness = StorageReadiness.INITIALIZING
+			self._open_and_initialize()
+			return self._readiness
+
 	def _close_redb_handle(self, db: Any) -> None:
 		redb_err = getattr(self._redb, "Error", RuntimeError) if self._redb is not None else RuntimeError
 		try:
@@ -573,6 +645,9 @@ class PersistentLichessStore:
 		self._mem = _MemoryState()
 		self._backend_kind = "memory"
 		self._degraded_reason = reason
+		self._readiness = (
+			StorageReadiness.DEGRADED_TO_MEMORY if reason is not None else StorageReadiness.READY
+		)
 
 	def _open_and_initialize(self) -> None:
 		with self._lifecycle_lock:
@@ -588,6 +663,7 @@ class PersistentLichessStore:
 				self._open_redb_and_migrate(redb_mod)
 				self._backend_kind = "redb"
 				self._degraded_reason = None
+				self._readiness = StorageReadiness.READY
 			except _SchemaVersionMismatchError as exc:
 				self._activate_memory_fallback(_sanitize_degraded_reason(redb_mod, exc))
 			except Exception as exc:  # noqa: BLE001 - intentional storage boundary fallback across native redb/OS errors
@@ -600,6 +676,7 @@ class PersistentLichessStore:
 						self._open_redb_and_migrate(redb_mod)
 						self._backend_kind = "redb"
 						self._degraded_reason = None
+						self._readiness = StorageReadiness.READY
 						return
 					except Exception as retry_exc:  # noqa: BLE001 - preserve files and degrade cleanly on retry failure
 						self._activate_memory_fallback(_sanitize_degraded_reason(redb_mod, retry_exc))
@@ -633,6 +710,8 @@ class PersistentLichessStore:
 	def _require_open(self) -> None:
 		if self._closed:
 			raise RuntimeError("PersistentLichessStore is closed")
+		if self._readiness in (StorageReadiness.NOT_INITIALIZED, StorageReadiness.INITIALIZING):
+			raise StorageNotReadyError("PersistentLichessStore is not initialized")
 
 	def _run_tx(self, fn: Callable[[Any], object]) -> object:
 		"""Run an atomic write transaction (aborts & rolls back cleanly if fn raises)."""
@@ -1495,6 +1574,411 @@ class PersistentLichessStore:
 							break
 			return tuple(matched)
 
+	def query_completed_games_page(
+		self,
+		account_id: str,
+		criteria: CompletedGameFilter | None = None,
+		sort: CompletedGameSort = CompletedGameSort.RECENT,
+		*,
+		limit: int = 50,
+		offset: int = 0,
+		cursor: GamePageCursor | None = None,
+	) -> CompletedGamesPage:
+		"""Return one bounded page of completed games using keyset cursor or offset."""
+		criteria = criteria or CompletedGameFilter()
+		page_limit = max(1, int(limit))
+		start_offset = max(0, int(offset))
+		active_cursor = cursor if (cursor is not None and cursor.sort is sort) else None
+
+		with self._lifecycle_lock:
+			self._require_open()
+			if self._backend_kind != "redb":
+				with self._write_lock:
+					assert self._mem is not None
+					all_account = self._mem.completed_games.get(account_id, {})
+					total_downloaded = len(all_account)
+					rows = filter_and_sort_completed_games(all_account.values(), criteria, sort)
+					if active_cursor is not None:
+						start_idx = 0
+						for idx, g in enumerate(rows):
+							if g.game_id == active_cursor.game_id:
+								start_idx = idx + 1
+								break
+						else:
+							start_idx = start_offset
+					else:
+						start_idx = start_offset
+					window = rows[start_idx : start_idx + page_limit + 1]
+					has_more = len(window) > page_limit
+					page_items = tuple(window[:page_limit])
+					next_cur = (
+						GamePageCursor(
+							sort=sort,
+							last_move_at_ms=page_items[-1].last_move_at_ms,
+							created_at_ms=page_items[-1].created_at_ms,
+							opponent_name=page_items[-1].opponent_name,
+							game_id=page_items[-1].game_id,
+						)
+						if has_more and page_items
+						else None
+					)
+					return CompletedGamesPage(
+						items=page_items,
+						total_downloaded=total_downloaded,
+						has_more_local=has_more,
+						next_cursor=next_cur,
+						offset=start_idx,
+					)
+
+			assert self._db is not None and self._tables is not None
+			p_start, p_end = _scope_prefix_bounds(account_id)
+			matched: list[CompletedGameSummary] = []
+			fetch_target = page_limit + 1
+			skipped = 0
+			with self._db.begin_read() as rtxn:
+				total_downloaded = _decode_u64(
+					rtxn.open_table(self._tables.schema_metadata).get(f"completed_count:{account_id}")
+				)
+				games_tbl = rtxn.open_table(self._tables.completed_games)
+				if sort is CompletedGameSort.OPPONENT:
+					idx_tbl = rtxn.open_table(self._tables.games_by_opponent)
+					reverse = False
+					if active_cursor is not None:
+						cursor_key = (
+							f"{p_start}{active_cursor.opponent_name.casefold()}\x00"
+							f"{_ts_hex(active_cursor.last_move_at_ms)}\x00{active_cursor.game_id}\x00"
+						)
+						r_start, r_end = cursor_key, p_end
+					else:
+						r_start, r_end = p_start, p_end
+				elif sort is CompletedGameSort.OLDEST:
+					idx_tbl = rtxn.open_table(self._tables.games_by_date)
+					reverse = True
+					r_start = (
+						f"{p_start}{_inv_ts_hex(criteria.until_ms)}\x00"
+						if criteria.until_ms is not None
+						else p_start
+					)
+					r_end = (
+						f"{p_start}{_inv_ts_hex(criteria.since_ms)}\x01"
+						if criteria.since_ms is not None
+						else p_end
+					)
+					if active_cursor is not None:
+						ts_bound = (
+							f"{p_start}{_inv_ts_hex(active_cursor.last_move_at_ms)}\x00"
+							f"{_inv_ts_hex(active_cursor.created_at_ms)}\x01"
+						)
+						r_end = min(r_end, ts_bound)
+				else:
+					idx_tbl = rtxn.open_table(self._tables.games_by_date)
+					reverse = False
+					r_start = (
+						f"{p_start}{_inv_ts_hex(criteria.until_ms)}\x00"
+						if criteria.until_ms is not None
+						else p_start
+					)
+					r_end = (
+						f"{p_start}{_inv_ts_hex(criteria.since_ms)}\x01"
+						if criteria.since_ms is not None
+						else p_end
+					)
+					if active_cursor is not None:
+						cursor_key = (
+							f"{p_start}{_inv_ts_hex(active_cursor.last_move_at_ms)}\x00"
+							f"{_inv_ts_hex(active_cursor.created_at_ms)}\x00"
+							f"{active_cursor.game_id}\x00"
+						)
+						r_start = max(r_start, cursor_key)
+
+				if sort is CompletedGameSort.OLDEST:
+					pending_group: list[CompletedGameSummary] = []
+					pending_ts: tuple[int, int] | None = None
+					cursor_pair = (
+						(active_cursor.last_move_at_ms, active_cursor.created_at_ms)
+						if active_cursor is not None
+						else None
+					)
+
+					def _flush_page_group() -> bool:
+						nonlocal skipped
+						pending_group.sort(key=lambda item: item.game_id)
+						for g in pending_group:
+							if active_cursor is not None and cursor_pair is not None:
+								g_pair = (g.last_move_at_ms, g.created_at_ms)
+								if g_pair < cursor_pair or (
+									g_pair == cursor_pair and g.game_id <= active_cursor.game_id
+								):
+									continue
+							elif skipped < start_offset:
+								skipped += 1
+								continue
+							matched.append(g)
+							if len(matched) >= fetch_target:
+								pending_group.clear()
+								return True
+						pending_group.clear()
+						return False
+
+					for _idx_k, game_id in idx_tbl.range(r_start, r_end, reverse=reverse):
+						raw = games_tbl.get(_ns_key(account_id, game_id))
+						if raw is None:
+							continue
+						game = _deserialize_completed_game(raw)
+						if game is None or not _matches_game_filter(game, criteria):
+							continue
+						ts_pair = (game.last_move_at_ms, game.created_at_ms)
+						if pending_ts is not None and ts_pair != pending_ts and _flush_page_group():
+							break
+						pending_ts = ts_pair
+						pending_group.append(game)
+					else:
+						if pending_group:
+							_flush_page_group()
+				else:
+					effective_skip = 0 if active_cursor is not None else start_offset
+					for _idx_k, game_id in idx_tbl.range(r_start, r_end, reverse=reverse):
+						raw = games_tbl.get(_ns_key(account_id, game_id))
+						if raw is None:
+							continue
+						game = _deserialize_completed_game(raw)
+						if game is None or not _matches_game_filter(game, criteria):
+							continue
+						if skipped < effective_skip:
+							skipped += 1
+							continue
+						matched.append(game)
+						if len(matched) >= fetch_target:
+							break
+
+			has_more = len(matched) > page_limit
+			page_items = tuple(matched[:page_limit])
+			next_cur = (
+				GamePageCursor(
+					sort=sort,
+					last_move_at_ms=page_items[-1].last_move_at_ms,
+					created_at_ms=page_items[-1].created_at_ms,
+					opponent_name=page_items[-1].opponent_name,
+					game_id=page_items[-1].game_id,
+				)
+				if has_more and page_items
+				else None
+			)
+			return CompletedGamesPage(
+				items=page_items,
+				total_downloaded=total_downloaded,
+				has_more_local=has_more,
+				next_cursor=next_cur,
+				offset=start_offset,
+			)
+
+	def commit_completed_game_batch(
+		self,
+		account_id: str,
+		batch: Iterable[CompletedGameSummary],
+		*,
+		older: bool,
+		batch_size: int,
+		now: float,
+		previous_cursor: CompletedGameSyncCursor | None,
+		page_limit: int = 50,
+	) -> tuple[CompletedGameSyncCursor, CompletedGamesPage]:
+		"""Atomically upsert a synchronized batch, advance the sync cursor, and return the first page."""
+		items = tuple(batch)
+		namespace = _account_namespace(account_id)
+		count_key = f"completed_count:{account_id}"
+
+		def work(tx: Any) -> CompletedGameSyncCursor:
+			if self._backend_kind != "redb":
+				acct_map = tx.completed_games.setdefault(account_id, {})
+				existing_before = len(acct_map)
+				for game in items:
+					pgn_exists = (namespace, game.game_id) in tx.game_pgns
+					prior = acct_map.get(game.game_id)
+					has_pgn = bool(
+						game.has_pgn or pgn_exists or (prior.has_pgn if prior is not None else False)
+					)
+					acct_map[game.game_id] = CompletedGameSummary(**{**game.__dict__, "has_pgn": has_pgn})
+				total_after = len(acct_map)
+			else:
+				assert self._tables is not None
+				games_tbl = tx.open_table(self._tables.completed_games)
+				date_tbl = tx.open_table(self._tables.games_by_date)
+				opp_tbl = tx.open_table(self._tables.games_by_opponent)
+				export_tbl = tx.open_table(self._tables.game_exports)
+				meta_tbl = tx.open_table(self._tables.schema_metadata)
+				existing_before = _decode_u64(meta_tbl.get(count_key))
+				count = existing_before
+				for game in items:
+					gkey = _ns_key(account_id, game.game_id)
+					old_raw = games_tbl.get(gkey)
+					old_game = _deserialize_completed_game(old_raw) if old_raw is not None else None
+					if old_game is not None:
+						date_tbl.remove(_date_index_key(account_id, old_game))
+						opp_tbl.remove(_opponent_index_key(account_id, old_game))
+					else:
+						count += 1
+					pgn_exists = export_tbl.get(_ns_key(namespace, game.game_id)) is not None
+					has_pgn = bool(
+						game.has_pgn or pgn_exists or (old_game.has_pgn if old_game is not None else False)
+					)
+					games_tbl[gkey] = _serialize_completed_game(game, has_pgn=has_pgn, updated_at=now)
+					date_tbl[_date_index_key(account_id, game)] = game.game_id
+					opp_tbl[_opponent_index_key(account_id, game)] = game.game_id
+				meta_tbl[count_key] = _encode_u64(count)
+				total_after = count
+
+			newest_candidates = [g.last_move_at_ms for g in items if g.last_move_at_ms > 0]
+			if previous_cursor is not None and previous_cursor.newest_ms is not None:
+				newest_candidates.append(previous_cursor.newest_ms)
+			oldest_candidates = [g.last_move_at_ms for g in items if g.last_move_at_ms > 0]
+			if previous_cursor is not None and previous_cursor.oldest_ms is not None:
+				oldest_candidates.append(previous_cursor.oldest_ms)
+			exhausted = previous_cursor.exhausted_older if previous_cursor is not None else False
+			if older:
+				if len(items) < batch_size or total_after == existing_before:
+					exhausted = True
+			elif previous_cursor is None and len(items) < batch_size:
+				exhausted = True
+			new_cursor = CompletedGameSyncCursor(
+				account_id=account_id,
+				newest_ms=max(newest_candidates) if newest_candidates else None,
+				oldest_ms=min(oldest_candidates) if oldest_candidates else None,
+				exhausted_older=exhausted,
+				total_synced=total_after,
+				last_sync_at=now,
+			)
+			if self._backend_kind != "redb":
+				tx.game_sync_cursors[account_id] = new_cursor
+			else:
+				assert self._tables is not None
+				payload = {
+					"newest_ms": new_cursor.newest_ms,
+					"oldest_ms": new_cursor.oldest_ms,
+					"exhausted_older": new_cursor.exhausted_older,
+					"total_synced": new_cursor.total_synced,
+					"last_sync_at": new_cursor.last_sync_at,
+				}
+				tx.open_table(self._tables.sync_checkpoints)[account_id] = _encode_json(payload)
+			return new_cursor
+
+		new_cursor = self._run_tx(work)
+		page = self.query_completed_games_page(account_id, limit=page_limit)
+		return new_cursor, page  # type: ignore[return-value]
+
+	def commit_finished_game(
+		self,
+		account_id: str,
+		summary: CompletedGameSummary,
+		*,
+		now: float,
+		page_limit: int = 50,
+	) -> tuple[CompletedGameSyncCursor, CompletedGamesPage]:
+		"""Atomically insert one finished game, update the sync cursor, and return the first page."""
+		namespace = _account_namespace(account_id)
+		count_key = f"completed_count:{account_id}"
+
+		def work(tx: Any) -> CompletedGameSyncCursor:
+			if self._backend_kind != "redb":
+				acct_map = tx.completed_games.setdefault(account_id, {})
+				pgn_exists = (namespace, summary.game_id) in tx.game_pgns
+				prior = acct_map.get(summary.game_id)
+				has_pgn = bool(
+					summary.has_pgn or pgn_exists or (prior.has_pgn if prior is not None else False)
+				)
+				acct_map[summary.game_id] = CompletedGameSummary(**{**summary.__dict__, "has_pgn": has_pgn})
+				total = len(acct_map)
+				cursor = tx.game_sync_cursors.get(account_id)
+			else:
+				assert self._tables is not None
+				games_tbl = tx.open_table(self._tables.completed_games)
+				date_tbl = tx.open_table(self._tables.games_by_date)
+				opp_tbl = tx.open_table(self._tables.games_by_opponent)
+				export_tbl = tx.open_table(self._tables.game_exports)
+				meta_tbl = tx.open_table(self._tables.schema_metadata)
+				ckpt_tbl = tx.open_table(self._tables.sync_checkpoints)
+				count = _decode_u64(meta_tbl.get(count_key))
+				gkey = _ns_key(account_id, summary.game_id)
+				old_raw = games_tbl.get(gkey)
+				old_game = _deserialize_completed_game(old_raw) if old_raw is not None else None
+				if old_game is not None:
+					date_tbl.remove(_date_index_key(account_id, old_game))
+					opp_tbl.remove(_opponent_index_key(account_id, old_game))
+				else:
+					count += 1
+				pgn_exists = export_tbl.get(_ns_key(namespace, summary.game_id)) is not None
+				has_pgn = bool(
+					summary.has_pgn or pgn_exists or (old_game.has_pgn if old_game is not None else False)
+				)
+				games_tbl[gkey] = _serialize_completed_game(summary, has_pgn=has_pgn, updated_at=now)
+				date_tbl[_date_index_key(account_id, summary)] = summary.game_id
+				opp_tbl[_opponent_index_key(account_id, summary)] = summary.game_id
+				meta_tbl[count_key] = _encode_u64(count)
+				total = count
+				raw_cursor = _decode_json(ckpt_tbl.get(account_id))
+				cursor = (
+					CompletedGameSyncCursor(
+						account_id=account_id,
+						newest_ms=(
+							int(raw_cursor["newest_ms"])
+							if isinstance(raw_cursor, dict) and raw_cursor.get("newest_ms") is not None
+							else None
+						),
+						oldest_ms=(
+							int(raw_cursor["oldest_ms"])
+							if isinstance(raw_cursor, dict) and raw_cursor.get("oldest_ms") is not None
+							else None
+						),
+						exhausted_older=bool(raw_cursor.get("exhausted_older", False))
+						if isinstance(raw_cursor, dict)
+						else False,
+						total_synced=int(raw_cursor.get("total_synced") or 0)
+						if isinstance(raw_cursor, dict)
+						else 0,
+						last_sync_at=(
+							float(raw_cursor["last_sync_at"])
+							if isinstance(raw_cursor, dict) and raw_cursor.get("last_sync_at") is not None
+							else None
+						),
+					)
+					if isinstance(raw_cursor, dict)
+					else None
+				)
+
+			newest = max(
+				filter(None, [summary.last_move_at_ms, cursor.newest_ms if cursor else None]),
+				default=None,
+			)
+			oldest = min(
+				filter(None, [summary.last_move_at_ms, cursor.oldest_ms if cursor else None]),
+				default=None,
+			)
+			new_cursor = CompletedGameSyncCursor(
+				account_id=account_id,
+				newest_ms=newest,
+				oldest_ms=oldest,
+				exhausted_older=cursor.exhausted_older if cursor else False,
+				total_synced=total,
+				last_sync_at=now,
+			)
+			if self._backend_kind != "redb":
+				tx.game_sync_cursors[account_id] = new_cursor
+			else:
+				assert self._tables is not None
+				payload = {
+					"newest_ms": new_cursor.newest_ms,
+					"oldest_ms": new_cursor.oldest_ms,
+					"exhausted_older": new_cursor.exhausted_older,
+					"total_synced": new_cursor.total_synced,
+					"last_sync_at": new_cursor.last_sync_at,
+				}
+				tx.open_table(self._tables.sync_checkpoints)[account_id] = _encode_json(payload)
+			return new_cursor
+
+		new_cursor = self._run_tx(work)
+		page = self.query_completed_games_page(account_id, limit=page_limit)
+		return new_cursor, page  # type: ignore[return-value]
+
 	def get_game_sync_cursor(self, account_id: str) -> CompletedGameSyncCursor | None:
 		with self._lifecycle_lock:
 			self._require_open()
@@ -1790,6 +2274,12 @@ class PersistentLichessStore:
 
 	def storage_size_bytes(self) -> int:
 		with self._lifecycle_lock:
+			if self._closed or self._readiness in (
+				StorageReadiness.NOT_INITIALIZED,
+				StorageReadiness.INITIALIZING,
+				StorageReadiness.FAILED,
+			):
+				return 0
 			self._require_open()
 			if self._backend_kind != "redb":
 				with self._write_lock:
@@ -1807,9 +2297,11 @@ class PersistentLichessStore:
 		with self._lifecycle_lock, self._write_lock:
 			if self._closed:
 				return
+			self._readiness = StorageReadiness.CLOSING
 			self._closed = True
 			if self._db is not None:
 				self._close_redb_handle(self._db)
 				self._db = None
 			self._tables = None
 			self._mem = None
+			self._readiness = StorageReadiness.CLOSED
