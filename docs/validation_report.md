@@ -34,6 +34,7 @@ on Windows 11 (`feat/redb-persistent-storage`).
 | `python scripts/validate_addon_package.py` | validated archive |
 | `python scripts/benchmark_async_runtime.py` | see §3 |
 | `python scripts/nvda_asyncio_probe.py` | passed outside NVDA; passed **inside** NVDA via the Python console (see §5) |
+| `python scripts/nvda_runtime_probe.py` | passed outside NVDA (`ok: true`): owned loop, `TaskGroup`, a blocking-context call on its own thread, HTTPX loopback 200, an NDJSON stream, 0.49 ms silent-stream cancel, clean shutdown with 0 survivors and no thread left. **Not yet run inside NVDA** — the bridge in this session exposes no code execution and the add-on was not reinstalled; the one-line console command is in `docs/nvda_runtime_compatibility.md` |
 
 ## 3. Benchmark (system Python 3.13.17)
 

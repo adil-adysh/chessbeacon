@@ -151,6 +151,41 @@ The probe imports HTTPX from the add-on's `vendor` directory, so it always
 exercises the same code the product ships. It writes
 `%TEMP%\cb_asyncio_probe.json` and prints nothing to the console.
 
+### Production-stack probe (`scripts/nvda_runtime_probe.py`)
+
+The stdlib probe above proves asyncio *can* run in NVDA. This one asks whether
+the classes the add-on now ships do: `ApplicationRuntime` (one owned loop),
+`ApplicationRuntime.blocking_worker` (the owned `ChessBeacon database` thread),
+`asyncio.TaskGroup`, and `AsyncLichessTransport` over a loopback HTTP server the
+probe starts inside the process. It reports loop class, runtime start time, the
+blocking call's thread and latency, an HTTP status, an NDJSON stream, silent-stream
+cancellation latency, the shutdown report and any surviving thread.
+
+```powershell
+python scripts\nvda_runtime_probe.py     # writes %TEMP%\cb_runtime_probe.json
+```
+
+Inside NVDA, one line in the Python console (Tools → Python console):
+
+```python
+import threading; p = r"D:\nvda-addons\lichess\scripts\nvda_runtime_probe.py"; src = open(p, encoding="utf-8").read(); ns = {"__name__": "probe", "__file__": p}; exec(compile(src, "nvda_runtime_probe", "exec"), ns); threading.Thread(target=ns["run_probe"], name="ChessBeaconRuntimeProbe", daemon=True).start()
+```
+
+By default it exercises whatever `globalPlugins.accessibleLichess` is already
+loaded, because that is the honest question and it never disturbs the running
+plugin; set `CHESSBEACON_PROBE_PREFER_REPO=1` in a developer session to force the
+working tree instead. The report records the file path of each imported module,
+so the two cases cannot be confused.
+
+Baseline from system Python 3.13.17 (same version as NVDA's embedded runtime):
+`ok: true`, `ProactorEventLoop`, runtime start 1.56 ms, blocking call 0.09 ms on
+the `ChessBeacon probe database` thread, HTTP 200 with 32 bytes, two NDJSON
+lines, silent-stream cancellation 0.49 ms, shutdown 0.75 ms with
+`loop_thread_exited: true`, 0 survivors, the blocking worker closed, and no
+`ChessBeacon` thread left afterwards. **The in-NVDA run of this probe is still
+outstanding**: the MCP bridge in this session does not expose code execution, and
+the add-on was not reinstalled, so this document makes no claim about it yet.
+
 ## 4. Native dependency packaging
 
 | Package | Version | Ship in add-on | Why |
