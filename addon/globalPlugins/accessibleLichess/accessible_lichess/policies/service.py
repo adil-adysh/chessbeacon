@@ -258,6 +258,16 @@ class PolicyService:
 			change = self._bump_revision_locked() if changed else None
 		self._notify(change)
 
+	def restore_never_connected_if_unchanged(self, expected_revision: int) -> None:
+		"""Clear startup placeholder unknown status when async marker check finds no marker."""
+		with self._lock:
+			if self._revision != expected_revision or self._active_game_ids:
+				return
+			self._account_relevant = False
+			self._account_authoritative = True
+			change = self._bump_revision_locked()
+		self._notify(change)
+
 	def register_active_competitive_game(self, game_id: str) -> None:
 		current = self._validated_ids((game_id,))
 		with self._lock:

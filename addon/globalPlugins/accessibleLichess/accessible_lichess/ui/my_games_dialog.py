@@ -13,6 +13,7 @@ from ..application.lichess_platform import (
 	CompletedGameSummary,
 )
 from ..application.my_games import MyGamesController, MyGamesState
+from ..chess_core.pgn import PGNReview
 from ..offline.persistence import write_pgn_atomically
 from ..presentation.my_games import (
 	describe_completed_game_details,
@@ -40,16 +41,19 @@ class MyGamesDialog(wx.Dialog):
 		speech: SpeechCoordinator | None = None,
 		*,
 		on_open_pgn: Callable[[str, str], None],
+		on_open_review: Callable[[str, str, PGNReview], None] | None = None,
 		on_open_account: Callable[[], None] | None = None,
 	) -> None:
 		super().__init__(parent, title="ChessBeacon — My Games", size=(860, 620))
 		self._controller = controller
 		self._speech = speech or SpeechCoordinator()
 		self._on_open_pgn = on_open_pgn
+		self._on_open_review = on_open_review
 		self._on_open_account = on_open_account
 		self._speech_session_id = f"my-games-{uuid4().hex}"
 		self._speech.set_foreground_session(self._speech_session_id)
 		self._closing = False
+		self._filter_debounce_timer: wx.CallLater | None = None
 
 		panel = wx.Panel(self)
 		layout = wx.BoxSizer(wx.VERTICAL)
@@ -67,7 +71,7 @@ class MyGamesDialog(wx.Dialog):
 		filter_row.Add(wx.StaticText(panel, label="Filter opponent:"), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
 		self.opponent_filter = wx.TextCtrl(panel)
 		self.opponent_filter.SetName("Filter downloaded games by opponent name")
-		self.opponent_filter.Bind(wx.EVT_TEXT, self._on_filter_changed)
+		self.opponent_filter.Bind(wx.EVT_TEXT, self._on_opponent_text)
 		filter_row.Add(self.opponent_filter, 1, wx.RIGHT, 8)
 
 		self.color_choice = wx.Choice(panel, choices=["All colors", "White", "Black"])
@@ -131,6 +135,16 @@ class MyGamesDialog(wx.Dialog):
 		self.details_button.Bind(wx.EVT_BUTTON, lambda _event: self._show_details())
 		buttons.Add(self.details_button, 0, wx.RIGHT, 6)
 
+		self.prev_page_button = wx.Button(panel, label="Previous page")
+		self.prev_page_button.SetName("Show previous page of downloaded games")
+		self.prev_page_button.Bind(wx.EVT_BUTTON, lambda _event: self._previous_page())
+		buttons.Add(self.prev_page_button, 0, wx.RIGHT, 6)
+
+		self.next_page_button = wx.Button(panel, label="Next page")
+		self.next_page_button.SetName("Show next page of downloaded games")
+		self.next_page_button.Bind(wx.EVT_BUTTON, lambda _event: self._next_page())
+		buttons.Add(self.next_page_button, 0, wx.RIGHT, 6)
+
 		self.older_button = wx.Button(panel, label="Load older games")
 		self.older_button.SetName("Download an older batch of games from Lichess")
 		self.older_button.Bind(wx.EVT_BUTTON, lambda _event: self._load_older())
@@ -189,6 +203,8 @@ class MyGamesDialog(wx.Dialog):
 		self.open_button.Enable(has_selection and state.opening_game_id is None)
 		self.save_button.Enable(has_selection and state.opening_game_id is None)
 		self.details_button.Enable(has_selection)
+		self.prev_page_button.Enable(state.has_previous_page and not state.query_in_progress)
+		self.next_page_button.Enable(state.has_next_page and not state.query_in_progress)
 		self.older_button.Enable(
 			state.account.is_verified and state.has_more_remote and not state.loading_older
 		)
@@ -196,7 +212,21 @@ class MyGamesDialog(wx.Dialog):
 		if focused is not None and not focused.IsEnabled():
 			focus_if_available(self.game_list if self.game_list.GetCount() > 0 else self.back_button)
 
+	def _on_opponent_text(self, _event: wx.CommandEvent) -> None:
+		if self._closing:
+			return
+		if self._filter_debounce_timer is not None and self._filter_debounce_timer.IsRunning():
+			self._filter_debounce_timer.Stop()
+		self._filter_debounce_timer = wx.CallLater(180, self._apply_filter_from_controls)
+
 	def _on_filter_changed(self, _event: wx.CommandEvent) -> None:
+		if self._filter_debounce_timer is not None and self._filter_debounce_timer.IsRunning():
+			self._filter_debounce_timer.Stop()
+		self._apply_filter_from_controls()
+
+	def _apply_filter_from_controls(self) -> None:
+		if self._closing:
+			return
 		colors = ("all", "white", "black")
 		results = ("all", "win", "loss", "draw")
 		rated_vals = ("all", "rated", "casual")
@@ -239,11 +269,26 @@ class MyGamesDialog(wx.Dialog):
 			dismiss_dialog(self, wx.ID_OK)
 			self._on_open_pgn(resolved_id, pgn)
 
+		def review_loaded(resolved_id: str, pgn: str, review: PGNReview) -> None:
+			if self._closing:
+				return
+			self._begin_close()
+			dismiss_dialog(self, wx.ID_OK)
+			if self._on_open_review is not None:
+				self._on_open_review(resolved_id, pgn, review)
+			else:
+				self._on_open_pgn(resolved_id, pgn)
+
 		def failed(_gid: str, message: str) -> None:
 			if not self._closing:
 				self._announce(f"Could not open game. {message}")
 
-		self._controller.open_game_pgn(game_id, on_loaded=loaded, on_error=failed)
+		self._controller.open_game_pgn(
+			game_id,
+			on_loaded=loaded,
+			on_error=failed,
+			on_review_loaded=review_loaded if self._on_open_review is not None else None,
+		)
 
 	def _save_selected_pgn(self) -> None:
 		game = self._controller.selected_game()
@@ -290,6 +335,12 @@ class MyGamesDialog(wx.Dialog):
 	def _load_older(self) -> None:
 		self._controller.load_older_games()
 
+	def _previous_page(self) -> None:
+		self._controller.previous_page()
+
+	def _next_page(self) -> None:
+		self._controller.next_page()
+
 	def _refresh(self) -> None:
 		self._controller.refresh(force=True)
 
@@ -323,6 +374,9 @@ class MyGamesDialog(wx.Dialog):
 		if self._closing:
 			return
 		self._closing = True
+		if self._filter_debounce_timer is not None and self._filter_debounce_timer.IsRunning():
+			self._filter_debounce_timer.Stop()
+		self._filter_debounce_timer = None
 		self._unsubscribe()
 		self._controller.close()
 
