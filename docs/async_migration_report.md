@@ -55,6 +55,7 @@ wx.CallAfter(apply_snapshot) <--publish-- immutable snapshot / event
 | `lichess/account_service.py::_default_executor` (4 call sites) | restore, sign-in, sign-out, old-stream close | daemon thread | tracked worker | token + registry | as above |
 | HTTP requests (finite) | Lichess API | `urllib` on a worker thread | `AsyncLichessTransport.request` on the runtime | task cancel | response closed in the coroutine |
 | HTTP streams (new code) | NDJSON / PGN | blocked `recv` in a thread | `AsyncLichessTransport.stream_lines` | task cancel (measured 0.6 ms in NVDA) | response closed by its `async with` |
+| `nvda_integration._run_bounded_teardown` | bounded close of the sound sink and the Lichess platform | untracked daemon thread | tracked worker via `lifecycle.start(..., essential=True)`, so teardown can still start after admission closes and the thread appears in the inventory | joined with the step's own budget | reported by `join_all` if it overruns |
 | Stream/response retirement | close after a blocked reader | ad-hoc daemon threads per close | `streaming.retirement` pool, 4 bounded workers registered with the lifecycle registry and stopped by `retirement.shutdown()` during teardown | `retire()` enqueues only | pool joined within its deadline; busy workers reported |
 | UI watchdog | stall detection | daemon thread | `ui.main_thread_watchdog`, registered with the lifecycle registry | stop event | joined in `terminate()` |
 
@@ -74,7 +75,6 @@ wx.CallAfter(apply_snapshot) <--publish-- immutable snapshot / event
 | `ui/sound_player.py` | audio scheduling | daemon thread + queue | retained dedicated worker (native audio ownership) |
 | `engine/service.py`, `engine/exploration.py` | UCI I/O, analysis timers | `ThreadPoolExecutor(1)` + `threading.Timer` | decision pending: managed subprocess or retained bounded executor |
 | `lichess/auth.py` callback server | OAuth callback | local HTTP server thread | retained dedicated server; stop on sign-out/shutdown |
-| `nvda_integration._run_bounded_teardown` | bounded close of the platform | untracked daemon thread | tracked worker with `essential=True` |
 
 ## 4. Shutdown guarantees
 

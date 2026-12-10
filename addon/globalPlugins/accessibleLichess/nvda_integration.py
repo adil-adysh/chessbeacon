@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import os
-import threading
 from collections.abc import Callable
 from pathlib import Path
 
@@ -125,15 +124,19 @@ def _run_bounded_teardown(name: str, close: Callable[[], None], budget_seconds: 
 	module while Python finalizes, the process can abort after NVDA has already
 	logged its exit. Waiting here means the store is closed before finalization.
 	"""
-	thread = threading.Thread(
-		target=_close_quietly,
-		args=(name, close),
-		name=f"ChessBeaconTeardown-{name}",
-		daemon=True,
-	)
 	try:
-		thread.start()
-	except RuntimeError:
+		thread = lifecycle.start(
+			lambda: _close_quietly(name, close),
+			name=f"ChessBeaconTeardown-{name}",
+			owner="nvda.terminate",
+			essential=True,
+		)
+	except lifecycle.LifecycleClosed:
+		# Admission is already closed for every kind of work, including cleanup:
+		# the application lifecycle will not accept this thread at all.
+		log.warning("ChessBeacon shutdown: %s teardown could not start; lifecycle closed", name)
+		return
+	except Exception:
 		log.exception("Could not start teardown for %s", name)
 		return
 	thread.join(timeout=budget_seconds)
