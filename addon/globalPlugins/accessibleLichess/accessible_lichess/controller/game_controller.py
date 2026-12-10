@@ -123,7 +123,9 @@ class OfflineGameController:
 				context=self.context,
 				source_capabilities=frozenset({Capability.ENGINE_RECOMMENDATIONS, Capability.MOVE_SUBMISSION}),
 				capability=capability,
-			)
+			),
+			# A query, not an attempt: the UI asks this on every render.
+			record_denial=False,
 		).allowed
 
 	def require_capability(self, capability: Capability) -> None:

@@ -4,6 +4,7 @@ from globalPlugins.accessibleLichess.accessible_lichess.policies.capabilities im
 	Capability,
 	GameContext,
 	PolicyAction,
+	PolicyError,
 	PolicyReasonCode,
 )
 from globalPlugins.accessibleLichess.accessible_lichess.policies.service import (
@@ -360,3 +361,58 @@ def test_capability_matrix_covers_every_capability_and_keeps_competitive_denials
 		):
 			assert not capabilities.capability_allowed(context, capability)
 			assert capabilities.capability_allowed(context, Capability.BOARD_INSPECTION)
+
+def test_a_capability_query_does_not_record_a_denial_but_enforcement_does() -> None:
+	from globalPlugins.accessibleLichess.accessible_lichess.application.diagnostics import DiagnosticKind
+
+	class RecordingSink:
+		def __init__(self):
+			self.events = []
+
+		def record(self, event):
+			self.events.append(event)
+
+	sink = RecordingSink()
+	service = PolicyService(diagnostic_sink=sink)
+	service.register_active_competitive_game("private-game-id")
+	query = PolicyRequest(
+		action=PolicyAction.CAPABILITY_ACCESS,
+		context=GameContext.ACTIVE_COMPETITIVE_GAME,
+		source_capabilities=frozenset({Capability.ENGINE_RECOMMENDATIONS}),
+		capability=Capability.ENGINE_RECOMMENDATIONS,
+	)
+
+	# The UI asks this on every render to enable or disable a control.
+	assert service.evaluate(query, record_denial=False).allowed is False
+	assert sink.events == []
+
+	# A real refusal is recorded once, under the capability that was refused.
+	controller = ChessController(GameContext.ACTIVE_COMPETITIVE_GAME, policy_service=service)
+	with pytest.raises(PolicyError):
+		controller.require_capability(Capability.ENGINE_RECOMMENDATIONS)
+
+	assert [event.kind for event in sink.events] == [DiagnosticKind.POLICY_DENIED]
+	assert sink.events[0].operation == Capability.ENGINE_RECOMMENDATIONS.value
+	assert sink.events[0].reason_code == PolicyReasonCode.ACCOUNT_ACTIVE_COMPETITIVE_GAME.value
+	assert "private-game-id" not in repr(sink.events[0])
+
+
+def test_a_capability_query_through_the_controller_records_no_diagnostics() -> None:
+	class RecordingSink:
+		def __init__(self):
+			self.events = []
+
+		def record(self, event):
+			self.events.append(event)
+
+	sink = RecordingSink()
+	controller = ChessController(
+		GameContext.ACTIVE_COMPETITIVE_GAME,
+		policy_service=PolicyService(diagnostic_sink=sink),
+	)
+	controller.policy_service.register_active_competitive_game("private-game-id")
+
+	for _ in range(25):
+		assert controller.capability_allowed(Capability.ENGINE_RECOMMENDATIONS) is False
+
+	assert sink.events == []

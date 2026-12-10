@@ -156,7 +156,16 @@ class PolicyService:
 				self._revision,
 			)
 
-	def evaluate(self, request: PolicyRequest) -> PolicyDecision:
+	def evaluate(self, request: PolicyRequest, *, record_denial: bool = True) -> PolicyDecision:
+		"""Answer one policy question, recording a refusal unless it is only a query.
+
+		``record_denial=False`` is for read-only capability *queries* — the UI asks
+		"may I use this?" on every render to enable or disable a control, and
+		recording each "no" filled the diagnostics with hundreds of identical
+		``policy_denied`` lines that hid genuine refusals. Enforcement paths
+		(:meth:`require`, and therefore every ``require_capability``) keep the
+		default and are still recorded, now naming the capability that was refused.
+		"""
 		if not isinstance(request, PolicyRequest):
 			raise TypeError("request must be a PolicyRequest")
 		with self._lock:
@@ -167,12 +176,18 @@ class PolicyService:
 				decision.explanation,
 				self._revision,
 			)
-		if not decision.allowed:
+		if not decision.allowed and record_denial:
+			capability = request.capability
 			record_diagnostic(
 				self._diagnostic_sink,
 				DiagnosticEvent(
 					DiagnosticKind.POLICY_DENIED,
-					operation=request.action.value,
+					# The capability is the useful identity: every one of these
+					# requests shares the same action, so naming only the action made
+					# a recorded refusal impossible to act on.
+					operation=(
+						capability.value if capability is not None else request.action.value
+					),
 					outcome="denied",
 					reason_code=decision.reason_code.value if decision.reason_code is not None else None,
 				),

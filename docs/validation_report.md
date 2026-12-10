@@ -111,12 +111,47 @@ pending tasks. The Windows Application log showed no crash for that period.
 
 This is a compatibility demonstration, not acceptance testing of the add-on.
 
+### Installed-build session observed in `nvda.log` (2026-12-10, 15:59:12 onward)
+
+The current build **is** installed (`%APPDATA%\nvda\addons\accessibleLichess`,
+payload written 15:58:54, containing the spin-control fix). What its own
+diagnostics show in a 19-minute live session, read through the NVDA MCP bridge:
+
+| Observed | Evidence |
+| --- | --- |
+| Global plugin initialises | `ChessBeacon startup: lifecycle_generation=2 runtime_generation=2 phase=running` |
+| Owned runtime starts (once) | `ChessBeacon runtime: started name=ChessBeaconRuntime generation=1`, `chessbeacon_event kind=runtime_started` |
+| Both blocking contexts start | `blocking worker 'ChessBeacon database' started (capacity=8)`, `'ChessBeacon credentials' started (capacity=4)`, two `blocking_worker_started` events |
+| redb is the active backend | `persistent storage initialized: backend=redb degraded=False path=...lichess_cache.redb` |
+| An activity opens and is announced | `Speaking ... 'ChessBeacon', 'dialog', 'Arrows: move square...'` (twice) |
+| Board commands are accepted | 28 × `chessbeacon_event kind=command_completed outcome=accepted` |
+| Engine analysis runs to completion | 2 × `analysis_job_started` and 2 × `analysis_job_completed` |
+| No add-on failures | 78 tracebacks in the session, **all** in NVDA core (`IAccessible._getCaretOffset`, `_getLineOffsets`, `UIAHandler`); zero mention `accessibleLichess`, zero `WARNING`/`ERROR` from the add-on |
+| No crash after the install | Windows Application log clean from 15:59 onward (the 15:58:58 crash was the install transition itself) |
+
+That is partial §60 evidence: plugin init (7), runtime init (8), redb active (9),
+activity opens (11 in part), and no add-on error. Still unobserved: account
+restore (10), My Games (11), broadcasts and a live round (12–14), the Escape
+sequence (15), silent-stream cancellation (17), activity switching (18), Arena
+(19), engine cancellation (21), sign-out (22), add-on reload (23), quit and
+restart (24–25), shutdown diagnostics (26).
+
+One defect was found in these logs and fixed: 286 of the session's 341
+diagnostic events were `policy_denied` records produced by read-only capability
+*queries* (the UI asks "may I use this?" on every render), which buried genuine
+refusals and made a routine re-render look like a denial loop. Queries now pass
+`record_denial=False`, and a recorded refusal names the capability instead of the
+shared `capabilityAccess` action (`test_policy_service.py`, 27 tests).
+
 ## 6. Not verified (explicit gaps)
 
-1. **Installed NVDA acceptance has not run.** The installed add-on is still the
-   previous build; installing and restarting NVDA requires authorization that has
-   not been given. Everything above is either headless or a probe, not the
-   product behaviour inside NVDA.
+1. **Installed NVDA acceptance has only been partially observed** (see above):
+   the installed build runs, but the interactive checklist — broadcasts, a live
+   round, the original Escape sequence, silent-stream cancellation, activity
+   switching, Arena discovery, engine cancellation, sign-out, add-on reload,
+   quit and restart — has not been exercised, and a crash still occurs at the
+   install/disable transition (`wxmsw32u_core 0xc000041d`, 4 s after the payload
+   is written).
 2. **The `ucrtbase.dll 0xc0000409` abort is unresolved.** It has not been
    reproduced during the probes and has not been shown to be fixed. No claim of
    resolution is made anywhere in this repository.

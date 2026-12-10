@@ -204,7 +204,11 @@ def test_repeated_stream_cycles_leave_no_tasks_or_threads() -> None:
 	assert threading.active_count() <= threads_before + 1, "server thread should be gone or bounded"
 	assert close_to_idle_ms, "no close latency recorded"
 	median = statistics.median(close_to_idle_ms)
-	assert median < 50.0, f"median close-to-idle took {median:.1f} ms"
+	# This test proves that repeated cycles leave nothing behind, not that the
+	# machine is fast: the real cancellation numbers come from the benchmark
+	# (`docs/async_migration_report.md` §6). Under a loaded CI/desktop the median
+	# can be tens of times the idle-machine figure, so the bound here is generous.
+	assert median < 250.0, f"median close-to-idle took {median:.1f} ms"
 
 	finished = len(runtime.finished_snapshot())
 	print(

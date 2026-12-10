@@ -873,6 +873,36 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			self._coordinator = None
 
 	def terminate(self) -> None:
+		"""NVDA's teardown entry point: it must never raise.
+
+		NVDA calls this from its add-on disable/install path. An exception that
+		escaped here used to reach a wx callback, and a fatal user-callback
+		exception (``0xc000041d`` in ``wxmsw32u_core``) is exactly what the crash
+		records show moments after an add-on was installed. Every step below is
+		individually guarded so one failure cannot skip the rest; this outer guard
+		exists so no *unguarded* step (or a failure in a guard itself) can leave the
+		host with a half-unloaded plugin.
+		"""
+		try:
+			self._terminate_unchecked()
+		except BaseException:  # noqa: BLE001 - termination must never propagate
+			# Nothing may escape into NVDA's add-on management path. If even the
+			# logger is unusable (NVDA is already shutting down), there is nothing
+			# left to report to.
+			try:
+				log.exception("ChessBeacon add-on termination failed; the plugin is unloaded anyway")
+			except BaseException:  # noqa: BLE001 - a failing logger is not fatal here
+				# A logger that fails while NVDA exits cannot be reported to; the
+				# finally clause still releases the plugin.
+				return
+		finally:
+			try:
+				super().terminate()
+			except Exception:
+				log.debug("GlobalPlugin.terminate failed during add-on termination", exc_info=True)
+
+	def _terminate_unchecked(self) -> None:
+		"""The teardown steps, in dependency order; see :meth:`terminate`."""
 		record_diagnostic(
 			self._diagnostics,
 			DiagnosticEvent(
@@ -987,7 +1017,6 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			for detail in (runtime_report.describe_survivors(), lifecycle_report.describe_remaining()):
 				if detail:
 					log.warning("%s", detail)
-		super().terminate()
 
 	@staticmethod
 	def _destroy_dialog(dialog: ChessDialog) -> None:

@@ -628,7 +628,9 @@ class ChessController:
 					Capability.SOURCE_HISTORY_NAVIGATION,
 				}),
 				capability=capability,
-			)
+			),
+			# A query, not an attempt: the UI asks this on every render.
+			record_denial=False,
 		).allowed
 
 	@_controller_locked
