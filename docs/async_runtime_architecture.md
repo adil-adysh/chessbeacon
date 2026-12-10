@@ -157,8 +157,9 @@ process-wide thread or client.
 
 `scripts/check_architecture.py` enforces the mechanical parts: one event loop,
 a shrinking raw-thread budget, a per-module `to_thread` budget (so blocking work
-cannot hide behind a coroutine), and no UI imports in network/application
-layers.
+cannot hide behind a coroutine), a per-module `ThreadPoolExecutor` budget (the
+engine's single UCI worker is the only retained pool), and no UI imports in
+network/application layers.
 
 ## 8. Diagnostics
 
@@ -184,7 +185,9 @@ A missing or failing sink cannot change behaviour: the runtime wraps the call in
 ## 9. What is deliberately not here
 
 * No `ThreadPoolExecutor` for network work: cancelling a future does not stop a
-  running function, and a blocked socket keeps its thread alive.
+  running function, and a blocked socket keeps its thread alive. The engine's
+  single UCI worker (`engine/service.py`) is the only retained pool — it owns a
+  subprocess with blocking pipes — and the thread-pool budget enforces that.
 * No `asyncio.to_thread` around blocking stream reads.
 * `asyncio.to_thread` is used only for *short, bounded* native calls that must
   not run on the loop (today: the protected fair-play marker write and the Arena

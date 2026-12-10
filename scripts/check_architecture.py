@@ -179,6 +179,14 @@ _TO_THREAD_BUDGET: dict[str, int] = {
 	"accessible_lichess/lichess/repositories.py": 4,
 }
 
+#: ``ThreadPoolExecutor`` pools that are still justified. A pool cannot be
+#: cancelled mid-function, and its threads outlive the work, so the only
+#: retained pool is the engine's single UCI worker (a subprocess with blocking
+#: pipes). New pools are refused; use the runtime or ``application.lifecycle``.
+_THREAD_POOL_BUDGET: dict[str, int] = {
+	"accessible_lichess/engine/service.py": 1,
+}
+
 
 def _normalize_path(path: str | Path) -> str:
 	return str(path).replace("\\", "/").lstrip("./")
@@ -669,8 +677,23 @@ def _to_thread_count(source: str) -> int:
 	return total
 
 
+def _thread_pool_count(source: str) -> int:
+	"""Count ``ThreadPoolExecutor(...)`` constructions (bare or module-qualified)."""
+	tree = ast.parse(source)
+	total = 0
+	for node in ast.walk(tree):
+		if not isinstance(node, ast.Call):
+			continue
+		func = node.func
+		if (
+			isinstance(func, ast.Name) and func.id == "ThreadPoolExecutor"
+		) or (isinstance(func, ast.Attribute) and func.attr == "ThreadPoolExecutor"):
+			total += 1
+	return total
+
+
 def check_concurrency_boundaries(sources: Mapping[str, str]) -> list[ArchitectureViolation]:
-	"""Enforce one owned event loop, a shrinking raw-thread budget and bounded ``to_thread`` use."""
+	"""Enforce one owned event loop and shrinking thread/executor budgets."""
 	violations: list[ArchitectureViolation] = []
 	for path, source in sources.items():
 		normalized = _normalize_path(path)
@@ -683,6 +706,7 @@ def check_concurrency_boundaries(sources: Mapping[str, str]) -> list[Architectur
 				))
 			count = _raw_thread_count(source)
 			to_thread_count = _to_thread_count(source)
+			thread_pool_count = _thread_pool_count(source)
 		except SyntaxError:
 			continue
 		key = _budget_key(normalized)
@@ -700,6 +724,14 @@ def check_concurrency_boundaries(sources: Mapping[str, str]) -> list[Architectur
 				f"Module uses asyncio.to_thread {to_thread_count} times but the budget is "
 				f"{to_thread_budget}. Only short, bounded native calls are allowed off the loop; "
 				"document the call and raise the budget deliberately (docs/async_runtime_architecture.md).",
+			))
+		thread_pool_budget = _THREAD_POOL_BUDGET.get(key, 0)
+		if thread_pool_count > thread_pool_budget:
+			violations.append(ArchitectureViolation(
+				"thread-pool-budget", normalized,
+				f"Module creates {thread_pool_count} ThreadPoolExecutor(s) but the budget is "
+				f"{thread_pool_budget}. A pool cannot cancel a running function; use the runtime "
+				"or application.lifecycle instead (docs/async_runtime_architecture.md).",
 			))
 	return violations
 

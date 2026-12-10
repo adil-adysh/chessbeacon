@@ -307,3 +307,23 @@ def test_to_thread_use_above_the_budget_is_rejected() -> None:
 
 	over = check_concurrency_boundaries({f"{PACKAGE}/lichess/repositories.py": over_budget})
 	assert any(violation.code == "to-thread-budget" for violation in over)
+
+
+def test_new_thread_pool_executors_are_rejected() -> None:
+	engine_source = (
+		"from concurrent.futures import ThreadPoolExecutor\n"
+		"executor = ThreadPoolExecutor(max_workers=1)\n"
+	)
+	new_pool = (
+		"import concurrent.futures\n"
+		"pool = concurrent.futures.ThreadPoolExecutor(max_workers=4)\n"
+	)
+	violations = check_concurrency_boundaries(
+		{
+			f"{PACKAGE}/engine/service.py": engine_source,
+			f"{PACKAGE}/lichess/new_service.py": new_pool,
+		}
+	)
+	codes = {(violation.code, violation.path.rsplit("/", 1)[-1]) for violation in violations}
+	assert ("thread-pool-budget", "new_service.py") in codes
+	assert ("thread-pool-budget", "service.py") not in codes

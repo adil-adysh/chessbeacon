@@ -21,7 +21,7 @@ on Windows 11 (`feat/redb-persistent-storage`).
 
 | Command | Result |
 | --- | --- |
-| `python -m pytest` | **1702 passed, 6 skipped** (3 skipped are opt-in live network tests) |
+| `python -m pytest` | **1703 passed, 6 skipped** (3 skipped are opt-in live network tests) |
 | `$env:CHESSBEACON_LIVE_LICHESS_TESTS="1"; python -m pytest tests/integration/test_async_lichess_live.py` | **3 passed** against lichess.org over TLS |
 | `python -m ruff check addon/globalPlugins/accessibleLichess tests scripts` | clean |
 | `python -m pyright <new async modules>` | 0 errors, 0 warnings |
@@ -43,15 +43,15 @@ on Windows 11 (`feat/redb-persistent-storage`).
 | Dispatch latency (100 tasks) | p50 0.04 ms, p95 0.16 ms, max 0.33 ms |
 | 200 concurrent 5 ms tasks | 16.7 ms |
 | Loopback HTTP request | p50 1.6 ms, p95 4.3 ms |
-| Silent-stream cancellation | p50 0.49 ms, max 0.69 ms |
-| Arena index refresh through the discovery service | p50 1.43 ms, max 6.99 ms |
-| Quiet Arena games stream cancelled through the service | p50 0.79 ms, max 1.05 ms |
-| Scheduled finite request through the coroutine gateway | p50 1.22 ms, p95 5.92 ms |
+| Silent-stream cancellation | p50 0.54 ms, max 0.85 ms |
+| Arena index refresh through the discovery service | p50 1.45 ms, max 6.65 ms |
+| Quiet Arena games stream cancelled through the service | p50 0.71 ms, max 0.92 ms |
+| Scheduled finite request through the coroutine gateway | p50 1.21 ms, p95 6.56 ms |
 | Ten identical concurrent reads through the gateway | 1 wire request, 9 deduplicated |
-| Shutdown with 4 live tasks | 1.5 ms, clean, 0 survivors |
+| Shutdown with 4 live tasks | 1.16 ms, clean, 0 survivors |
 | Threads before / after | 1 / 1 |
-| RSS growth (imports + loop) | ~8 MB |
-| Package size | 3.65 MB (vendored async stack ≈ +0.18 MB compressed) |
+| RSS growth (imports + loop) | ~7.8 MB |
+| Package size | 3.67 MB (vendored async stack ≈ +0.18 MB compressed) |
 
 Not measured yet: main-menu latency and cached-activity latency inside NVDA,
 CPU usage over a long session, stream-event delivery latency with real Lichess
@@ -71,7 +71,7 @@ traffic. Those require the installed build.
 | `tests/integration/test_async_stream_stability.py` (1) | 15 cycles x 3 stream kinds against a loopback server: every close returns the runtime to idle, thread count stays flat, 45 tasks finished, median close-to-idle 14 ms (includes the idle-poll granularity; raw cancellation is 0.5 ms in the transport tests) |
 | `tests/integration/test_interpreter_exit.py` (7) | **subprocess** exit: runtime only, cancelled silent stream, a pending request inside the coroutine gateway scheduler, a platform lifecycle (which owns the scheduler), a `redb` store opened/written/closed, account-event monitoring connected to a silent stream, and an active repository synchronization (challenges refresh pending when shutdown begins) — every case exit 0, clean, 0 survivors |
 | `tests/integration/test_repository_sync_stability.py` (1) | 25 consecutive challenges refreshes on a real runtime: every cycle publishes fresh state, `wait_for_idle` succeeds, `active_count()` is 0, the thread count does not grow, the bounded submission history stays under its limit, and the final shutdown is clean with no survivors |
-| `tests/unit/test_architecture_boundaries.py` (20) | import boundaries, event-loop ownership, raw-thread budget ratchet and the to_thread budget |
+| `tests/unit/test_architecture_boundaries.py` (21) | import boundaries, event-loop ownership, raw-thread budget ratchet, the to_thread budget and the thread-pool budget |
 | `tests/unit/test_stream_interrupt.py` (4), `test_main_thread_watchdog.py` (5) | the original freeze and the watchdog regressions |
 | `tests/unit/test_async_gateway.py` (14) | coroutine scheduler: result delivery, single-flight reads (one wire call for two waiters), mutations never deduplicated, priority order with a blocked worker, priority upgrade when a reader joins a queued call, bounded concurrency, fail-fast 429 from a cooldown and from the work, cancelling the last waiter cancels the work while cancelling one waiter does not, bounded queue refusal, cross-thread `close()` cancels in-flight work and refuses new requests, clean runtime shutdown with no surviving task |
 | `tests/unit/test_async_tournament_watch.py` (13) | Arena discovery as runtime tasks: cache-first index (one request, shared 15 s freshness), the index read scheduled through the gateway, superseding a refresh (only the newest result is published), deduplicated game events and 50-event progress, quiet-stream cancel in < 0.5 s with the response closed, non-blocking close, one error event per failure, no events after `cancel_games()`, invalid tournament id rejected without a submission, drop-oldest publishing that never blocks the loop, and rollback when the runtime refuses the submission |
@@ -80,7 +80,7 @@ traffic. Those require the installed build.
 | `tests/unit/test_active_games_repository_async.py` (6) | the fair-play reconciliation read on the runtime: an authoritative success publishes the rows and reconciles the protected active-game set, `reconcile_policy=False` leaves policy and marker untouched, a failure marks activity unknown, persists the marker and keeps the rows, a superseded refresh cannot publish or reconcile, `close()` cancels and clears the flag, and a runtime-less repository keeps the executor path |
 | `tests/unit/test_lichess_games.py` (4) | ongoing-games parsing (shared parser), malformed entries rejected, and the coroutine client: scheduled through the gateway with `nb` params and the account partition, never deduplicated |
 | `tests/unit/test_arena_repository_async.py` (7) | the public Arena index on the runtime: a refresh publishes and persists the *current* `ArenaTournament` payload, a restored dataset round-trips through that same shape, an old payload shape restores as empty rather than failing, a failure keeps the rows without a second write, a superseded refresh cannot publish or persist, `close()` cancels, and a runtime-less repository keeps the executor path |
-| Full suite | 1702 passed, 6 skipped |
+| Full suite | 1703 passed, 6 skipped |
 
 ## 5. Runtime evidence inside NVDA
 
