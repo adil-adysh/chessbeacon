@@ -14,7 +14,7 @@ In the official broadcast browser, Enter opens the highlighted event or round, a
 | C | Announce the piece captured on the last move. |
 | L | Announce the last move. |
 | L (focus on an engine control) | Toggle local engine analysis. The command input and other text controls keep normal typing behavior. |
-| T | Announce both clocks when an online game has clock data. |
+| T | Announce both clocks when an online game has clock data. On a watched broadcast or Arena game the clock label counts the side to move down locally between server updates, while T reads the reviewed position's confirmed clock. |
 | M / Shift+M | Announce legal moves / legal captures from the focused square. |
 | F | Flip board orientation. Focus stays on the same logical square; visual and Tab order follow the new orientation. |
 | K, Q, R, B, N, P | Move focus to the next matching piece; repeat to cycle. Uppercase with Shift searches backward. |

@@ -1917,17 +1917,20 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 		return PolicyError(f"{capability.value} is not available for this source.")
 
 	def _clock_text(self, snapshot: SpectatorSnapshot) -> str:
-		if (
-			self._variation_navigator is not None
-			or self._analysis_branch is not None
-			or self._view_snapshot_override is not None
-		):
-			return ""
+		# The clock belongs to the game position, not to a temporary engine board:
+		# a line preview or analysis branch has no clock of its own, so the label
+		# keeps showing the source position's confirmed or live reading.
 		try:
 			view = self.cursor.view
 		except RuntimeError:
 			view = None
-		if view is not None and not view.following_live:
+		at_latest_confirmed = (
+			view is not None
+			and getattr(snapshot, "turns", None) is not None
+			and view.ply == snapshot.turns
+			and view.fen == snapshot.fen
+		)
+		if view is not None and not at_latest_confirmed:
 			entry = self.cursor.clock_at(view.ply)
 			if entry is None or (entry.white_ms is None and entry.black_ms is None):
 				return f" | No clock recorded at ply {view.ply}"

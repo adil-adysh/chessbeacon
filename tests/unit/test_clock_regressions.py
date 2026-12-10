@@ -113,7 +113,7 @@ def test_cb54_completed_broadcast_initializes_frozen_clocks():
 	session.close()
 
 
-def test_cb55_initial_live_broadcast_exposes_available_clocks_truthfully():
+def test_cb55_initial_live_broadcast_ticks_for_the_side_to_move():
 	mono = _FakeMonotonic()
 	session = BroadcastRoundSession(service_factory=lambda *a, **k: None, clock=mono)
 	g1 = BroadcastGame(
@@ -134,14 +134,16 @@ def test_cb55_initial_live_broadcast_exposes_available_clocks_truthfully():
 	assert reading is not None
 	assert reading.white_ms == 2_712_000
 	assert reading.black_ms == 1_938_000
-	# Does not fabricate a countdown on initial snapshot without move evidence
+	# Starting position: White is to move, so White's clock counts down locally.
+	assert reading.active_color == "white"
 	mono.advance(15.0)
 	reading2 = session.clock_reading("g1")
 	assert reading2 is not None
-	assert reading2.white_ms == 2_712_000
+	assert reading2.white_ms == 2_697_000
+	assert reading2.black_ms == 1_938_000
 	proj = project_clock_reading(reading2)
 	assert proj.spoken_text.startswith("Estimated clocks.")
-	assert "White, 45 minutes 12 seconds." in proj.spoken_text
+	assert "White, 44 minutes 57 seconds." in proj.spoken_text
 	assert "Black, 32 minutes 18 seconds." in proj.spoken_text
 	session.close()
 
@@ -347,6 +349,134 @@ def test_offline_move_at_flagfall_awards_no_increment_and_rejects_move():
 	reading = session.clock_reading()
 	assert reading.state is ClockState.COMPLETED
 	assert reading.white_ms == 0
+
+
+def test_the_live_clock_label_ticks_even_when_the_view_is_pinned_at_the_latest_position(monkeypatch):
+	"""The label at the current position is the live countdown, not a frozen value."""
+	import sys
+
+	from globalPlugins.accessibleLichess.accessible_lichess.lichess.spectator_stream import SpectatorSnapshot
+	from globalPlugins.accessibleLichess.accessible_lichess.sessions.spectator import (
+		SpectatorCursor,
+		SpectatorHistory,
+	)
+
+	from tests.unit.test_broadcast_retry import _ensure_fake_wx_and_nvda
+
+	_ensure_fake_wx_and_nvda()
+	if "config" not in sys.modules:
+		monkeypatch.setitem(sys.modules, "config", SimpleNamespace(conf={}))
+	from globalPlugins.accessibleLichess.accessible_lichess.ui import spectator_dialogs
+
+	start = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
+	after_e4 = "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1"
+	mono = _FakeMonotonic()
+	clock = SynchronizedClock(monotonic=mono)
+	clock.synchronize(
+		ClockMeasurement(
+			game_id="b-1",
+			white_ms=600_000,
+			black_ms=480_000,
+			active_color="black",
+			revision=1,
+			measurement_id="m-live",
+			received_at=mono.now,
+			running=True,
+			source=ClockSource.OFFICIAL_BROADCAST,
+			freshness=ClockFreshness.ESTIMATED,
+			precision_ms=10,
+		)
+	)
+	snapshot = SpectatorSnapshot(
+		"b-1", after_e4, start, 1, "started", "e2e4", None, None, "standard", None, False,
+		None, None, None, 1,
+	)
+	cursor = SpectatorCursor("b-1")
+	cursor.install_snapshot_with_history(
+		snapshot, SpectatorHistory((start, after_e4), ("e2e4",), None)
+	)
+	# End pins the view on the latest confirmed position; the board is still the
+	# current position, so the label must keep counting down.
+	assert cursor.latest_position() is True
+	assert cursor.view.following_live is False
+	assert cursor.view.ply == snapshot.turns
+
+	dialog = spectator_dialogs.WatchGameDialog.__new__(spectator_dialogs.WatchGameDialog)
+	dialog._broadcast_mode = True
+	dialog._variation_navigator = None
+	dialog._analysis_branch = None
+	dialog._view_snapshot_override = None
+	dialog._last_snapshot = snapshot
+	dialog.cursor = cursor
+	dialog._broadcast_session = SimpleNamespace(
+		clock_reading=lambda game_id: clock.reading() if game_id == "b-1" else None
+	)
+
+	now_text = spectator_dialogs.WatchGameDialog._clock_text(dialog, snapshot)
+	mono.advance(10.0)
+	later_text = spectator_dialogs.WatchGameDialog._clock_text(dialog, snapshot)
+
+	assert "Estimated clocks" in now_text
+	assert "Historical clocks" not in now_text
+	assert "Black 8:00" in now_text
+	assert "Black 7:50" in later_text, "the running side must count down locally"
+
+	# An engine line preview must not steal or hide the game clock.
+	dialog._variation_navigator = object()
+	mono.advance(10.0)
+	with_preview = spectator_dialogs.WatchGameDialog._clock_text(dialog, snapshot)
+	assert "Estimated clocks" in with_preview
+	assert "Black 7:40" in with_preview
+
+
+def test_an_older_reviewed_ply_still_shows_its_confirmed_historical_clock(monkeypatch):
+	import sys
+
+	from globalPlugins.accessibleLichess.accessible_lichess.application.clock_models import ClockHistoryEntry
+	from globalPlugins.accessibleLichess.accessible_lichess.lichess.spectator_stream import SpectatorSnapshot
+	from globalPlugins.accessibleLichess.accessible_lichess.sessions.spectator import (
+		SpectatorCursor,
+		SpectatorHistory,
+	)
+
+	from tests.unit.test_broadcast_retry import _ensure_fake_wx_and_nvda
+
+	_ensure_fake_wx_and_nvda()
+	if "config" not in sys.modules:
+		monkeypatch.setitem(sys.modules, "config", SimpleNamespace(conf={}))
+	from globalPlugins.accessibleLichess.accessible_lichess.ui import spectator_dialogs
+
+	start = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
+	after_e4 = "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1"
+	snapshot = SpectatorSnapshot(
+		"b-1", after_e4, start, 1, "started", "e2e4", None, None, "standard", None, False,
+		None, None, None, 1,
+	)
+	cursor = SpectatorCursor("b-1")
+	cursor.install_snapshot_with_history(
+		snapshot,
+		SpectatorHistory(
+			(start, after_e4),
+			("e2e4",),
+			None,
+			(ClockHistoryEntry(0, 600_000, 480_000), ClockHistoryEntry(1, 600_000, 470_000)),
+		),
+	)
+	assert cursor.previous_move() is True
+	assert cursor.view.ply == 0
+
+	dialog = spectator_dialogs.WatchGameDialog.__new__(spectator_dialogs.WatchGameDialog)
+	dialog._broadcast_mode = True
+	dialog._variation_navigator = None
+	dialog._analysis_branch = None
+	dialog._view_snapshot_override = None
+	dialog._last_snapshot = snapshot
+	dialog.cursor = cursor
+	dialog._broadcast_session = SimpleNamespace(clock_reading=lambda game_id: None)
+
+	text = spectator_dialogs.WatchGameDialog._clock_text(dialog, snapshot)
+
+	assert "Historical clocks at move 0" in text
 
 
 def test_cb57_and_cb58_dialog_clock_queries_decoupled_from_history_cursor(monkeypatch):

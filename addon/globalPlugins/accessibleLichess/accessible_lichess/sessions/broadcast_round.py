@@ -466,20 +466,25 @@ class BroadcastRoundSession:
 		)
 		fen_parts = getattr(game, "fen", "").split()
 		turn = fen_parts[1] if len(fen_parts) > 1 else None
+		# A live broadcast game is on the clock for the side to move, whether or not
+		# this update also moved. The PGN annotations are the remaining times at the
+		# last move, so the countdown runs from when the running side's measurement
+		# was first seen; a new measurement of that same value (or a move) rebases
+		# it. Repeated identical updates keep their measurement identity and do not
+		# restart it, and an update that only changes the paused side's clock keeps
+		# the running side's anchor, so the countdown never jumps back up.
 		active_color = None
-		if not completed:
-			if new_move and turn in {"w", "b"}:
-				active_color = "white" if turn == "w" else "black"
-			elif prior is not None and prior.running is True:
-				active_color = prior.active_color
-		running = False if completed else (
-				True
-				if active_color is not None and (new_move or prior is not None and prior.running is True)
-				else None
-			)
+		if not completed and turn in {"w", "b"}:
+			active_color = "white" if turn == "w" else "black"
+		running = False if completed else (True if active_color is not None else None)
 		received_at = getattr(event, "received_at", None) if event is not None else None
 		if not isinstance(received_at, (int, float)) or isinstance(received_at, bool):
 			received_at = self._clock()
+		if prior is not None and active_color is not None and prior.active_color == active_color:
+			prior_active_ms = prior.white_ms if active_color == "white" else prior.black_ms
+			new_active_ms = white_ms if active_color == "white" else black_ms
+			if prior_active_ms == new_active_ms and prior.received_at is not None:
+				received_at = prior.received_at
 		measurement_id = f"{game_id}:{len(moves)}:{white_ms}:{black_ms}"
 		clock.synchronize(
 			ClockMeasurement(
@@ -493,9 +498,7 @@ class BroadcastRoundSession:
 				running=running,
 				source=ClockSource.OFFICIAL_BROADCAST,
 				freshness=(
-					ClockFreshness.ESTIMATED
-					if active_color is not None or completed
-					else ClockFreshness.RETAINED
+					ClockFreshness.RETAINED if active_color is None else ClockFreshness.ESTIMATED
 				),
 				history_ply=len(moves),
 				precision_ms=10,

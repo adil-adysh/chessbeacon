@@ -120,7 +120,7 @@ def test_deactivate_clears_round_state_and_allows_a_new_round() -> None:
 	assert session.snapshot().generation == 3
 
 
-def test_broadcast_clock_ticks_after_new_move_but_initial_snapshot_is_not_assumed_running() -> None:
+def test_broadcast_clock_ticks_from_the_first_snapshot_and_rebases_on_new_measurements() -> None:
 	now = [10.0]
 	services: list[FakeService] = []
 	session = BroadcastRoundSession(
@@ -134,13 +134,28 @@ def test_broadcast_clock_ticks_after_new_move_but_initial_snapshot_is_not_assume
 	)
 	session.apply_stream_events((SimpleNamespace(kind="game", game=initial),), generation=1)
 
+	# A live game is on the clock for the side to move from the first measurement,
+	# not only after a later move arrives: the position says Black is to move.
 	reading = session.clock_reading("game0001")
 	assert reading.source is ClockSource.OFFICIAL_BROADCAST
-	assert reading.state is ClockState.WAITING
-	assert reading.freshness is ClockFreshness.RETAINED
+	assert reading.state is ClockState.ESTIMATED
+	assert reading.freshness is ClockFreshness.ESTIMATED
+	assert reading.active_color == "black"
+	assert (reading.white_ms, reading.black_ms) == (1_000_000, 500_000)
 
 	now[0] += 5
-	continued = __import__("dataclasses").replace(
+	ticking = session.clock_reading("game0001")
+	assert (ticking.white_ms, ticking.black_ms) == (1_000_000, 495_000)
+
+	# A repeated identical update keeps the same measurement and does not restart
+	# the countdown.
+	session.apply_stream_events((SimpleNamespace(kind="game", game=initial),), generation=1)
+	now[0] += 5
+	still_ticking = session.clock_reading("game0001")
+	assert (still_ticking.white_ms, still_ticking.black_ms) == (1_000_000, 490_000)
+
+	# A distinct server measurement rebases the countdown to the new values.
+	continued = replace(
 		initial,
 		uci_moves=("e2e4", "e7e5"),
 		white_clock_centiseconds=99_000,
@@ -150,12 +165,44 @@ def test_broadcast_clock_ticks_after_new_move_but_initial_snapshot_is_not_assume
 	session.apply_stream_events((SimpleNamespace(kind="game", game=continued),), generation=1)
 	now[0] += 5
 
+	rebased = session.clock_reading("game0001")
+	assert rebased.state is ClockState.ESTIMATED
+	assert rebased.freshness is ClockFreshness.ESTIMATED
+	assert rebased.active_color == "black"
+	assert (rebased.white_ms, rebased.black_ms) == (990_000, 475_000)
+
+
+def test_a_paused_side_clock_change_does_not_restart_the_running_countdown() -> None:
+	now = [10.0]
+	services: list[FakeService] = []
+	session = BroadcastRoundSession(
+		lambda client, round_id: _new_service(services, client, round_id),
+		clock=lambda: now[0],
+	)
+	session.open_round(object(), "round001")
+	initial = replace(
+		make_game("game0001", ("e2e4",)),
+		white_clock_centiseconds=100_000,
+		black_clock_centiseconds=50_000,
+	)
+	session.apply_stream_events((SimpleNamespace(kind="game", game=initial),), generation=1)
+	assert session.clock_reading("game0001").active_color == "black"
+
+	# A later update only refreshes White's (paused) clock. Black is still to move,
+	# so Black's countdown must continue from its original measurement instead of
+	# jumping back to the full value.
+	now[0] += 10
+	paused_side_refresh = replace(initial, white_clock_centiseconds=99_000, revision=2)
+	session.apply_stream_events(
+		(SimpleNamespace(kind="game", game=paused_side_refresh),),
+		generation=1,
+	)
+
 	reading = session.clock_reading("game0001")
-	assert reading.state is ClockState.ESTIMATED
-	assert reading.freshness is ClockFreshness.ESTIMATED
 	assert reading.active_color == "black"
 	assert reading.white_ms == 990_000
-	assert reading.black_ms == 475_000
+	assert reading.black_ms == 490_000
+
 
 
 def test_other_broadcast_game_update_does_not_reset_selected_clock() -> None:
@@ -188,7 +235,8 @@ def test_other_broadcast_game_update_does_not_reset_selected_clock() -> None:
 	session.apply_stream_events((SimpleNamespace(kind="game", game=game_b),), generation=1)
 
 	assert session.clock_reading("game0001").black_ms == 478_000
-	assert session.clock_reading("game0002").state is ClockState.WAITING
+	# game0002 is live too, so its side to move ticks from its own measurement.
+	assert session.clock_reading("game0002").state is ClockState.ESTIMATED
 
 
 def _new_service(services: list[FakeService], client: object, round_id: str) -> FakeService:

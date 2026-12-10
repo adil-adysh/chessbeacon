@@ -21,13 +21,13 @@ concurrency and Phase 3 stabilization work, and — just as importantly — what
 
 | Command | Result |
 | --- | --- |
-| `python -m pytest` | **1931 passed, 7 skipped** (26.18 s; includes 21 `test_phase3_regressions.py` + `test_real_transport_async.py` + 12 `test_interpreter_exit.py`; skipped are opt-in live Lichess tests + 1 in `test_board_workspace.py`) |
+| `python -m pytest` | **1934 passed, 7 skipped** (28.07 s; includes 21 `test_phase3_regressions.py` + `test_real_transport_async.py` + 12 `test_interpreter_exit.py`; skipped are opt-in live Lichess tests + 1 in `test_board_workspace.py`) |
 | `python -m ruff check addon/globalPlugins/accessibleLichess tests scripts` | All checks passed (0 errors) |
 | `python -m pyright addon/globalPlugins/accessibleLichess/accessible_lichess/application` | **0 errors, 0 warnings, 0 informations** (CI type-check gate) |
 | `python -m pyright addon/globalPlugins/accessibleLichess` | 254 errors, 3 warnings (missing NVDA/wx modules outside NVDA and pre-existing UI/core typing issues) |
 | `python scripts/check_architecture.py` | Architecture boundaries passed (includes Phase 3 UI/process-safety contracts) |
 | `python scripts/check_nvda_runtime_compatibility.py` | NVDA runtime compatibility check passed (`redb.pyd` x86_64 vs `C:\Program Files\NVDA`) |
-| `scons` | Built `accessibleLichess-0.1.0.nvda-addon` (3,692,004 bytes / 3.52 MiB) |
+| `scons` | Built `accessibleLichess-0.1.0.nvda-addon` (3,692,391 bytes / 3.52 MiB) |
 | `python scripts/validate_addon_package.py` | Validated `accessibleLichess-0.1.0.nvda-addon` |
 | Phase 3 scale benchmark + 30-cycle stability + 6 subprocess isolation experiments | Passed cleanly (see §3 and §4a) |
 | Live installed NVDA acceptance | Not run in this session (NVDA 2026.3.1 was running without authorization to reinstall/restart user's primary screen reader) |
@@ -88,7 +88,7 @@ Wait times and latency targets for live Lichess traffic and native wx rendering 
 | `tests/unit/test_phase3_regressions.py` (21) | Complete Phase 3 regression matrix covering CB-34..CB-53 (shutdown truth, DB owner lifecycle, physical worker bounds, exit signals, task-creation cancellation, dispatch cooldown, shared rate-limit authority, 50k bounded My Games projection & query supersession, deferred store/runtime startup, off-UI PGN review, non-blocking account creds, per-timestamp DST offsets, generation-fenced direct navigation, single shutdown deadline, scope isolation, lock-free listener publication) |
 | `tests/integration/test_real_transport_async.py` (1) | Real HTTPX loopback transport: finite JSON GET, chunked NDJSON streaming, <1 s silent-stream cancellation vs 10 s timeout, and HTTP 429 cooldown enforcement before subsequent dispatch |
 | `tests/integration/test_interpreter_exit.py` (12) | Fresh subprocess interpreter-exit verification across normal, silent-stream, pending request, `redb` store, account stream, repository sync, batch commit, broadcast index refresh, platform lifecycle, pending blocking work, failed shutdown hook, and `async finally` + 2-generation reload transitions |
-| Full suite | 1931 passed, 7 skipped |
+| Full suite | 1934 passed, 7 skipped |
 
 ## 5. Runtime evidence inside NVDA
 
@@ -419,10 +419,57 @@ case. `1931 passed, 7 skipped`, Ruff clean, architecture check passed, package
 rebuilt and validated. The running build at the time of this report predates the
 revert until reinstalled.
 
+### Broadcast clock was frozen and hid behind the engine board (2026-12-10, 21:48 session)
+
+The user reported that at a Black move the clock was not ticking locally and was
+stuck. Inspected live through the bridge while the watched game was open:
+
+| Evidence | Value |
+| --- | --- |
+| view | `following_live=True`, ply 55, snapshot FEN turn `b` |
+| clock measurement | `active_color=None`, `running=None`, `freshness=RETAINED`, received 135.9 s earlier |
+| clock reading | state `WAITING`, freshness `RETAINED`, `observation_age_ms=135923` |
+| clock label | empty, because an engine line preview was open (`_variation_navigator` set) |
+
+Two contract defects, both now fixed:
+
+1. `BroadcastRoundSession._update_clock_locked()` only assigned the running side
+   after a *newly confirmed move*. The first measurement (round PGN install, or
+   the first snapshot) therefore stored `running=None`, which
+   `SynchronizedClock.reading()` refuses to decrement, so the clock stayed at the
+   annotation value until another move happened — and the label never ticked.
+   The contract is now: a live broadcast game is on the clock for the side to
+   move as soon as a measurement carries clock values and a usable position;
+   each distinct measurement rebases the countdown; repeated identical updates
+   keep their identity and do not restart it; an update that only changes the
+   paused side keeps the running side's anchor, so a countdown cannot jump back
+   up; completed games stay frozen.
+2. `_clock_text()` returned nothing whenever an engine line preview, analysis
+   branch or restored view was open, so the clock vanished while analysing. The
+   label is now bound to the game source position: it shows the ticking live
+   reading at the latest confirmed position (even when the cursor is pinned
+   there), the confirmed historical reading on an older ply, and never binds to
+   the temporary engine board, which has no clock.
+
+Verified live in-process against the real game (55 plies, Black to move, clock
+annotations 2,634,000 / 4,447,000 ms): the fixed session reports
+`active=black`, `state=ESTIMATED`, White unchanged, Black `-5000 ms` after five
+seconds. Previously it reported `active=None`, `state=WAITING`.
+
+Tests updated to the new contract:
+`test_broadcast_clock_ticks_from_the_first_snapshot_and_rebases_on_new_measurements`,
+`test_a_paused_side_clock_change_does_not_restart_the_running_countdown`,
+`test_cb55_initial_live_broadcast_ticks_for_the_side_to_move`, and two new label
+tests (`test_the_live_clock_label_ticks_even_when_the_view_is_pinned_at_the_latest_position`,
+`test_an_older_reviewed_ply_still_shows_its_confirmed_historical_clock`); the old
+"suppress the variation clock" test now asserts the clock stays on the game
+position. Specs updated in `clock_synchronization.md` and
+`lichess_streaming_behavior.md`.
+
 ## 6. Not verified (explicit gaps)
 1. **Installed NVDA acceptance has not been re-run on the Phase 3 build**
    (live NVDA 2026.3.1 was running without authorization to reinstall or restart):
-   while 1,931 pure-Python/integration/subprocess tests pass, interactive NVDA
+   while 1,934 pure-Python/integration/subprocess tests pass, interactive NVDA
    focus/speech, My Games live wx keyset browsing, Escape from live silent
    broadcasts, add-on reload, and quit/restart must be validated inside NVDA.
 2. **The `ucrtbase.dll 0xc0000409` abort (`0xa527e`) remains an open release

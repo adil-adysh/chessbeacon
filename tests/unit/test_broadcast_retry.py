@@ -2179,7 +2179,7 @@ def test_authoritative_broadcast_correction_does_not_announce_as_a_live_move():
 	assert dlg.cursor.view.fen == corrected.fen
 
 
-def test_watch_game_clock_label_uses_recorded_history_and_suppresses_variation_clock():
+def test_watch_game_clock_label_uses_recorded_history_and_ignores_the_engine_temp_board():
 	from accessible_lichess.lichess.spectator import SpectatorPlayer
 	from accessible_lichess.lichess.spectator_stream import SpectatorSnapshot
 	from accessible_lichess.sessions.spectator import SpectatorCursor, parse_spectator_history
@@ -2210,7 +2210,16 @@ def test_watch_game_clock_label_uses_recorded_history_and_suppresses_variation_c
 	assert "White 4:58" in historical
 
 	dlg._variation_navigator = object()
-	assert dlg._clock_text(SimpleNamespace(game_id="abcd1234")) == ""
+	# A temporary engine board has no clock of its own; the label stays bound to
+	# the game position instead of disappearing.
+	assert "Historical clocks at move 1" in dlg._clock_text(SimpleNamespace(game_id="abcd1234"))
+	assert "White 4:58" in dlg._clock_text(SimpleNamespace(game_id="abcd1234"))
+	dlg._variation_navigator = None
+	dlg._analysis_branch = object()
+	assert "Historical clocks at move 1" in dlg._clock_text(SimpleNamespace(game_id="abcd1234"))
+	dlg._analysis_branch = None
+	dlg._view_snapshot_override = object()
+	assert "Historical clocks at move 1" in dlg._clock_text(SimpleNamespace(game_id="abcd1234"))
 
 
 def test_spectator_sync_command_reports_following_or_review_distance():
