@@ -218,7 +218,9 @@ class BroadcastRoundSession:
 				if not isinstance(game_id, str) or not game_id:
 					continue
 				self._revision += 1
-				self._games[game_id] = replace(game, revision=self._revision)
+				installed = replace(game, revision=self._revision)
+				self._games[game_id] = installed
+				self._initialize_completed_clock_locked(installed)
 			self._state = BroadcastRoundConnectionState.COMPLETED
 			self._retry_available = False
 			generation = self._generation
@@ -364,7 +366,9 @@ class BroadcastRoundSession:
 		clock = self._clocks.get(game_id)
 		white_cs, black_cs = game.white_clock_centiseconds, game.black_clock_centiseconds
 		if game.result not in (None, "*"):
-			if clock is not None:
+			if clock is None:
+				self._initialize_completed_clock_locked(game)
+			else:
 				clock.finish()
 			return
 		if white_cs is None or black_cs is None:
@@ -394,6 +398,41 @@ class BroadcastRoundSession:
 				precision_ms=10,
 			)
 		)
+
+	def _initialize_completed_clock_locked(self, game: object) -> None:
+		game_id = getattr(game, "game_id", None)
+		if not isinstance(game_id, str) or not game_id:
+			return
+		white_cs = getattr(game, "white_clock_centiseconds", None)
+		black_cs = getattr(game, "black_clock_centiseconds", None)
+		white_ms = white_cs * 10 if isinstance(white_cs, int) and white_cs >= 0 else None
+		black_ms = black_cs * 10 if isinstance(black_cs, int) and black_cs >= 0 else None
+		history = tuple(getattr(game, "clock_history", ()))
+		if white_ms is None and black_ms is None and history:
+			last = history[-1]
+			white_ms = getattr(last, "white_ms", None)
+			black_ms = getattr(last, "black_ms", None)
+		if white_ms is None and black_ms is None:
+			return
+		moves = tuple(getattr(game, "uci_moves", ()))
+		clock = self._clocks[game_id] = SynchronizedClock(monotonic=self._clock)
+		clock.synchronize(
+			ClockMeasurement(
+				game_id=game_id,
+				white_ms=white_ms,
+				black_ms=black_ms,
+				active_color=None,
+				revision=getattr(game, "revision", self._revision),
+				measurement_id=f"{game_id}:completed:{len(moves)}:{white_ms}:{black_ms}",
+				received_at=self._clock(),
+				running=False,
+				source=ClockSource.OFFICIAL_BROADCAST,
+				freshness=ClockFreshness.RETAINED,
+				history_ply=len(moves),
+				precision_ms=10,
+			)
+		)
+		clock.finish()
 
 	def _update_clock_locked(self, game: object, previous: object | None, event: object | None) -> None:
 		game_id = getattr(game, "game_id", None)

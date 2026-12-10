@@ -1784,7 +1784,7 @@ class WatchGameDialog(wx.Dialog):
 			view = None
 		if view is not None and not view.following_live:
 			entry = self.cursor.clock_at(view.ply)
-			if entry is None or entry.white_ms is None and entry.black_ms is None:
+			if entry is None or (entry.white_ms is None and entry.black_ms is None):
 				return f" | No clock recorded at ply {view.ply}"
 			reading = ClockReading(
 				game_id=snapshot.game_id,
@@ -1799,14 +1799,10 @@ class WatchGameDialog(wx.Dialog):
 				precision_ms=10,
 				history_ply=entry.ply,
 			)
+			projection = project_clock_reading(reading, historical_move=entry.ply)
 		else:
 			reading = self._clock_reading(snapshot)
-		historical_move = (
-			reading.history_ply
-			if reading is not None and reading.freshness is ClockFreshness.HISTORICAL
-			else None
-		)
-		projection = project_clock_reading(reading, historical_move=historical_move)
+			projection = project_clock_reading(reading)
 		return "" if projection.display_text == "Clock unavailable" else f" | {projection.display_text}"
 
 	def _clock_reading(self, snapshot: SpectatorSnapshot | None = None):
@@ -2042,6 +2038,12 @@ class WatchGameDialog(wx.Dialog):
 		if command.kind is CommandKind.ANNOUNCE_LIVE_CLOCK:
 			self._announce_clock(live=True)
 			return True
+		if command.kind is CommandKind.ANNOUNCE_HISTORICAL_CLOCK:
+			self._announce_clock(historical=True)
+			return True
+		if command.kind is CommandKind.ANNOUNCE_CLOCK_STATUS:
+			self._announce_clock(detailed=True)
+			return True
 		if (
 			command.category is not None
 			and command.category is not CommandCategory.GAME_INFORMATION
@@ -2111,6 +2113,12 @@ class WatchGameDialog(wx.Dialog):
 			return True
 		if name == "announce_live_clock":
 			self._announce_clock(live=True)
+			return True
+		if name == "announce_historical_clock":
+			self._announce_clock(historical=True)
+			return True
+		if name == "announce_clock_status":
+			self._announce_clock(detailed=True)
 			return True
 		if name == "analysis_eval":
 			return self._announce_evaluation()
@@ -2720,19 +2728,20 @@ class WatchGameDialog(wx.Dialog):
 		self._focus_square(self._focused_square)
 		self._announce("Board flipped. White at bottom." if self._white_at_bottom else "Board flipped. Black at bottom.")
 
-	def _announce_clock(self, *, live: bool = False) -> None:
+	def _announce_clock(self, *, live: bool = False, historical: bool = False, detailed: bool = False) -> None:
 		snapshot = self._last_snapshot
 		if snapshot is None:
-			self._announce("Clock information is unavailable for this position.", kind=FeedbackKind.USER_QUERY)
+			self._announce("Clock information is not available yet.", kind=FeedbackKind.USER_QUERY)
 			return
-		view = self.cursor.view
-		if not view.following_live and not live:
+		if historical and not live:
+			try:
+				view = self.cursor.view
+			except RuntimeError:
+				self._announce("No clock was recorded at this position.", kind=FeedbackKind.USER_QUERY)
+				return
 			entry = self.cursor.clock_at(view.ply)
-			if entry is None or entry.white_ms is None and entry.black_ms is None:
-				self._announce(
-					f"No clock was recorded at ply {view.ply}. Use clock live for the current reading.",
-					kind=FeedbackKind.USER_QUERY,
-				)
+			if entry is None or (entry.white_ms is None and entry.black_ms is None):
+				self._announce("No clock was recorded at this position.", kind=FeedbackKind.USER_QUERY)
 				return
 			reading = ClockReading(
 				game_id=snapshot.game_id,
@@ -2747,15 +2756,12 @@ class WatchGameDialog(wx.Dialog):
 				precision_ms=10,
 				history_ply=entry.ply,
 			)
-			historical_move = entry.ply
+			historical_move: int | None = entry.ply
 		else:
 			reading = self._clock_reading(snapshot)
 			historical_move = None
-		if reading is None or reading.white_ms is None and reading.black_ms is None:
-			self._announce("Clock information is unavailable for this position.", kind=FeedbackKind.USER_QUERY)
-			return
 		self._announce(
-			project_clock_reading(reading, historical_move=historical_move).spoken_text,
+			project_clock_reading(reading, historical_move=historical_move, detailed=detailed).spoken_text,
 			kind=FeedbackKind.USER_QUERY,
 		)
 

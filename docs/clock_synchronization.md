@@ -44,3 +44,12 @@ On 2026-12-08, the opt-in read-only probe `python scripts/lichess_probes/probe_c
 ## Verification boundaries
 
 Deterministic tests cover baseline math, delayed timer reads, turn changes, corrections, duplicate/replayed events, source replacement, lifecycle freezing, unit normalization, PGN clock history, historical fixed readings, and presentation labels. Full package and installed-NVDA acceptance remains necessary for actual speech, focus and native timer behavior. See [the accessibility checklist](nvda_accessibility_test_checklist.md) for the recorded run.
+
+
+## Unified clock queries and authority (CB-54 to CB-63)
+
+- **`T`, `c`, `clock`, `clock live`, and the Read clock button** always announce both White and Black current game clocks (or final recorded clocks for a completed game) without modifying the board, history cursor, analysis branch, engine preview, or keyboard focus.
+- **`clock history`** explicitly queries recorded historical clocks at the currently viewed ply, and **`clock status`** adds source, freshness, and observation age details.
+- **Completed and initial broadcast clocks**: `BroadcastRoundSession.install_completed_games()` initializes frozen `ClockState.COMPLETED` clocks from available PGN clock annotations, and initial live broadcast snapshots expose available clocks immediately as `Estimated clocks` without fabricating a running countdown.
+- **Disconnection and missing fields**: `SynchronizedClock.mark_stale()` / `mark_reconnecting()` freezes local extrapolation and preserves the last confirmed baseline separately, while `OnlineGameSession` marks the clock stale when an authoritative move arrives without clock fields and marks the clock `COMPLETED` on every terminal event.
+- **Explicit both-sides presentation**: `project_clock_reading()` always reports both White and Black (explicitly announcing `"clock unavailable"` when one side is missing), and `T` works from both board squares and non-text engine controls.
