@@ -24,7 +24,7 @@ on Windows 11 (`feat/redb-persistent-storage`).
 | `python -m pytest` | **1633 passed, 3 skipped** |
 | `python -m ruff check addon/globalPlugins/accessibleLichess tests scripts` | clean |
 | `python -m pyright <new async modules>` | 0 errors, 0 warnings |
-| `python -m pyright addon/globalPlugins/accessibleLichess` | 232 errors — pre-existing baseline, dominated by NVDA/wx modules unresolvable outside NVDA; not caused by this work (see §4) |
+| `python -m pyright addon/globalPlugins/accessibleLichess` | 228 errors — pre-existing baseline, dominated by NVDA/wx modules unresolvable outside NVDA; not caused by this work (see §4) |
 | `python scripts/check_architecture.py` | passed |
 | `python scripts/check_nvda_runtime_compatibility.py` | passed (native extension x86_64, no missing DLLs, no missing imports, asyncio modules present, vendored async packages present in tree and archive) |
 | `python scripts/vendor_async_dependencies.py` | verified anyio 4.16.0, h11 0.16.0, httpcore 1.0.9, httpx 0.29.0, sniffio 1.3.1 (121 files, 1160 KiB) |

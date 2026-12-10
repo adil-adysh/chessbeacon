@@ -166,7 +166,7 @@ _RAW_THREAD_BUDGET: dict[str, int] = {
 	"accessible_lichess/ui/main_thread_watchdog.py": 1,
 	"accessible_lichess/ui/sound_player.py": 1,
 	"accessible_lichess/ui/spectator_dialogs.py": 5,
-	"accessible_lichess/ui/workspace_dialog.py": 14,
+	"accessible_lichess/ui/workspace_dialog.py": 9,
 	"nvda_integration.py": 1,
 }
 

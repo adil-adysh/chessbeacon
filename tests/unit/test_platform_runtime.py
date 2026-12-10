@@ -29,6 +29,41 @@ def test_platform_without_a_runtime_keeps_the_synchronous_event_service():
 		platform.close()
 
 
+def test_platform_chooses_the_game_stream_implementation():
+	from globalPlugins.accessibleLichess.accessible_lichess.lichess.async_streams import (
+		AsyncOnlineGameStreamService,
+	)
+	from globalPlugins.accessibleLichess.accessible_lichess.lichess.streams import (
+		OnlineGameStreamService,
+	)
+
+	class _Session:
+		def close(self) -> None:
+			pass
+
+	class _Api:
+		token = "test-token"
+
+	sync_platform = LichessPlatform(db_path=None)
+	try:
+		assert isinstance(
+			sync_platform.game_stream(_Api(), _Session(), "game0001"), OnlineGameStreamService
+		)
+	finally:
+		sync_platform.close()
+
+	runtime = ApplicationRuntime(name="ChessBeaconGameStreamTestRuntime")
+	runtime.start()
+	async_platform = LichessPlatform(db_path=None, runtime=runtime)
+	try:
+		stream = async_platform.game_stream(_Api(), _Session(), "game0001")
+		assert isinstance(stream, AsyncOnlineGameStreamService)
+		stream.close()
+	finally:
+		async_platform.close()
+		runtime.shutdown(timeout=2.0)
+
+
 def test_platform_with_a_runtime_owns_the_async_transport_and_event_service():
 	runtime = ApplicationRuntime(name="ChessBeaconPlatformTestRuntime")
 	runtime.start()

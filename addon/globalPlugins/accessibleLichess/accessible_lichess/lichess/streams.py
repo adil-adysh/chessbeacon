@@ -32,6 +32,24 @@ class EventStream(Protocol):
 	def close(self) -> None: ...
 
 
+class AccountEventStream(Protocol):
+	"""What the account service needs from an account-event stream implementation.
+
+	Both the thread service and the coroutine service satisfy it, so the service
+	does not depend on which one the composition root installs.
+	"""
+
+	@property
+	def state(self) -> AccountConnectionState: ...
+
+	@property
+	def last_failure_was_clean_eof(self) -> bool: ...
+
+	def start(self) -> None: ...
+
+	def close(self) -> None: ...
+
+
 class AccountEventKind(str, Enum):
 	CHALLENGE = "challenge"
 	CHALLENGE_CANCELED = "challengeCanceled"

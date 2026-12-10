@@ -80,6 +80,7 @@ from ..engine.variation import (
 	move_variation_selection,
 	scan_variation_ray,
 )
+from ..lichess.async_streams import AsyncOnlineGameStreamService
 from ..lichess.auth import LichessAccount, LichessOAuth, OAuthError
 from ..lichess.cache import LichessDataCache
 from ..lichess.challenges import ChallengeLists, LichessChallenges
@@ -210,6 +211,34 @@ from .settings_adapter import (
 from .settings_adapter import create_engine_settings_store
 
 log = logHandler.log
+
+
+def _create_game_stream(platform, api, session, game_id):
+	"""Build the game-stream service through the platform when it can.
+
+	The platform owns the runtime and the asynchronous transport, so it decides
+	whether the stream is a coroutine task or a worker thread. Without a platform
+	the dialog falls back to the thread implementation.
+	"""
+	factory = getattr(platform, "game_stream", None)
+	if callable(factory):
+		return factory(api, session, game_id)
+	return OnlineGameStreamService(api, session, game_id)
+
+
+def _close_game_stream(service, *, thread_name: str = "ChessBeaconGameClose") -> None:
+	"""Close a game stream without blocking the UI thread.
+
+	The asynchronous service's ``close()`` only cancels a task, so it runs
+	inline. The synchronous service joins its reader thread, so that close is
+	retired to a short-lived thread as before.
+	"""
+	if isinstance(service, AsyncOnlineGameStreamService):
+		service.close()
+		return
+	threading.Thread(target=service.close, name=thread_name, daemon=True).start()
+
+
 class ChessDialog(wx.Dialog):
 	"""A screen-reader-friendly, keyboard-driven offline chess board."""
 
@@ -340,7 +369,7 @@ class ChessDialog(wx.Dialog):
 		self._games: LichessGames | None = None
 		self._history: LichessGameHistory | None = None
 		self._game_session: OnlineGameSession | None = None
-		self._game_stream: OnlineGameStreamService | None = None
+		self._game_stream: OnlineGameStreamService | AsyncOnlineGameStreamService | None = None
 		self._current_game_id: str | None = None
 		self._challenge_streams = []
 		self._last_online_snapshot: OnlineGameSnapshot | None = None
@@ -3419,7 +3448,7 @@ class ChessDialog(wx.Dialog):
 				self._history = None
 				if self._game_stream is not None:
 					service, self._game_stream = self._game_stream, None
-					threading.Thread(target=service.close, name="ChessBeaconPlatformGameClose", daemon=True).start()
+					_close_game_stream(service, thread_name="ChessBeaconPlatformGameClose")
 				self._game_session = None
 				self._current_game_id = None
 			self._account_status_notice = state.message
@@ -3469,7 +3498,7 @@ class ChessDialog(wx.Dialog):
 		if self._current_game_id in removed_ids:
 			if self._game_stream is not None:
 				service, self._game_stream = self._game_stream, None
-				threading.Thread(target=service.close, name="ChessBeaconReconciledGameClose", daemon=True).start()
+				_close_game_stream(service, thread_name="ChessBeaconReconciledGameClose")
 			self._game_session = None
 			self._current_game_id = None
 		self._guarded_game_ids = set(self.controller.active_competitive_game_ids)
@@ -3484,7 +3513,7 @@ class ChessDialog(wx.Dialog):
 		elif not games and had_guarded_ids and not self._guarded_game_ids:
 			if self._game_stream is not None:
 				service, self._game_stream = self._game_stream, None
-				threading.Thread(target=service.close, name="ChessBeaconStaleGameClose", daemon=True).start()
+				_close_game_stream(service, thread_name="ChessBeaconStaleGameClose")
 			self._game_session = None
 			self._current_game_id = None
 			self._announce("Lichess reports no active game. Offline engine analysis is available again.")
@@ -3812,7 +3841,7 @@ class ChessDialog(wx.Dialog):
 		if self._current_game_id in removed_ids:
 			if self._game_stream is not None:
 				service, self._game_stream = self._game_stream, None
-				threading.Thread(target=service.close, name="ChessBeaconReconciledGameClose", daemon=True).start()
+				_close_game_stream(service, thread_name="ChessBeaconReconciledGameClose")
 			self._game_session = None
 			self._current_game_id = None
 		self._guarded_game_ids = set(self.controller.active_competitive_game_ids)
@@ -3828,7 +3857,7 @@ class ChessDialog(wx.Dialog):
 		elif not games and had_guarded_ids:
 			if self._game_stream is not None:
 				service, self._game_stream = self._game_stream, None
-				threading.Thread(target=service.close, name="ChessBeaconStaleGameClose", daemon=True).start()
+				_close_game_stream(service, thread_name="ChessBeaconStaleGameClose")
 			self._game_session = None
 			self._current_game_id = None
 			self.controller.reconcile_active_competitive_games(())
@@ -4257,7 +4286,12 @@ class ChessDialog(wx.Dialog):
 		self._last_online_update_state = None
 		self._game_session = OnlineGameSession(self._online_api, self._online_account.id, self.controller)
 		self._clock_warnings.reset()
-		self._game_stream = OnlineGameStreamService(self._online_api, self._game_session, game_id)
+		self._game_stream = _create_game_stream(
+			self._platform,
+			self._online_api,
+			self._game_session,
+			game_id,
+		)
 		self._game_stream.start()
 		self.online_game_status.SetLabel(f"Connected to Lichess game {game_id}.")
 		self._update_online_game_controls()
@@ -4472,7 +4506,7 @@ class ChessDialog(wx.Dialog):
 				)
 				self.online_game_status.SetLabel(finished_text)
 				service, self._game_stream = self._game_stream, None
-				threading.Thread(target=service.close, name="ChessBeaconGameClose", daemon=True).start()
+				_close_game_stream(service, thread_name="ChessBeaconGameClose")
 				self._current_game_id = None
 				self._update_online_game_controls()
 				break

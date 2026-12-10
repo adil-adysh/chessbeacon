@@ -39,6 +39,7 @@ from .streams import (
 	AccountEvent,
 	AccountEventKind,
 	AccountEventService,
+	AccountEventStream,
 	apply_account_stream_state,
 )
 
@@ -58,7 +59,7 @@ class LichessAccountService:
 		active_game_guard: WindowsCredentialStore | None = None,
 		account_events_factory: Callable[
 			[AuthenticatedLichessClient, Callable[[AccountEvent], None], Callable[[AccountConnectionState], None]],
-			AccountEventService,
+			AccountEventStream,
 		]
 		| None = None,
 		executor: Callable[[Callable[[], None], str], None] | None = None,
@@ -96,7 +97,7 @@ class LichessAccountService:
 		self._restore_in_flight = False
 		self._sign_out_in_flight = False
 		self._client: AuthenticatedLichessClient | None = None
-		self._account_events: AccountEventService | None = None
+		self._account_events: AccountEventStream | None = None
 		self._last_stream_state: AccountConnectionState | None = None
 		self._refresh_fence = AccountRefreshFence()
 		self._active_game_guard_policy_revision: int | None = None
@@ -171,7 +172,7 @@ class LichessAccountService:
 		return self._policy_service
 
 	@property
-	def account_events(self) -> AccountEventService | None:
+	def account_events(self) -> AccountEventStream | None:
 		with self._lock:
 			return self._account_events
 
@@ -492,10 +493,10 @@ class LichessAccountService:
 
 			if error_message is not None:
 				if on_failure is not None:
-					self._deliver_callback(lambda msg=error_message: on_failure(msg))
+					self._deliver_callback(lambda msg=error_message, cb=on_failure: cb(msg))
 				return
 			if on_success is not None:
-				self._deliver_callback(lambda snap=snapshot: on_success(snap))
+				self._deliver_callback(lambda snap=snapshot, cb=on_success: cb(snap))
 			for callback, context in continuations_to_run:
 				if context is not None and context.is_mutation:
 					# Never replay unconfirmed consequential mutations automatically.
@@ -678,7 +679,7 @@ class LichessAccountService:
 			if notify_done is not None:
 				self._emit_state(*notify_done)
 			if on_complete is not None:
-				self._deliver_callback(lambda err=revocation_error: on_complete(True, err))
+				self._deliver_callback(lambda err=revocation_error, cb=on_complete: cb(True, err))
 
 		self._executor(run, "ChessBeaconLichessSignOut")
 		return True

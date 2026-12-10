@@ -17,7 +17,7 @@ from ..application.runtime import ApplicationRuntime
 from ..policies.service import PolicyService
 from .account_service import LichessAccountService
 from .async_client import AsyncAuthenticatedLichessClient
-from .async_streams import AsyncAccountEventService
+from .async_streams import AsyncAccountEventService, AsyncOnlineGameStreamService
 from .async_transport import AsyncLichessTransport
 from .auth import LichessOAuth
 from .cache import LichessDataCache
@@ -33,6 +33,15 @@ from .repositories import (
 	GameExportRepository,
 )
 from .streams import AccountConnectionState
+
+
+def _last_request_duration(value: object) -> float | None:
+	"""Normalise the gateway's last-duration metric without trusting its type."""
+	if isinstance(value, bool) or value is None:
+		return None
+	if isinstance(value, int | float):
+		return float(value)
+	return None
 
 
 class LichessSynchronizationService:
@@ -132,11 +141,7 @@ class LichessSynchronizationService:
 			background_queue_length=int(gw["background_queue_length"]),  # type: ignore[arg-type]
 			active_subscriptions=1 if self._account.account_events is not None else 0,
 			storage_size_bytes=self._store.storage_size_bytes(),
-			last_request_duration_ms=(
-				float(gw["last_request_duration_ms"])
-				if gw["last_request_duration_ms"] is not None
-				else None
-			),
+			last_request_duration_ms=_last_request_duration(gw.get("last_request_duration_ms")),
 			storage_backend=self._store.backend_kind,
 			storage_degraded_reason=self._store.degraded_reason,
 		)
@@ -208,13 +213,15 @@ class LichessPlatform:
 			transport = self.async_transport
 			runtime.add_shutdown_hook("lichess-http-clients", transport.aclose)
 
-			def account_events_factory(client, on_event, on_state):
+			def _make_account_events(client, on_event, on_state):
 				return AsyncAccountEventService(
 					AsyncAuthenticatedLichessClient(transport, client.token),
 					runtime,
 					on_publish=on_event,
 					on_state_change=on_state,
 				)
+
+			account_events_factory = _make_account_events
 
 		self.account_service = LichessAccountService(
 			oauth=oauth,
@@ -289,6 +296,27 @@ class LichessPlatform:
 			arena=self.arena,
 			broadcasts=self.broadcasts,
 		)
+
+	def game_stream(self, api, session, game_id):
+		"""Create the game-stream service for the online path.
+
+		With a runtime and an asynchronous transport the stream runs as a task on
+		the owned loop; otherwise the thread implementation is returned, so a
+		composition root without a runtime keeps working. The UI never chooses
+		between the two itself.
+		"""
+		if self.runtime is not None and self.async_transport is not None:
+			token = getattr(api, "token", None)
+			if token:
+				return AsyncOnlineGameStreamService(
+					AsyncAuthenticatedLichessClient(self.async_transport, token),
+					session,
+					game_id,
+					self.runtime,
+				)
+		from .streams import OnlineGameStreamService
+
+		return OnlineGameStreamService(api, session, game_id)
 
 	def close(self) -> None:
 		self.sync_service.close()
