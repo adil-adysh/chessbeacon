@@ -4272,10 +4272,13 @@ class ChessDialog(wx.Dialog):
 			dialog.Destroy()
 		if self._platform is not None:
 			account_id = self.account_id
+			exports = self._platform.game_exports
+			if self._start_pgn_save_task(exports, game_id, path, account_id):
+				return
 			self._run_online_action(
 				lambda: write_pgn_atomically(
 					path,
-					self._platform.game_exports.fetch_pgn(game_id, account_id=account_id),
+					exports.fetch_pgn(game_id, account_id=account_id),
 				),
 				"PGN saved.",
 			)
@@ -4830,6 +4833,59 @@ class ChessDialog(wx.Dialog):
 		holder.append(submission)
 		with self._online_workers_lock:
 			# Drop finished imports so the tracked set stays bounded by the slots.
+			self._online_submissions = {item for item in self._online_submissions if not item.done}
+			self._online_submissions.add(submission)
+		return True
+
+	def _start_pgn_save_task(
+		self,
+		exports,
+		game_id: str,
+		path: str,
+		account_id: str | None,
+	) -> bool:
+		"""Save one export as a runtime task instead of a worker thread.
+
+		Returns False when no task could be started, so the caller can fall back to
+		the blocking action. The fetch and the atomic write both happen inside the
+		task, so cancelling it (``_cancel_online_submissions``) leaves the
+		destination untouched, and the announcement is delivered on the UI thread.
+		"""
+		runtime = self._platform.runtime if self._platform is not None else None
+		if runtime is None or self._online_closed:
+			return False
+		if not self._online_worker_slots.acquire(blocking=False):
+			self._announce("Online requests are busy. Wait for one to finish, then retry.")
+			return True
+		holder: list[Submission] = []
+
+		async def run() -> None:
+			try:
+				await exports.save_pgn_async(game_id, path, account_id=account_id)
+			except (LichessAPIError, OSError, ValueError) as error:
+				wx.CallAfter(self._announce_online_action, f"Could not save the PGN. {error}")
+			except Exception:
+				# UI boundary: log it, then tell the user instead of failing silently.
+				log.exception("Unexpected failure saving a completed game")
+				wx.CallAfter(self._announce_online_action, "Could not save the PGN.")
+			else:
+				wx.CallAfter(self._announce_online_action, f"PGN saved to {path}.")
+			finally:
+				if holder:
+					with self._online_workers_lock:
+						self._online_submissions.discard(holder[0])
+				self._online_worker_slots.release()
+
+		submission = runtime.submit_quietly(
+			run,
+			name="ChessBeaconSavePgn",
+			owner="ui.workspace_dialog",
+		)
+		if submission is None:
+			self._online_worker_slots.release()
+			return False
+		holder.append(submission)
+		with self._online_workers_lock:
 			self._online_submissions = {item for item in self._online_submissions if not item.done}
 			self._online_submissions.add(submission)
 		return True

@@ -83,9 +83,10 @@ Migrated and verified:
   `MyGamesController(..., runtime=..., dispatch=...)`: the controller awaits
   `fetch_pgn_async` on the runtime and marshals the completion with the injected
   dispatch (`wx.CallAfter`), cancelling any download still in flight in its own
-  `close()`. Only *save PGN* keeps the worker path — it is a bounded local file
-  write in the same action, which §28 allows — and the executor remains as the
-  controller's fallback for a runtime-less composition.
+  `close()`. *Save PGN* now takes the same route: the dialog submits a task that
+  awaits `GameExportRepository.save_pgn_async`, whose only off-loop work is the
+  bounded atomic file write, so no part of the save needs a worker thread in a
+  runtime composition.
 * the official broadcast index: `BroadcastRepository` runs its refresh as a
   runtime task when the platform has a runtime (`async_index_factory=`), reading
   `/api/broadcast` through `AsyncLichessBroadcastClient` on the loop with the
@@ -145,10 +146,14 @@ Still to migrate (see §3 for the per-site table):
   synchronous method whose caller is still an executor worker, so they move to
   `AsyncLichessApiGateway.execute` together with their repository/sync scopes;
 * the session close paths;
-* `GameExportRepository` for the remaining consumer: *save PGN* still calls the
-  synchronous method from the dialog's generic `_run_online_action` worker, where
-  the download and the local file write are one bounded action. The
-  `My Games` and online-import downloads already use the coroutine path;
+* `GameExportRepository` for the remaining consumer: *save PGN* — **migrated**.
+  The dialog's save action now submits a runtime task
+  (`ChessDialog._start_pgn_save_task`) that calls the new
+  `GameExportRepository.save_pgn_async`: the download runs on the loop through
+  the coroutine client and the atomic write is the one bounded `to_thread` in
+  that module, so cancelling the task leaves the destination untouched. The
+  blocking `_run_online_action` path remains only for a runtime-less dialog. The
+  `My Games` and online-import downloads already used the coroutine path;
 * the broadcast browser's discovery port (`list_official`, `get_tournament`,
   `get_round`, `get_round_pgn`, `search`): **migrated**. The coroutine client
   (`AsyncLichessBroadcastClient`) now serves all five reads, the browser submits
@@ -299,14 +304,14 @@ genuinely open is the short list at the end of this section.
 | `engine/service.py`, `engine/exploration.py` | UCI I/O, analysis timers | `ThreadPoolExecutor(1)` + `threading.Timer` | retained: the engine is a subprocess with blocking pipes, and an asyncio rewrite would move a third-party library (`python-chess` ``SimpleEngine``) onto our loop for no responsiveness gain (see §5) |
 | `lichess/auth.py` callback server | OAuth callback | local HTTP server thread | retained by decision (see §5): a synchronous loopback server with a bounded timeout, already off the UI thread |
 
-Still genuinely open: *save PGN*'s remaining download-and-write action and the
-installed-NVDA acceptance pass. Everything else is settled: all five broadcast
-discovery reads (index, details, PGN, search) run as runtime tasks, the
-synchronization coordinator's shape and its cache clear are documented in §2.1,
-and the retirement pool is resolved as a lazily created fallback-only facility
-(§5). The remaining `to_thread` calls in the product code are exactly two, both
-budgeted and documented (the no-runtime blocking fallback and the bounded PGN
-file write).
+Still genuinely open: the installed-NVDA acceptance pass. Everything else is
+settled: all five broadcast discovery reads (index, details, PGN, search) run as
+runtime tasks, *save PGN* runs as a runtime task with only its bounded atomic
+write off the loop, the synchronization coordinator's shape and its cache clear
+are documented in §2.1, and the retirement pool is resolved as a lazily created
+fallback-only facility (§5). The product code now contains exactly three
+`asyncio.to_thread` calls, each budgeted and documented (the no-runtime blocking
+fallback and the two bounded PGN file writes).
 
 ## 4. Shutdown guarantees
 
@@ -505,6 +510,10 @@ the concurrency migration, and it must not be reported as clean.
   invalidates the history, a store failure reaches the completion without
   discarding usable memory, the synchronous fallback still answers inline, and a
   submission refused by shutdown reports that the caller must fall back.
+* `tests/unit/test_broadcast_retry.py::test_save_pgn_runs_as_a_runtime_task` —
+  the dialog's save action: it submits a runtime task, the write lands in the
+  destination, the announcement arrives on the UI thread, and the admission slot
+  and tracked submission are released by the task itself.
 * `tests/unit/test_stream_interrupt.py` (4), `tests/unit/test_main_thread_watchdog.py`
   (5) — the original freeze and the watchdog regressions.
 
@@ -528,7 +537,7 @@ property were removed; it never means "the code looks right".
 | --- | --- | --- | --- |
 | 1 | Development tree coherent and buildable | **met** | `pytest`, Ruff, architecture check, Pyright, SCons and the package validator all run clean on this branch; the tree is committed |
 | 2 | Selected runtime works inside the supported NVDA environment | **partially met** | the probe ran inside the NVDA process (`docs/nvda_runtime_compatibility.md` §3: module availability, TaskGroup, timeout, loopback HTTP, chunked NDJSON, 0.6 ms silent-stream cancel, clean loop exit). The *add-on* has not been reinstalled and re-verified inside NVDA |
-| 3 | Most network operations use genuinely asynchronous I/O | **met** | transport, clients, scheduler, four long-lived streams, Arena discovery, every repository, account restore/sign-out, and all five broadcast discovery reads (details, PGN, search, index); the thread gateway, urllib and the browser's thread executor remain only as no-runtime fallbacks |
+| 3 | Most network operations use genuinely asynchronous I/O | **met** | transport, clients, scheduler, four long-lived streams, Arena discovery, every repository (including *save PGN*'s fetch), account restore/sign-out, and all five broadcast discovery reads (details, PGN, search, index); the thread gateway, urllib and the browser's thread executor remain only as no-runtime fallbacks |
 | 4 | Long-lived streaming needs no managed blocking reader threads | **met** | every stream service, the request scheduler, and the browser's index/detail/PGN/search reads are created as runtime tasks by `LichessPlatform`; the thread implementations are reachable only without a runtime, which is why the retirement pool is lazily created and never starts in a production session (§5) |
 | 5 | Application, account and activity tasks have structured ownership | **met** | `ApplicationRuntime` admission/ownership/generations, `Submission.cancel`, per-service cancellation (`close()` on every repository, stream, controller and the sync coordinator), and `asyncio.TaskGroup` where children share one lifetime (the request scheduler's workers). §2.1 records where a scope is deliberately a fan-out of independent fences instead |
 | 6 | Stream cancellation stays responsive | **met** | 0.4–0.9 ms measured cancellation of a silent stream (loopback); 0.6 ms measured inside NVDA |

@@ -192,6 +192,10 @@ _TO_THREAD_BUDGET: dict[str, int] = {
 	# destination only after the temporary file is complete). A third owned
 	# blocking context is not justified for a single user-initiated file action.
 	"accessible_lichess/application/broadcast_browser.py": 1,
+	# ``GameExportRepository.save_pgn_async``: the same bounded atomic write for
+	# *save PGN*, which used to run the download and the write together on a
+	# worker thread. One call, one file, no network.
+	"accessible_lichess/lichess/repositories.py": 1,
 }
 
 #: ``ThreadPoolExecutor`` pools that are still justified. A pool cannot be

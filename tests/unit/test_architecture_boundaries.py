@@ -296,31 +296,28 @@ def test_to_thread_use_above_the_budget_is_rejected() -> None:
 	assert _TO_THREAD_BUDGET == {
 		"accessible_lichess/application/blocking.py": 1,
 		"accessible_lichess/application/broadcast_browser.py": 1,
-	}, "only the blocking fallback and the bounded PGN file write may use to_thread"
+		"accessible_lichess/lichess/repositories.py": 1,
+	}, "only the blocking fallback and the two bounded PGN file writes may use to_thread"
 	at_budget = "import asyncio\nasync def call():\n    await asyncio.to_thread(work)\n"
 	over_budget = at_budget + "async def extra():\n    await asyncio.to_thread(work)\n"
 	sources = {
 		f"{PACKAGE}/application/blocking.py": at_budget,
 		f"{PACKAGE}/application/broadcast_browser.py": at_budget,
-		f"{PACKAGE}/lichess/new_service.py": at_budget,
-		# A migrated module that regresses to the default executor is refused even
-		# though it was inside the old budget.
 		f"{PACKAGE}/lichess/repositories.py": at_budget,
+		f"{PACKAGE}/lichess/new_service.py": at_budget,
 	}
 	violations = check_concurrency_boundaries(sources)
 
 	codes = {(violation.code, violation.path.rsplit("/", 1)[-1]) for violation in violations}
 	assert ("to-thread-budget", "new_service.py") in codes
-	assert ("to-thread-budget", "repositories.py") in codes
 	assert ("to-thread-budget", "blocking.py") not in codes
 	assert ("to-thread-budget", "broadcast_browser.py") not in codes
+	assert ("to-thread-budget", "repositories.py") not in codes
 
-	over = check_concurrency_boundaries({f"{PACKAGE}/application/blocking.py": over_budget})
-	assert any(violation.code == "to-thread-budget" for violation in over)
-	over_browser = check_concurrency_boundaries(
-		{f"{PACKAGE}/application/broadcast_browser.py": over_budget}
-	)
-	assert any(violation.code == "to-thread-budget" for violation in over_browser)
+	for allowed in ("application/blocking.py", "application/broadcast_browser.py",
+			"lichess/repositories.py"):
+		over = check_concurrency_boundaries({f"{PACKAGE}/{allowed}": over_budget})
+		assert any(violation.code == "to-thread-budget" for violation in over), allowed
 
 
 def test_new_thread_pool_executors_are_rejected() -> None:

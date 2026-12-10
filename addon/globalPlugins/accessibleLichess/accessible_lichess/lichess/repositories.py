@@ -6,6 +6,7 @@ import asyncio
 import logging
 import threading
 from collections.abc import Callable, Sequence
+from pathlib import Path
 from time import monotonic
 from typing import Protocol
 
@@ -35,6 +36,7 @@ from ..application.lichess_platform import (
 )
 from ..application.runtime import ApplicationRuntime, Submission
 from ..chess_core.pgn import PGNReview
+from ..offline.persistence import write_pgn_atomically
 from .account_service import LichessAccountService
 from .broadcasts import (
 	LichessBroadcastClient,
@@ -1707,6 +1709,30 @@ class GameExportRepository:
 		api = self._async_client_factory(token if account_id else None, account_id)  # type: ignore[misc]
 		pgn = await api.fetch_pgn(cleaned, priority=priority)
 		await self._blocking.run_database(self._commit_download, cleaned, account_id, key, gen, pgn)
+		return pgn
+
+	async def save_pgn_async(
+		self,
+		game_id: str,
+		destination: str | Path,
+		*,
+		account_id: str | None = None,
+		force_refresh: bool = False,
+	) -> str:
+		"""Fetch one export and write it atomically, off the caller's thread.
+
+		This is the coroutine twin of "download then save" that *save PGN* used to
+		run on a worker thread. The write is a bounded local file operation with
+		no network, awaited inside the coroutine that owns the export, so a
+		cancelled save leaves the previous file untouched: the writer replaces the
+		destination only after the temporary file is complete.
+		"""
+		pgn = await self.fetch_pgn_async(
+			game_id,
+			account_id=account_id,
+			force_refresh=force_refresh,
+		)
+		await asyncio.to_thread(write_pgn_atomically, Path(destination), pgn)
 		return pgn
 
 	def _commit_download(

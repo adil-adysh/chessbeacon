@@ -234,3 +234,30 @@ def test_a_repository_without_a_runtime_keeps_the_synchronous_path():
 	pgn = repository.fetch_pgn("game0001", account_id="me")
 	assert pgn == _PGN
 	assert store.rows[("game0001", "me")] == _PGN
+
+def test_save_pgn_async_writes_the_export_atomically(runtime, tmp_path):
+	store = FakeStore()
+	api = FakeAsyncExport()
+	repository = _repository(runtime, store, lambda token, account_id: api)
+	destination = tmp_path / "game.pgn"
+
+	saved = asyncio.run(
+		repository.save_pgn_async("game0001", destination, account_id="me")
+	)
+
+	assert saved == _PGN
+	assert destination.read_text(encoding="utf-8") == _PGN
+	assert api.calls == ["game0001"]
+	# A save is a real read, so the export is cached exactly like a download.
+	assert repository.get_cached_pgn("game0001", account_id="me") == _PGN
+
+
+def test_a_failed_save_writes_nothing(runtime, tmp_path):
+	api = FakeAsyncExport(text="not a PGN")
+	repository = _repository(runtime, FakeStore(), lambda token, account_id: api)
+	destination = tmp_path / "game.pgn"
+
+	with pytest.raises(ValueError):
+		asyncio.run(repository.save_pgn_async("game0001", destination))
+
+	assert destination.exists() is False
