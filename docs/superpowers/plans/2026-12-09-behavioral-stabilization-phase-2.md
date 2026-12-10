@@ -122,7 +122,8 @@
 - [x] Route typed workspace commands through the shared command runner; restore spectator typed last-move access; compare typed/shortcut/native PGN previous/next outcomes, typed/keyboard last-move query and engine-line wording/sound origins across workspace and spectator dialog adapters.
 - [x] Standardize forward/backward source-history wording in PGN, online and spectator callbacks; a formatter test verifies direction and moving color.
 - [x] Verify typed/shortcut/native engine-line wording and variation sound origin at the workspace and spectator dialog presenter boundaries using deterministic command outcomes.
-- [ ] Verify branch navigation and engine-line feedback from real workspace results, focus restoration, sound preferences across source adapters, and installed NVDA speech behavior.
+- [x] Route branch undo and engine-line step feedback through one presenter shared by workspace and spectator adapters; verify speech and preference-selected sound from real `BoardWorkspaceSession` results.
+- [ ] Verify focus restoration and installed NVDA speech behavior against the updated archive; automated checks do not prove wx focus or speech ordering.
 - [x] Add workspace cancellation to queued sound events and reject late callbacks after workspace close.
 - [x] Re-read sound preferences when queued playback begins; an integration regression verifies queued cues are dropped after mute.
 - [x] Verify queued theme/volume changes at playback start; fake-player coverage confirms the newest custom pack and volume are applied.
