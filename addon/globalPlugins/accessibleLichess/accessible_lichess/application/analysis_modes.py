@@ -19,6 +19,7 @@ class ViewSnapshot:
 	fen: str
 	selected_square: str
 	white_at_bottom: bool
+	following_live: bool = False
 
 
 @dataclass(frozen=True)

@@ -117,16 +117,8 @@ def test_broadcast_correction_and_delayed_workspace_consumer_stays_coherent() ->
 		assert correction_clock.white_ms == 299_000
 		assert correction_clock.black_ms == 297_000
 		assert plan_spectator_live_announcement(
-			game_id=initial.game_id,
-			revision=accepted_correction.revision,
-			previous_turns=len(initial.uci_moves),
-			previous_fen=initial.fen,
-			current_turns=len(accepted_correction.uci_moves),
-			current_fen=accepted_correction.fen,
-			current_move_number=2,
-			view=SpectatorLiveView.ANALYSIS,
-			move_text=accepted_correction.last_move_san,
-			source_prefix="broadcast",
+			game_id=initial.game_id, revision=accepted_correction.revision,
+			view=SpectatorLiveView.ANALYSIS, moves=(), source_prefix="broadcast",
 		) is None
 		assert harness.sound_sink.events == []
 		accepted_continued = round_session.apply_stream_events(
@@ -166,25 +158,17 @@ def test_broadcast_correction_and_delayed_workspace_consumer_stays_coherent() ->
 		assert latest_clock.white_ms == 295_000
 		assert latest_clock.black_ms == 297_000
 
+		before_board = BoardState(accepted_correction.fen)
+		move_record = before_board.push_uci(accepted_continued.uci_moves[-1])
 		announcement = plan_spectator_live_announcement(
-			game_id=initial.game_id,
-			revision=accepted_continued.revision,
-			previous_turns=len(accepted_correction.uci_moves),
-			previous_fen=accepted_correction.fen,
-			current_turns=latest_snapshot.turns,
-			current_fen=latest_snapshot.fen,
-			current_move_number=latest_snapshot.move_number,
-			view=SpectatorLiveView.ANALYSIS,
-			move_text=accepted_continued.last_move_san,
-			source_prefix="broadcast",
+			game_id=initial.game_id, revision=accepted_continued.revision,
+			view=SpectatorLiveView.ANALYSIS, moves=(move_record,), source_prefix="broadcast",
 		)
 		assert announcement is not None
 		harness.announce(announcement.text)
 		assert harness.speech_events.count("White played c4.") == 1
 
 		before_feedback = len(harness.sound_sink.events)
-		before_board = BoardState(accepted_correction.fen)
-		move_record = before_board.push_uci(accepted_continued.uci_moves[-1])
 		assert harness.sound_feedback.moves(
 			harness.workspace_id,
 			(move_record,),

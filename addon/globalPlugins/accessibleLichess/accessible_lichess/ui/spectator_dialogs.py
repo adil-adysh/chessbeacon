@@ -1202,16 +1202,19 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 		self._time_control = history.time_control
 		self._pgn_text = game.pgn
 		self._last_snapshot = snapshot
+		records: tuple[MoveRecord, ...] = ()
 		if (
-			self._sound_feedback is not None
-			and previous is not None
+			previous is not None
 			and not authoritative_correction
+			and feedback_view is not SpectatorLiveView.HISTORY
 			and game.uci_moves[: len(previous.history_moves)] == previous.history_moves
 		):
 			moves = game.uci_moves[len(previous.history_moves):]
-			if (origin := feedback_view.sound_origin(len(moves))) is not None:
+			if moves:
 				board = BoardState(previous.fen)
 				records = tuple(board.push_uci(uci) for uci in moves)
+			origin = feedback_view.sound_origin(len(records))
+			if origin is not None and self._sound_feedback is not None:
 				self._sound_feedback.moves(
 					self._speech_session_id,
 					records,
@@ -1242,10 +1245,8 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 			)
 		elif not authoritative_correction:
 			self._announce_live_update(
-				previous, snapshot, feedback_view,
-				move_text=game.last_move_san or None,
+				previous, snapshot, feedback_view, records,
 				source_prefix="broadcast",
-				starting_turn=game.starting_turn or "white",
 			)
 		if adopted_stream_position:
 			self._announce(
@@ -1407,20 +1408,10 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 					revision=latest.revision,
 				)
 			else:
-				if feedback_view.reports_while_detached:
-					move_text = records[-1].san if records else None
-				else:
-					move = self._display_last_move()
-					move_text = describe_move(move) if move is not None else (latest.last_move or None)
 				announced_move = self._announce_live_update(
-					previous, latest, feedback_view,
+					previous, latest, feedback_view, records,
 					reconnected=reconnected,
-					move_text=move_text,
-					starting_turn=(
-						"black"
-						if latest.initial_fen is not None and latest.initial_fen.split()[1:2] == ["b"]
-						else "white"
-					),
+					describe_moves=feedback_view is SpectatorLiveView.LIVE_BOARD and len(records) == 1,
 				)
 				announced_sync = reconnected and announced_move
 		connection = self.session.connection_state
@@ -1626,27 +1617,25 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 		previous: SpectatorSnapshot,
 		current: SpectatorSnapshot,
 		view: SpectatorLiveView,
+		moves: tuple[MoveRecord, ...],
 		*,
-		move_text: str | None,
-		starting_turn: str,
 		source_prefix: str = "spectator",
 		reconnected: bool = False,
+		describe_moves: bool = False,
 	) -> bool:
+		if current.turns <= previous.turns or current.fen == previous.fen:
+			return False
 		if view is SpectatorLiveView.LIVE_BOARD and not self._is_displaying_live_source():
 			view = SpectatorLiveView.HISTORY
 		announcement = plan_spectator_live_announcement(
 			game_id=current.game_id,
 			revision=current.revision,
-			previous_turns=previous.turns,
-			previous_fen=previous.fen,
-			current_turns=current.turns,
-			current_fen=current.fen,
-			current_move_number=current.move_number,
 			view=view,
+			moves=moves,
+			latest_move_number=current.move_number,
 			reconnected=reconnected,
-			move_text=move_text,
+			describe_moves=describe_moves,
 			source_prefix=source_prefix,
-			starting_turn=starting_turn,
 		)
 		if announcement is None:
 			return False
@@ -1824,6 +1813,7 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 		fen, position_id = self._mode_source_position()
 		return ViewSnapshot(
 			self._speech_session_id, position_id, fen, self._focused_square, self._white_at_bottom,
+			following_live=self.cursor.view.following_live and self._view_snapshot_override is None,
 		)
 
 	def _workspace_snapshot(self, revision: int) -> WorkspaceSnapshot:
@@ -1869,6 +1859,8 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 		self._focused_square = snapshot.selected_square
 		self._white_at_bottom = snapshot.white_at_bottom
 		self._view_snapshot_override = snapshot
+		if snapshot.following_live and self.cursor.return_to_live():
+			self._view_snapshot_override = None
 		self.analysis_source.set_analysis_position(None, None)
 		self._render_position()
 

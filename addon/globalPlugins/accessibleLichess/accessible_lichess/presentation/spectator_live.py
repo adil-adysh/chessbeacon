@@ -6,6 +6,8 @@ from dataclasses import dataclass
 from enum import StrEnum
 
 from ..application.sound_events import FeedbackOrigin
+from ..chess_core.board import MoveRecord
+from .move_speech import describe_move
 from .speech import AnnouncementCategory
 
 
@@ -43,50 +45,33 @@ def plan_spectator_live_announcement(
 	*,
 	game_id: str,
 	revision: int | str,
-	previous_turns: int | None,
-	previous_fen: str | None,
-	current_turns: int,
-	current_fen: str,
-	current_move_number: int,
 	view: SpectatorLiveView,
+	moves: tuple[MoveRecord, ...],
+	latest_move_number: int | None = None,
 	reconnected: bool = False,
-	move_text: str | None = None,
+	describe_moves: bool = False,
 	source_prefix: str = "spectator",
-	starting_turn: str = "white",
 ) -> SpectatorLiveAnnouncement | None:
-	"""Return at most one concise announcement for a live spectator/broadcast update.
-
-	- Initial loads (`previous_turns is None`) are handled by the caller.
-	- View mode suppresses unsolicited moves during plain history review.
-	- Analyze mode and open engine previews announce the latest move while detached.
-	- Repeated or metadata-only updates (`ply_delta <= 0` or unchanged position) are suppressed.
-	- Single-ply updates on a synchronized stream announce the single move.
-	- View-mode reconnects and multi-ply catch-up announce one concise latest confirmed position.
-	  Analyze mode speaks only the latest confirmed move for those same batches.
-	"""
-	if previous_turns is None or view is SpectatorLiveView.HISTORY:
+	"""Speak every verified move in order as one NVDA utterance."""
+	if view is SpectatorLiveView.HISTORY:
 		return None
-
-	ply_delta = current_turns - previous_turns
-	if ply_delta <= 0 or current_fen == previous_fen:
-		return None
-
-	if (reconnected or ply_delta > 1) and not view.reports_while_detached:
-		prefix = "Synchronized. " if reconnected else ""
-		return SpectatorLiveAnnouncement(
-			text=f"{prefix}Latest confirmed position: move {current_move_number}.",
-			category=AnnouncementCategory.APPLICATION_STATE,
-			event_id=f"{source_prefix}-sync:{game_id}:{revision}",
+	if moves:
+		prefix = "Live game. " if view is SpectatorLiveView.ENGINE_PREVIEW else ""
+		moves_text = " ".join(
+			f"{move.color.capitalize()} played {describe_move(move) if describe_moves else move.san}."
+			for move in moves
 		)
-
-	if not move_text:
+		return SpectatorLiveAnnouncement(
+			text=prefix + moves_text,
+			category=AnnouncementCategory.GAME_EVENT,
+			event_id=f"{source_prefix}-move:{game_id}:{revision}",
+		)
+	if view is not SpectatorLiveView.LIVE_BOARD or latest_move_number is None:
 		return None
-
-	first_color = starting_turn.casefold() if starting_turn.casefold() in {"white", "black"} else "white"
-	color = first_color.title() if current_turns % 2 else ("Black" if first_color == "white" else "White")
-	prefix = "Live game. " if view is SpectatorLiveView.ENGINE_PREVIEW else ""
+	# A position can be confirmed even when the feed cannot prove the intervening moves.
+	prefix = "Synchronized. " if reconnected else ""
 	return SpectatorLiveAnnouncement(
-		text=f"{prefix}{color} played {move_text}.",
-		category=AnnouncementCategory.GAME_EVENT,
-		event_id=f"{source_prefix}-move:{game_id}:{revision}",
+		text=f"{prefix}Latest confirmed position: move {latest_move_number}.",
+		category=AnnouncementCategory.APPLICATION_STATE,
+		event_id=f"{source_prefix}-sync:{game_id}:{revision}",
 	)

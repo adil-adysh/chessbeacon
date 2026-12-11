@@ -257,11 +257,41 @@ def test_leaving_engine_preview_restores_the_source_cursor_after_live_moves(monk
 	assert dialog.spoken == ["Live game. White played Nf3."]
 	dialog.apply_broadcast_game(session.apply_confirmed_game(_game("1. e4 e5 2. Nf3 Nc6 3. Bb5 a6 4. Bxc6", revision=4)))
 	assert [event.cue for event, _ in sounds.events] == [SoundCue.MOVE, SoundCue.CAPTURE]
+	assert dialog.spoken[-1] == "Live game. Black played Nc6. White played Bb5. Black played a6. White played Bxc6."
 
 	assert dialog._return_from_line_preview()
 	assert dialog._derive_display_position().position.fen == dialog.cursor.view.fen
 	assert dialog.analysis_source.position_id == dialog.cursor.position_id
 	assert dialog.cursor.view.ply == (1 if reviewing_history else 7)
+
+
+@pytest.mark.parametrize("reviewing_history", [False, True])
+def test_returning_to_view_restores_the_live_or_reviewed_position(monkeypatch, reviewing_history) -> None:
+	from globalPlugins.accessibleLichess.accessible_lichess.controller.controller import ChessController
+	from globalPlugins.accessibleLichess.accessible_lichess.sessions.spectator import (
+		SpectatorAnalysisPositionSource,
+	)
+
+	monkeypatch.setitem(sys.modules, "config", type("Config", (), {"conf": {}})())
+	session = _round_session()
+	dialog = _dialog(session)
+	dialog.position_source = None
+	dialog.analysis_source = SpectatorAnalysisPositionSource(dialog.cursor, ChessController())
+	dialog._variation_navigator = None
+	dialog._view_snapshot_override = None
+	dialog._focused_square = "e4"
+	dialog._white_at_bottom = True
+	dialog.apply_broadcast_game(session.apply_confirmed_game(_game("1. e4 e5", revision=1)))
+	if reviewing_history:
+		assert dialog.cursor.previous_move()
+	saved = dialog._capture_view_snapshot()
+	dialog.apply_broadcast_game(session.apply_confirmed_game(_game("1. e4 e5 2. Nf3", revision=2)))
+	dialog._restore_view_snapshot(saved)
+	dialog.apply_broadcast_game(session.apply_confirmed_game(_game("1. e4 e5 2. Nf3 Nc6", revision=3)))
+
+	visible = dialog._derive_display_position().position
+	assert visible.fen == (saved.fen if reviewing_history else dialog._last_snapshot.fen)
+	assert dialog._focused_square == "e4"
 
 
 def test_championship_clock_status_and_history_use_the_game_format(monkeypatch) -> None:

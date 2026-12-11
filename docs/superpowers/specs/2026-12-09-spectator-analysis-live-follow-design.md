@@ -19,9 +19,9 @@ The spectator cursor receives and stores live positions. In Analyze mode, its po
 - New confirmed live positions advance the spectator cursor and visible analysis branch to the latest source position while Analyze mode remains active and the source is following live.
 - A branch already created for the arriving source position is resumed; otherwise, a new branch is created. Branches for previous source positions are retained.
 - Each newly confirmed move may emit its normal move/capture/check/castling/promotion sound through the shared sound service, including during Analyze. Sound preferences and stable move identities continue to control playback and deduplication.
-- Analyze mode speaks the latest new confirmed move for ordinary updates and catch-up batches, without narrating every skipped move. View mode retains its existing live-only single-move speech and concise catch-up announcement behavior.
+- Analyze and following View speak every verified move in order, including catch-up batches. When only the final position can be verified, following View announces the confirmed position.
 - An authoritative history correction updates the source and analysis anchor but does not emit an ordinary move-arrival sound for corrected history.
-- Catch-up batches announce only the latest confirmed move. Temporary engine-line previews stay pinned and speak “Live game” followed by the confirmed move and play its normal cue when sound is enabled in both View and Analyze. Plain history review stays pinned and continues to report live arrivals in Analyze.
+- Catch-up batches speak every verified move and play only the latest catch-up cue. Temporary engine-line previews stay pinned and speak “Live game” followed by the confirmed move and play its normal cue when sound is enabled in both View and Analyze. Plain history review stays pinned and continues to report live arrivals in Analyze.
 - View mode, explicit history navigation, engine-line navigation, engine policy, and move-submission restrictions keep their existing ownership and authorization boundaries.
 
 ## Verification

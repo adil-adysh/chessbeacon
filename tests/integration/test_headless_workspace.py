@@ -110,23 +110,15 @@ def test_headless_harness_records_production_engine_speech_and_sound_effects() -
 		assert harness.dispatch_text("line 1(2)").accepted
 		assert len(harness.engine_requests) == 1
 
+		move = cursor.last_move_record
+		assert move is not None
 		announcement = plan_spectator_live_announcement(
-			game_id="live001",
-			revision=2,
-			previous_turns=1,
-			previous_fen=AFTER_E4,
-			current_turns=2,
-			current_fen=AFTER_E5,
-			current_move_number=1,
-			view=SpectatorLiveView.ANALYSIS,
-			move_text="e5",
+			game_id="live001", revision=2, view=SpectatorLiveView.ANALYSIS, moves=(move,),
 		)
 		assert announcement is not None
 		harness.announce(announcement.text)
 		assert harness.speech_events == ["Black played e5."]
 
-		move = cursor.last_move_record
-		assert move is not None
 		assert harness.sound_feedback.moves(
 			harness.workspace_id,
 			(move,),

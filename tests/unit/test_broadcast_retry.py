@@ -2953,7 +2953,14 @@ def test_watch_dialog_batches_midgame_stream_burst_into_single_announcement(engi
 		spoken.clear()
 		dlg._poll_stream(None)
 		assert dlg._variation_navigator is preview
-		assert spoken == ["Live game. White played dxe5."]
+		expected = (
+			"Live game. White played d4. Black played Nf6. White played Nf3. Black played e6. "
+			"White played Bg5. Black played Be7. White played Bh4. Black played O-O. White played c3. "
+			"Black played c5. White played e3. Black played b6. White played Nbd2. Black played Bb7. "
+			"White played Rc1. Black played d6. White played Bd3. Black played Nbd7. White played O-O. "
+			"Black played Qc7. White played Qe2. Black played e5. White played dxe5."
+		)
+		assert spoken == [expected]
 		assert [event.cue for event, _ in sounds.events] == [SoundCue.CAPTURE]
 	assert dlg.cursor.view.history_available is True
 	assert dlg.cursor.view.ply == 23
