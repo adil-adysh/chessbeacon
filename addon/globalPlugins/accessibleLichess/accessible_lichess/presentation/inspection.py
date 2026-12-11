@@ -15,9 +15,25 @@ from ..chess_core.position_facts import (
 	LineInspection,
 	PieceStateChange,
 	PositionFacts,
-	RayReach,
 	SquareControl,
 	WhatIfDiff,
+	square_color_name,
+)
+from .inspection_language import (
+	color_name,
+	compress_squares_by_rank,
+	format_control_status,
+	format_controllers,
+	format_count,
+	format_empty_result,
+	format_piece,
+	format_piece_list,
+	format_piece_type,
+	format_ray_reach,
+	format_relationship,
+	format_square_list,
+	format_square_set,
+	format_unavailable,
 )
 from .spatial import inspect_spatial
 
@@ -30,116 +46,55 @@ __all__ = [
 
 InspectionFormatter = Callable[[PositionFacts, InspectionQuery], InspectionResult]
 
-_UNCONTROLLED_VIEWER_THRESHOLD = 12
+_RANK_FILE_SLIDERS = frozenset({chess.ROOK, chess.QUEEN})
+_DIAGONAL_SLIDERS = frozenset({chess.BISHOP, chess.QUEEN})
 
 
-def _squares(squares) -> str:
-	return ", ".join(chess.square_name(square) for square in squares) or "none"
-
-
-def _color_name(color: chess.Color) -> str:
-	return "white" if color == chess.WHITE else "black"
-
-
-def _piece_label(piece: chess.Piece | None) -> str:
-	if piece is None:
-		return "empty"
-	return f"{_color_name(piece.color)} {chess.piece_name(piece.piece_type)}"
-
-
-def _named_piece_on(square: chess.Square, piece: chess.Piece) -> str:
-	return f"{_color_name(piece.color).capitalize()} {chess.piece_name(piece.piece_type)} on {chess.square_name(square)}"
-
-
-def _format_controllers(controllers: tuple[ControllerInfo, ...]) -> str:
-	if not controllers:
-		return "none"
-	parts = []
-	for ctrl in controllers:
-		label = f"{chess.piece_name(ctrl.piece.piece_type)} on {chess.square_name(ctrl.square)}"
-		if ctrl.pinned:
-			label += " (pinned)"
-		parts.append(label)
-	return ", ".join(parts)
+def _sentence_case(text: str) -> str:
+	return f"{text[0].upper()}{text[1:]}" if text else ""
 
 
 def _format_state_changes(changes: tuple[PieceStateChange, ...]) -> str:
-	return ", ".join(_named_piece_on(item.square, item.piece) for item in changes) or "none"
+	return format_piece_list([(item.square, item.piece) for item in changes])
 
 
-def _format_rays(rays: tuple[RayReach, ...], *, subject_label: str | None = None) -> str:
+def _format_rays(rays, *, subject_label: str | None = None) -> str:
 	if not rays:
 		return ""
-	parts = []
-	for ray in rays:
-		if ray.piece is not None:
-			owner = _named_piece_on(ray.square, ray.piece)
-		elif subject_label is not None:
-			owner = subject_label
-		else:
-			owner = chess.square_name(ray.square)
-		if ray.blocked_by is not None:
-			blocker_sq, blocker = ray.blocked_by
-			reach = (
-				f"reaches {chess.square_name(ray.open_squares[-1])} then "
-				if ray.open_squares
-				else ""
-			)
-			parts.append(
-				f"{owner} {ray.direction}: {reach}blocked at {chess.square_name(blocker_sq)} by {_piece_label(blocker)}"
-			)
-		elif ray.open_squares:
-			parts.append(
-				f"{owner} {ray.direction}: clear through {chess.square_name(ray.open_squares[-1])}"
-			)
-	return "; ".join(parts)
+	return "; ".join(format_ray_reach(ray, subject_label=subject_label) for ray in rays)
 
 
-def _compress_squares_by_rank(squares: tuple[chess.Square, ...]) -> str:
-	if not squares:
-		return "none"
-	by_rank: dict[int, list[int]] = {}
-	for sq in squares:
-		by_rank.setdefault(chess.square_rank(sq), []).append(chess.square_file(sq))
-	rank_parts: list[str] = []
-	for rank_idx in sorted(by_rank):
-		files = sorted(by_rank[rank_idx])
-		ranges: list[str] = []
-		start = prev = files[0]
-		for file_idx in files[1:]:
-			if file_idx == prev + 1:
-				prev = file_idx
-			else:
-				ranges.append(_format_file_range(start, prev, rank_idx + 1))
-				start = prev = file_idx
-		ranges.append(_format_file_range(start, prev, rank_idx + 1))
-		rank_parts.append(f"rank {rank_idx + 1}: {', '.join(ranges)}")
-	return "; ".join(rank_parts)
-
-
-def _format_file_range(start_file: int, end_file: int, rank_num: int) -> str:
-	start_name = f"{chess.FILE_NAMES[start_file]}{rank_num}"
-	if start_file == end_file:
-		return start_name
-	end_name = f"{chess.FILE_NAMES[end_file]}{rank_num}"
-	return f"{start_name}-{end_name}"
-
-
-def _mobility(activity: PieceActivity) -> str:
+def _format_mobility_clause(facts: PositionFacts, activity: PieceActivity) -> str:
 	if activity.legal_moves is None:
-		return "legal mobility is available for the side to move"
+		return format_unavailable(
+			f"{color_name(activity.piece.color, capitalized=True)}'s legal mobility",
+			f"{color_name(facts.turn)} to move",
+		).rstrip(".")
 	count = len(activity.legal_moves)
-	return f"{count} legal move{'s' if count != 1 else ''}"
+	if count == 0:
+		return "no legal moves"
+	return f"{format_count(count, 'legal move')}: {', '.join(activity.legal_moves)}"
 
 
-def _summary(activity: PieceActivity) -> str:
+def _piece_summary(facts: PositionFacts, activity: PieceActivity) -> str:
+	attackers = facts.controllers_for_squares(activity.attackers)
+	defenders = facts.controllers_for_squares(activity.defenders)
 	points = activity.material
-	material = "king has no material score" if points is None else f"{points} material point{'s' if points != 1 else ''}"
-	return (
-		f"{activity.name}, {material}, {_mobility(activity)}, "
-		f"{len(activity.attackers)} attackers and {len(activity.defenders)} defenders"
-		f"{', pinned' if activity.pinned else ''}."
+	material = (
+		"king has no material score"
+		if points is None
+		else format_count(points, "material point")
 	)
+	mobility = _format_mobility_clause(facts, activity)
+	attacks = (
+		f"geometrically attacks {format_square_set(activity.attacks, compress_above=8)}"
+		if activity.attacks
+		else "no geometric attacks"
+	)
+	att_text = format_relationship("attacked by", attackers, empty_text="not attacked")
+	def_text = format_relationship("defended by", defenders, empty_text="undefended")
+	pin_text = ", pinned" if activity.pinned else ""
+	return f"{activity.name}, {material}, {mobility}, {attacks}, {att_text}, {def_text}{pin_text}."
 
 
 def _piece_detail_lines(
@@ -155,15 +110,82 @@ def _piece_detail_lines(
 		activity.name,
 		f"Material: {activity.material if activity.material is not None else 'king'}",
 		f"Pinned: {'yes' if activity.pinned else 'no'}",
-		f"Attackers: {_format_controllers(attacker_infos)}",
-		f"Defenders: {_format_controllers(defender_infos)}",
-		f"Geometric attacks: {_squares(activity.attacks)}",
+		f"Attackers ({len(attacker_infos)}): {format_controllers(attacker_infos, include_color=True)}",
+		f"Defenders ({len(defender_infos)}): {format_controllers(defender_infos, include_color=True)}",
+		f"Geometric attacks ({len(activity.attacks)}): {format_square_set(activity.attacks, compress_above=12)}",
 	]
 	if activity.legal_moves is not None:
 		lines.append(f"Legal moves ({len(activity.legal_moves)}): {', '.join(activity.legal_moves) or 'none'}")
 	else:
-		lines.append(f"Legal moves: not {_color_name(activity.piece.color)}'s turn ({_color_name(facts.turn)} to move)")
+		lines.append(
+			f"Legal moves: unavailable ({color_name(facts.turn)} to move; "
+			f"piece is {color_name(activity.piece.color)})"
+		)
 	return lines
+
+
+def _compare_overview(facts: PositionFacts, first: PieceActivity, second: PieceActivity) -> tuple[str, list[str]]:
+	diffs: list[str] = []
+	if first.material is not None and second.material is not None:
+		delta = first.material - second.material
+		if delta > 0:
+			diffs.append(
+				f"{first.name} has {format_count(delta, 'more material point')} than "
+				f"{second.name} ({first.material} vs {second.material})."
+			)
+		elif delta < 0:
+			diffs.append(
+				f"{second.name} has {format_count(-delta, 'more material point')} than "
+				f"{first.name} ({second.material} vs {first.material})."
+			)
+		else:
+			diffs.append(f"Equal material ({format_count(first.material, 'point')} each).")
+	else:
+		diffs.append("Material comparison excludes the king.")
+
+	att_delta = len(first.attacks) - len(second.attacks)
+	if att_delta > 0:
+		diffs.append(
+			f"{first.name} geometrically attacks {format_count(att_delta, 'more square')} "
+			f"({len(first.attacks)} vs {len(second.attacks)})."
+		)
+	elif att_delta < 0:
+		diffs.append(
+			f"{second.name} geometrically attacks {format_count(-att_delta, 'more square')} "
+			f"({len(second.attacks)} vs {len(first.attacks)})."
+		)
+	else:
+		diffs.append(f"Equal geometric reach ({format_count(len(first.attacks), 'square')} each).")
+
+	if first.legal_moves is not None and second.legal_moves is not None:
+		mob_delta = len(first.legal_moves) - len(second.legal_moves)
+		if mob_delta > 0:
+			diffs.append(
+				f"{first.name} has {format_count(mob_delta, 'more legal move')} "
+				f"({len(first.legal_moves)} vs {len(second.legal_moves)})."
+			)
+		elif mob_delta < 0:
+			diffs.append(
+				f"{second.name} has {format_count(-mob_delta, 'more legal move')} "
+				f"({len(second.legal_moves)} vs {len(first.legal_moves)})."
+			)
+		else:
+			diffs.append(f"Equal legal mobility ({format_count(len(first.legal_moves), 'move')} each).")
+	else:
+		diffs.append(
+			f"Legal mobility comparison is unavailable ({color_name(facts.turn)} to move)."
+		)
+
+	if first.pinned != second.pinned:
+		pinned_piece = first if first.pinned else second
+		unpinned_piece = second if first.pinned else first
+		diffs.append(f"{pinned_piece.name} is pinned while {unpinned_piece.name} is not.")
+	if first.exposed != second.exposed:
+		exposed_piece = first if first.exposed else second
+		safe_piece = second if first.exposed else first
+		diffs.append(f"{exposed_piece.name} is attacked and undefended while {safe_piece.name} is not.")
+
+	return " ".join(diffs), diffs
 
 
 def _format_value_or_compare(facts: PositionFacts, query: InspectionQuery) -> InspectionResult:
@@ -171,59 +193,124 @@ def _format_value_or_compare(facts: PositionFacts, query: InspectionQuery) -> In
 		facts.piece_activity(square, include_legal_moves=True)
 		for square in query.squares
 	)
-	summary = " ".join(_summary(item) for item in activities)
 	sections = ["\n".join(_piece_detail_lines(facts, item)) for item in activities]
-	title = "Piece comparison" if query.action == "compare" else f"Piece value: {chess.square_name(query.squares[0])}"
-	return InspectionResult(summary=summary, details="\n\n".join(sections), title=title)
+	if query.action == "compare":
+		comparison_summary, comparison_lines = _compare_overview(facts, activities[0], activities[1])
+		summary = f"{comparison_summary} {_piece_summary(facts, activities[0])} {_piece_summary(facts, activities[1])}"
+		details = "\n\n".join(["Comparison:\n" + "\n".join(comparison_lines), *sections])
+		title = "Piece comparison"
+	else:
+		summary = _piece_summary(facts, activities[0])
+		details = "\n\n".join(sections)
+		title = f"Piece value: {chess.square_name(query.squares[0])}"
+	return InspectionResult(
+		summary=summary,
+		details=details,
+		title=title,
+		open_viewer=query.details,
+	)
 
 
-def _format_pieces(facts: PositionFacts, _query: InspectionQuery) -> InspectionResult:
+def _format_pieces(facts: PositionFacts, query: InspectionQuery) -> InspectionResult:
 	activities = facts.all_piece_activities(include_legal_moves=False)
 	exposed = [piece for piece in activities if piece.exposed]
 	pinned = [piece for piece in activities if piece.pinned]
 	white = [piece for piece in activities if piece.piece.color == chess.WHITE]
 	black = [piece for piece in activities if piece.piece.color == chess.BLACK]
-	summary = (
-		f"{len(white)} white pieces, {len(black)} black pieces. "
-		f"{len(pinned)} pinned, {len(exposed)} attacked and undefended."
+	white_list = format_piece_list([(p.square, p.piece) for p in white], include_color=False, capitalized=False)
+	black_list = format_piece_list([(p.square, p.piece) for p in black], include_color=False, capitalized=False)
+	pinned_text = (
+		f"{len(pinned)} pinned ({format_piece_list([(p.square, p.piece) for p in pinned])})"
+		if pinned
+		else "0 pinned"
 	)
+	exposed_text = (
+		f"{len(exposed)} attacked and undefended ({format_piece_list([(p.square, p.piece) for p in exposed])})"
+		if exposed
+		else "0 attacked and undefended"
+	)
+	summary = (
+		f"{format_count(len(white), 'white piece')}, {format_count(len(black), 'black piece')}. "
+		f"White: {white_list}. Black: {black_list}. "
+		f"{pinned_text}, {exposed_text}."
+	)
+	exposed_details = []
+	for p in exposed:
+		attackers = facts.controllers_for_squares(p.attackers)
+		exposed_details.append(f"{p.name} ({format_relationship('attacked by', attackers)})")
 	details = "\n\n".join((
 		"White pieces:\n" + ("\n".join(p.name for p in white) or "None"),
 		"Black pieces:\n" + ("\n".join(p.name for p in black) or "None"),
 		"Pinned pieces:\n" + ("\n".join(p.name for p in pinned) or "None"),
-		"Attacked and undefended:\n" + ("\n".join(p.name for p in exposed) or "None"),
+		"Attacked and undefended:\n" + ("\n".join(exposed_details) or "None"),
 	))
-	return InspectionResult(summary=summary, details=details, title="Pieces overview")
+	return InspectionResult(
+		summary=summary,
+		details=details,
+		title="Pieces overview",
+		open_viewer=query.details,
+	)
 
 
-def _format_weakpieces(facts: PositionFacts, _query: InspectionQuery) -> InspectionResult:
+def _format_weakpieces(facts: PositionFacts, query: InspectionQuery) -> InspectionResult:
 	activities = facts.all_piece_activities(include_legal_moves=False)
 	exposed = [piece for piece in activities if piece.exposed]
 	pinned = [piece for piece in activities if piece.pinned and piece.piece.piece_type != chess.KING]
-	if not exposed:
-		summary = "Potentially vulnerable, attacked and undefended. None."
-	else:
-		items = []
+	pinned_only = [piece for piece in pinned if not piece.exposed]
+
+	summary_parts: list[str] = []
+	if exposed:
+		exposed_items = []
 		for piece in exposed:
-			note = f"attacked from {_squares(piece.attackers)}"
+			attackers = facts.controllers_for_squares(piece.attackers)
+			reasons = [format_relationship("attacked by", attackers), "undefended"]
 			if piece.pinned:
-				note += ", pinned"
-			items.append(f"{piece.name} ({note})")
-		summary = (
-			f"Potentially vulnerable, attacked and undefended ({len(exposed)}). "
-			+ "; ".join(items) + "."
+				reasons.append("pinned")
+			exposed_items.append(f"{piece.name} ({', '.join(reasons)})")
+		summary_parts.append(
+			f"{format_count(len(exposed), 'attacked and undefended piece')}: " + "; ".join(exposed_items) + "."
 		)
+	if pinned_only:
+		pinned_items = []
+		for piece in pinned_only:
+			attackers = facts.controllers_for_squares(piece.attackers)
+			defenders = facts.controllers_for_squares(piece.defenders)
+			reasons = ["pinned"]
+			if attackers:
+				reasons.append(format_relationship("attacked by", attackers))
+			if defenders:
+				reasons.append(format_relationship("defended by", defenders))
+			pinned_items.append(f"{piece.name} ({', '.join(reasons)})")
+		summary_parts.append(
+			f"{format_count(len(pinned_only), 'other pinned piece')}: " + "; ".join(pinned_items) + "."
+		)
+	if not summary_parts:
+		summary = format_empty_result("No vulnerable pieces: no non-king pieces are attacked and undefended or pinned.")
+	else:
+		summary = " ".join(summary_parts)
+
 	detail_lines = [f"Exposed (attacked and undefended, excluding kings): {len(exposed)}"]
 	for piece in exposed:
-		attackers = _format_controllers(facts.controllers_for_squares(piece.attackers))
+		attackers = facts.controllers_for_squares(piece.attackers)
 		pin_note = " [pinned]" if piece.pinned else ""
-		detail_lines.append(f"- {piece.name}{pin_note}: attacked by {attackers}")
+		detail_lines.append(f"- {piece.name}{pin_note}: {format_relationship('attacked by', attackers)}, undefended")
 	if pinned:
 		detail_lines.append("")
 		detail_lines.append(f"Pinned non-king pieces: {len(pinned)}")
 		for piece in pinned:
-			detail_lines.append(f"- {piece.name}")
-	return InspectionResult(summary=summary, details="\n".join(detail_lines), title="Weak pieces")
+			attackers = facts.controllers_for_squares(piece.attackers)
+			defenders = facts.controllers_for_squares(piece.defenders)
+			notes = [
+				format_relationship("attacked by", attackers, empty_text="not attacked"),
+				format_relationship("defended by", defenders, empty_text="undefended"),
+			]
+			detail_lines.append(f"- {piece.name}: {', '.join(notes)}")
+	return InspectionResult(
+		summary=summary,
+		details="\n".join(detail_lines),
+		title="Weak pieces",
+		open_viewer=query.details,
+	)
 
 
 def _format_threats(facts: PositionFacts, query: InspectionQuery) -> InspectionResult:
@@ -232,48 +319,43 @@ def _format_threats(facts: PositionFacts, query: InspectionQuery) -> InspectionR
 	piece = facts.piece_activity(square, include_exchanges=True, include_legal_moves=False)
 	attackers = facts.controllers_for_squares(piece.attackers)
 	defenders = facts.controllers_for_squares(piece.defenders)
-	pinned_attackers = [ctrl.square for ctrl in attackers if ctrl.pinned]
 
 	if piece.piece.color == facts.turn:
-		capture_text = f"No immediate legal captures ({_color_name(facts.turn)} to move)."
+		capture_text = f"No immediate legal captures ({color_name(facts.turn)} to move)."
 		exchange_text = ""
-	else:
-		captures = ", ".join(exchange.capture for exchange in piece.exchanges) or "none for the side to move"
-		capture_text = f"Legal captures against it, {captures}."
+	elif piece.exchanges:
+		captures = ", ".join(exchange.capture for exchange in piece.exchanges)
+		capture_text = f"Legal captures against it: {captures}."
 		exchange_text = " ".join(
 			f"After {exchange.capture}, legal recaptures: {', '.join(exchange.recaptures) or 'none'}."
 			for exchange in piece.exchanges
 		)
-
-	extras: list[str] = []
-	if pinned_attackers:
-		extras.append(f"Pinned geometric attackers: {_squares(pinned_attackers)}.")
-	if piece.exposed:
-		extras.append("Undefended.")
-	if piece.pinned:
-		extras.append("Pinned.")
+	else:
+		capture_text = "Legal captures against it: none for the side to move."
+		exchange_text = ""
 
 	summary_parts = [
 		f"{piece.name}.",
-		f"Attacks from {_squares(piece.attackers)}.",
-		f"Defenders from {_squares(piece.defenders)}.",
+		f"{format_relationship('Attacked by', attackers, empty_text='Not attacked')}.",
+		f"{format_relationship('Defended by', defenders, empty_text='Undefended')}.",
 		capture_text,
 	]
 	if exchange_text:
 		summary_parts.append(exchange_text)
-	summary_parts.extend(extras)
+	if piece.pinned:
+		summary_parts.append("Pinned.")
 	summary = " ".join(summary_parts).strip()
 
 	detail_lines = [
 		piece.name,
-		f"Turn: {_color_name(facts.turn)} to move",
+		f"Turn: {color_name(facts.turn)} to move",
 		f"Pinned: {'yes' if piece.pinned else 'no'}",
 		f"Undefended and attacked: {'yes' if piece.exposed else 'no'}",
-		f"Geometric attackers: {_format_controllers(attackers)}",
-		f"Geometric defenders: {_format_controllers(defenders)}",
+		f"Geometric attackers ({len(attackers)}): {format_controllers(attackers, include_color=True)}",
+		f"Geometric defenders ({len(defenders)}): {format_controllers(defenders, include_color=True)}",
 	]
 	if piece.piece.color == facts.turn:
-		detail_lines.append(f"Legal captures against it: none immediately ({_color_name(facts.turn)} to move)")
+		detail_lines.append(f"Legal captures against it: none immediately ({color_name(facts.turn)} to move)")
 	elif piece.exchanges:
 		detail_lines.append("Legal captures and immediate recaptures:")
 		for exchange in piece.exchanges:
@@ -281,7 +363,12 @@ def _format_threats(facts: PositionFacts, query: InspectionQuery) -> InspectionR
 			detail_lines.append(f"- {exchange.capture} -> recaptures: {recaps}")
 	else:
 		detail_lines.append("Legal captures against it: none for the side to move")
-	return InspectionResult(summary=summary, details="\n".join(detail_lines), title=f"Threats on {square_name}")
+	return InspectionResult(
+		summary=summary,
+		details="\n".join(detail_lines),
+		title=f"Threats on {square_name}",
+		open_viewer=query.details,
+	)
 
 
 def _format_mobility(facts: PositionFacts, query: InspectionQuery) -> InspectionResult:
@@ -290,17 +377,33 @@ def _format_mobility(facts: PositionFacts, query: InspectionQuery) -> Inspection
 	piece = facts.piece_activity(square, include_legal_moves=True)
 	if piece.legal_moves is not None:
 		count = len(piece.legal_moves)
-		moves_text = ", ".join(piece.legal_moves) or "none"
-		legal = f"{count} legal move{'s' if count != 1 else ''}: {moves_text}"
+		if count:
+			legal = f"{format_count(count, 'legal move')}: {', '.join(piece.legal_moves)}."
+		else:
+			legal = "No legal moves."
 	else:
-		piece_color = _color_name(piece.piece.color)
-		legal = f"Not {piece_color}'s turn ({_color_name(facts.turn)} to move)"
-	summary = (
-		f"{piece.name}. {legal}. Geometric attacks from this piece, {_squares(piece.attacks)}. "
-		f"{'Pinned.' if piece.pinned else ''}"
-	).strip()
+		legal = format_unavailable(
+			f"{color_name(piece.piece.color, capitalized=True)}'s legal mobility",
+			f"{color_name(facts.turn)} to move",
+		)
+	attacks_text = (
+		f"Geometric attacks ({len(piece.attacks)}): {format_square_set(piece.attacks, compress_above=8)}."
+		if piece.attacks
+		else "No geometric attacks."
+	)
+	restrictions: list[str] = []
+	if piece.pinned:
+		restrictions.append("Pinned.")
+	elif piece.legal_moves is not None and not piece.legal_moves and piece.attacks:
+		restrictions.append("All attacked squares are unavailable for legal moves.")
+	summary = " ".join([f"{piece.name}.", legal, attacks_text, *restrictions]).strip()
 	details = "\n".join(_piece_detail_lines(facts, piece))
-	return InspectionResult(summary=summary, details=details, title=f"Mobility of {square_name}")
+	return InspectionResult(
+		summary=summary,
+		details=details,
+		title=f"Mobility of {square_name}",
+		open_viewer=query.details,
+	)
 
 
 def _format_control(facts: PositionFacts, query: InspectionQuery) -> InspectionResult:
@@ -309,83 +412,102 @@ def _format_control(facts: PositionFacts, query: InspectionQuery) -> InspectionR
 	ctrl = facts.square_control(square)
 	w_count = len(ctrl.white_controllers)
 	b_count = len(ctrl.black_controllers)
-	header = f"{square_name}, {_piece_label(ctrl.occupant)}."
+	status = format_control_status(w_count, b_count)
+	header = f"{square_name}, {square_color_name(square)} square, {format_piece_type(ctrl.occupant)}."
 	if w_count == 0 and b_count == 0:
-		summary = f"{header} Uncontrolled by either side."
+		summary = f"{header} Uncontrolled. No pieces control {square_name}."
 	else:
-		summary = (
-			f"{header} White controls ({w_count}): {_format_controllers(ctrl.white_controllers)}. "
-			f"Black controls ({b_count}): {_format_controllers(ctrl.black_controllers)}."
+		white_text = (
+			f"White controllers ({w_count}): {format_controllers(ctrl.white_controllers)}."
+			if w_count
+			else "White has no controllers."
 		)
+		black_text = (
+			f"Black controllers ({b_count}): {format_controllers(ctrl.black_controllers)}."
+			if b_count
+			else "Black has no controllers."
+		)
+		summary = f"{header} {_sentence_case(status)}. {white_text} {black_text}"
 	detail_lines = [
-		f"Square: {square_name} ({_piece_label(ctrl.occupant)})",
-		f"White controllers ({w_count}): {_format_controllers(ctrl.white_controllers)}",
-		f"Black controllers ({b_count}): {_format_controllers(ctrl.black_controllers)}",
+		f"Square: {square_name} ({square_color_name(square)} square, {format_piece_type(ctrl.occupant)})",
+		f"Control: {status}",
+		f"White controllers ({w_count}): {format_controllers(ctrl.white_controllers)}",
+		f"Black controllers ({b_count}): {format_controllers(ctrl.black_controllers)}",
 	]
-	return InspectionResult(summary=summary, details="\n".join(detail_lines), title=f"Control of {square_name}")
+	return InspectionResult(
+		summary=summary,
+		details="\n".join(detail_lines),
+		title=f"Control of {square_name}",
+		open_viewer=query.details,
+	)
 
 
 def _format_access(facts: PositionFacts, query: InspectionQuery) -> InspectionResult:
 	square = query.squares[0]
 	square_name = chess.square_name(square)
 	acc = facts.square_access(square)
-	turn_name = _color_name(acc.turn)
-	opp_name = _color_name(not acc.turn)
+	turn_name = color_name(acc.turn)
+	opp_name = color_name(not acc.turn)
 	count = len(acc.legal_moves)
-	parts = [f"{square_name}, {_piece_label(acc.occupant)}.", f"{turn_name.capitalize()} to move."]
+	parts = [f"{square_name}, {format_piece_type(acc.occupant)}.", f"{turn_name.capitalize()} to move."]
 	if count:
 		parts.append(
-			f"{count} legal move{'s' if count != 1 else ''} to {square_name}: {', '.join(acc.legal_moves)}."
+			f"{format_count(count, 'legal move')} to 1 destination ({square_name}): {', '.join(acc.legal_moves)}."
 		)
 		if acc.en_passant_moves:
 			parts.append("Includes en passant.")
 	else:
-		parts.append(f"No legal moves for {turn_name} to {square_name}.")
+		parts.append(f"No legal moves for {turn_name} to {square_name} (0 destinations).")
 	if acc.restricted_attackers:
 		parts.append(
-			f"Restricted {turn_name} geometric attackers: {_format_controllers(acc.restricted_attackers)}."
+			f"Restricted {turn_name} geometric attackers: {format_controllers(acc.restricted_attackers)}."
 		)
 	if acc.opponent_controllers:
 		parts.append(
-			f"{opp_name.capitalize()} geometric control: {_format_controllers(acc.opponent_controllers)}."
+			f"{opp_name.capitalize()} geometric control (legal access unavailable; {turn_name} to move): "
+			f"{format_controllers(acc.opponent_controllers)}."
 		)
 	summary = " ".join(parts)
 
 	detail_lines = [
-		f"Square: {square_name} ({_piece_label(acc.occupant)})",
-		f"Real turn: {turn_name} to move",
+		f"Square: {square_name} ({format_piece_type(acc.occupant)})",
+		f"Turn: {turn_name} to move",
 		f"Legal moves to {square_name} ({count}): {', '.join(acc.legal_moves) or 'none'}",
 		f"Legal captures: {', '.join(acc.legal_captures) or 'none'}",
 		f"Legal quiet or push moves: {', '.join(acc.legal_non_captures) or 'none'}",
 		f"En passant moves: {', '.join(acc.en_passant_moves) or 'none'}",
 		f"Promotions: {', '.join(acc.promotions) or 'none'}",
-		f"Restricted {turn_name} geometric attackers: {_format_controllers(acc.restricted_attackers)}",
-		f"{opp_name.capitalize()} geometric control (turn not flipped): {_format_controllers(acc.opponent_controllers)}",
+		f"Restricted {turn_name} geometric attackers: {format_controllers(acc.restricted_attackers)}",
+		f"{opp_name.capitalize()} geometric control (not {opp_name}'s turn): {format_controllers(acc.opponent_controllers)}",
 	]
-	return InspectionResult(summary=summary, details="\n".join(detail_lines), title=f"Access to {square_name}")
+	return InspectionResult(
+		summary=summary,
+		details="\n".join(detail_lines),
+		title=f"Access to {square_name}",
+		open_viewer=query.details,
+	)
 
 
 def _format_uncontrolled(facts: PositionFacts, query: InspectionQuery) -> InspectionResult:
 	color = query.color
-	label = "either side" if color is None else _color_name(color)
+	label = "either side" if color is None else color_name(color)
 	unc = facts.uncontrolled_squares(color)
 	count = len(unc.squares)
-	large = count > _UNCONTROLLED_VIEWER_THRESHOLD
 	if count == 0:
-		summary = f"No squares uncontrolled by {label}."
-	elif not large:
-		summary = f"{count} square{'s' if count != 1 else ''} uncontrolled by {label}: {_squares(unc.squares)}."
+		summary = format_empty_result(f"No squares uncontrolled by {label}.")
+	elif count <= 12:
+		summary = f"{format_count(count, 'square')} uncontrolled by {label}: {format_square_list(unc.squares)}."
 	else:
-		summary = f"{count} squares uncontrolled by {label}. {_compress_squares_by_rank(unc.squares)}."
+		summary = f"{format_count(count, 'square')} uncontrolled by {label}. {compress_squares_by_rank(unc.squares)}."
 
-	detail_lines = [f"{count} square{'s' if count != 1 else ''} uncontrolled by {label}."]
+	detail_lines = [f"{format_count(count, 'square')} uncontrolled by {label}."]
 	if count:
 		by_rank: dict[int, list[str]] = {}
 		for sq in unc.squares:
 			piece = facts.piece_at(sq)
 			item = chess.square_name(sq)
 			if piece is not None:
-				item += f" ({_piece_label(piece)})"
+				item += f" ({format_piece_type(piece)})"
 			by_rank.setdefault(chess.square_rank(sq) + 1, []).append(item)
 		for rank_num in sorted(by_rank):
 			detail_lines.append(f"Rank {rank_num}: {', '.join(by_rank[rank_num])}")
@@ -393,94 +515,146 @@ def _format_uncontrolled(facts: PositionFacts, query: InspectionQuery) -> Inspec
 		summary=summary,
 		details="\n".join(detail_lines),
 		title=f"Uncontrolled squares ({label})",
-		open_viewer=large,
+		open_viewer=query.details,
 	)
 
 
 def _format_line_control_summary(controls: tuple[SquareControl, ...]) -> tuple[str, list[str]]:
-	white_sq = [ctrl.square for ctrl in controls if ctrl.white_controllers]
-	black_sq = [ctrl.square for ctrl in controls if ctrl.black_controllers]
-	uncontrolled_sq = [ctrl.square for ctrl in controls if not ctrl.white_controllers and not ctrl.black_controllers]
-	summary = (
-		f"Control: white controls {len(white_sq)} square{'s' if len(white_sq) != 1 else ''} ({_squares(white_sq)}), "
-		f"black controls {len(black_sq)} square{'s' if len(black_sq) != 1 else ''} ({_squares(black_sq)})"
-	)
-	if uncontrolled_sq:
-		summary += f", uncontrolled ({len(uncontrolled_sq)}): {_squares(uncontrolled_sq)}"
-	summary += "."
+	white_only = [ctrl.square for ctrl in controls if ctrl.white_controllers and not ctrl.black_controllers]
+	black_only = [ctrl.square for ctrl in controls if ctrl.black_controllers and not ctrl.white_controllers]
+	contested = [ctrl.square for ctrl in controls if ctrl.white_controllers and ctrl.black_controllers]
+	uncontrolled = [ctrl.square for ctrl in controls if not ctrl.white_controllers and not ctrl.black_controllers]
+	white_total = [ctrl.square for ctrl in controls if ctrl.white_controllers]
+	black_total = [ctrl.square for ctrl in controls if ctrl.black_controllers]
+
+	segments: list[str] = []
+	if white_only:
+		segments.append(
+			f"controlled only by White ({len(white_only)}): {format_square_list(white_only)}"
+		)
+	if black_only:
+		segments.append(
+			f"controlled only by Black ({len(black_only)}): {format_square_list(black_only)}"
+		)
+	if contested:
+		segments.append(f"contested ({len(contested)}): {format_square_list(contested)}")
+	if uncontrolled:
+		segments.append(f"uncontrolled ({len(uncontrolled)}): {format_square_list(uncontrolled)}")
+	summary = "Control: " + ", ".join(segments) + "." if segments else "Control: none."
+
 	detail_lines = [
-		f"White controls ({len(white_sq)}): {_squares(white_sq)}",
-		f"Black controls ({len(black_sq)}): {_squares(black_sq)}",
-		f"Uncontrolled ({len(uncontrolled_sq)}): {_squares(uncontrolled_sq)}",
+		f"Controlled only by White ({len(white_only)}): {format_square_list(white_only)}",
+		f"Controlled only by Black ({len(black_only)}): {format_square_list(black_only)}",
+		f"Contested ({len(contested)}): {format_square_list(contested)}",
+		f"Uncontrolled ({len(uncontrolled)}): {format_square_list(uncontrolled)}",
+		f"White total control ({len(white_total)}): {format_square_list(white_total)}",
+		f"Black total control ({len(black_total)}): {format_square_list(black_total)}",
 	]
 	return summary, detail_lines
 
 
+def _same_line_legal_moves(facts: PositionFacts, squares: tuple[chess.Square, ...]) -> tuple[str, ...]:
+	square_set = set(squares)
+	matching = [move for move in facts.legal_moves if move.from_square in square_set and move.to_square in square_set]
+	if not matching:
+		return ()
+	board = chess.Board(facts.fen)
+	return tuple(board.san(move) for move in matching)
+
+
 def _format_line_summary_and_details(
+	facts: PositionFacts,
 	line: LineInspection,
 	heading: str,
 	*,
-	turn: chess.Color,
 	slider_noun: str,
+	slider_types: frozenset[chess.PieceType],
 ) -> tuple[str, str]:
+	turn = facts.turn
 	occ_map = dict(line.occupants)
-	occ_text = ", ".join(f"{chess.square_name(sq)} {_piece_label(p)}" for sq, p in line.occupants) or "empty"
+	occ_text = format_piece_list(line.occupants) if line.occupants else "empty"
 	rays_text = _format_rays(line.rays)
 	parts = [f"{heading}, {line.file_status.value}." if line.file_status is not None else f"{heading}."]
 	parts.append(f"Pieces: {occ_text}.")
-	control_details: list[str] = []
-	if line.square_controls:
-		control_summary, control_details = _format_line_control_summary(line.square_controls)
-		parts.append(control_summary)
+
+	controls = line.square_controls or tuple(facts.square_control(sq) for sq in line.squares)
+	control_summary, control_details = _format_line_control_summary(controls)
+	parts.append(control_summary)
+
 	if rays_text:
 		parts.append(f"Geometric rays: {rays_text}.")
+
+	same_line_moves = _same_line_legal_moves(facts, line.squares)
+	slider_move_set = set(line.legal_slider_moves)
+	other_line_moves = tuple(move for move in same_line_moves if move not in slider_move_set)
+	has_off_turn_slider = any(
+		piece.color != turn and piece.piece_type in slider_types
+		for _, piece in line.occupants
+	)
+
 	if line.has_turn_slider:
 		legal_text = ", ".join(line.legal_slider_moves) or "none"
-		parts.append(f"Legal same-{line.kind} {slider_noun} moves ({_color_name(turn)} to move): {legal_text}.")
+		parts.append(f"Legal same-{line.kind} {slider_noun} moves ({color_name(turn)} to move): {legal_text}.")
+		if other_line_moves:
+			parts.append(f"Other legal same-{line.kind} moves: {', '.join(other_line_moves)}.")
+	elif same_line_moves:
+		parts.append(f"Legal same-{line.kind} moves ({color_name(turn)} to move): {', '.join(same_line_moves)}.")
+	else:
+		parts.append(f"No legal same-{line.kind} moves ({color_name(turn)} to move).")
+	if has_off_turn_slider:
+		parts.append(
+			format_unavailable(
+				f"Opponent {slider_noun} legal moves along this {line.kind}",
+				f"{color_name(turn)} to move",
+			)
+		)
 	summary = " ".join(parts)
 
 	detail_lines = [heading]
 	if line.file_status is not None:
 		detail_lines.append(f"Status: {line.file_status.value}")
-	detail_lines.append(f"White pawns: {_squares(line.white_pawns)}")
-	detail_lines.append(f"Black pawns: {_squares(line.black_pawns)}")
+	detail_lines.append(f"White pawns: {format_square_list(line.white_pawns)}")
+	detail_lines.append(f"Black pawns: {format_square_list(line.black_pawns)}")
 	detail_lines.extend(control_details)
-	ctrl_by_square = {ctrl.square: ctrl for ctrl in line.square_controls}
+	ctrl_by_square = {ctrl.square: ctrl for ctrl in controls}
 	detail_lines.append("Squares:")
 	for sq in line.squares:
-		line_item = f"- {chess.square_name(sq)}: {_piece_label(occ_map.get(sq))}"
+		line_item = f"- {chess.square_name(sq)}: {format_piece_type(occ_map.get(sq))}"
 		ctrl = ctrl_by_square.get(sq)
 		if ctrl is not None:
 			line_item += (
-				f" | white: {_format_controllers(ctrl.white_controllers)}"
-				f" | black: {_format_controllers(ctrl.black_controllers)}"
+				f" | white: {format_controllers(ctrl.white_controllers)}"
+				f" | black: {format_controllers(ctrl.black_controllers)}"
 			)
 		detail_lines.append(line_item)
 	if rays_text:
 		detail_lines.append(f"Geometric rays: {rays_text}")
 	if line.has_turn_slider:
 		legal_text = ", ".join(line.legal_slider_moves) or "none"
-		detail_lines.append(f"Legal same-{line.kind} {slider_noun} moves ({_color_name(turn)} to move): {legal_text}")
+		detail_lines.append(f"Legal same-{line.kind} {slider_noun} moves ({color_name(turn)} to move): {legal_text}")
+		if other_line_moves:
+			detail_lines.append(f"Other legal same-{line.kind} moves: {', '.join(other_line_moves)}")
+	else:
+		detail_lines.append(
+			f"Legal same-{line.kind} moves ({color_name(turn)} to move): {', '.join(same_line_moves) or 'none'}"
+		)
 	return summary, "\n".join(detail_lines)
 
 
-def _format_files(facts: PositionFacts, _query: InspectionQuery) -> InspectionResult:
+def _format_files(facts: PositionFacts, query: InspectionQuery) -> InspectionResult:
 	overview = facts.files_overview()
 	grouped: dict[FileStatus, list[str]] = {status: [] for status in FileStatus}
-	major_notes: list[str] = []
+	relevant_occupancy: list[str] = []
+	has_open_or_half_open = False
 	detail_lines: list[str] = ["Files overview (a through h):"]
 	for line in overview.files:
 		assert line.file_status is not None
 		grouped[line.file_status].append(line.label)
 		if line.file_status in {FileStatus.OPEN, FileStatus.HALF_OPEN_WHITE, FileStatus.HALF_OPEN_BLACK}:
-			majors = [
-				_named_piece_on(sq, piece)
-				for sq, piece in line.occupants
-				if piece.piece_type in {chess.ROOK, chess.QUEEN}
-			]
-			if majors:
-				major_notes.append(f"file {line.label}: {', '.join(majors)}")
-		occ = ", ".join(f"{chess.square_name(sq)} {_piece_label(p)}" for sq, p in line.occupants) or "empty"
+			has_open_or_half_open = True
+			if line.occupants:
+				relevant_occupancy.append(f"file {line.label}: {format_piece_list(line.occupants)}")
+		occ = format_piece_list(line.occupants) if line.occupants else "empty"
 		detail_lines.append(f"File {line.label} ({line.file_status.value}): {occ}")
 		rays = _format_rays(line.rays)
 		if rays:
@@ -492,38 +666,67 @@ def _format_files(facts: PositionFacts, _query: InspectionQuery) -> InspectionRe
 		f"Half-open for black: {', '.join(grouped[FileStatus.HALF_OPEN_BLACK]) or 'none'}.",
 		f"Closed: {', '.join(grouped[FileStatus.CLOSED]) or 'none'}.",
 	]
-	if major_notes:
-		summary_parts.append("Major pieces on open or half-open files: " + "; ".join(major_notes) + ".")
-	return InspectionResult(summary=" ".join(summary_parts), details="\n".join(detail_lines), title="Files overview")
+	if relevant_occupancy:
+		summary_parts.append("Occupancy on open or half-open files: " + "; ".join(relevant_occupancy) + ".")
+	elif has_open_or_half_open:
+		summary_parts.append("Open and half-open files are empty.")
+	return InspectionResult(
+		summary=" ".join(summary_parts),
+		details="\n".join(detail_lines),
+		title="Files overview",
+		open_viewer=query.details,
+	)
 
 
 def _format_file(facts: PositionFacts, query: InspectionQuery) -> InspectionResult:
 	assert query.file_index is not None
 	line = facts.inspect_file(query.file_index)
 	summary, details = _format_line_summary_and_details(
-		line, f"File {line.label}", turn=facts.turn, slider_noun="rook/queen",
+		facts,
+		line,
+		f"File {line.label}",
+		slider_noun="rook/queen",
+		slider_types=_RANK_FILE_SLIDERS,
 	)
-	return InspectionResult(summary=summary, details=details, title=f"File {line.label}")
+	return InspectionResult(
+		summary=summary,
+		details=details,
+		title=f"File {line.label}",
+		open_viewer=query.details,
+	)
 
 
 def _format_rank(facts: PositionFacts, query: InspectionQuery) -> InspectionResult:
 	assert query.rank_index is not None
 	line = facts.inspect_rank(query.rank_index, is_zero_based=True)
 	summary, details = _format_line_summary_and_details(
-		line, f"Rank {line.label}", turn=facts.turn, slider_noun="rook/queen",
+		facts,
+		line,
+		f"Rank {line.label}",
+		slider_noun="rook/queen",
+		slider_types=_RANK_FILE_SLIDERS,
 	)
-	return InspectionResult(summary=summary, details=details, title=f"Rank {line.label}")
+	return InspectionResult(
+		summary=summary,
+		details=details,
+		title=f"Rank {line.label}",
+		open_viewer=query.details,
+	)
 
 
 def _format_diagonal(facts: PositionFacts, query: InspectionQuery) -> InspectionResult:
 	square = query.squares[0]
 	square_name = chess.square_name(square)
 	diag = facts.inspect_diagonal(square)
-	summary_parts = [f"{square_name} ({diag.square_color} square), {_piece_label(diag.occupant)}."]
-	detail_blocks = [f"Square: {square_name} ({diag.square_color} square, {_piece_label(diag.occupant)})"]
+	summary_parts = [f"{square_name} ({diag.square_color} square), {format_piece_type(diag.occupant)}."]
+	detail_blocks = [f"Square: {square_name} ({diag.square_color} square, {format_piece_type(diag.occupant)})"]
 	for entry in diag.diagonals:
 		line_summary, line_details = _format_line_summary_and_details(
-			entry.line, f"Diagonal {entry.span}", turn=facts.turn, slider_noun="bishop/queen",
+			facts,
+			entry.line,
+			f"Diagonal {entry.span}",
+			slider_noun="bishop/queen",
+			slider_types=_DIAGONAL_SLIDERS,
 		)
 		from_text = _format_rays(entry.from_square_rays, subject_label=f"From {square_name}")
 		if from_text:
@@ -536,15 +739,16 @@ def _format_diagonal(facts: PositionFacts, query: InspectionQuery) -> Inspection
 		summary=" ".join(summary_parts),
 		details="\n\n".join(detail_blocks),
 		title=f"Diagonals through {square_name}",
+		open_viewer=query.details,
 	)
 
 
 def _format_whatif(facts: PositionFacts, query: InspectionQuery) -> InspectionResult:
 	assert query.move is not None
-	return _present_whatif(facts.whatif(query.move))
+	return _present_whatif(facts.whatif(query.move), open_viewer=query.details)
 
 
-def _present_whatif(diff: WhatIfDiff) -> InspectionResult:
+def _present_whatif(diff: WhatIfDiff, *, open_viewer: bool = False) -> InspectionResult:
 	move = diff.move
 	header = f"If {move.color} plays {move.san} ({move.moving_piece} from {move.from_square} to {move.to_square}):"
 	parts = [header]
@@ -562,10 +766,15 @@ def _present_whatif(diff: WhatIfDiff) -> InspectionResult:
 		("White", diff.white_gained_control, diff.white_lost_control),
 		("Black", diff.black_gained_control, diff.black_lost_control),
 	):
-		if gained or lost:
-			gained_text = _squares(gained) if len(gained) <= 6 else f"{len(gained)} squares"
-			lost_text = _squares(lost) if len(lost) <= 6 else f"{len(lost)} squares"
-			control_bits.append(f"{side_label} control gained {gained_text}, lost {lost_text}")
+		if gained and lost:
+			control_bits.append(
+				f"{side_label} control gained {format_square_set(gained, compress_above=6)}, "
+				f"lost {format_square_set(lost, compress_above=6)}"
+			)
+		elif gained:
+			control_bits.append(f"{side_label} control gained {format_square_set(gained, compress_above=6)}")
+		elif lost:
+			control_bits.append(f"{side_label} control lost {format_square_set(lost, compress_above=6)}")
 	parts.append((" ".join(f"{bit}." for bit in control_bits)) if control_bits else "No square control changes.")
 
 	defensive_bits: list[str] = []
@@ -582,10 +791,10 @@ def _present_whatif(diff: WhatIfDiff) -> InspectionResult:
 	if diff.opponent_lost_defense:
 		defensive_bits.append(f"Opponent lost defense on: {_format_state_changes(diff.opponent_lost_defense)}.")
 	if diff.pins_created:
-		pins = ", ".join(_named_piece_on(p.square, p.piece) for p in diff.pins_created)
+		pins = format_piece_list([(p.square, p.piece) for p in diff.pins_created])
 		defensive_bits.append(f"Pins created: {pins}.")
 	if diff.pins_resolved:
-		pins = ", ".join(_named_piece_on(p.square, p.piece) for p in diff.pins_resolved)
+		pins = format_piece_list([(p.square, p.piece) for p in diff.pins_resolved])
 		defensive_bits.append(f"Pins resolved: {pins}.")
 	parts.extend(defensive_bits)
 
@@ -593,11 +802,11 @@ def _present_whatif(diff: WhatIfDiff) -> InspectionResult:
 	for fc in diff.file_changes:
 		line_bits.append(f"File {fc.file_letter} changes from {fc.before.value} to {fc.after.value}.")
 	for rc in diff.slider_ray_changes:
-		owner = _named_piece_on(rc.square, rc.piece)
+		owner = format_piece(rc.square, rc.piece)
 		if rc.gained:
-			line_bits.append(f"{owner} gains ray squares {_squares(rc.gained)}.")
+			line_bits.append(f"{owner} gains ray squares {format_square_set(rc.gained, compress_above=6)}.")
 		if rc.lost:
-			line_bits.append(f"{owner} loses ray squares {_squares(rc.lost)}.")
+			line_bits.append(f"{owner} loses ray squares {format_square_set(rc.lost, compress_above=6)}.")
 	if line_bits:
 		parts.extend(line_bits)
 
@@ -609,10 +818,10 @@ def _present_whatif(diff: WhatIfDiff) -> InspectionResult:
 		),
 		"",
 		"Control changes:",
-		f"- White gained ({len(diff.white_gained_control)}): {_squares(diff.white_gained_control)}",
-		f"- White lost ({len(diff.white_lost_control)}): {_squares(diff.white_lost_control)}",
-		f"- Black gained ({len(diff.black_gained_control)}): {_squares(diff.black_gained_control)}",
-		f"- Black lost ({len(diff.black_lost_control)}): {_squares(diff.black_lost_control)}",
+		f"- White gained ({len(diff.white_gained_control)}): {format_square_set(diff.white_gained_control, compress_above=12)}",
+		f"- White lost ({len(diff.white_lost_control)}): {format_square_set(diff.white_lost_control, compress_above=12)}",
+		f"- Black gained ({len(diff.black_gained_control)}): {format_square_set(diff.black_gained_control, compress_above=12)}",
+		f"- Black lost ({len(diff.black_lost_control)}): {format_square_set(diff.black_lost_control, compress_above=12)}",
 		"",
 		"Defensive and pin changes:",
 		f"- Mover newly defended: {_format_state_changes(diff.mover_newly_defended)}",
@@ -621,8 +830,8 @@ def _present_whatif(diff: WhatIfDiff) -> InspectionResult:
 		f"- Mover no longer exposed: {_format_state_changes(diff.mover_no_longer_exposed)}",
 		f"- Opponent newly attacked: {_format_state_changes(diff.opponent_newly_attacked)}",
 		f"- Opponent lost defense: {_format_state_changes(diff.opponent_lost_defense)}",
-		f"- Pins created: {', '.join(_named_piece_on(p.square, p.piece) for p in diff.pins_created) or 'none'}",
-		f"- Pins resolved: {', '.join(_named_piece_on(p.square, p.piece) for p in diff.pins_resolved) or 'none'}",
+		f"- Pins created: {format_piece_list([(p.square, p.piece) for p in diff.pins_created])}",
+		f"- Pins resolved: {format_piece_list([(p.square, p.piece) for p in diff.pins_resolved])}",
 		"",
 		"Line changes:",
 	]
@@ -635,6 +844,7 @@ def _present_whatif(diff: WhatIfDiff) -> InspectionResult:
 		summary=" ".join(parts),
 		details="\n".join(detail_lines),
 		title=f"What if {move.san}",
+		open_viewer=open_viewer,
 	)
 
 

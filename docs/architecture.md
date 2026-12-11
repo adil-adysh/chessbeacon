@@ -43,6 +43,11 @@ Lichess OAuth uses Authorization Code with PKCE and stores access tokens in Wind
 
 ChessBeacon runs inside NVDA's process. A blocked UI thread is indistinguishable from a crashed screen reader: speech stops, keyboard scripts stop executing, and the user's only recovery is restarting NVDA. A native fault in our code takes NVDA down with it. This contract is therefore a release requirement, not an aspiration. Every new service, worker, timer and dialog must be assignable to one row of the table below, and the UI thread must remain able to dispatch a keystroke and produce speech at all times.
 
+The global opening gesture queues the modeless ChessBeacon menu on the wx thread.
+The entry point uses NVDA's current main frame as the parent and brackets opening
+or raising the menu with `prePopup()` and `postPopup()`. Focus within ChessBeacon
+and transitions between its windows belong to the add-on's navigation coordinator.
+
 | Thread | Responsibilities | Current owners |
 | --- | --- | --- |
 | NVDA UI thread | Keyboard handling, wx rendering, focus, speech dispatch, lightweight immutable state transitions, debounced UI filter input | `nvda_integration`, `ui.*` dialogs, `ui.navigation` |
@@ -120,6 +125,8 @@ occupancy, geometric attacks, and legal moves. The core owns predefined region
 intersections, comparative measurements, and connected components. Presentation
 formats speech and native read-only reports through the existing inspection
 result and document interfaces.
+The [position inspection feedback contracts](speech_invariants.md) define how
+counts, explicit collections, speech, and native reports must agree.
 
 
 ## Shared Render Projection and Round Identity

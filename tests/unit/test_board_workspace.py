@@ -1514,13 +1514,19 @@ def test_positional_dsl_describes_displayed_board_and_obeys_policy():
 		assert "White pawn" not in (result.message or "")
 
 
-def test_workspace_inspection_viewer_for_large_uncontrolled_and_details_suffix():
+def test_workspace_inspection_viewer_requires_explicit_details():
 	workspace, *_ = _workspace()
 	large = workspace.dispatch(parse_board_command("uncontrolled white"))
 	assert large.accepted
-	assert large.report is not None
-	assert large.report.title == "Uncontrolled squares (white)"
-	assert large.report.contents.startswith("42 squares uncontrolled by white.")
+	assert large.report is None
+	assert "42 squares" in (large.message or "")
+	assert "Rank 8" in (large.message or "")
+
+	detailed = workspace.dispatch(parse_board_command("uncontrolled white details"))
+	assert detailed.report is not None
+	assert "42 squares" in detailed.report.contents
+	assert "Rank 8" in detailed.report.contents
+	assert workspace.dispatch(parse_board_command("uncontrolled white full")).report == detailed.report
 
 	small_fen = "4k3/8/2Q5/8/4Q3/3Q4/R6R/4K3 w - - 0 1"
 	small_ws, *_ = _workspace(source_fen=small_fen)

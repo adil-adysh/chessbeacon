@@ -275,6 +275,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		self._review_dialog: ChessDialog | None = None
 		self._offline_dialog: ChessDialog | None = None
 		self._menu: MainMenuDialog | None = None
+		self._opening_main_menu = False
 		self._watch_live_window: WatchLiveDialog | None = None
 		self._broadcast_window: OfficialBroadcastsDialog | None = None
 		self._my_games_window: MyGamesDialog | None = None
@@ -536,35 +537,67 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		return self._dialog
 
 	def _show_main_menu(self) -> None:
-		if self._terminated:
+		if self._terminated or self._opening_main_menu:
 			return
+		self._opening_main_menu = True
 		try:
-			platform = self._ensure_platform()
-			if self._menu is None:
-				self._menu = MainMenuDialog(
-					gui.mainFrame,
-					self._activate_menu_item,
-					self._return_from_menu,
-					self._on_menu_destroy,
-				)
-				self._menu_account_unsubscribe = platform.account_service.subscribe(
-					lambda snap: wx.CallAfter(self._update_menu_account_snapshot, snap)
-				)
-				self._coordinator = ApplicationCoordinator(
-					self._navigation,
-					self._menu,
-					self._active_workspace_for_current_activity(),
-				)
-			if self._menu.IsShown():
-				self._menu.Raise()
-				self._menu.focus()
+			modal = self._active_modal_dialog()
+			if modal is not None:
+				modal.Raise()
 				return
-			self._menu.set_account_snapshot(platform.account_service.state())
-			self._coordinator.show_menu()
-			self._menu.set_return_action(self._navigation.can_return_to_previous_activity)
+			platform = self._ensure_platform()
+			frame = gui.mainFrame
+			frame.prePopup()
+			try:
+				self._present_main_menu(frame, platform)
+			finally:
+				frame.postPopup()
 		except Exception:
-			log.exception("Could not create the ChessBeacon main menu")
+			log.exception("Could not show the ChessBeacon main menu")
 			self._announce_application("Unable to open the ChessBeacon main menu.")
+		finally:
+			self._opening_main_menu = False
+
+	def _active_modal_dialog(self) -> wx.Dialog | None:
+		"""Find the enabled modal dialog owned by this add-on, including nested dialogs."""
+		roots = (
+			self._menu, self._dialog, self._offline_dialog, self._review_dialog,
+			self._account_window, self._my_games_window, self._watch_live_window,
+			self._broadcast_window, self._engine_manager_window,
+		)
+		for dialog in wx.GetTopLevelWindows():
+			if not isinstance(dialog, wx.Dialog) or not dialog.IsModal() or not dialog.IsEnabled():
+				continue
+			window = dialog
+			while window is not None:
+				if any(window is root for root in roots):
+					return dialog
+				window = window.GetParent()
+		return None
+
+	def _present_main_menu(self, frame: wx.Window, platform: LichessPlatform) -> None:
+		if self._menu is None:
+			self._menu = MainMenuDialog(
+				frame,
+				self._activate_menu_item,
+				self._return_from_menu,
+				self._on_menu_destroy,
+			)
+			self._menu_account_unsubscribe = platform.account_service.subscribe(
+				lambda snap: wx.CallAfter(self._update_menu_account_snapshot, snap)
+			)
+			self._coordinator = ApplicationCoordinator(
+				self._navigation,
+				self._menu,
+				self._active_workspace_for_current_activity(),
+			)
+		if self._menu.IsShown():
+			self._menu.Raise()
+			self._menu.focus()
+			return
+		self._menu.set_account_snapshot(platform.account_service.state())
+		self._coordinator.show_menu()
+		self._menu.set_return_action(self._navigation.can_return_to_previous_activity)
 
 	def _update_menu_account_snapshot(self, snapshot) -> None:
 		if self._menu is not None and not self._terminated:

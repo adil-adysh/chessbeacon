@@ -459,6 +459,45 @@ def test_same_position_pgn_metadata_keeps_server_clock_anchor() -> None:
 	assert session.clock_reading("game0001").black_ms == 215_000
 
 
+@pytest.mark.parametrize("has_placeholder", [False, True])
+def test_upcoming_round_recovers_first_moves_after_the_stream_stops(has_placeholder: bool) -> None:
+	latest = _live_game("1. e4 e5")
+	details = _live_details(latest)
+	upcoming = replace(details, round=replace(details.round, ongoing=False), games=())
+	# Some relays publish the game identity before its position appears in JSON.
+	started = replace(details, round=replace(details.round, ongoing=True), games=(replace(details.games[0], fen=None),))
+	observations = iter((upcoming, started))
+	executor, scheduler = FakeExecutor(), FakeScheduler()
+	exports = []
+	session = BroadcastRoundSession(
+		FakeService,
+		details_loader=lambda *_: next(observations),
+		pgn_loader=lambda *args: exports.append(args[-1]) or (latest,),
+		executor=executor,
+		scheduler=scheduler,
+	)
+	generation = session.open_round(object(), "round001")
+	if has_placeholder:
+		session.apply_confirmed_game(_live_game(""))
+	session.apply_stream_events((SimpleNamespace(kind="error"),), generation=generation)
+
+	scheduler.fire()
+	executor.fail_next(RuntimeError("Temporary round detail failure"))
+	scheduler.fire()
+	executor.run_next()
+	assert exports == []
+	scheduler.fire()
+	executor.run_next()
+
+	assert exports == ["round001"]
+	assert session.snapshot().games["game0001"].uci_moves == ("e2e4", "e7e5")
+	assert session.snapshot().generation == generation
+	session.apply_stream_events(
+		(SimpleNamespace(kind="game", game=_live_game("1. e4 e5 2. Nf3")),), generation=generation,
+	)
+	assert session.snapshot().games["game0001"].uci_moves == ("e2e4", "e7e5", "g1f3")
+
+
 @pytest.mark.parametrize("pgn_extends_current", [True, False])
 def test_round_details_ahead_of_stream_recovers_only_confirmed_pgn_continuation(
 	pgn_extends_current: bool,

@@ -30,18 +30,18 @@ class MenuKeyAction(str, Enum):
 	"""The menu action owned by the key hook; PASS preserves native wx behavior."""
 
 	ACTIVATE = "activate"
-	BACK = "back"
+	CLOSE = "close"
 	HELP = "help"
 	PASS = "pass"
 
 
 class MenuCloseAction(str, Enum):
-	VETO_AND_BACK = "vetoAndBack"
+	VETO_AND_HIDE = "vetoAndHide"
 	DESTROY = "destroy"
 
 
 def menu_close_action(*, can_veto: bool) -> MenuCloseAction:
-	return MenuCloseAction.VETO_AND_BACK if can_veto else MenuCloseAction.DESTROY
+	return MenuCloseAction.VETO_AND_HIDE if can_veto else MenuCloseAction.DESTROY
 
 
 class NavigationAction(str, Enum):
@@ -59,8 +59,8 @@ def menu_key_action(key: str, focus: str) -> MenuKeyAction:
 		return MenuKeyAction.HELP
 	if key == "enter" and focus == "activities":
 		return MenuKeyAction.ACTIVATE
-	if key == "escape" and focus in ("activities", "open"):
-		return MenuKeyAction.BACK
+	if key == "escape":
+		return MenuKeyAction.CLOSE
 	return MenuKeyAction.PASS
 
 
@@ -186,8 +186,8 @@ def context_help_text(activity: Activity) -> str:
 	help_text = {
 		Activity.MAIN_MENU: (
 			"Main menu: use the arrow keys to choose an activity, Enter to open it, and Tab or Shift+Tab to move "
-			"between controls. Escape performs the action named on the final button: return to the previous "
-			"ChessBeacon activity when available, or close this menu. NVDA+Alt+C opens this menu."
+			"between controls. Escape closes the menu. Use Return to previous activity to resume an activity "
+			"when available. NVDA+Alt+C opens this menu."
 		),
 		Activity.CONTINUE_GAME: (
 			"Continue a game lists unfinished offline and Lichess sessions. If Lichess games have not been checked, "
@@ -249,7 +249,7 @@ _CONTEXT_HELP_DETAILS: dict[Activity, tuple[str, tuple[str, ...], tuple[str, ...
 			"Up / Down: choose an activity",
 			"Enter: open the selected activity",
 			"Tab / Shift+Tab: move between controls",
-			"Escape: return to the previous activity or close the menu",
+			"Escape: close the menu",
 			"F1: open this help",
 		),
 		(),

@@ -148,9 +148,10 @@ def test_open_rejects_non_activity_values() -> None:
 		("enter", "open", MenuKeyAction.PASS),
 		("enter", "back", MenuKeyAction.PASS),
 		("enter", "other", MenuKeyAction.PASS),
-		("escape", "activities", MenuKeyAction.BACK),
-		("escape", "open", MenuKeyAction.BACK),
-		("escape", "back", MenuKeyAction.PASS),
+		("escape", "activities", MenuKeyAction.CLOSE),
+		("escape", "open", MenuKeyAction.CLOSE),
+		("escape", "back", MenuKeyAction.CLOSE),
+		("escape", "other", MenuKeyAction.CLOSE),
 		("f1", "activities", MenuKeyAction.HELP),
 		("f1", "other", MenuKeyAction.HELP),
 		("down", "activities", MenuKeyAction.PASS),
@@ -161,7 +162,7 @@ def test_main_menu_key_action_is_scoped_to_owned_key_and_focus(key, focus, expec
 
 
 def test_main_menu_close_vetoes_only_normal_close_requests() -> None:
-	assert menu_close_action(can_veto=True) is MenuCloseAction.VETO_AND_BACK
+	assert menu_close_action(can_veto=True) is MenuCloseAction.VETO_AND_HIDE
 	assert menu_close_action(can_veto=False) is MenuCloseAction.DESTROY
 
 

@@ -180,7 +180,7 @@ def parse_board_command(text: str) -> BoardCommand:
 		try:
 			query = parse_spatial_query(name, parts[1:])
 		except ValueError as error:
-			example = SPATIAL_HELP[name][1][1]
+			example = SPATIAL_HELP[name].use_cases[0][2]
 			raise ValueError(f"{error} Try {example}, or help {name}.") from error
 		legacy_inspection = None
 		if name in {"control", "access"} and query.square is not None and not query.regions:
@@ -198,7 +198,7 @@ def parse_board_command(text: str) -> BoardCommand:
 		return BoardCommand(CommandKind.ANALYSIS_READ_LINE, "details")
 	if name in INSPECTION_SPEC_BY_NAME:
 		spec = INSPECTION_SPEC_BY_NAME[name]
-		want_details = len(parts) >= 2 and parts[-1].lower() == "details"
+		want_details = len(parts) >= 2 and parts[-1].lower() in {"details", "full"}
 		raw_args = parts[1:-1] if want_details else parts[1:]
 		query = parse_inspection_query(
 			spec,

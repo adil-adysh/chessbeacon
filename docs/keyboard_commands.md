@@ -1,8 +1,11 @@
 # Keyboard commands
 
+Pressing **NVDA+Alt+C** again reuses the existing ChessBeacon main menu.
+While a ChessBeacon modal dialog is open, the shortcut brings that dialog forward.
+
 ## Open and navigate the board
 
-Press **NVDA+Alt+C** in any application to open the ChessBeacon main menu. Use Up/Down to choose an activity; Enter on the activity list or the Open button activates it. Tab/Shift+Tab uses native control traversal. Escape on the activity list or Open, or activate Back, to return to the previous ChessBeacon screen. F1 or Help opens contextual help in the native read-only viewer (arrow keys read lines, Tab reaches Copy all or Close, Escape closes and returns focus). The menu shows centralized Lichess account status; open **Chess engines** to download Stockfish, register local UCI engines, configure per-engine settings, and choose default analysis/opponent engines, **Lichess account** for sign-in, verification status, or sign-out. **My games** browses locally cached and incrementally synchronized Lichess games with filters, search, PGN save, and review without needing game IDs. **New offline game** opens setup and focuses the Opponent choice. Cancel returns to the offline workspace without replacing its current game or analysis state. **Review a game or analyze a position** opens a separate local board for opening a PGN or analyzing a position. Play Online loads ongoing games and challenges automatically when signed in, with optional Refresh. **Watch an Arena game** browses current Arena tournaments. **Browse official broadcasts** opens Lichess broadcast events, including the World Chess Championship when listed. Cached and public events can be browsed and locally filtered while signed out; remote search and round PGN streams use the central Lichess account session (`study:read`) and automatically resume after sign-in. The workspace exposes the chessboard as an 8×8 grid of labeled square buttons. Board commands are captured only while a board square has focus; text controls retain their normal typing behavior.
+Press **NVDA+Alt+C** in any application to open the ChessBeacon main menu. Use Up/Down to choose an activity; Enter on the activity list or the Open button activates it. Tab/Shift+Tab uses native control traversal. Escape or **Close menu** dismisses the main menu from any control. Use **Return to previous activity** to resume a ChessBeacon screen when available. F1 or Help opens contextual help in the native read-only viewer (arrow keys read lines, Tab reaches Copy all or Close, Escape closes and returns focus). The menu shows centralized Lichess account status; open **Chess engines** to download Stockfish, register local UCI engines, configure per-engine settings, and choose default analysis/opponent engines, **Lichess account** for sign-in, verification status, or sign-out. **My games** browses locally cached and incrementally synchronized Lichess games with filters, search, PGN save, and review without needing game IDs. **New offline game** opens setup and focuses the Opponent choice. Cancel returns to the offline workspace without replacing its current game or analysis state. **Review a game or analyze a position** opens a separate local board for opening a PGN or analyzing a position. Play Online loads ongoing games and challenges automatically when signed in, with optional Refresh. **Watch an Arena game** browses current Arena tournaments. **Browse official broadcasts** opens Lichess broadcast events, including the World Chess Championship when listed. Cached and public events can be browsed and locally filtered while signed out; remote search and round PGN streams use the central Lichess account session (`study:read`) and automatically resume after sign-in. The workspace exposes the chessboard as an 8×8 grid of labeled square buttons. Board commands are captured only while a board square has focus; text controls retain their normal typing behavior.
 
 In the official broadcast browser, Enter opens the highlighted event or round, and opens a highlighted game in the read-only board. Escape or Alt+Left returns one browser level. Previous game and Next game move through the games currently visible under the active filter; use Watch selected game to open the highlighted game. Ctrl+F focuses the current page's local filter, Ctrl+R refreshes or retries, and F1 opens browser help in the native read-only viewer.
 
@@ -109,7 +112,7 @@ Choose **Official broadcasts** from the main menu. Refresh loads Lichess's publi
 
 Online play currently supports standard chess and direct challenges. Puzzles and network matchmaking are not implemented. Watch Live covers Arena tournaments, and Official broadcasts is a separate read-only browser. See [the Lichess Blind Mode tutorial](https://lichess.org/page/blind-mode-tutorial) for the reference interaction model.
 
-The **Broadcast command** field accepts `events [live|upcoming|completed] [text]`, `player <name> [color white|black]`, `games [unfinished|white won|black won|draw]`, `round <id|name|number|latest>`, `sort recent`, and `open <Lichess URL>`. These commands update the same browser filters or navigation actions as the controls. **Recently watched** restores a saved game identity. **Event details** reads longer tournament metadata only when requested.
+Type a command in **Broadcast command** and press **Enter**. It accepts `events [live|upcoming|completed] [text]`, `player <name> [color white|black]`, `games [unfinished|white won|black won|draw]`, `round <id|name|number|latest>`, `sort recent`, and `open <Lichess URL>`. These commands update the same browser filters or navigation actions as the controls. **Recently watched** reopens a saved game once its round data is available. **Event details** reads longer tournament metadata only when requested.
 
 The **Offline game** controls create a local or engine-opponent game, pause/resume, undo, resign, restart, claim an available draw, save a PGN, and load a PGN collection for review or resume. Control availability follows the session's own action state: resign and undo are disabled once they no longer apply, Retry engine appears only after an engine-opponent failure, and Save PGN is enabled only for a played non-analysis game. New Game settings include player color (including random), engine strength, optional time and increment, player names and board auto-flip. A restored game starts paused; offline time does not run while ChessBeacon is closed. After choosing **against engine**, the game starts in Play automatically. Select a piece and destination with Space/Enter, or type SAN/UCI in the command field; both paths submit the human move through the offline game session, and the engine starts its reply automatically. The user does not need to type `play`. The freeform analysis board remains available separately. Online games use Lichess clocks and server-confirmed moves. The Settings activity hides the chessboard and its shortcuts; normal control keys, F1 help and Escape back to the main menu remain available.
 
@@ -119,6 +122,10 @@ See [the shortcut compatibility matrix](lichess_keyboard_compatibility.md) for c
 ### Position inspection
 
 From any board square, press **I** to focus **Command input**, type one command, and press **Enter** to execute it. Pressing **Enter** clears the command input box after either success or failure, speaking feedback or opening the native viewer once input/focus settle. Focus stays in the command field except for `b` or `board` (and `b <square>` or `board <square>` where supported), which moves focus to the current or requested board square. Press **Alt+Up** or **Alt+Down** to recall accepted commands from this board session. **Escape** clears the field and returns focus to the board. Type `help`, `help <topic>`, or `help all` (or activate **Command help**) to open the native read-only help viewer (use arrows to read lines, Tab to **Copy all** or **Close**, and Escape to return); unknown topic names speak a brief suggestion.
+
+- Open `help inspection` for tasks such as checking a piece's mobility, finding open files, or previewing a move.
+- Open `help spatial` for examples that combine commands. Start with `square d5` for occupancy and control, then use `access d5` to find legal moves there.
+- Open `help navigation` while reviewing a game or following a live board. It shows how to step through history, return to live, and read the confirmed moves.
 
 Enter these commands in the board command field to inspect the displayed source, analysis branch, or preview. They compute deterministic chess facts directly from the displayed board without mutating it, and they follow the same account fair-play guard as engine analysis (enabled for offline analysis, completed-game review, paused engine-opponent practice, and public spectator/broadcast boards when no active competitive game is in progress; denied in active human games).
 
@@ -132,7 +139,7 @@ Enter these commands in the board command field to inspect the displayed source,
 | `weakpieces` | Potential vulnerabilities based on the attacked and undefended heuristic, excluding kings, with attackers and pin status. |
 | `control e4` | Geometric white and black controllers of the square, including pinned controllers, without including pawn pushes. |
 | `access e4` | Legal moves to the square for the real side to move (including pawn pushes, promotions, and en passant), restricted geometric attackers, and opponent geometric control. |
-| `uncontrolled [white\|black]` | Squares uncontrolled by either side, or uncontrolled by white or black. Large results open directly in the read-only viewer with the square count and rank breakdown. |
+| `uncontrolled [white\|black]` | Squares uncontrolled by either side, or uncontrolled by White or Black. Default speech gives the count and rank breakdown. Add `details` to open the native viewer. |
 | `files` | Classification of all eight files as open, half-open for white, half-open for black, or closed, with major pieces on open or half-open files. |
 | `file e` | Status, pawns, pieces, geometric rook/queen rays, and actual same-file legal rook/queen moves for the side to move. |
 | `rank 4` | Occupancy and white/black control along the rank, plus geometric rook/queen rays and same-rank legal rook/queen moves. |
@@ -155,19 +162,22 @@ The shared **Settings** page contains one saved **Speech verbosity** choice for 
 
 Use these deterministic commands in the command field (**I** from the board).
 They inspect the displayed position and use the same authorization as other
-position inspection. A chess engine is optional. Add **full** for a native
-read-only report or **brief** for concise speech. Use `help control`,
+position inspection. The commands work without a chess engine. By default,
+NVDA speaks the main findings with a short list of useful squares or moves.
+Add **brief** for one finding or **full** to read the complete report in the
+native viewer. This choice is independent of the global move speech level.
+Use `help control`,
 `help square`, `help access`, `help region`, `help space` or `help zones`
 for command-specific filters and examples. Use `help spatial` for the region catalog.
 
 | Command | Result | Examples |
 | --- | --- | --- |
-| `control` | Geometric control distribution, or the controllers of a square. | `control d5`, `control white exclusive empty`, `control balanced center` |
-| `square d5` | Occupancy, square color, controllers and pawn influence, legal access, and regions containing the square. | `square d5 black`, `square d5 brief` |
-| `access` | Legal moves by destination for the side to move. | `access knights center`, `access file-c captures`, `access uncontested` |
-| `region` | Compare control, occupants, influence and legal access in a named area. | `region quadrants`, `region black-kingside dark full` |
-| `space` | Compare measured control and territory. | `space white black-territory`, `space extended-center` |
-| `zones` | Group controlled or uncontrolled squares by shared edges, corners, or both. | `zones exclusive`, `zones white dark diagonal full` |
+| `control` | Names the controllers of one square or identifies where each side has control. | `control d5`, `control white exclusive empty`, `control balanced center` |
+| `square d5` | Leads with the occupant, control, and legal moves to the square. Full reports also give geography and pawn influence. | `square d5 black`, `square d5 brief` |
+| `access` | Groups the side to move's legal moves by destination so you can compare which pieces can reach it. | `access knights center`, `access file-c captures`, `access uncontested` |
+| `region` | Shows pieces in the area, noteworthy controlled squares, and legal ways into it. | `region quadrants`, `region black-kingside dark full` |
+| `space` | Points out where one side controls more squares and quantifies the difference. | `space white black-territory`, `space extended-center` |
+| `zones` | Locates the largest matching connected area. Full reports list the other areas and their members. | `zones exclusive`, `zones white dark diagonal full` |
 
 Predefined regions include `board`, `center` (d4, e4, d5, e5),
 `extended-center` (c3 through f6), `queenside`, `kingside`, and
@@ -186,3 +196,64 @@ without changing how both sides' full control is counted.
 destination before the move. Zone connectivity defaults to shared edges
 (`orthogonal`), or shared corners (`diagonal`) in single-color complexes. Use
 `adjacent` for both.
+
+#### Practical Spatial Analysis examples
+
+Filters can appear in any order. Use one value from each applicable family:
+
+- **Side:** `white`, `black`, or `both`. Without a side filter, reports compare
+  both sides. For `access`, a side filter selects which color's legal moves to
+  find, but moves are still generated only for the actual side to move. If that
+  color is not on move, no legal moves are reported for it.
+- **Piece:** `pawns`, `knights`, `bishops`, `rooks`, `queens`, or `king`.
+  This filters the contributing pieces for `control` and the moving pieces for
+  `access`.
+- **Control:** `exclusive`, `contested`, `uncontrolled`, `balanced`, or
+  `superior`. With `access`, `exclusive` requires control by the mover's side
+  alone. `uncontested` requires no opposing controller and includes squares
+  controlled by neither side. Both describe the position before the move.
+- **Occupancy:** `empty` or `occupied`. For `control` and `zones`, this filters
+  the squares being measured. For `access`, it describes the destination
+  before the move. Use `captures` or `quiet` to filter the move itself.
+  En passant is a capture to an empty square.
+- **Move kind:** `captures` or `quiet`, for `access` only. This uses legal move
+  facts, including special moves where they apply.
+- **Region:** any predefined region name, or an intersection of names. Regions
+  are supported by `control`, `access`, `region`, `space`, and `zones`.
+- **Connectivity:** `orthogonal`, `diagonal`, or `adjacent`, for `zones` only.
+  These mean shared edges, shared corners, or either kind of contact.
+
+Examples to adapt to the current position:
+
+| Goal | Command | What it asks |
+| --- | --- | --- |
+| Compare empty squares controlled by one side in the center | `control white exclusive empty center` | Geometric control by White, including pinned attackers; no legal-move or safety claim. |
+| Find contested dark squares on the kingside | `control contested kingside dark` | Squares controlled by both sides in the intersection. Add `occupied` or `empty` to narrow occupancy. |
+| Inspect one square | `square d5 full` | Occupant, controllers, pawn influence, legal access and region membership in the full report. `square d5 black` focuses side-specific findings. |
+| Find legal knight moves into the center | `access knights center` | Destinations reachable by a knight of the side to move. |
+| Find captures into an empty intersection | `access captures empty center file-e` | Legal capture moves whose destinations are empty squares in the center/file intersection; this can include en passant, where the captured pawn is not on the destination. |
+| Find quiet pawn moves into the opponent king's nearby area | `access pawns quiet black-king-zone` | Legal quiet moves by a pawn of the side to move. Promotions are included when legal; a king zone excludes the king's square. |
+| Find legal moves to squares controlled by the mover alone | `access exclusive extended-center` | Destinations under exclusive pre-move geometric control. This is not a tactical-safety test. |
+| Compare one side's queenside | `region white queenside` | Occupancy, control, influence and White's occupancy and influence in the selected area. The full report labels legal access with the actual side to move. |
+| Compare the four board quadrants | `region quadrants full` | A separate comparison of White/Black queenside and kingside. `quadrants` is used by itself. |
+| Measure territory in a file and rank intersection | `space white black-territory file-d rank-6` | White's measurable control and territory in the named intersection; no engine evaluation score. |
+| Find empty exclusive-control complexes near a king | `zones white exclusive empty white-king-zone adjacent full` | Connected White-only controlled empty squares around White's king, using either edge or corner adjacency. |
+
+`control <square>` and `control <square> <side>` list the controllers of one
+square; square-specific control accepts no other filters. `square <square>`
+also accepts only an optional side. For broader control maps, `control` accepts
+side, piece, control classification, occupancy and region filters. `zones`
+accepts side, control classification, occupancy, region and connectivity.
+`region` and `space` accept a side and region intersection. `access` accepts a
+square or a region, never both. The parser rejects filters that do not apply to
+the chosen command.
+
+Add `brief` to reduce speech to the leading finding, for example
+`zones white exclusive center brief`. Add `full` (or `details`) to open a
+read-only report with the detailed findings, for example
+`access black knights captures center full`. These are output choices, not
+filters, and may be placed with the other arguments. Use `help <command>` to
+search the concise syntax and examples for one command, `help spatial` for the
+region catalog, or `help all` to read the complete command index. In the full
+viewer, arrow keys read lines, Tab reaches Copy all or Close, and Escape
+returns to the command field.

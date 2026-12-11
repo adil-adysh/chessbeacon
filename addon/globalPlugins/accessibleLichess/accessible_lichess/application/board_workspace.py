@@ -453,7 +453,7 @@ class BoardWorkspaceSession:
 			fen = self.snapshot().display_position.position.fen
 			raw = self._format_inspection(fen, query)
 			inspection = raw if isinstance(raw, InspectionResult) else InspectionResult(summary=str(raw))
-			open_report = query.details or command.details or inspection.open_viewer
+			open_report = query.details or command.details
 			return CommandResult(
 				True,
 				True,

@@ -3,6 +3,11 @@ from types import SimpleNamespace
 from globalPlugins.accessibleLichess.accessible_lichess.application.commands import CommandResult
 from globalPlugins.accessibleLichess.accessible_lichess.application.inspection_spec import InspectionReport
 from globalPlugins.accessibleLichess.accessible_lichess.chess_core.board import BoardState
+from globalPlugins.accessibleLichess.accessible_lichess.presentation.speech import (
+	FeedbackKind,
+	SpeechCoordinator,
+	feedback_level,
+)
 from globalPlugins.accessibleLichess.accessible_lichess.ui.command_result_presenter import (
 	present_command_result,
 )
@@ -105,4 +110,30 @@ def test_presenter_speaks_formatted_move_and_opens_documents() -> None:
 
 	assert messages == ["Inserted the line: White pawn e4."]
 	assert len(documents) == 1
+	assert reports == [report]
+
+
+def test_repeated_inspection_is_spoken_and_explicit_report_opens_once() -> None:
+	speech = SpeechCoordinator()
+	messages = []
+	documents = []
+	reports = []
+
+	def announce(text, *, kind):
+		assert kind is FeedbackKind.USER_QUERY
+		category, priority = feedback_level(kind)
+		speech.announce_text(
+			text, messages.append, source="command", category=category, priority=priority, event_id="inspection",
+		)
+
+	summary = "White controls 22 squares."
+	report = InspectionReport("Control", summary)
+	for _ in range(2):
+		present_command_result(CommandResult(True, True, summary), announce, documents.append, reports.append)
+	present_command_result(
+		CommandResult(True, True, summary, report=report), announce, documents.append, reports.append,
+	)
+
+	assert messages == [summary, summary]
+	assert documents == []
 	assert reports == [report]

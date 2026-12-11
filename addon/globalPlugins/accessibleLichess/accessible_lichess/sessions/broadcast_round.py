@@ -403,15 +403,19 @@ class BroadcastRoundSession:
 	def _has_unfinished_games_locked(self) -> bool:
 		return any(isinstance(game, BroadcastGame) and game.result == "*" for game in self._games.values())
 
+	def _needs_round_details_locked(self) -> bool:
+		return self._has_unfinished_games_locked() or (not self._games and self._pgn_loader is not None)
+
 	def _arm_detail_refresh_locked(self, delay: float) -> None:
-		"""Schedule the next round-detail clock read, which supplies server think time."""
+		"""Schedule a round-detail read for pending games or server clock updates."""
 		if (
 			self._details_loader is None
 			or self._executor is None
 			or self._detail_in_flight
 			or self._detail_timer is not None
+			or self._client is None
 			or self._state in {BroadcastRoundConnectionState.CLOSED, BroadcastRoundConnectionState.INACTIVE}
-			or not self._has_unfinished_games_locked()
+			or not self._needs_round_details_locked()
 		):
 			return
 		generation = self._generation
@@ -426,7 +430,7 @@ class BroadcastRoundSession:
 			if (
 				self._detail_in_flight
 				or self._state in {BroadcastRoundConnectionState.CLOSED, BroadcastRoundConnectionState.INACTIVE}
-				or not self._has_unfinished_games_locked()
+				or not self._needs_round_details_locked()
 				or self._client is None
 				or self._round_id is None
 				or self._executor is None
@@ -475,7 +479,16 @@ class BroadcastRoundSession:
 		ahead = set()
 		for summary in details.games:
 			game = self._games.get(summary.game_id)
-			if not isinstance(game, BroadcastGame) or game.result != "*" or summary.fen is None:
+			if game is None:
+				ahead.add(summary.game_id)
+				continue
+			if not isinstance(game, BroadcastGame) or game.result != "*":
+				continue
+			if summary.fen is None:
+				if not game.uci_moves and (
+					summary.last_move is not None or details.round.ongoing or details.round.finished_at is not None
+				):
+					ahead.add(summary.game_id)
 				continue
 			try:
 				if chess.Board(summary.fen).ply() > chess.Board(game.fen).ply():
@@ -488,7 +501,7 @@ class BroadcastRoundSession:
 		changed = False
 		for game in games:
 			previous = self._games.get(game.game_id)
-			if (
+			if previous is not None and (
 				not isinstance(previous, BroadcastGame)
 				or previous.result != "*"
 				or previous.fens[:1] != game.fens[:1]

@@ -106,7 +106,10 @@ def test_uncontrol_workspace_dispatch_matches_uncontrolled_and_viewer_behavior()
 			assert alias_result == canonical_result
 			assert alias_result.accepted is True
 			assert alias_result.clear_input is True
-			assert alias_result.report is not None
+			if "details" in canonical_text:
+				assert alias_result.report is not None
+			else:
+				assert alias_result.report is None
 	finally:
 		harness.close()
 

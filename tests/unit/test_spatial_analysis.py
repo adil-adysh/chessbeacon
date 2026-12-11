@@ -82,3 +82,78 @@ def test_spatial_filters_and_detail_are_order_independent():
 def test_spatial_access_reports_an_explicit_request_for_the_other_side():
 	query = parse_spatial_query("access", ("black", "center"))
 	assert "unavailable for Black" in inspect_spatial(chess.STARTING_FEN, query).summary
+
+
+def test_filtered_control_speech_keeps_exact_count_and_complete_ranked_membership():
+	query = parse_spatial_query("control", ("white", "exclusive"))
+	result = inspect_spatial(chess.STARTING_FEN, query)
+
+	assert "22 squares" in result.summary
+	assert "Rank 1: b1 through g1" in result.summary
+	assert "Rank 2: a2 through h2" in result.summary
+	assert "Rank 3: a3 through h3" in result.summary
+	assert "more" not in result.summary
+	assert result.semantic is not None
+	assert len(result.semantic.matching_squares) == 22
+	assert len(set(result.semantic.matching_squares)) == 22
+
+
+def test_brief_and_empty_filtered_control_results_preserve_query_scope():
+	brief = inspect_spatial(
+		chess.STARTING_FEN,
+		parse_spatial_query("control", ("white", "exclusive", "brief")),
+	)
+	empty = inspect_spatial(
+		chess.STARTING_FEN,
+		parse_spatial_query("control", ("white", "exclusive", "black-territory")),
+	)
+
+	assert "22 squares" in brief.summary
+	assert "Black controls" not in brief.summary
+	assert "no matching squares" in empty.summary.lower()
+	assert "controls" not in empty.summary.lower().replace("no matching squares", "")
+
+
+def test_small_region_default_reports_exact_occupancy_control_and_legal_access():
+	fen = "4k3/8/4p3/3pP3/8/3P4/8/4K3 w - - 0 1"
+	result = inspect_spatial(fen, parse_spatial_query("region", ("center",)))
+
+	assert "White pawn on e5" in result.summary
+	assert "Black pawn on d5" in result.summary
+	assert "d4 and e4 are empty" in result.summary
+	assert "Controlled only by White" in result.summary or "Controlled only by Black" in result.summary
+	assert "can legally move" in result.summary
+	assert result.semantic is not None
+	assert len(result.semantic.region_squares) == 4
+	assert len(result.semantic.legal_moves) >= 1
+
+
+def test_filtered_zone_default_includes_each_zone_membership():
+	fen = "4k3/8/8/8/8/8/8/4K3 w - - 0 1"
+	result = inspect_spatial(fen, parse_spatial_query("zones", ("uncontrolled", "center")))
+
+	assert "zone" in result.summary.lower()
+	assert "d4" in result.summary
+	assert "e4" in result.summary
+	assert "d5 through e5" in result.summary
+	assert "more" not in result.summary.lower()
+	assert result.semantic is not None
+	assert sum(len(zone.squares) for zone in result.semantic.zones) == 4
+
+
+@pytest.mark.parametrize(("command", "args"), [
+	("control", ("white", "exclusive", "center")),
+	("square", ("d5",)),
+	("access", ("center",)),
+	("region", ("center",)),
+	("space", ("center",)),
+	("zones", ("uncontrolled", "center")),
+])
+def test_spatial_detail_levels_share_the_same_structured_facts(command, args):
+	default = inspect_spatial(chess.STARTING_FEN, parse_spatial_query(command, args))
+	full = inspect_spatial(chess.STARTING_FEN, parse_spatial_query(command, (*args, "full")))
+
+	assert default.semantic is not None
+	assert full.semantic == default.semantic
+	assert not default.open_viewer
+	assert full.open_viewer

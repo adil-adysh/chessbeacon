@@ -282,7 +282,6 @@ def _make_bare_broadcast_dialog():
 	dlg._authenticated_discovery_factory = lambda *_args: SimpleNamespace(get_round_pgn=lambda _round_id: ())
 	dlg._round_client = None
 	dlg._active_round_id = None
-	dlg._direct_game_id = None
 	dlg._direct_url_generation = 0
 	dlg._round_connection_status = "Waiting for live updates."
 	dlg._round_retry_available = False
@@ -336,6 +335,79 @@ def _make_bare_broadcast_dialog():
 	dlg._cancel_filter_announcement = lambda: None
 	dlg._set_status = lambda _s, announce=False: None
 	return dlg
+
+
+@pytest.mark.parametrize("result", ["open", "missing", "cancelled", "live", "upcoming"])
+def test_recently_watched_reopens_saved_game_after_rendering_round(monkeypatch, result):
+	dlg = _make_bare_broadcast_dialog()
+	dlg._browser_page = "events"
+	dlg._sync_round_controls = lambda _filter: None
+	dlg._sync_game_controls = lambda _filter: None
+	game = _make_game("game0001")
+	round_item = BroadcastRound(
+		"round001", "Round 1", "round-1", "https://lichess.org", result == "live",
+		starts_at=1, finished_at=None if result == "upcoming" else 1,
+	)
+	dlg._preferences = SimpleNamespace(recently_watched=lambda: (
+		broadcast_dialog.RecentlyWatchedBroadcast(
+			None, "Official broadcast", None, round_item.id, round_item.name, game.game_id, "White versus Black", 1,
+		),
+	))
+	details = broadcast_dialog.BroadcastRoundDetails(round_item, ())
+	discovery = SimpleNamespace(
+		get_round=lambda _round_id: details,
+		get_round_pgn=lambda _round_id: () if result == "missing" else (game,),
+	)
+	monkeypatch.setattr(dlg._controller, "authenticated_discovery", lambda *_args: discovery)
+	monkeypatch.setattr(broadcast_dialog.wx, "ID_OK", 5100, raising=False)
+	choice = SimpleNamespace(ShowModal=lambda: 5100, GetSelection=lambda: 0, Destroy=lambda: None)
+	monkeypatch.setattr(broadcast_dialog.wx, "SingleChoiceDialog", lambda *_args: choice, raising=False)
+	queued = []
+	opened = []
+	statuses = []
+	monkeypatch.setattr(broadcast_dialog.wx, "CallAfter", lambda fn, *args: queued.append((fn, args)))
+	dlg._watch_selected_game = lambda *, game_id: opened.append((dlg._browser_page, game_id))
+	dlg._set_status = lambda message, **_kwargs: statuses.append(message)
+
+	# Model the synchronous controller subscriber overwriting the dialog projection.
+	def render(state):
+		if not getattr(dlg, "_suppress_controller_sync", False):
+			dlg._games = {item.game_id: item for item in state.all_games}
+
+	dlg._controller.subscribe(render)
+	if result == "upcoming":
+		def fail_start(_service):
+			raise RuntimeError("No stream before the round starts")
+
+		monkeypatch.setattr(_FakeRoundService, "start", fail_start)
+	dlg._open_recently_watched()
+
+	assert dlg._browser_page == "games"
+	assert not opened
+	if result == "live":
+		assert not queued
+		snapshot = SimpleNamespace(
+			round_id=round_item.id, games={game.game_id: game}, state=SimpleNamespace(value="connected"),
+		)
+		dlg._on_round_session_snapshot(snapshot)
+		dlg._on_round_session_snapshot(snapshot)
+	if result == "upcoming":
+		assert not queued
+		assert dlg._round_session.active_service is None
+		dlg._round_session.apply_confirmed_game(game)
+		dlg._poll_round_stream(None)
+		dlg._poll_round_stream(None)
+	if result == "missing":
+		assert not queued
+		assert "not present in the completed round PGN" in statuses[-1]
+		return
+	assert set(dlg._games) == {game.game_id}
+	assert len(queued) == 1
+	if result == "cancelled":
+		dlg._invalidate_navigation_intent()
+	callback, args = queued[0]
+	callback(*args)
+	assert opened == ([] if result == "cancelled" else [("games", game.game_id)])
 
 
 def test_open_event_highlights_default_round_for_load_action():
@@ -3345,6 +3417,79 @@ def test_help_entry_points_open_shared_viewer_without_post_close_speech(monkeypa
 	assert opened[15][1] == "ChessBeacon Help — Offline game"
 
 
+@pytest.mark.parametrize("fail_to_show", [False, True])
+def test_global_menu_gesture_uses_nvda_popup_lifecycle(monkeypatch, fail_to_show):
+	_ensure_fake_wx_and_nvda()
+	monkeypatch.setitem(sys.modules, "config", SimpleNamespace(conf={}))
+	monkeypatch.setitem(sys.modules, "globalPluginHandler", SimpleNamespace(GlobalPlugin=object))
+	monkeypatch.setitem(sys.modules, "scriptHandler", SimpleNamespace(script=lambda **_kw: lambda fn: fn))
+	monkeypatch.setitem(sys.modules, "gui", SimpleNamespace(mainFrame=None))
+	from globalPlugins.accessibleLichess import nvda_integration
+
+	events = []
+	queued = []
+	frame = SimpleNamespace(
+		prePopup=lambda: events.append("prePopup"),
+		postPopup=lambda: events.append("postPopup"),
+	)
+	monkeypatch.setattr(nvda_integration.gui, "mainFrame", frame)
+	monkeypatch.setattr(nvda_integration.wx, "CallAfter", queued.append, raising=False)
+	monkeypatch.setattr(nvda_integration, "log", SimpleNamespace(exception=lambda _message: None))
+	platform = object()
+
+	def present(parent, loaded_platform):
+		assert parent is frame
+		assert loaded_platform is platform
+		events.append("present")
+		plugin._show_main_menu()
+		if fail_to_show:
+			raise RuntimeError("wx show failed")
+
+	plugin = SimpleNamespace(
+		_terminated=False,
+		_opening_main_menu=False,
+		_active_modal_dialog=lambda: None,
+		_ensure_platform=lambda: platform,
+		_present_main_menu=present,
+		_announce_application=lambda message: events.append(message),
+	)
+	plugin._show_main_menu = lambda: nvda_integration.GlobalPlugin._show_main_menu(plugin)
+	nvda_integration.GlobalPlugin.script_openChessBoard(plugin, None)
+
+	assert not events
+	assert len(queued) == 1
+	queued[0]()
+	expected = ["prePopup", "present", "postPopup"]
+	if fail_to_show:
+		expected.append("Unable to open the ChessBeacon main menu.")
+	assert events == expected
+	assert not plugin._opening_main_menu
+
+	modal = SimpleNamespace(Raise=lambda: events.append("raise modal"))
+	plugin._active_modal_dialog = lambda: modal
+	plugin._show_main_menu()
+	assert events == [*expected, "raise modal"]
+
+	unrelated = nvda_integration.wx.Dialog()
+	menu = nvda_integration.wx.Dialog()
+	child = nvda_integration.wx.Dialog(menu)
+	for dialog in (unrelated, child):
+		monkeypatch.setattr(dialog, "IsModal", lambda: True, raising=False)
+		monkeypatch.setattr(dialog, "IsEnabled", lambda: True)
+	monkeypatch.setattr(child, "GetParent", lambda: menu, raising=False)
+	monkeypatch.setattr(unrelated, "GetParent", lambda: None, raising=False)
+	monkeypatch.setattr(nvda_integration.wx, "GetTopLevelWindows", lambda: [unrelated, child], raising=False)
+	plugin._menu = menu
+	for name in (
+		"_dialog", "_offline_dialog", "_review_dialog", "_account_window", "_my_games_window",
+		"_watch_live_window", "_broadcast_window", "_engine_manager_window",
+	):
+		setattr(plugin, name, None)
+	assert nvda_integration.GlobalPlugin._active_modal_dialog(plugin) is child
+	monkeypatch.setattr(child, "IsModal", lambda: False)
+	assert nvda_integration.GlobalPlugin._active_modal_dialog(plugin) is None
+
+
 def test_unmodified_f1_opens_help_from_command_input_without_clobbering_text(monkeypatch):
 	from accessible_lichess.ui import spectator_dialogs, workspace_dialog
 	from accessible_lichess.ui.navigation import Activity
@@ -3639,10 +3784,10 @@ def test_normal_command_field_submission_i_shortcut_inspection_whatif_and_viewer
 	# Illegal whatif command was NOT stored in CommandHistory; previous legal whatif remains at top.
 	assert adapter._history.recall("", previous=True) == "whatif Nf3"
 
-	# Opening uncontrolled and help through CommandField clears field_box BEFORE ShowModal runs,
+	# Opening an explicit inspection report or help clears field_box BEFORE ShowModal runs,
 	# and restores/focuses once rather than double-focusing after close.
 	field_box.focus_calls = 0
-	for viewer_cmd in ("uncontrolled", "help"):
+	for viewer_cmd in ("uncontrolled full", "help"):
 		field_box.value = viewer_cmd
 		field_box.enter_handler(enter_event)
 	assert opened_docs == [("Uncontrolled squares (either side)", ""), ("Broadcast game command help", "")]

@@ -60,10 +60,15 @@ class MainMenuDialog(wx.Dialog):
 		self.open_button.SetName("Open selected ChessBeacon activity")
 		self.open_button.Bind(wx.EVT_BUTTON, lambda _event: self._activate_selection())
 		buttons.Add(self.open_button, 0, wx.RIGHT, 8)
-		self.back_button = wx.Button(panel, wx.ID_CANCEL, label="Close menu")
-		self.back_button.SetName("Close the ChessBeacon main menu")
+		self.back_button = wx.Button(panel, label="Return to previous activity")
+		self.back_button.SetName("Return to the previous ChessBeacon activity")
 		self.back_button.Bind(wx.EVT_BUTTON, lambda _event: self._back_once())
-		buttons.Add(self.back_button)
+		buttons.Add(self.back_button, 0, wx.RIGHT, 8)
+		self.back_button.Hide()
+		close_button = wx.Button(panel, wx.ID_CANCEL, label="Close menu")
+		close_button.SetName("Close the ChessBeacon main menu")
+		close_button.Bind(wx.EVT_BUTTON, lambda _event: self.hide())
+		buttons.Add(close_button)
 		layout.Add(buttons, 0, wx.ALL | wx.ALIGN_RIGHT, 12)
 		panel.SetSizer(layout)
 		outer = wx.BoxSizer(wx.VERTICAL)
@@ -91,20 +96,7 @@ class MainMenuDialog(wx.Dialog):
 		self.account_status.SetLabel(account_snapshot_status_label(snapshot))
 
 	def set_return_action(self, can_return: bool) -> None:
-		if can_return:
-			self.back_button.SetLabel("Return to previous activity")
-			self.back_button.SetName("Return to the previous ChessBeacon activity")
-			self.instructions.SetLabel(
-				"Use the arrow keys to choose an activity, then press Enter. Escape or Return to previous activity "
-				"goes back to the last ChessBeacon activity."
-			)
-		else:
-			self.back_button.SetLabel("Close menu")
-			self.back_button.SetName("Close the ChessBeacon main menu")
-			self.instructions.SetLabel(
-				"Use the arrow keys to choose an activity, then press Enter. Escape or Close menu hides this menu."
-			)
-		self.instructions.Wrap(480)
+		self.back_button.Show(can_return)
 		self.Layout()
 
 	def _activate_selection(self) -> None:
@@ -129,8 +121,8 @@ class MainMenuDialog(wx.Dialog):
 			self._activate_selection()
 		elif action is MenuKeyAction.HELP:
 			self._on_activate(Activity.HELP)
-		elif action is MenuKeyAction.BACK:
-			self._back_once()
+		elif action is MenuKeyAction.CLOSE:
+			self.hide()
 		else:
 			event.Skip()
 
@@ -142,9 +134,9 @@ class MainMenuDialog(wx.Dialog):
 
 	def _on_close(self, event: wx.CloseEvent) -> None:
 		action = menu_close_action(can_veto=event.CanVeto())
-		if action is MenuCloseAction.VETO_AND_BACK:
+		if action is MenuCloseAction.VETO_AND_HIDE:
 			event.Veto()
-			self._back_once()
+			self.hide()
 		else:
 			self.Destroy()
 

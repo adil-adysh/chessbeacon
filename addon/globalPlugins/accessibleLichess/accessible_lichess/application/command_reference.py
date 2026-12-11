@@ -37,7 +37,7 @@ def _inspection_entry() -> CommandHelpEntry:
 		label="Position inspection",
 		summary=(
 			"Describe piece activity, square control, legal access, predefined regions, "
-			"connected control zones, or hypothetical whatif changes. Use full for a read-only report."
+			"connected control zones, or hypothetical whatif changes. Add details for a read-only report."
 		),
 		examples=(*inspection_help_examples(), *spatial_help_examples()),
 		aliases=(*inspection_help_aliases(), *spatial_help_aliases()),
@@ -65,7 +65,7 @@ COMMAND_HELP: tuple[CommandHelpEntry, ...] = (
 		label="Game navigation",
 		summary="Move through source history, return to live, or open confirmed spectator moves with readmoves.",
 		examples=("prev", "next", "live", "return live", "readmoves", "stop"),
-		aliases=("prev", "next", "live", "return live", "readmoves", "stop"),
+		aliases=("prev", "previous", "next", "live", "return live", "readmoves", "stop"),
 		shortcuts=("Shift+A / Shift+D", "Page Up / Page Down", "Home on spectator boards"),
 	),
 	CommandHelpEntry(
@@ -80,7 +80,7 @@ COMMAND_HELP: tuple[CommandHelpEntry, ...] = (
 		label="Engine analysis",
 		summary="Read the current evaluation or candidate moves, or step engine lines.",
 		examples=("eval", "best", "best 2", "prev line", "next line"),
-		aliases=("eval", "best", "playbest", "prevline"),
+		aliases=("eval", "best", "prev line", "previous line", "next line"),
 		shortcuts=("V", "G", "Shift+G"),
 	),
 	CommandHelpEntry(

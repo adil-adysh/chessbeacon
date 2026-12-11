@@ -9,6 +9,7 @@ from enum import StrEnum
 import chess
 
 from ..chess_core.board import parse_square
+from .inspection_results import SpatialInspectionResult
 from .text_document import ReadOnlyTextDocument
 
 InspectionReport = ReadOnlyTextDocument
@@ -22,6 +23,7 @@ class InspectionResult:
 	details: str | None = None
 	title: str = "Board inspection"
 	open_viewer: bool = False
+	semantic: SpatialInspectionResult | None = None
 
 	def to_report(self) -> ReadOnlyTextDocument:
 		contents = self.details if self.details else self.summary

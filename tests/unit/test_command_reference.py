@@ -1,3 +1,4 @@
+import chess
 import pytest
 from globalPlugins.accessibleLichess.accessible_lichess.application.command_reference import (
 	COMMAND_HELP,
@@ -8,10 +9,13 @@ from globalPlugins.accessibleLichess.accessible_lichess.application.commands imp
 	CommandKind,
 	parse_board_command,
 )
+from globalPlugins.accessibleLichess.accessible_lichess.application.spatial_dsl import spatial_help_examples
 from globalPlugins.accessibleLichess.accessible_lichess.presentation.command_help import (
 	format_command_help,
+	practical_command_examples,
 	resolve_command_help,
 )
+from globalPlugins.accessibleLichess.accessible_lichess.presentation.inspection import inspect_position
 
 
 @pytest.mark.parametrize("entry", COMMAND_HELP, ids=lambda entry: entry.topic)
@@ -74,6 +78,26 @@ def test_help_for_a_topic_includes_its_board_shortcuts() -> None:
 	assert "Alt+1 through Alt+8" in results
 
 
+def test_practical_examples_for_every_topic_parse() -> None:
+	for entry in COMMAND_HELP:
+		for item in practical_command_examples(entry.topic):
+			for example in item[1:]:
+				parse_board_command(example)
+
+
+def test_native_help_shows_task_sections_and_discoverable_aliases() -> None:
+	board, hint = resolve_command_help("board")
+	assert hint is None and board is not None
+	assert "Common tasks:" in board.contents
+	assert "List all White pieces or all Black pieces on a workspace board\n  Example: p A\n  Example: p a" in board.contents
+	assert "Aliases: b, board, p, pieces, s, scan" in board.contents
+
+	all_help, hint = resolve_command_help("all")
+	assert hint is None and all_help is not None
+	assert "Common tasks:" in all_help.contents
+	assert "Aliases:" in all_help.contents
+
+
 def test_help_all_lists_examples_without_repeating_full_summaries() -> None:
 	text = format_command_help("all")
 
@@ -122,7 +146,7 @@ def test_resolve_command_help_returns_multiline_reports_for_viewer_and_speech_fo
 	topic_report, topic_hint = resolve_command_help("line")
 	assert topic_hint is None
 	assert topic_report is not None
-	assert "Examples:\n- line 1(2)" in topic_report.contents
+	assert "line 1(2)" in topic_report.contents
 	assert "line 2>1(2)" in topic_report.contents
 
 	all_report, all_hint = resolve_command_help("all")
@@ -153,3 +177,30 @@ def test_command_help_advertises_invoking_command_input_with_i() -> None:
 		text = format_command_help(topic)
 		assert "I (from board to focus Command input)" in text
 
+
+
+@pytest.mark.parametrize("command", ("control", "square", "access", "region", "space", "zones"))
+def test_spatial_examples_are_discoverable_and_executable(command) -> None:
+	report, hint = resolve_command_help(command, available_topics=frozenset({"inspection"}))
+	assert hint is None and report is not None
+	examples = [example for example in spatial_help_examples() if example.split()[0] == command]
+	assert len(examples) >= 8
+	for example in examples:
+		assert example in report.contents
+		parsed = parse_board_command(example)
+		assert parsed.spatial_query is not None
+		result = inspect_position(chess.STARTING_FEN, parsed.spatial_query)
+		assert result.summary
+		assert result.open_viewer == parsed.spatial_query.details
+
+	excluded, hint = resolve_command_help(command, available_topics=frozenset({"board"}))
+	assert excluded is None and hint
+
+
+def test_spatial_help_catalog_links_to_each_command_and_names_regions() -> None:
+	report, hint = resolve_command_help("spatial", available_topics=frozenset({"inspection"}))
+	assert hint is None and report is not None
+	for command in ("control", "square", "access", "region", "space", "zones"):
+		assert f"help {command}" in report.contents
+	for name in ("extended-center", "black-kingside", "white-light", "black-king-zone", "file-a", "rank-8"):
+		assert name in report.contents
