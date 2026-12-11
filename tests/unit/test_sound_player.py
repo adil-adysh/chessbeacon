@@ -322,3 +322,25 @@ def test_pcm_volume_scaling_keeps_silence_and_clips_valid_samples() -> None:
 
 	assert _scale_pcm16(samples, 0.5) == struct.pack("<hhh", -5000, 0, 10000)
 	assert _scale_pcm16(samples, 0.0) == bytes(len(samples))
+
+
+def test_missing_custom_navigation_cue_uses_bundled_audio_on_worker(tmp_path) -> None:
+	bundled = tmp_path / "bundled"
+	generate(bundled)
+	fed = threading.Event()
+
+	class TrackingPlayer(FakePlayer):
+		def feed(self, data):
+			super().feed(data)
+			fed.set()
+
+	sink = NVDAWaveSoundSink(bundled, tmp_path / "custom", player_factory=TrackingPlayer)
+	try:
+		event = SoundEvent(
+			"boundary", "workspace", SoundCue.BOUNDARY, theme="missing", fallback_to_bundled=True,
+		)
+		assert sink.play(event, 0.7) is True
+		assert fed.wait(1.0)
+	finally:
+		sink.close()
+	assert sink.play(event, 0.7) is False

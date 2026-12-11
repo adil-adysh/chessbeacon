@@ -75,7 +75,7 @@ class EngineOptions:
 	time_limit: float = 2.0
 	depth_limit: int | None = None
 	pv_length: int = 12
-	verbosity: str = "standard"
+	verbosity: str = "intermediate"
 	prefetch: bool = False
 	node_limit: int | None = None
 	installation_id: str | None = None
@@ -359,7 +359,7 @@ class AnalysisProfile:
 class PresentationPreferences:
 	"""Global engine speech and prefetch preferences."""
 
-	verbosity: str = "standard"
+	verbosity: str = "intermediate"
 	prefetch: bool = False
 
 

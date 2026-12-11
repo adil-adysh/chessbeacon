@@ -10,6 +10,12 @@ class SoundCue(str, Enum):
 	CASTLE = "castle"
 	PROMOTION = "promotion"
 	CHECK = "check"
+	MOVE_BACK = "move_back"
+	CAPTURE_BACK = "capture_back"
+	CASTLE_BACK = "castle_back"
+	PROMOTION_BACK = "promotion_back"
+	CHECK_BACK = "check_back"
+	BOUNDARY = "boundary"
 	GAME_START = "game_start"
 	GAME_COMPLETED = "game_completed"
 	VICTORY = "victory"
@@ -17,6 +23,11 @@ class SoundCue(str, Enum):
 	DRAW = "draw"
 	ILLEGAL_MOVE = "illegal_move"
 	LOW_TIME = "low_time"
+
+
+class NavigationDirection(str, Enum):
+	FORWARD = "forward"
+	BACKWARD = "backward"
 
 
 class FeedbackOrigin(str, Enum):
@@ -55,12 +66,30 @@ def offline_result_cue(result: str, winner: str | None, human_color: str | None)
 	return SoundCue.GAME_COMPLETED
 
 
+def spectator_result_cue(
+	status: str | None,
+	winner: str | None = None,
+	*,
+	result: str | None = None,
+) -> SoundCue:
+	"""Map a watched spectator or broadcast termination to draw vs completed."""
+	if result == "1/2-1/2":
+		return SoundCue.DRAW
+	if status in {"aborted", "noStart"}:
+		return SoundCue.GAME_COMPLETED
+	if winner in {"white", "black"}:
+		return SoundCue.GAME_COMPLETED
+	if status in {"draw", "stalemate", "timeout", "outoftime", "variantEnd"}:
+		return SoundCue.DRAW
+	return SoundCue.GAME_COMPLETED
+
+
 @dataclass(frozen=True)
 class SoundPreferences:
 	enabled: bool = True
 	volume: float = 0.7
 	theme: str = "chessbeacon"
-	play_history: bool = False
+	play_history: bool = True
 	play_hypothetical: bool = True
 	play_variations: bool = False
 	play_results: bool = True
@@ -83,6 +112,7 @@ class SoundEvent:
 	cue: SoundCue
 	theme: str = "chessbeacon"
 	custom_pack_path: str = ""
+	fallback_to_bundled: bool = False
 
 	def __post_init__(self) -> None:
 		if not self.event_id.strip() or not self.workspace_id.strip():

@@ -104,7 +104,7 @@ def test_local_source_navigation_analysis_and_feedback_parity(source_kind: str) 
 		spoken_move = format_move_announcement(records[-1], BoardState(branch.current_fen))
 		harness.announce(spoken_move)
 		assert harness.speech_events[-1] == spoken_move
-		assert f": {records[-1].san}." in spoken_move
+		assert records[-1].to_square in spoken_move
 
 		if history_supported:
 			latest_fen = source.current_position.fen

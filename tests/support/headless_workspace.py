@@ -41,7 +41,7 @@ from globalPlugins.accessibleLichess.accessible_lichess.controller.keyboard impo
 from globalPlugins.accessibleLichess.accessible_lichess.presentation.command_feedback import (
 	describe_branch_choices,
 )
-from globalPlugins.accessibleLichess.accessible_lichess.presentation.inspection import describe_inspection
+from globalPlugins.accessibleLichess.accessible_lichess.presentation.inspection import inspect_position
 from globalPlugins.accessibleLichess.accessible_lichess.presentation.sound_feedback_service import (
 	SoundFeedbackService,
 )
@@ -194,7 +194,7 @@ class HeadlessWorkspaceHarness:
 			cycle_engine_variation=lambda _forward: True,
 			stop_analysis=lambda: True,
 			format_line_summary=lambda line: str(line),
-			format_inspection=describe_inspection,
+			format_inspection=inspect_position,
 			format_line_details=format_line_details,
 			format_branch_choices=describe_branch_choices,
 			fallback=lambda _command: CommandResult(False, False, "Unsupported workspace command"),

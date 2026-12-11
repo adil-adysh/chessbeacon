@@ -6,7 +6,9 @@ from enum import Enum
 from typing import Protocol
 
 from ..application.lichess_platform import AccountStateSnapshot
+from ..application.text_document import ReadOnlyTextDocument
 from ..presentation.account_status import format_account_summary_label
+from ..presentation.command_help import build_context_help_report
 
 
 class Activity(str, Enum):
@@ -237,6 +239,112 @@ def context_help_text(activity: Activity) -> str:
 		),
 	}
 	return help_text[activity]
+
+
+_CONTEXT_HELP_DETAILS: dict[Activity, tuple[str, tuple[str, ...], tuple[str, ...]]] = {
+	Activity.MAIN_MENU: (
+		"ChessBeacon Help — Main menu",
+		(
+			"NVDA+Alt+C: open the main menu from anywhere",
+			"Up / Down: choose an activity",
+			"Enter: open the selected activity",
+			"Tab / Shift+Tab: move between controls",
+			"Escape: return to the previous activity or close the menu",
+			"F1: open this help",
+		),
+		(),
+	),
+	Activity.OFFLINE: (
+		"ChessBeacon Help — Offline game",
+		(
+			"Arrow keys: move around the 8x8 board",
+			"Space / Enter: select a piece or destination square",
+			"O, C, L, T, M, F: read square, capture, last move, clock, legal moves, flip board",
+			"I: focus Command input",
+			"Escape: return from Command input or line preview, or return to the main menu",
+			"F1: open this help",
+		),
+		("e4, Nf3, e2e4", "view, analyze, play", "help, help all"),
+	),
+	Activity.ONLINE: (
+		"ChessBeacon Help — Play online",
+		(
+			"Arrow keys: move around the 8x8 board",
+			"Space / Enter: select a piece or submit a move when following live",
+			"Shift+A / Shift+D: review online game history",
+			"I: focus Command input",
+			"Escape: return to the main menu without resigning",
+			"F1: open this help",
+		),
+		("e4, Nf3, e2e4", "c / clock, l / last, o", "help, help game"),
+	),
+	Activity.REVIEW_ANALYZE: (
+		"ChessBeacon Help — Review and analyze",
+		(
+			"Shift+A / Shift+D: previous / next PGN move",
+			"Page Up / Page Down: step through the active analysis branch or history",
+			"V / G / Shift+G: evaluation, best move, apply best move to branch",
+			"Z or L (on engine controls): toggle automatic local engine analysis",
+			"I: focus Command input",
+			"F1: open this help",
+		),
+		("analyze, view", "line 1(2), lines 4(4), selectline 2, readline", "help, help all"),
+	),
+	Activity.WATCH_LIVE: (
+		"ChessBeacon Help — Watch Live",
+		(
+			"Enter: load games from the selected tournament or open the selected game",
+			"Shift+A / Shift+D: review confirmed history",
+			"Home / End: return to live / jump to latest confirmed PGN history",
+			"I: focus Command input",
+			"Escape: close the viewer or dialog",
+			"F1: open this help",
+		),
+		("readmoves", "sync, status, clock live, clock history", "help, help all"),
+	),
+	Activity.OFFICIAL_BROADCASTS: (
+		"ChessBeacon Help — Official broadcasts",
+		(
+			"Enter: open the highlighted event, round, or game",
+			"Escape or Alt+Left: return one browser level",
+			"Ctrl+F: focus the current page filter",
+			"Ctrl+R: refresh or retry the current page",
+			"F1: open this help",
+		),
+		("events [live|upcoming|completed] [text]", "player <name> [color white|black]", "games, round, sort recent, open <Lichess URL>"),
+	),
+}
+
+
+def context_help_report(activity: Activity) -> ReadOnlyTextDocument:
+	"""Build a line-navigable read-only help report for the requested activity."""
+	summary = context_help_text(activity)
+	entry = next((item for item in MAIN_MENU_ENTRIES if item.activity is activity), None)
+	default_title = f"ChessBeacon Help — {entry.label}" if entry is not None else "ChessBeacon Help"
+	title, keys, commands = _CONTEXT_HELP_DETAILS.get(activity, (default_title, ("Escape or Back: return",), ()))
+	return build_context_help_report(title, summary, keys=keys, commands=commands)
+
+
+def broadcast_watcher_help_report(game_id: str | None = None) -> ReadOnlyTextDocument:
+	"""Build contextual help specific to the official broadcast game watcher."""
+	title = f"ChessBeacon Help — Official broadcast game {game_id}" if game_id else "ChessBeacon Help — Official broadcast game"
+	summary = (
+		"Official broadcast game watcher: follow confirmed live PGN updates from the selected round game on a read-only board. "
+		"Use Shift+A and Shift+D to step through confirmed moves, End for the latest confirmed history position, and Home to return to live. "
+		"Activate Retry broadcast if the round stream disconnects."
+	)
+	return build_context_help_report(
+		title,
+		summary,
+		keys=(
+			"Shift+A / Shift+D: review confirmed moves",
+			"Home / End: return to live / jump to latest confirmed history",
+			"I: focus Command input",
+			"F1: open this help",
+			"Escape: close the viewer",
+		),
+		commands=("readmoves", "sync, status, clock live, clock history", "help, help all"),
+	)
 
 
 def workspace_page_for(activity: Activity) -> WorkspacePage:

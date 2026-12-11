@@ -69,3 +69,25 @@ def test_closed_workspace_rejects_late_sound_callbacks() -> None:
 
 	assert coordinator.emit(event("late"), SoundPreferences()) is False
 	assert sink.events == []
+
+
+def test_unavailable_sink_returns_false_without_deduplicating() -> None:
+	class ToggleSink(Sink):
+		def __init__(self) -> None:
+			super().__init__()
+			self.available = False
+
+		def play(self, sound, volume) -> bool:
+			if not self.available:
+				return False
+			super().play(sound, volume)
+			return True
+
+	sink = ToggleSink()
+	coordinator = SoundCoordinator(sink)
+
+	assert coordinator.emit(event("step-1"), SoundPreferences()) is False
+	assert sink.events == []
+	sink.available = True
+	assert coordinator.emit(event("step-1"), SoundPreferences()) is True
+	assert len(sink.events) == 1

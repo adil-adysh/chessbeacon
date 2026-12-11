@@ -90,7 +90,7 @@ def test_best_move_only_names_the_move_without_evaluation_or_line() -> None:
 	presenter = EngineFeedbackPresenter()
 	text = _planner(EngineAnnouncementMode.BEST_MOVE).announcement(_result(), presenter)
 
-	assert text == "Analysis complete. Best move: White pawn to e4."
+	assert text == "Analysis complete. Best move: White pawn e4."
 	assert "slightly better" not in text
 
 
@@ -98,7 +98,7 @@ def test_evaluation_mode_keeps_the_evaluation_but_not_the_line() -> None:
 	presenter = EngineFeedbackPresenter()
 	text = _planner(EngineAnnouncementMode.EVALUATION).announcement(_result(), presenter)
 
-	assert "Best move: White pawn to e4." in text
+	assert "Best move: White pawn e4." in text
 	assert "better" in text or "equal" in text
 	assert "Suggested line" not in text
 

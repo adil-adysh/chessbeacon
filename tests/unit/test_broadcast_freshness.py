@@ -182,7 +182,7 @@ def test_recovered_broadcast_moves_and_server_clock_reach_the_viewer(monkeypatch
 	assert dialog.cursor.validated_history().moves == ("e2e4", "e7e5", "g1f3")
 	assert dialog.cursor.view.ply == (1 if reviewing_history else 3)
 	assert dialog.cursor.view.following_live is not reviewing_history
-	assert dialog.spoken == ([] if reviewing_history else ["White played Nf3."])
+	assert dialog.spoken == ([] if reviewing_history else ["White knight f3."])
 	if reviewing_history:
 		assert "Historical clocks at move 1: White 5:00" in dialog._clock_text(dialog._last_snapshot)
 		assert dialog.cursor.return_to_live()
@@ -251,13 +251,13 @@ def test_leaving_engine_preview_restores_the_source_cursor_after_live_moves(monk
 	dialog.spoken.clear()
 	dialog.apply_broadcast_game(session.apply_confirmed_game(_game("1. e4 e5 2. Nf3", revision=2)))
 	assert dialog._derive_display_position().position.fen == preview.board.fen()
-	assert dialog.spoken == ["Live game. White played Nf3."]
+	assert dialog.spoken == ["Live game. White knight f3."]
 	assert [event.cue for event, _ in sounds.events] == [SoundCue.MOVE]
 	dialog.apply_broadcast_game(session.apply_confirmed_game(_game("1. e4 e5 2. Nf3", revision=3)))
-	assert dialog.spoken == ["Live game. White played Nf3."]
+	assert dialog.spoken == ["Live game. White knight f3."]
 	dialog.apply_broadcast_game(session.apply_confirmed_game(_game("1. e4 e5 2. Nf3 Nc6 3. Bb5 a6 4. Bxc6", revision=4)))
 	assert [event.cue for event, _ in sounds.events] == [SoundCue.MOVE, SoundCue.CAPTURE]
-	assert dialog.spoken[-1] == "Live game. Black played Nc6. White played Bb5. Black played a6. White played Bxc6."
+	assert dialog.spoken[-1] == "Live game. Black knight c6. White bishop b5. Black pawn a6. White bishop captures the black knight on c6."
 
 	assert dialog._return_from_line_preview()
 	assert dialog._derive_display_position().position.fen == dialog.cursor.view.fen

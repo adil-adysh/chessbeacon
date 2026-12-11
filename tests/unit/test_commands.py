@@ -9,6 +9,11 @@ from globalPlugins.accessibleLichess.accessible_lichess.application.commands imp
 	parse_board_command,
 )
 from globalPlugins.accessibleLichess.accessible_lichess.application.exploration_dsl import ExplorationRequest
+from globalPlugins.accessibleLichess.accessible_lichess.application.inspection_spec import InspectionQuery
+from globalPlugins.accessibleLichess.accessible_lichess.application.spatial_dsl import (
+	SpatialQuery,
+	parse_spatial_query,
+)
 from globalPlugins.accessibleLichess.accessible_lichess.chess_core.board import (
 	BoardState,
 	resolve_move_notation,
@@ -23,6 +28,16 @@ from globalPlugins.accessibleLichess.accessible_lichess.controller import comman
 		("previous", CommandKind.PREVIOUS_MOVE, CommandCategory.NAVIGATION),
 		("next line", CommandKind.ANALYSIS_NEXT_LINE, CommandCategory.ANALYSIS),
 		("value e4", CommandKind.INSPECT_VALUE, CommandCategory.INSPECTION),
+		("control e4", CommandKind.INSPECT, CommandCategory.INSPECTION),
+		("access d5", CommandKind.INSPECT, CommandCategory.INSPECTION),
+		("square d5", CommandKind.INSPECT, CommandCategory.INSPECTION),
+		("zones white exclusive center", CommandKind.INSPECT, CommandCategory.INSPECTION),
+		("uncontrolled white", CommandKind.INSPECT, CommandCategory.INSPECTION),
+		("files", CommandKind.INSPECT, CommandCategory.INSPECTION),
+		("file e", CommandKind.INSPECT, CommandCategory.INSPECTION),
+		("diagonal d4", CommandKind.INSPECT, CommandCategory.INSPECTION),
+		("rank 4", CommandKind.INSPECT, CommandCategory.INSPECTION),
+		("whatif Nf3", CommandKind.INSPECT, CommandCategory.INSPECTION),
 		("clock", CommandKind.ANNOUNCE_CLOCK, CommandCategory.GAME_INFORMATION),
 		("clock live", CommandKind.ANNOUNCE_LIVE_CLOCK, CommandCategory.GAME_INFORMATION),
 		("sync", CommandKind.ANNOUNCE_POSITION_STATUS, CommandCategory.GAME_INFORMATION),
@@ -73,6 +88,7 @@ def test_parsed_commands_have_canonical_kinds_and_categories(text, kind, categor
 		("last", BoardCommand("announce_last_move", None)),
 		("o", BoardCommand("announce_opponent", None)),
 		("live", BoardCommand("return_live", None)),
+		("readmoves", BoardCommand("read_moves", None)),
 		("return live", BoardCommand("return_live", None)),
 		("status", BoardCommand("announce_position_status", None)),
 		("sync", BoardCommand("announce_position_status", None)),
@@ -84,11 +100,82 @@ def test_parse_board_command(text: str, expected: BoardCommand) -> None:
 
 
 @pytest.mark.parametrize(
-	"text", ["", "b i4", "p x", "s 9", "s z", "prev extra", "next extra", "c nope", "best 0", "best 129", "best two"]
+	"text",
+	[
+		"", "b i4", "p x", "s 9", "s z", "prev extra", "next extra", "c nope", "best 0", "best 129", "best two",
+		"control z9", "access e9", "uncontrolled green", "uncontrolled white black",
+		"files e", "file", "file i", "file 4", "rank", "rank 0", "rank 9", "rank e",
+		"diagonal", "diagonal i1", "whatif", "whatif notamove", "whatif e4 e5", "details", "details extra",
+	],
 )
 def test_parse_board_command_rejects_unknown_or_malformed_input(text: str) -> None:
 	with pytest.raises(ValueError):
 		parse_board_command(text)
+
+
+@pytest.mark.parametrize(
+	("text", "expected"),
+	[
+		("control E4", InspectionQuery("control", squares=(28,))),
+		("access d5", InspectionQuery("access", squares=(35,))),
+		("uncontrolled", InspectionQuery("uncontrolled")),
+		("uncontrolled WHITE", InspectionQuery("uncontrolled", color=True)),
+		("uncontrolled black", InspectionQuery("uncontrolled", color=False)),
+		("files", InspectionQuery("files")),
+		("file E", InspectionQuery("file", file_index=4)),
+		("diagonal D4", InspectionQuery("diagonal", squares=(27,))),
+		("rank 4", InspectionQuery("rank", rank_index=3)),
+		("whatif Nf3", InspectionQuery("whatif", move="Nf3")),
+		("whatif a7a8n", InspectionQuery("whatif", move="a7a8n")),
+		("files details", InspectionQuery("files", details=True)),
+		("uncontrolled details", InspectionQuery("uncontrolled", details=True)),
+		("uncontrolled black details", InspectionQuery("uncontrolled", color=False, details=True)),
+		("whatif Nf3 details", InspectionQuery("whatif", move="Nf3", details=True)),
+		("compare d5 f3 details", InspectionQuery("compare", squares=(35, 21), details=True)),
+	],
+)
+def test_parse_inspection_commands_produces_typed_query(text: str, expected: InspectionQuery) -> None:
+	command = parse_board_command(text)
+	assert command.inspection == expected
+	assert command.details is expected.details
+
+
+@pytest.mark.parametrize(
+	("text", "expected"),
+	[
+		("control", SpatialQuery("control")),
+		("control center white exclusive", SpatialQuery("control", color="white", control="exclusive", regions=("center",))),
+		("control d5 black", SpatialQuery("control", square=35, color="black")),
+		("square D5 full", SpatialQuery("square", square=35, details=True)),
+		("square d5 brief", SpatialQuery("square", square=35, brief=True)),
+		("access bishops black-light captures", SpatialQuery("access", piece_type="bishops", movement="captures", regions=("black-light",))),
+		("region black-kingside dark", SpatialQuery("region", regions=("black-kingside", "dark"))),
+		("region quadrants", SpatialQuery("region", regions=("quadrants",))),
+		("space white black-territory", SpatialQuery("space", color="white", regions=("black-territory",))),
+		("zones white exclusive empty diagonal", SpatialQuery("zones", color="white", control="exclusive", occupancy="empty", connectivity="diagonal")),
+	],
+)
+def test_spatial_commands_parse_to_common_typed_query(text, expected):
+	command = parse_board_command(text)
+	assert command.spatial_query == expected
+	assert command.name == "inspect"
+	assert command.category is CommandCategory.INSPECTION
+
+
+@pytest.mark.parametrize("text", [
+	"square", "square z9", "control white black", "control d5 center", "control captures",
+	"access white black", "access empty occupied", "access captures quiet", "region center center",
+	"space knights", "zones orthogonal diagonal", "zones full extra", "region custom-a1-b2",
+])
+def test_spatial_parser_rejects_invalid_or_conflicting_arguments(text):
+	with pytest.raises(ValueError):
+		parse_board_command(text)
+
+
+def test_spatial_query_parser_is_case_insensitive_and_rejects_non_spatial_command():
+	assert parse_spatial_query("SQUARE", ("D5",)) == SpatialQuery("square", square=35)
+	with pytest.raises(ValueError, match="Unknown spatial command"):
+		parse_spatial_query("whatif", ("Nf3",))
 
 
 def test_parse_board_command_rejects_non_text_input() -> None:

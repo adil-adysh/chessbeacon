@@ -110,7 +110,7 @@ def test_exploration_budgets_must_be_finite_positive_and_consistent() -> None:
 def test_settings_store_round_trips_options_and_exploration_budgets() -> None:
 	section = _section()
 	store = EngineSettingsStore(section)
-	updated = replace(EngineOptions(), threads=8, time_limit=9, verbosity="detailed", prefetch=True)
+	updated = replace(EngineOptions(), threads=8, time_limit=9, prefetch=True)
 	snapshot = EngineSettingsSnapshot(updated, ExplorationBudgets(per_stage_seconds=4, overall_seconds=20))
 
 	store.save(snapshot)
@@ -118,6 +118,18 @@ def test_settings_store_round_trips_options_and_exploration_budgets() -> None:
 	current = store.current()
 	assert current.options == updated
 	assert current.exploration_budgets == ExplorationBudgets(per_stage_seconds=4, overall_seconds=20)
+
+
+def test_legacy_verbosity_values_map_to_new_shared_levels_and_stale_saves_preserve_them() -> None:
+	section = _section()
+	store = EngineSettingsStore(section)
+	stale = store.current()
+	section["verbosity"] = "minimal"
+	assert store.current().options.verbosity == "advanced"
+	store.save(replace(stale, options=replace(stale.options, threads=4)))
+	assert section["verbosity"] == "advanced"
+	store.set_verbosity("beginner")
+	assert store.current().options.verbosity == "beginner"
 
 
 def test_store_current_returns_a_fresh_snapshot_after_external_change() -> None:

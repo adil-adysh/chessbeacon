@@ -42,3 +42,15 @@ def wx_special_key_map(wx_module: object) -> dict[int, str]:
 			("WXK_END", "END"),
 		)
 	}
+
+
+def is_unmodified_f1(event: KeyEvent, wx_module: object) -> bool:
+	"""Return True only for an unmodified F1 key event."""
+	f1_code = getattr(wx_module, "WXK_F1", -1)
+	if f1_code == -1 or event.GetKeyCode() != f1_code:
+		return False
+	return not (
+		getattr(event, "ShiftDown", lambda: False)()
+		or getattr(event, "ControlDown", lambda: False)()
+		or getattr(event, "AltDown", lambda: False)()
+	)

@@ -66,7 +66,7 @@ from globalPlugins.accessibleLichess.accessible_lichess.policies.capabilities im
 from globalPlugins.accessibleLichess.accessible_lichess.presentation.command_feedback import (
 	describe_branch_choices,
 )
-from globalPlugins.accessibleLichess.accessible_lichess.presentation.inspection import describe_inspection
+from globalPlugins.accessibleLichess.accessible_lichess.presentation.inspection import inspect_position
 from globalPlugins.accessibleLichess.accessible_lichess.presentation.speech import format_line_details
 from globalPlugins.accessibleLichess.accessible_lichess.sessions.offline import OfflineGameSession
 from globalPlugins.accessibleLichess.accessible_lichess.sessions.spectator import SpectatorCursor
@@ -168,7 +168,7 @@ def _workspace(
 		cycle_engine_variation=lambda _forward: True,
 		stop_analysis=lambda: stop_calls.append("stop") or True,
 		format_line_summary=lambda line: f"line {line.rank_path[0]}: {line.san_moves[0]}",
-		format_inspection=describe_inspection,
+		format_inspection=inspect_position,
 		format_line_details=format_line_details,
 		format_branch_choices=describe_branch_choices,
 		fallback=fallback or (lambda _command: CommandResult(True, False)),
@@ -315,7 +315,7 @@ def test_branch_navigation_and_staged_line_steps_use_the_shared_coordinator() ->
 	assert workspace.dispatch(BoardCommand("analysis_root")).accepted
 	assert branch.current_node.san is None
 	assert workspace.dispatch(BoardCommand("analysis_branch")).message == (
-		"One alternative. Choice 1: White pawn from e2 to e4."
+		"One alternative. Choice 1: White pawn e4."
 	)
 	selected = workspace.dispatch(BoardCommand("analysis_branch", "1"))
 	assert selected.accepted
@@ -1494,9 +1494,131 @@ def test_positional_dsl_describes_displayed_board_and_obeys_policy():
 	assert "White pawn on e2" in result.message
 	assert "2 legal moves" in result.message
 	denied, *_ = _workspace(can_use_engine=lambda: False)
-	result = denied.dispatch(parse_board_command("threats e2"))
-	assert not result.accepted
-	assert "e2" not in (result.message or "")
+	for cmd in (
+		"threats e2",
+		"control e4",
+		"access e4",
+		"uncontrolled",
+		"uncontrolled white",
+		"uncontrolled black",
+		"files",
+		"file e",
+		"diagonal d4",
+		"rank 4",
+		"whatif Nf3",
+		"files details",
+	):
+		result = denied.dispatch(parse_board_command(cmd))
+		assert not result.accepted, cmd
+		assert "e2" not in (result.message or "")
+		assert "White pawn" not in (result.message or "")
+
+
+def test_workspace_inspection_viewer_for_large_uncontrolled_and_details_suffix():
+	workspace, *_ = _workspace()
+	large = workspace.dispatch(parse_board_command("uncontrolled white"))
+	assert large.accepted
+	assert large.report is not None
+	assert large.report.title == "Uncontrolled squares (white)"
+	assert large.report.contents.startswith("42 squares uncontrolled by white.")
+
+	small_fen = "4k3/8/2Q5/8/4Q3/3Q4/R6R/4K3 w - - 0 1"
+	small_ws, *_ = _workspace(source_fen=small_fen)
+	small = small_ws.dispatch(parse_board_command("uncontrolled"))
+	assert small.accepted
+	assert small.report is None
+
+	summary_only = workspace.dispatch(parse_board_command("files"))
+	assert summary_only.accepted
+	assert summary_only.report is None
+	assert "Closed:" in (summary_only.message or "")
+
+	direct_details = workspace.dispatch(parse_board_command("rank 4 details"))
+	assert direct_details.accepted
+	assert direct_details.report is not None
+	assert direct_details.report.title == "Rank 4"
+	assert "- e4: empty" in direct_details.report.contents
+
+
+def test_inspection_registry_allows_extension_without_new_command_kind():
+	from globalPlugins.accessibleLichess.accessible_lichess.application.command_reference import (
+		help_entry,
+	)
+	from globalPlugins.accessibleLichess.accessible_lichess.application.commands import CommandKind
+	from globalPlugins.accessibleLichess.accessible_lichess.application.inspection_spec import (
+		INSPECTION_SPECS,
+		InspectionArgKind,
+		InspectionResult,
+		InspectionSpec,
+		register_inspection_spec,
+	)
+	from globalPlugins.accessibleLichess.accessible_lichess.presentation.command_help import (
+		format_command_help,
+	)
+	from globalPlugins.accessibleLichess.accessible_lichess.presentation.inspection import (
+		INSPECTION_FORMATTERS,
+		register_inspection_formatter,
+	)
+
+	spec = InspectionSpec("centercheck", InspectionArgKind.NONE, ("centercheck",), "Use centercheck.")
+	try:
+		register_inspection_spec(spec)
+		register_inspection_formatter(
+			"centercheck",
+			lambda facts, _q: InspectionResult(summary=f"Turn: {'white' if facts.turn else 'black'}."),
+		)
+
+		command = parse_board_command("centercheck")
+		assert command.kind is CommandKind.INSPECT
+		assert help_entry("centercheck") is not None
+		assert "centercheck" in format_command_help("inspection")
+
+		workspace, *_ = _workspace()
+		result = workspace.dispatch(command)
+		assert result.accepted
+		assert result.message == "Turn: white."
+
+		denied, *_ = _workspace(can_use_engine=lambda: False)
+		assert not denied.dispatch(command).accepted
+	finally:
+		INSPECTION_SPECS.pop("centercheck", None)
+		INSPECTION_FORMATTERS.pop("centercheck", None)
+
+
+def test_inspection_uses_viewed_history_or_branch_rather_than_live_source():
+	from globalPlugins.accessibleLichess.accessible_lichess.sessions.spectator import SpectatorHistory
+
+	after_e4_fen = "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1"
+	after_e5_fen = "rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 1"
+	cursor = SpectatorCursor("abcd1234")
+	cursor.update_live(
+		SpectatorSnapshot(
+			"abcd1234", after_e5_fen, _START_FEN, 2, "started", "e7e5", False,
+			SpectatorPlayer(), SpectatorPlayer(), "standard", None, False, None, None, 2,
+		)
+	)
+	assert cursor.load_history(
+		SpectatorHistory((_START_FEN, after_e4_fen, after_e5_fen), ("e2e4", "e7e5"), None),
+		expected_fen=after_e5_fen,
+	)
+	source = SpectatorPositionSource(cursor, source_id="session-1")
+	workspace, *_ = _workspace(position_reader=source, history_navigator=source)
+	try:
+		assert workspace.dispatch(BoardCommand("previous_move")).accepted
+		viewed = workspace.dispatch(parse_board_command("value e4"))
+		assert viewed.accepted
+		assert "White pawn on e4" in (viewed.message or "")
+		live_only = workspace.dispatch(parse_board_command("value e5"))
+		assert not live_only.accepted
+		assert "No piece on e5" in (live_only.message or "")
+
+		assert workspace.dispatch(BoardCommand("mode_analyze")).accepted
+		assert workspace.dispatch(BoardCommand("move", "d5")).accepted
+		branch_view = workspace.dispatch(parse_board_command("value d5"))
+		assert branch_view.accepted
+		assert "Black pawn on d5" in (branch_view.message or "")
+	finally:
+		source.close()
 
 
 @pytest.mark.parametrize("spectator_mode", [False, True])

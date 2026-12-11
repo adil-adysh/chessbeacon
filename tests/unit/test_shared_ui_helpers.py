@@ -1,6 +1,7 @@
 from types import SimpleNamespace
 
 from globalPlugins.accessibleLichess.accessible_lichess.application.commands import CommandResult
+from globalPlugins.accessibleLichess.accessible_lichess.application.inspection_spec import InspectionReport
 from globalPlugins.accessibleLichess.accessible_lichess.chess_core.board import BoardState
 from globalPlugins.accessibleLichess.accessible_lichess.ui.command_result_presenter import (
 	present_command_result,
@@ -87,12 +88,21 @@ def test_presenter_speaks_formatted_move_and_opens_documents() -> None:
 	record = BoardState().push_uci("e2e4")
 	messages = []
 	documents = []
+	reports = []
 	present_command_result(
 		CommandResult(True, True, "Inserted the line:", move=record),
 		messages.append,
 		documents.append,
 	)
 	present_command_result(CommandResult(True, True, document=object()), messages.append, documents.append)
+	report = InspectionReport("Rank 4", "Rank 4 details")
+	present_command_result(
+		CommandResult(True, True, "Rank 4.", report=report),
+		messages.append,
+		documents.append,
+		reports.append,
+	)
 
-	assert messages == ["Inserted the line: White pawn from e2 to e4."]
+	assert messages == ["Inserted the line: White pawn e4."]
 	assert len(documents) == 1
+	assert reports == [report]

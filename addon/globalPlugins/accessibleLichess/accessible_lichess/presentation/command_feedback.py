@@ -11,7 +11,7 @@ from collections.abc import Sequence
 
 from ..application.commands import CommandResult
 from ..chess_core.board import MoveRecord
-from .move_speech import describe_move
+from .move_speech import Verbosity, describe_move
 
 __all__ = ["describe_branch_choices", "format_command_result"]
 
@@ -29,7 +29,7 @@ _NUMBER_WORDS = {
 }
 
 
-def describe_branch_choices(moves: Sequence[MoveRecord]) -> str:
+def describe_branch_choices(moves: Sequence[MoveRecord], verbosity: Verbosity = Verbosity.STANDARD) -> str:
 	"""Name numbered hypothetical alternatives from their validated move records."""
 	records = tuple(moves)
 	if not records:
@@ -37,14 +37,14 @@ def describe_branch_choices(moves: Sequence[MoveRecord]) -> str:
 	count = _NUMBER_WORDS.get(len(records), str(len(records)))
 	parts = [f"{count} alternative{'s' if len(records) != 1 else ''}."]
 	for index, record in enumerate(records, start=1):
-		parts.append(f"Choice {index}: {describe_move(record)}.")
+		parts.append(f"Choice {index}: {describe_move(record, verbosity)}.")
 	return " ".join(parts)
 
 
-def format_command_result(result: CommandResult) -> str | None:
+def format_command_result(result: CommandResult, verbosity: Verbosity = Verbosity.STANDARD) -> str | None:
 	"""Combine a command's own message with its validated move description."""
 	message = result.message
 	if result.move is None:
 		return message
-	description = describe_move(result.move)
+	description = describe_move(result.move, verbosity)
 	return f"{message} {description}." if message else f"{description}."

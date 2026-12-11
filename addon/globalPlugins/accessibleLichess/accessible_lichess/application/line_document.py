@@ -87,6 +87,7 @@ class LineHistory:
 	previous_moves: tuple[str, ...] = ()
 	first_fullmove: int = 1
 	first_side: str = "white"
+	initial_fen: str | None = None
 
 	def __post_init__(self) -> None:
 		object.__setattr__(self, "previous_moves", _sans(self.previous_moves))
@@ -103,7 +104,7 @@ class LineHistory:
 		for move in board.move_stack:
 			sans.append(replay.san(move))
 			replay.push(move)
-		return cls(tuple(sans), root.fullmove_number, "white" if root.turn else "black")
+		return cls(tuple(sans), root.fullmove_number, "white" if root.turn else "black", root.fen())
 
 	@classmethod
 	def from_uci(cls, initial_fen: str, moves: Iterable[str]) -> LineHistory:
@@ -117,7 +118,7 @@ class LineHistory:
 				raise ValueError(f"Illegal UCI move: {notation}")
 			sans.append(board.san(move))
 			board.push(move)
-		return cls(tuple(sans), root.fullmove_number, "white" if root.turn else "black")
+		return cls(tuple(sans), root.fullmove_number, "white" if root.turn else "black", root.fen())
 
 	def followed_by(self, line_moves: Iterable[str]) -> MoveDocument:
 		return MoveDocument(
@@ -125,6 +126,7 @@ class LineHistory:
 			_sans(line_moves),
 			self.first_fullmove,
 			self.first_side,
+			self.initial_fen,
 		)
 
 
@@ -137,6 +139,7 @@ def branch_line_history(branch: AnalysisBranch) -> LineHistory:
 		tuple(node.san for node in branch.history if node.san),
 		root.fullmove_number,
 		"white" if root.turn else "black",
+		root.fen(),
 	)
 
 
@@ -148,6 +151,7 @@ class MoveDocument:
 	line_moves: tuple[str, ...] = ()
 	first_fullmove: int = 1
 	first_side: str = "white"
+	initial_fen: str | None = None
 
 	def __post_init__(self) -> None:
 		object.__setattr__(self, "previous_moves", _sans(self.previous_moves))
@@ -157,6 +161,10 @@ class MoveDocument:
 	@property
 	def sections(self) -> tuple[MoveSection, ...]:
 		"""Heading and numbered entries; a line from the first move is a single section."""
+		if self.previous_moves and not self.line_moves:
+			return (MoveSection("Game moves", number_moves(
+				self.previous_moves, fullmove=self.first_fullmove, side=self.first_side,
+			)),)
 		if not self.previous_moves:
 			return (
 				MoveSection(

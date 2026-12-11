@@ -25,7 +25,9 @@ def test_manifest_resolves_each_event_and_declared_fallback(tmp_path) -> None:
 	resolver = SoundAssetResolver()
 
 	assert resolver.resolve(tmp_path, SoundCue.CHECK) == tmp_path / "move.wav"
+	assert resolver.resolve(tmp_path, SoundCue.MOVE_BACK) == tmp_path / "move.wav"
 	assert resolver.resolve(tmp_path, SoundCue.CAPTURE) is None
+	assert resolver.resolve(tmp_path, SoundCue.BOUNDARY) is None
 
 
 def test_manifest_rejects_path_traversal_and_oversized_files(tmp_path) -> None:

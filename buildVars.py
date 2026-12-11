@@ -4,7 +4,7 @@ from site_scons.site_tools.NVDATool.utils import _
 addon_info = AddonInfo(
 	addon_name="accessibleLichess",
 	addon_summary=_("ChessBeacon"),
-	addon_description=_("Accessible offline and Lichess chess for NVDA: synchronized remote clocks, local games, PGN review, engine analysis, and position inspection."),
+	addon_description=_("Accessible offline and Lichess chess for NVDA: synchronized clocks, game and navigation sounds, PGN review, engine analysis, and deterministic spatial analysis."),
 	addon_version="0.1.0",
 	addon_changelog=_("Server-synchronized online clock readings, broadcast clock estimates, historical clock speech, and offline chess gameplay."),
 	addon_author="Adilh",

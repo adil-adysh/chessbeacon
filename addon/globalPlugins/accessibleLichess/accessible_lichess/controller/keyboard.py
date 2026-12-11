@@ -64,6 +64,10 @@ def map_board_gesture(
 		and (board_focused or engine_controls_focused)
 	):
 		return BoardKeyAction("toggle_engine_analysis")
+	if spectator_mode and engine_controls_focused and key == "HOME" and not (
+		gesture.shift or gesture.control or gesture.alt
+	):
+		return BoardKeyAction("return_live")
 	if not board_focused:
 		if engine_controls_focused and not (gesture.shift or gesture.control or gesture.alt):
 			if key == "L":

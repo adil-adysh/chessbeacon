@@ -5,7 +5,16 @@ from enum import StrEnum
 
 from ..chess_core.board import MoveRecord, parse_square
 from .exploration_dsl import EXPLORATION_ACTIONS, ExplorationRequest, parse_exploration
+from .inspection_spec import (
+	INSPECTION_SPEC_BY_NAME,
+	SQUARE_ARITY_BY_ACTION,
+	InspectionQuery,
+	parse_inspection_query,
+)
 from .line_document import MoveDocument
+from .sound_events import FeedbackOrigin
+from .spatial_dsl import SPATIAL_HELP, SpatialQuery, parse_spatial_query
+from .text_document import ReadOnlyTextDocument
 
 _UCI_MOVE = re.compile(r"^[a-h][1-8][a-h][1-8][qrbn]?$", re.IGNORECASE)
 _SAN_MOVE = re.compile(
@@ -14,7 +23,7 @@ _SAN_MOVE = re.compile(
 )
 
 
-INSPECTION_ARITY = {"value": 1, "threats": 1, "mobility": 1, "compare": 2, "pieces": 0, "weakpieces": 0}
+INSPECTION_ARITY = SQUARE_ARITY_BY_ACTION
 
 
 class CommandCategory(StrEnum):
@@ -43,6 +52,7 @@ class CommandKind(StrEnum):
 	NEXT_MOVE = "next_move", CommandCategory.NAVIGATION
 	FIRST_POSITION = "first_position", CommandCategory.NAVIGATION
 	LATEST_POSITION = "latest_position", CommandCategory.NAVIGATION
+	READ_MOVES = "read_moves", CommandCategory.GAME_INFORMATION
 	RETURN_LIVE = "return_live", CommandCategory.NAVIGATION
 	ANALYSIS_READ_LINE = "analysis_read_line", CommandCategory.ANALYSIS
 	ANALYSIS_BRANCH = "analysis_branch", CommandCategory.ANALYSIS
@@ -67,6 +77,7 @@ class CommandKind(StrEnum):
 	TOGGLE_ENGINE_ANALYSIS = "toggle_engine_analysis", CommandCategory.ANALYSIS
 	PIECES = "pieces", CommandCategory.INSPECTION
 	SCAN = "scan", CommandCategory.INSPECTION
+	INSPECT = "inspect", CommandCategory.INSPECTION
 	INSPECT_VALUE = "inspect_value", CommandCategory.INSPECTION
 	INSPECT_THREATS = "inspect_threats", CommandCategory.INSPECTION
 	INSPECT_MOBILITY = "inspect_mobility", CommandCategory.INSPECTION
@@ -92,6 +103,9 @@ class BoardCommand:
 	argument: str | None = None
 	exploration: ExplorationRequest | None = None
 	inspection_squares: tuple[str, ...] = ()
+	inspection: InspectionQuery | None = None
+	spatial_query: SpatialQuery | None = None
+	details: bool = False
 
 	@property
 	def kind(self) -> CommandKind | None:
@@ -121,6 +135,8 @@ class CommandResult:
 	navigation_effect: NavigationEffect | None = None
 	document: MoveDocument | None = None
 	move: MoveRecord | None = None
+	report: ReadOnlyTextDocument | None = None
+	navigation_origin: FeedbackOrigin | None = None
 
 	@property
 	def succeeded(self) -> bool:
@@ -160,17 +176,45 @@ def parse_board_command(text: str) -> BoardCommand:
 	if not parts:
 		raise ValueError("Enter a board command")
 	name = parts[0].lower()
+	if name in SPATIAL_HELP:
+		try:
+			query = parse_spatial_query(name, parts[1:])
+		except ValueError as error:
+			example = SPATIAL_HELP[name][1][1]
+			raise ValueError(f"{error} Try {example}, or help {name}.") from error
+		legacy_inspection = None
+		if name in {"control", "access"} and query.square is not None and not query.regions:
+			legacy_inspection = InspectionQuery(name, (query.square,), details=query.details)
+		return BoardCommand(
+			CommandKind.INSPECT,
+			argument=name,
+			inspection=legacy_inspection,
+			spatial_query=query,
+			details=query.details,
+		)
+	if name == "readmoves" and len(parts) == 1:
+		return BoardCommand(CommandKind.READ_MOVES)
 	if name == "readline" and len(parts) == 2 and parts[1].lower() == "details":
 		return BoardCommand(CommandKind.ANALYSIS_READ_LINE, "details")
-	if name in INSPECTION_ARITY:
-		arity = INSPECTION_ARITY[name]
-		if len(parts) != arity + 1:
-			examples = ("", " d5", " d5 f3")
-			raise ValueError(f"Use {name}{examples[arity]}.")
-		squares = tuple(part.lower() for part in parts[1:])
-		for square in squares:
-			parse_square(square)
-		return BoardCommand(f"inspect_{name}", inspection_squares=squares)
+	if name in INSPECTION_SPEC_BY_NAME:
+		spec = INSPECTION_SPEC_BY_NAME[name]
+		want_details = len(parts) >= 2 and parts[-1].lower() == "details"
+		raw_args = parts[1:-1] if want_details else parts[1:]
+		query = parse_inspection_query(
+			spec,
+			raw_args,
+			details=want_details,
+			is_valid_move=lambda token: bool(_UCI_MOVE.fullmatch(token) or _SAN_MOVE.fullmatch(token)),
+		)
+		squares = tuple(part.lower() for part in raw_args) if spec.command_name != "inspect" else ()
+		argument = spec.name if spec.command_name == "inspect" else None
+		return BoardCommand(
+			spec.command_name,
+			argument=argument,
+			inspection_squares=squares,
+			inspection=query,
+			details=want_details,
+		)
 	if len(parts) == 1:
 		mode_actions = {
 			"view": "mode_view", "analyze": "mode_analyze", "play": "mode_play",

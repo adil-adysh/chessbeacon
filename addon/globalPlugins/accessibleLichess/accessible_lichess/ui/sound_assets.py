@@ -7,6 +7,13 @@ from ..application.sound_events import SoundCue
 
 MAX_SOUND_FILE_BYTES = 2 * 1024 * 1024
 _MANIFEST_NAME = "soundpack.json"
+_DIRECTIONAL_FALLBACKS = {
+	SoundCue.MOVE_BACK.value: SoundCue.MOVE.value,
+	SoundCue.CAPTURE_BACK.value: SoundCue.CAPTURE.value,
+	SoundCue.CASTLE_BACK.value: SoundCue.CASTLE.value,
+	SoundCue.PROMOTION_BACK.value: SoundCue.PROMOTION.value,
+	SoundCue.CHECK_BACK.value: SoundCue.CHECK.value,
+}
 
 
 class SoundAssetResolver:
@@ -33,6 +40,8 @@ class SoundAssetResolver:
 			fallback = fallbacks.get(event_name)
 			if fallback is not None:
 				filename = events.get(fallback)
+		if filename is None and event_name in _DIRECTIONAL_FALLBACKS:
+			filename = events.get(_DIRECTIONAL_FALLBACKS[event_name])
 		if filename is None:
 			return None
 		if not isinstance(filename, str) or not filename or Path(filename).is_absolute():

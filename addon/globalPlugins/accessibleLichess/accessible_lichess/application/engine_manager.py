@@ -30,6 +30,8 @@ from .runtime import ApplicationRuntime, RuntimeClosed, Submission, TaskScope, T
 
 log = logging.getLogger(__name__)
 
+EngineOperationError = Exception | asyncio.CancelledError
+
 
 class EngineCataloguePort(Protocol):
 	def providers(self) -> tuple[Any, ...]: ...
@@ -124,7 +126,7 @@ class EngineManagerController:
 		self._lock = threading.RLock()
 		self._listeners: list[Callable[[EngineManagerSnapshot], None]] = []
 		self._operation = EngineOperationStatus()
-		self._active_submission: Submission[Any] | None = None
+		self._active_submission: Submission | None = None
 		self._active_op_id: str | None = None
 		self._last_percent_reported: int = -1
 		self._last_installed_id: str | None = None
@@ -225,8 +227,8 @@ class EngineManagerController:
 		self,
 		provider_id: str = "stockfish",
 		*,
-		on_complete: Callable[[Any, Exception | None], None] | None = None,
-	) -> Submission[Any] | None:
+		on_complete: Callable[[Any, EngineOperationError | None], None] | None = None,
+	) -> Submission | None:
 		with self._lock:
 			if self._closed:
 				return None
@@ -255,8 +257,8 @@ class EngineManagerController:
 		release: EngineRelease,
 		asset: ReleaseAsset | None = None,
 		*,
-		on_complete: Callable[[EngineInstallation | None, Exception | None], None] | None = None,
-	) -> Submission[Any] | None:
+		on_complete: Callable[[EngineInstallation | None, EngineOperationError | None], None] | None = None,
+	) -> Submission | None:
 		provider = self._catalogue.get_provider(provider_id)
 		if provider is None:
 			raise ValueError(f"Unknown engine provider: {provider_id}")
@@ -331,8 +333,8 @@ class EngineManagerController:
 		executable_path: str | Path,
 		*,
 		display_name: str | None = None,
-		on_complete: Callable[[EngineInstallation | None, Exception | None], None] | None = None,
-	) -> Submission[Any] | None:
+		on_complete: Callable[[EngineInstallation | None, EngineOperationError | None], None] | None = None,
+	) -> Submission | None:
 		path = Path(executable_path).expanduser()
 		with self._lock:
 			if self._closed:
@@ -395,8 +397,8 @@ class EngineManagerController:
 		installation_id: str,
 		*,
 		allow_search: bool = False,
-		on_complete: Callable[[EngineInstallation | None, Exception | None], None] | None = None,
-	) -> Submission[Any] | None:
+		on_complete: Callable[[EngineInstallation | None, EngineOperationError | None], None] | None = None,
+	) -> Submission | None:
 		inst = self._registry.get_installation(installation_id)
 		if inst is None:
 			raise ValueError("Selected engine was not found.")
@@ -549,15 +551,15 @@ class EngineManagerController:
 		op_id: str,
 		work: Callable[[], Awaitable[Any]],
 		*,
-		on_complete: Callable[[Any, Exception | None], None] | None = None,
-	) -> Submission[Any] | None:
+		on_complete: Callable[[Any, EngineOperationError | None], None] | None = None,
+	) -> Submission | None:
 		if self._runtime is None or self._scope is None:
 			return None
 
 		async def runner() -> Any:
 			try:
 				result = await work()
-			except asyncio.CancelledError:
+			except asyncio.CancelledError as error:
 				with self._lock:
 					if self._active_op_id == op_id:
 						self._active_op_id = None
@@ -571,7 +573,7 @@ class EngineManagerController:
 						)
 				self._emit()
 				if on_complete is not None:
-					on_complete(None, asyncio.CancelledError())
+					on_complete(None, error)
 				raise
 			except Exception as error:  # noqa: BLE001
 				with self._lock:

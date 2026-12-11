@@ -12,6 +12,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field, replace
 
+from ..speech_levels import Verbosity, verbosity_from_setting
 from .configuration import (
 	ConfigSection,
 	EngineConfigurationError,
@@ -215,10 +216,23 @@ class EngineSettingsStore:
 
 	def save(self, snapshot: EngineSettingsSnapshot) -> None:
 		validate_exploration_budgets(snapshot.exploration_budgets)
-		save_engine_options(self._section, snapshot.options)
+		# Speech verbosity is app-wide and is edited only through set_verbosity.
+		# Preserve its latest stored value when an older workspace saves other
+		# engine controls from a snapshot it opened earlier.
+		current_verbosity = self.current().options.verbosity
+		save_engine_options(self._section, replace(snapshot.options, verbosity=current_verbosity))
 		save_engine_announcement_policy(self._section, snapshot.announcements)
 		self._section["explorationStageSeconds"] = round(snapshot.exploration_budgets.per_stage_seconds)
 		self._section["explorationOverallSeconds"] = round(snapshot.exploration_budgets.overall_seconds)
+
+	def set_verbosity(self, verbosity: str) -> None:
+		"""Persist the shared speech level without writing a stale settings snapshot."""
+		self._section["verbosity"] = verbosity_from_setting(verbosity).value
+
+	@property
+	def verbosity(self) -> Verbosity:
+		"""Read only the speech preference, independently of engine configuration."""
+		return verbosity_from_setting(str(self._section["verbosity"]))
 
 
 def _section_number(section: ConfigSection, key: str, default: float) -> float:

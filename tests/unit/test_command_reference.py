@@ -8,7 +8,10 @@ from globalPlugins.accessibleLichess.accessible_lichess.application.commands imp
 	CommandKind,
 	parse_board_command,
 )
-from globalPlugins.accessibleLichess.accessible_lichess.presentation.command_help import format_command_help
+from globalPlugins.accessibleLichess.accessible_lichess.presentation.command_help import (
+	format_command_help,
+	resolve_command_help,
+)
 
 
 @pytest.mark.parametrize("entry", COMMAND_HELP, ids=lambda entry: entry.topic)
@@ -37,6 +40,14 @@ def test_help_accepts_common_command_names_as_topic_aliases() -> None:
 	assert help_entry("stop") is help_entry("navigation")
 	assert help_entry("best") is help_entry("analysis")
 	assert help_entry("compare") is help_entry("inspection")
+	assert help_entry("control") is help_entry("inspection")
+	assert help_entry("access") is help_entry("inspection")
+	assert help_entry("uncontrolled") is help_entry("inspection")
+	assert help_entry("files") is help_entry("inspection")
+	assert help_entry("file") is help_entry("inspection")
+	assert help_entry("diagonal") is help_entry("inspection")
+	assert help_entry("rank") is help_entry("inspection")
+	assert help_entry("whatif") is help_entry("inspection")
 	assert help_entry("clock") is help_entry("game")
 
 
@@ -98,4 +109,47 @@ def test_context_filter_removes_topics_that_do_not_apply() -> None:
 	assert moves == "No help topic named moves. Available topics: board, analysis, help."
 	assert "Moves:" not in everything
 	assert "Board inspection:" in everything
+
+
+def test_resolve_command_help_returns_multiline_reports_for_viewer_and_speech_for_errors() -> None:
+	topics_report, topics_hint = resolve_command_help(None)
+	assert topics_hint is None
+	assert topics_report is not None
+	assert topics_report.title == "Command help"
+	assert "\nTopics:\n- moves:" in topics_report.contents
+	assert topics_report.copy_text == topics_report.contents
+
+	topic_report, topic_hint = resolve_command_help("line")
+	assert topic_hint is None
+	assert topic_report is not None
+	assert "Examples:\n- line 1(2)" in topic_report.contents
+	assert "line 2>1(2)" in topic_report.contents
+
+	all_report, all_hint = resolve_command_help("all")
+	assert all_hint is None
+	assert all_report is not None
+	assert "Moves (moves)" in all_report.contents
+	assert "Position inspection (inspection)" in all_report.contents
+	assert "\n" in all_report.contents
+
+	filtered_report, filtered_hint = resolve_command_help(
+		"moves", available_topics=frozenset({"board", "help"}), title_prefix="Watch Game command help"
+	)
+	assert filtered_report is None
+	assert filtered_hint == "No help topic named moves. Available topics: board, help."
+
+	unknown_report, unknown_hint = resolve_command_help("navigaton")
+	assert unknown_report is None
+	assert unknown_hint is not None and "Did you mean navigation?" in unknown_hint
+
+
+def test_command_help_advertises_invoking_command_input_with_i() -> None:
+	topics_report, _hint = resolve_command_help(None)
+	assert topics_report is not None
+	assert "Press I from any board square to focus Command input" in topics_report.contents
+	assert "Press Escape in Command input to return to the board." in topics_report.contents
+
+	for topic in ("board", "inspection", "help"):
+		text = format_command_help(topic)
+		assert "I (from board to focus Command input)" in text
 

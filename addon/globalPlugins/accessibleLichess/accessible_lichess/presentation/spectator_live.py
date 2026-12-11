@@ -7,7 +7,7 @@ from enum import StrEnum
 
 from ..application.sound_events import FeedbackOrigin
 from ..chess_core.board import MoveRecord
-from .move_speech import describe_move
+from .move_speech import Verbosity, describe_move
 from .speech import AnnouncementCategory
 
 
@@ -51,16 +51,14 @@ def plan_spectator_live_announcement(
 	reconnected: bool = False,
 	describe_moves: bool = False,
 	source_prefix: str = "spectator",
+	verbosity: Verbosity = Verbosity.STANDARD,
 ) -> SpectatorLiveAnnouncement | None:
 	"""Speak every verified move in order as one NVDA utterance."""
 	if view is SpectatorLiveView.HISTORY:
 		return None
 	if moves:
 		prefix = "Live game. " if view is SpectatorLiveView.ENGINE_PREVIEW else ""
-		moves_text = " ".join(
-			f"{move.color.capitalize()} played {describe_move(move) if describe_moves else move.san}."
-			for move in moves
-		)
+		moves_text = " ".join(f"{describe_move(move, verbosity)}." for move in moves)
 		return SpectatorLiveAnnouncement(
 			text=prefix + moves_text,
 			category=AnnouncementCategory.GAME_EVENT,

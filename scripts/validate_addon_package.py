@@ -43,6 +43,7 @@ REQUIRED_ENTRIES = {
 REQUIRED_SOUND_CUES = {
 	"move", "capture", "castle", "promotion", "check", "game_start", "game_completed",
 	"victory", "defeat", "draw", "illegal_move", "low_time",
+	"move_back", "capture_back", "castle_back", "promotion_back", "check_back", "boundary",
 }
 
 

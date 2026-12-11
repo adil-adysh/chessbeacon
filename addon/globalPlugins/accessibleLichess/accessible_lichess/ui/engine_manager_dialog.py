@@ -6,7 +6,7 @@ from collections.abc import Callable
 
 import wx
 
-from ..application.engine_manager import EngineManagerController, EngineManagerSnapshot
+from ..application.engine_manager import EngineManagerController, EngineManagerSnapshot, EngineOperationError
 from ..engine.models import EngineInstallation, EngineRelease, EngineRole, ReleaseAsset
 from ..presentation.engine_manager_view import (
 	available_actions_for_selection,
@@ -202,7 +202,7 @@ class DownloadEngineDialog(wx.Dialog):
 		except RuntimeError as error:
 			self._announce(str(error))
 
-	def _on_refresh_done(self, error: Exception | None) -> None:
+	def _on_refresh_done(self, error: EngineOperationError | None) -> None:
 		if not is_window_alive(self):
 			return
 		if error is not None:
@@ -517,7 +517,7 @@ class EngineManagerDialog(wx.Dialog):
 		except RuntimeError as error:
 			self._announce(str(error))
 
-	def _after_update_check(self, installation_id: str, error: Exception | None) -> None:
+	def _after_update_check(self, installation_id: str, error: EngineOperationError | None) -> None:
 		if self._closing or not is_window_alive(self):
 			return
 		if error is not None:

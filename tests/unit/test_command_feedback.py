@@ -18,9 +18,9 @@ def test_branch_choices_are_numbered_and_spoken_as_natural_moves() -> None:
 
 	assert text == (
 		"Three alternatives. "
-		"Choice 1: White pawn from e2 to e4. "
-		"Choice 2: White pawn from d2 to d4. "
-		"Choice 3: White knight from g1 to f3."
+		"Choice 1: White pawn e4. "
+		"Choice 2: White pawn d4. "
+		"Choice 3: White knight f3."
 	)
 
 
@@ -38,9 +38,9 @@ def test_command_result_combines_its_message_and_move_description() -> None:
 	record = BoardState().push_uci("e2e4")
 
 	assert format_command_result(CommandResult(True, True, "Inserted the line:", move=record)) == (
-		"Inserted the line: White pawn from e2 to e4."
+		"Inserted the line: White pawn e4."
 	)
 	assert format_command_result(CommandResult(True, True, move=record)) == (
-		"White pawn from e2 to e4."
+		"White pawn e4."
 	)
 	assert format_command_result(CommandResult(True, True)) is None

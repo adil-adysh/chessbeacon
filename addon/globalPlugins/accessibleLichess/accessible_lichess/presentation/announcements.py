@@ -42,6 +42,7 @@ def plan_opponent_move_announcements(
 	previous_moves: tuple[str, ...],
 	current_moves: tuple[str, ...],
 	player_color: str,
+	verbosity: Verbosity = Verbosity.STANDARD,
 ) -> tuple[OnlineMoveAnnouncement, ...]:
 	"""Describe appended opponent moves from a validated history segment."""
 	if not game_id or player_color not in ("white", "black"):
@@ -56,7 +57,7 @@ def plan_opponent_move_announcements(
 		if record.color != player_color:
 			planned.append(
 				OnlineMoveAnnouncement(
-					text=describe_move(record),
+					text=describe_move(record, verbosity),
 					event_id=f"online-move:{game_id}:ply:{ply}:{uci}",
 				)
 			)
@@ -98,7 +99,7 @@ def format_position(announcement: PositionAnnouncement, verbosity: Verbosity = V
 		return text
 	text += f" {announcement.side_to_move.capitalize()} to move."
 	if announcement.last_move is not None:
-		text += f" Last move: {describe_move(announcement.last_move, Verbosity.MINIMAL)}."
+		text += f" Last move: {describe_move(announcement.last_move, verbosity)}."
 	if announcement.is_checkmate:
 		text += f" {announcement.side_to_move.capitalize()} is checkmated. End of game."
 	elif announcement.is_check:
@@ -121,10 +122,12 @@ def square_accessible_name(board: BoardState, coordinate: str, *, is_move_origin
 	return f"{name}, move origin" if is_move_origin else name
 
 
-def summary_announcement(board: BoardState) -> str:
+def summary_announcement(
+	board: BoardState, verbosity: Verbosity = Verbosity.INTERMEDIATE,
+) -> str:
 	text = f"{board.side_to_move.capitalize()} to move."
 	if board.last_move is not None:
-		text += f" Last move: {describe_move(board.last_move, Verbosity.MINIMAL)}."
+		text += f" Last move: {describe_move(board.last_move, verbosity)}."
 	if board.is_checkmate:
 		text += f" {board.side_to_move.capitalize()} is checkmated. End of game."
 	elif board.is_check:
@@ -134,20 +137,41 @@ def summary_announcement(board: BoardState) -> str:
 	return text
 
 
+def format_legal_move_list(
+	board: BoardState, square: str, *, captures_only: bool, verbosity: Verbosity,
+) -> str:
+	"""Describe legal moves on the displayed position without changing it."""
+	names = [
+		describe_move(move, verbosity)
+		for move in board.legal_moves(square)
+		if not captures_only or move.capture
+	]
+	if not names:
+		return "No legal captures." if captures_only else f"No legal moves from {square}."
+	label = "Legal captures" if captures_only else "Legal moves"
+	return f"{label} from {square}: {', '.join(names)}."
+
+
 def format_pgn_boundary(*, forward: bool, has_pgn: bool) -> str:
 	if not has_pgn:
 		return "No PGN move to review."
 	return "End of game." if forward else "Beginning of game."
 
 
-def format_move_announcement(move: MoveRecord, board: BoardState, *, action: str = "played") -> str:
+def format_move_announcement(
+	move: MoveRecord,
+	board: BoardState,
+	*,
+	action: str = "played",
+	verbosity: Verbosity = Verbosity.STANDARD,
+) -> str:
 	if action not in ("played", "undone"):
 		raise ValueError("Action must be 'played' or 'undone'")
 	described = replace(move, check=move.check and not move.checkmate, checkmate=False) if move.checkmate else move
-	description = describe_move(described, Verbosity.STANDARD)
+	description = describe_move(described, verbosity)
 	if action == "undone":
 		return f"Undid: {description}."
-	text = f"{description}: {move.san}."
+	text = f"{description}."
 	if board.is_checkmate:
 		text += f" Checkmate. {board.side_to_move.capitalize()} loses. End of game."
 	elif board.game_over_reason:

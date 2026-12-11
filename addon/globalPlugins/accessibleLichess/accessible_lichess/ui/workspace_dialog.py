@@ -89,7 +89,6 @@ from ..engine.variation import (
 	StaleVariationError,
 	VariationNavigator,
 	cycle_variation_piece,
-	legal_variation_moves,
 	move_variation_selection,
 	scan_variation_ray,
 )
@@ -137,8 +136,8 @@ from ..policies.service import (
 from ..presentation.announcements import (
 	ClockWarningTracker,
 	format_game_status,
+	format_legal_move_list,
 	format_move_announcement,
-	format_online_move_catch_up,
 	format_online_result,
 	format_pgn_boundary,
 	format_square,
@@ -148,7 +147,7 @@ from ..presentation.announcements import (
 )
 from ..presentation.board_view import BoardViewDriver, apply_display_projection
 from ..presentation.command_feedback import describe_branch_choices
-from ..presentation.command_help import format_command_help
+from ..presentation.command_help import resolve_command_help
 from ..presentation.connection_status import (
 	plan_account_connection_announcement,
 	plan_game_connection_announcement,
@@ -165,19 +164,16 @@ from ..presentation.engine_feedback import (
 	EngineFeedbackPresenter,
 	describe_engine_error,
 	describe_feedback_error,
-	format_variation,
 	variation_by_rank,
 )
 from ..presentation.game_clock import project_clock_reading
 from ..presentation.game_controls import project_offline_game_controls
 from ..presentation.history_controls import project_history_controls
-from ..presentation.inspection import describe_inspection
+from ..presentation.inspection import inspect_position
 from ..presentation.move_confirmation import confirmed_move_record, describe_confirmation
 from ..presentation.move_speech import (
 	Verbosity,
 	describe_move,
-	format_history_move,
-	format_navigation_move,
 )
 from ..presentation.online_controls import project_challenge_controls, project_online_game_controls
 from ..presentation.position_subject import last_move_of_display
@@ -187,15 +183,20 @@ from ..presentation.speech import (
 	AnnouncementPriority,
 	FeedbackKind,
 	SpeechCoordinator,
-	SpeechEvent,
+	announce_speech_text,
 	feedback_level,
 	format_exploration_line,
 	format_exploration_request,
 	format_exploration_summary,
 	format_interaction_mode,
-	format_line_details,
 )
-from ..presentation.workspace_feedback import present_navigation_result
+from ..presentation.workspace_feedback import (
+	present_board_edge_feedback,
+	present_history_boundary,
+	present_history_step,
+	present_hypothetical_move_sound,
+	present_navigation_result,
+)
 from ..sessions.models import MoveRejected, PlayerKind, SessionStatus
 from ..sessions.offline import OfflineGameSession
 from ..ui.account_control_state import (
@@ -213,13 +214,14 @@ from .accessibility import NamedAccessible as _NamedAccessible
 from .activity_state import resolve_activity_page, shows_board, workspace_pages
 from .board_grid import BoardGrid
 from .command_field import CommandField
-from .command_result_presenter import present_command_result
+from .command_result_presenter import announce_user_query, present_command_result
 from .control_visibility import set_control_visibility
 from .engine_configuration_dialog import EngineConfigurationDialog
 from .engine_line_control_view import EngineLineControlView
 from .focus import focus_if_available, focus_is_within
-from .keyboard_adapter import key_gesture_from_event, wx_special_key_map
-from .line_document_view import present_move_document
+from .keyboard_adapter import is_unmodified_f1, key_gesture_from_event, wx_special_key_map
+from .line_document_view import present_move_document, present_text_document
+from .nvda_speech import current_speech_verbosity
 from .nvda_speech import deliver_speech_message as _deliver_speech_message
 from .settings_adapter import (
 	ENGINE_CONFIG_SECTION as _ENGINE_CONFIG_SECTION,
@@ -513,7 +515,7 @@ class ChessDialog(wx.Dialog):
 		board_layout.Add(wx.StaticText(board_container, label="Command input"), 0, wx.LEFT | wx.RIGHT | wx.TOP, 8)
 		self.command_input = wx.TextCtrl(board_container, style=wx.TE_PROCESS_ENTER)
 		self._command_field = CommandField(
-			self.command_input, self._execute_command, self.focus_selected_square, self._present_command_result,
+			self.command_input, self._execute_command_field, self.focus_selected_square, self._present_command_result,
 		)
 		board_layout.Add(self.command_input, 0, wx.ALL | wx.EXPAND, 8)
 		command_help_button = wx.Button(board_container, label="Command help")
@@ -597,11 +599,11 @@ class ChessDialog(wx.Dialog):
 			stop_analysis=self._stop_workspace_analysis,
 			leave_line_preview=self._return_from_line_preview,
 			format_line_summary=lambda line: format_exploration_line(
-				line, self._variation_root_fen, "standard"
+				line, self._variation_root_fen, current_speech_verbosity(self)
 			),
-			format_inspection=describe_inspection,
-			format_line_details=format_line_details,
-			format_branch_choices=describe_branch_choices,
+			format_inspection=inspect_position,
+			format_line_details=lambda line: self._engine_presenter.line_details(line, self._variation_root_fen),
+			format_branch_choices=lambda moves: describe_branch_choices(moves, current_speech_verbosity(self)),
 			fallback=self._execute_source_semantic_action,
 			position_reader=self._position_source,
 			move_submitter=self._position_source,
@@ -787,48 +789,48 @@ class ChessDialog(wx.Dialog):
 			self._suppress_auto_engine_speech = command.name in {"previous_move", "next_move"}
 			self._reset_ray_cycle()
 			self._render_all(focus_board=True)
-			if command.name == "previous_move" and index < len(moves):
-				move = moves[index]
-				self._announce(format_navigation_move(move, backward=True))
-			elif command.name == "next_move" and index > 0:
-				move = moves[index - 1]
-				self._announce(format_navigation_move(move, backward=False))
-			else:
-				self._announce("Starting position." if index == 0 else "Latest position in game history.")
-			if self._sound_feedback is not None:
-				feedback_move = (
+			if command.name in {"previous_move", "next_move"}:
+				backward = command.name == "previous_move"
+				crossed_move = (
 					moves[index]
-					if command.name == "previous_move" and index < len(moves)
+					if backward and index < len(moves)
 					else moves[index - 1]
-					if command.name == "next_move" and index > 0
+					if not backward and index > 0
 					else None
 				)
-				if feedback_move is not None:
-					self._sound_feedback.moves(
-						self._speech_session_id,
-						(feedback_move,),
-						origin=FeedbackOrigin.HISTORY,
-						move_ids=(f"pgn-history-navigation:{uuid4().hex}",),
+				if crossed_move is not None:
+					present_history_step(
+						crossed_move,
+						backward=backward,
+						workspace_id=self._speech_session_id,
+						verbosity=current_speech_verbosity(self),
+						announce=self._announce,
+						sound_feedback=self._sound_feedback,
 					)
+				else:
+					self._announce("Starting position." if index == 0 else "Latest position in game history.")
+			else:
+				self._announce("Starting position." if index == 0 else "Latest position in game history.")
 		elif isinstance(self._position_source, OnlineGamePositionSource):
 			self.controller.set_online_position(position.fen)
 			index = self._position_source.history_state.current_index
-			move = self._position_source.move_at(index)
+			backward = command.name == "previous_move"
+			move = (
+				self._position_source.move_at(index + 1 if backward else index)
+				if command.name in {"previous_move", "next_move"}
+				else self._position_source.move_at(index)
+			)
 			self._reset_ray_cycle()
 			self._render_all(focus_board=True)
-			if (
-				self._sound_feedback is not None
-				and move is not None
-				and command.name in {"previous_move", "next_move"}
-			):
-				self._sound_feedback.moves(
-					self._speech_session_id,
-					(move,),
-					origin=FeedbackOrigin.HISTORY,
-					move_ids=(f"online-history-navigation:{uuid4().hex}",),
-				)
 			if move is not None and command.name in {"previous_move", "next_move"}:
-				self._announce(format_navigation_move(move, backward=command.name == "previous_move"))
+				present_history_step(
+					move,
+					backward=backward,
+					workspace_id=self._speech_session_id,
+					verbosity=current_speech_verbosity(self),
+					announce=self._announce,
+					sound_feedback=self._sound_feedback,
+				)
 			elif command.name == "return_live":
 				self._announce("Returned to the latest confirmed online position.")
 			else:
@@ -1150,14 +1152,14 @@ class ChessDialog(wx.Dialog):
 		self._activate_square()
 
 	def _on_key(self, event: wx.KeyEvent) -> None:
+		if is_unmodified_f1(event, wx):
+			self._on_help(self._activity)
+			return
 		if self.FindFocus() is self.command_input:
 			self._command_field.on_key(event)
 			return
 		if isinstance(self.FindFocus(), wx.TextCtrl):
 			event.Skip()
-			return
-		if event.GetKeyCode() == wx.WXK_F1:
-			self._on_help(self._activity)
 			return
 		if event.GetKeyCode() == wx.WXK_ESCAPE and self.FindFocus() not in self.square_buttons.values():
 			if self._variation_navigator is not None:
@@ -1264,7 +1266,12 @@ class ChessDialog(wx.Dialog):
 		if self._display_square != previous:
 			self.focus_selected_square()
 		else:
-			self._announce(f"Board edge. {self._square_accessible_name(previous)}")
+			present_board_edge_feedback(
+				workspace_id=self._speech_session_id,
+				square_name=self._square_accessible_name(previous),
+				announce=self._announce,
+				sound_feedback=self._sound_feedback,
+			)
 
 	def _activate_square(self) -> None:
 		if self._variation_navigator is not None:
@@ -1382,13 +1389,13 @@ class ChessDialog(wx.Dialog):
 			finally:
 				dialog.Destroy()
 		result = self.workspace_session.dispatch(BoardCommand("move", move.uci()))
-		if result.accepted and result.move is not None and self._sound_feedback is not None:
-			self._sound_feedback.moves(
-				self._analysis_job_workspace_id,
-				(result.move,),
-				origin=FeedbackOrigin.HYPOTHETICAL,
-				move_ids=(f"branch:{branch.source_position_id}:{branch.current_node_id}",),
-			)
+		present_hypothetical_move_sound(
+			BoardCommand("move", move.uci()),
+			result,
+			workspace_id=self._speech_session_id,
+			sound_feedback=self._sound_feedback,
+			event_id=f"branch:{branch.source_position_id}:{branch.current_node_id}",
+		)
 		if result.message:
 			self._announce(result.message, category=AnnouncementCategory.USER_REQUESTED)
 
@@ -1419,7 +1426,7 @@ class ChessDialog(wx.Dialog):
 			move_origin=move_origin,
 			focus_board=focus_board,
 		)
-		self.view.update_summary(summary_announcement(board))
+		self.view.update_summary(summary_announcement(board, current_speech_verbosity(self)))
 		self._update_engine_line_controls()
 		self._update_history_controls()
 		self._update_engine_analysis_controls()
@@ -1470,7 +1477,7 @@ class ChessDialog(wx.Dialog):
 
 	def _render_move(self, move) -> None:
 		self.view.update_squares({square: self._square_accessible_name(square) for square in move.changed_squares})
-		self.view.update_summary(summary_announcement(self._display_board))
+		self.view.update_summary(summary_announcement(self._display_board, current_speech_verbosity(self)))
 
 	def _announce(
 		self,
@@ -1488,17 +1495,16 @@ class ChessDialog(wx.Dialog):
 			priority = kind_priority if priority is None else priority
 		category = AnnouncementCategory.GAME_EVENT if category is None else category
 		priority = AnnouncementPriority.NORMAL if priority is None else priority
-		self._speech.announce(
-			SpeechEvent(
-				text=text,
-				category=category,
-				priority=priority,
-				source="chess-workspace",
-				session_id=self._speech_session_id,
-				revision=revision,
-				event_id=event_id,
-			),
+		announce_speech_text(
+			self._speech,
+			text,
 			lambda message: _deliver_speech_message(message, priority),
+			source="chess-workspace",
+			category=category,
+			priority=priority,
+			session_id=self._speech_session_id,
+			revision=revision,
+			event_id=event_id,
 		)
 
 	def _announce_if_open(self, text: str) -> None:
@@ -1546,40 +1552,21 @@ class ChessDialog(wx.Dialog):
 	def _announce_last_move(self) -> None:
 		move = self._display_last_move()
 		self._announce(
-			format_move_announcement(move, self._display_board) if move else "No moves have been made.",
+			format_move_announcement(
+				move, self._display_board, verbosity=current_speech_verbosity(self),
+			) if move else "No moves have been made.",
 			kind=FeedbackKind.USER_QUERY,
 		)
 
 	def _announce_move(self, move) -> None:
-		self._announce(format_move_announcement(move, self.controller.board))
+		self._announce(format_move_announcement(move, self.controller.board, verbosity=current_speech_verbosity(self)))
 
 	def _announce_legal_moves(self, *, captures_only: bool = False) -> None:
-		if self._variation_navigator is not None:
-			moves = legal_variation_moves(
-				self._variation_navigator.board,
-				self._display_square,
-				captures_only=captures_only,
-			)
-			move_names = moves
-		elif self._analysis_branch is not None and self.controller.interaction_mode is InteractionMode.ANALYZE:
-			moves = legal_variation_moves(
-				self._analysis_branch.board,
-				self._display_square,
-				captures_only=captures_only,
-			)
-			move_names = moves
-		else:
-			moves = self.controller.legal_moves()
-			if captures_only:
-				moves = [move for move in moves if move.capture]
-			move_names = tuple(move.san for move in moves)
-		if not moves:
-			message = "No legal captures." if captures_only else f"No legal moves from {self._display_square}."
-		else:
-			label = "Legal captures" if captures_only else "Legal moves"
-			message = f"{label} from {self._display_square}: " + ", ".join(move_names)
 		self._announce(
-			message,
+			format_legal_move_list(
+				self._display_board, self._display_square,
+				captures_only=captures_only, verbosity=current_speech_verbosity(self),
+			),
 			kind=FeedbackKind.USER_QUERY,
 		)
 
@@ -1667,7 +1654,13 @@ class ChessDialog(wx.Dialog):
 		self._ray_indexes = {True: 0, False: 0}
 		self._ray_square = self._display_square
 
+	def _execute_command_field(self, command: BoardCommand) -> bool | CommandResult:
+		return ChessDialog._dispatch_command(self, command, present_here=False)
+
 	def _execute_command(self, command: BoardCommand) -> bool | CommandResult:
+		return ChessDialog._dispatch_command(self, command, present_here=True)
+
+	def _dispatch_command(self, command: BoardCommand, *, present_here: bool) -> bool | CommandResult:
 		kind = command.kind
 		if kind is CommandKind.BOARD:
 			if command.argument is not None:
@@ -1684,12 +1677,47 @@ class ChessDialog(wx.Dialog):
 			self._announce_rank_or_file(command.argument)
 			return True
 		elif kind is CommandKind.HELP:
-			self._announce(format_command_help(command.argument))
-			return True
-		return self._run_workspace_command(command) if kind is not None else False
+			report, hint = resolve_command_help(command.argument)
+			if report is not None:
+				return CommandResult(True, True, report=report)
+			return CommandResult(False, False, hint)
+		if kind is None:
+			return False
+		if present_here:
+			return self._run_workspace_command(command)
+		return ChessDialog._dispatch_workspace_command(self, command)
 
 	def _execute_semantic_action(self, name: str, argument: str | None = None) -> bool:
 		return self._run_workspace_command(BoardCommand(name, argument))
+
+	def _dispatch_workspace_command(
+		self,
+		command: BoardCommand,
+		*,
+		_line_ready: bool = False,
+	) -> bool | CommandResult:
+		if (
+			not _line_ready
+			and command.name == "analysis_select_line"
+			and self.analysis_modes.engine_line_viewer is None
+		):
+			return self._open_engine_line_rank(command.argument)
+		result = self.workspace_session.dispatch(command)
+		present_hypothetical_move_sound(
+			command,
+			result,
+			workspace_id=self._speech_session_id,
+			sound_feedback=self._sound_feedback,
+		)
+		presented = present_navigation_result(
+			command,
+			result,
+			workspace_id=self._speech_session_id,
+			announce=self._announce,
+			sound_feedback=self._sound_feedback,
+			verbosity=current_speech_verbosity(self),
+		)
+		return CommandResult(result.accepted, result.clear_input) if presented else result
 
 	def _run_workspace_command(self, command: BoardCommand, *, _line_ready: bool = False) -> bool:
 		if (
@@ -1699,29 +1727,51 @@ class ChessDialog(wx.Dialog):
 		):
 			return self._open_engine_line_rank(command.argument)
 		result = self.workspace_session.dispatch(command)
-		message = result.message or ""
-		now = monotonic()
-		last = getattr(self, "_last_command_presentation", None)
-		if message and last is not None and last[0] == message and now - last[1] < 0.2:
-			return result.accepted
-		self._last_command_presentation = (message, now)
+		present_hypothetical_move_sound(
+			command,
+			result,
+			workspace_id=self._speech_session_id,
+			sound_feedback=self._sound_feedback,
+		)
 		presented = present_navigation_result(
 			command,
 			result,
 			workspace_id=self._speech_session_id,
 			announce=self._announce,
 			sound_feedback=self._sound_feedback,
+			verbosity=current_speech_verbosity(self),
 		)
-		if not presented:
-			self._present_command_result(result)
+		if presented:
+			return result.accepted
+		message = result.message or ""
+		now = monotonic()
+		last = getattr(self, "_last_command_presentation", None)
+		if (
+			result.document is None
+			and result.report is None
+			and message
+			and last is not None
+			and last[0] == message
+			and now - last[1] < 0.2
+		):
+			return result.accepted
+		self._last_command_presentation = (message, now)
+		self._present_command_result(result)
 		return result.accepted
 
 	def _present_command_result(self, result: CommandResult) -> None:
-		"""Open a move list when the command produced one, otherwise speak its message."""
+		"""Open a move list or read-only text document when produced, otherwise speak its message."""
+		def speak(message: str) -> None:
+			announce_user_query(self._announce, message)
+
 		present_command_result(
 			result,
 			self._announce,
-			lambda document: present_move_document(document, self._announce),
+			lambda document: present_move_document(
+				document, speak, parent=self, verbosity=current_speech_verbosity(self),
+			),
+			lambda report: present_text_document(report, speak, parent=self),
+			verbosity=current_speech_verbosity(self),
 		)
 
 	def _line_history(self) -> LineHistory:
@@ -1734,9 +1784,9 @@ class ChessDialog(wx.Dialog):
 
 	def _execute_source_semantic_action(self, command: BoardCommand) -> bool | CommandResult:
 		name, argument = command.name, command.argument
-		if name == "previous_move":
+		if name in {"previous_move", "previous_board_move"}:
 			return self._navigate_pgn(forward=False)
-		if name == "next_move":
+		if name in {"next_move", "next_board_move"}:
 			return self._navigate_pgn(forward=True)
 		if name == "move":
 			return self._execute_source_move(command)
@@ -2143,13 +2193,22 @@ class ChessDialog(wx.Dialog):
 			if not result.variations or not result.variations[0].uci_moves:
 				self._announce("No best move is available from the current analysis.")
 				return
-			move_result = self.workspace_session.dispatch(
-				BoardCommand("analysis_engine_move", result.variations[0].uci_moves[0])
-			)
+			move_command = BoardCommand("analysis_engine_move", result.variations[0].uci_moves[0])
+			move_result = self.workspace_session.dispatch(move_command)
 			if not move_result.accepted:
 				self._announce(move_result.message or "Could not apply the engine move to the analysis branch.")
 				return
-			self._announce(f"{describe_move(move_result.move)}." if move_result.move is not None else "The engine move was added to the analysis branch.")
+			present_hypothetical_move_sound(
+				move_command,
+				move_result,
+				workspace_id=self._speech_session_id,
+				sound_feedback=self._sound_feedback,
+				event_id=f"branch:{branch.source_position_id}:{branch.current_node_id}",
+			)
+			self._announce(
+				f"{describe_move(move_result.move, current_speech_verbosity(self))}."
+				if move_result.move is not None else "The engine move was added to the analysis branch."
+			)
 			return
 		if action == "evaluation":
 			self._announce(
@@ -2463,7 +2522,9 @@ class ChessDialog(wx.Dialog):
 					move = announcement_board.push_uci(uci)
 					if index >= common:
 						confirmed_records.append(move)
-						self._announce(format_move_announcement(move, announcement_board))
+						self._announce(
+							format_move_announcement(move, announcement_board, verbosity=current_speech_verbosity(self))
+						)
 				if self._sound_feedback is not None and confirmed_records:
 					for offset, record in enumerate(confirmed_records):
 						move_index = common + offset
@@ -2476,7 +2537,12 @@ class ChessDialog(wx.Dialog):
 								if player.kind is PlayerKind.ENGINE
 								else FeedbackOrigin.OFFLINE
 							),
-							move_ids=(f"{snapshot.session_id}:ply:{move_index + 1}:{moves[move_index]}",),
+							move_ids=(
+								(
+									f"{snapshot.session_id}:rev:{snapshot.position_revision}:"
+									f"ply:{move_index + 1}:{moves[move_index]}"
+								),
+							),
 						)
 			self._last_announced_moves = moves
 			self._dirty = True
@@ -2503,7 +2569,7 @@ class ChessDialog(wx.Dialog):
 						snapshot.result.winner,
 						human_color,
 					),
-					event_id=f"result:{snapshot.session_id}:{snapshot.result.result}",
+					event_id=f"result:{snapshot.session_id}:rev:{snapshot.position_revision}:{snapshot.result.result}",
 				)
 			self._announce(format_game_status(
 				side_to_move=snapshot.turn,
@@ -2572,7 +2638,9 @@ class ChessDialog(wx.Dialog):
 		move = snapshot.move_history[-1] if snapshot.move_history else None
 		self.game_controller.perform_action("undo")
 		if move is not None:
-			self._announce(format_move_announcement(move, self.session.snapshot.to_board_state(), action="undone"))
+			self._announce(format_move_announcement(
+				move, self.session.snapshot.to_board_state(), action="undone", verbosity=current_speech_verbosity(self),
+			))
 
 	def _resign_game(self) -> None:
 		if self.session.settings.analysis_only:
@@ -3068,28 +3136,31 @@ class ChessDialog(wx.Dialog):
 		move = self.controller.next_move() if forward else self.controller.previous_move()
 		if move is None:
 			if self.controller.has_online_history:
-				self._announce(
-					"At the end of online game history." if forward else "At the start of online game history.",
-
-				)
-				return False
-			if self.controller.mode in (AppMode.OFFLINE_BOARD, AppMode.ANALYSIS):
+				message = "At the end of online game history." if forward else "At the start of online game history."
+			elif self.controller.mode in (AppMode.OFFLINE_BOARD, AppMode.ANALYSIS):
 				self._announce("This game has no review history. Use Undo to take back a move.")
 				return False
-			self._announce(format_pgn_boundary(forward=forward, has_pgn=self.controller.mode is AppMode.PGN_REVIEW))
+			else:
+				message = format_pgn_boundary(forward=forward, has_pgn=self.controller.mode is AppMode.PGN_REVIEW)
+			present_history_boundary(
+				message,
+				workspace_id=self._speech_session_id,
+				announce=self._announce,
+				sound_feedback=self._sound_feedback,
+			)
 			return False
 		self._suppress_auto_engine_speech = True
 		self._reset_ray_cycle()
 		self._render_move(move)
 		self.focus_selected_square()
-		if self._sound_feedback is not None:
-			self._sound_feedback.moves(
-				self._speech_session_id,
-				(move,),
-				origin=FeedbackOrigin.HISTORY,
-				move_ids=(f"manual-history:{uuid4().hex}",),
-			)
-		self._announce(format_history_move(move))
+		present_history_step(
+			move,
+			backward=not forward,
+			workspace_id=self._speech_session_id,
+			verbosity=current_speech_verbosity(self),
+			announce=self._announce,
+			sound_feedback=self._sound_feedback,
+		)
 		return True
 
 	def _build_engine_controls(self, parent: wx.Window, layout: wx.BoxSizer) -> None:
@@ -3137,12 +3208,6 @@ class ChessDialog(wx.Dialog):
 			name_field(control, label)
 			setattr(self, attribute, control)
 			settings_row.Add(control, 0)
-		verbosity_label = "Analysis speech verbosity"
-		settings_row.Add(wx.StaticText(box, label=verbosity_label), 0, wx.ALIGN_CENTER_VERTICAL)
-		self.engine_verbosity = wx.Choice(box, choices=["Minimal", "Standard", "Detailed"], name=verbosity_label)
-		name_field(self.engine_verbosity, verbosity_label)
-		self.engine_verbosity.SetSelection({"minimal": 0, "standard": 1, "detailed": 2}.get(settings["verbosity"], 1))
-		settings_row.Add(self.engine_verbosity, 0)
 		announce_label = "Automatic engine announcements"
 		settings_row.Add(wx.StaticText(box, label=announce_label), 0, wx.ALIGN_CENTER_VERTICAL)
 		self.engine_announcement_mode = wx.Choice(
@@ -3290,6 +3355,25 @@ class ChessDialog(wx.Dialog):
 		edit_engine.Bind(wx.EVT_BUTTON, lambda _event: self._open_engine_settings())
 		engine_section.Add(edit_engine, 0, wx.ALL, 5)
 		layout.Add(engine_section, 0, wx.ALL | wx.EXPAND, 8)
+
+		speech_section = wx.StaticBoxSizer(wx.VERTICAL, parent, label="Speech")
+		speech_box = speech_section.GetStaticBox()
+		verbosity_label = "Speech verbosity"
+		speech_section.Add(wx.StaticText(speech_box, label=verbosity_label), 0, wx.LEFT | wx.RIGHT | wx.TOP, 5)
+		self.speech_verbosity = wx.Choice(
+			speech_box,
+			choices=["Beginner", "Intermediate", "Advanced"],
+			name=verbosity_label,
+		)
+		self.speech_verbosity.SetName(verbosity_label)
+		self.speech_verbosity.SetSelection(
+			{"beginner": 0, "intermediate": 1, "advanced": 2}.get(
+				self.engine_settings.current().options.verbosity, 1
+			)
+		)
+		self.speech_verbosity.Bind(wx.EVT_CHOICE, self._on_speech_verbosity_changed)
+		speech_section.Add(self.speech_verbosity, 0, wx.ALL, 5)
+		layout.Add(speech_section, 0, wx.ALL | wx.EXPAND, 8)
 
 		if self._sound_preferences is not None:
 			sound_section = wx.StaticBoxSizer(wx.VERTICAL, parent, label="Chess sounds")
@@ -3457,9 +3541,10 @@ class ChessDialog(wx.Dialog):
 		self.engine_pv_length.SetValue(opts.pv_length)
 		self.engine_exploration_stage.SetValue(round(budgets.per_stage_seconds))
 		self.engine_exploration_overall.SetValue(round(budgets.overall_seconds))
-		self.engine_verbosity.SetSelection(
-			{"minimal": 0, "standard": 1, "detailed": 2}.get(opts.verbosity, 1)
-		)
+		if hasattr(self, "speech_verbosity"):
+			self.speech_verbosity.SetSelection(
+				{"beginner": 0, "intermediate": 1, "advanced": 2}.get(opts.verbosity, 1)
+			)
 		self.engine_prefetch.SetValue(opts.prefetch)
 		_apply_announcement_policy(self, snapshot.announcements)
 
@@ -4790,18 +4875,9 @@ class ChessDialog(wx.Dialog):
 				previous_moves=previous.moves,
 				current_moves=current.moves,
 				player_color=current.player_color,
+				verbosity=current_speech_verbosity(self),
 			)
 			for move in moves:
-				if len(moves) > 1:
-					self._announce(
-						format_online_move_catch_up(len(moves)),
-						event_id=(
-							f"online-catch-up:{current.game_id}:"
-							f"ply:{len(previous.moves) + 1}-{len(current.moves)}"
-						),
-						revision=current.revision,
-					)
-					break
 				self._announce(
 					f"Opponent moved: {move.text}.",
 					event_id=move.event_id,
@@ -4964,7 +5040,7 @@ class ChessDialog(wx.Dialog):
 		)
 		if record is None:
 			return "Your move was confirmed by Lichess."
-		return describe_confirmation(record)
+		return describe_confirmation(record, current_speech_verbosity(self))
 
 	def _start_online_worker(self, target: Callable[[], None], name: str) -> bool:
 		if self._online_closed:
@@ -5294,7 +5370,7 @@ class ChessDialog(wx.Dialog):
 
 	def _engine_options_from_controls(self) -> EngineOptions:
 		depth_limit = self.engine_depth.GetValue() or None
-		verbosity = self._current_engine_verbosity().value
+		verbosity = current_speech_verbosity(self).value
 		opts = EngineOptions(
 			path=self.engine_path.GetValue().strip() or None,
 			threads=self.engine_threads.GetValue(),
@@ -5358,19 +5434,20 @@ class ChessDialog(wx.Dialog):
 		)
 
 	def _current_engine_verbosity(self) -> Verbosity:
-		try:
-			selection = self.engine_verbosity.GetSelection()
-			if 0 <= selection <= 2:
-				return Verbosity(("minimal", "standard", "detailed")[selection])
-		except (RuntimeError, AttributeError):
-			pass
-		return Verbosity.STANDARD
+		return current_speech_verbosity(self)
+
+	def _on_speech_verbosity_changed(self, _event: wx.CommandEvent | None = None) -> None:
+		selection = self.speech_verbosity.GetSelection()
+		if 0 <= selection <= 2:
+			self.engine_settings.set_verbosity(("beginner", "intermediate", "advanced")[selection])
 
 	def _analysis_job_source_identity(self) -> str:
 		return self.workspace_session.snapshot().source_position.source_id.source_id
 
 	def _publish_engine_settings(self, snapshot: EngineSettingsSnapshot) -> None:
-		self.engine_settings.save(snapshot)
+		self.engine_settings.save(replace(
+			snapshot, options=replace(snapshot.options, verbosity=current_speech_verbosity(self).value),
+		))
 		if not snapshot.options.prefetch:
 			self.engine_exploration.cancel_prefetch()
 
@@ -5437,7 +5514,9 @@ class ChessDialog(wx.Dialog):
 		self._announce(f"Engine analysis status: {status}.")
 
 	def _read_command_help(self) -> None:
-		self._announce(format_command_help(None), kind=FeedbackKind.USER_QUERY)
+		report, _hint = resolve_command_help(None)
+		if report is not None:
+			present_text_document(report, self._announce, parent=self)
 
 	def _current_engine_result(
 		self,
@@ -5641,7 +5720,9 @@ class ChessDialog(wx.Dialog):
 				self._announce("It is the engine's turn.")
 				return
 			self.workspace_session.submit_real_move(uci)
-			self._announce(f"Submitted {describe_move(describe_uci_line(result.fen, (uci,))[0])}.")
+			self._announce(
+				f"Submitted {describe_move(describe_uci_line(result.fen, (uci,))[0], current_speech_verbosity(self))}."
+			)
 		except (PolicyError, ValueError):
 			self._announce("Playing the best move is unavailable in this position.")
 
@@ -5651,7 +5732,7 @@ class ChessDialog(wx.Dialog):
 		self._update_engine_analysis_controls()
 		if result.status is AnalysisStatus.PROVISIONAL:
 			if result.variations:
-				self.engine_status.SetLabel(f"Preliminary result: {format_variation(result.variations[0], result.fen, verbosity='minimal')}")
+				self.engine_status.SetLabel(f"Preliminary result: {self._engine_presenter.variation(result.variations[0], result.fen)}")
 			return
 		self.engine_status.SetLabel(result.status.value.replace("_", " ").capitalize())
 		if result.status is AnalysisStatus.ERROR:
@@ -5717,7 +5798,7 @@ class ChessDialog(wx.Dialog):
 				base_node_id=self._analysis_branch.current_node_id if branch_result else None,
 			)
 			self._show_engine_line(viewer)
-			self._announce(format_variation(variation, result.fen, verbosity="detailed"))
+			self._announce(self._engine_presenter.line_details(variation, result.fen))
 		except StaleVariationError:
 			self._announce("This engine variation is no longer available.")
 		except ValueError:
@@ -5725,29 +5806,10 @@ class ChessDialog(wx.Dialog):
 			self._announce("Unable to open this engine variation.")
 
 	def _step_variation_forward(self) -> None:
-		self._step_variation_sound("analysis_next_line")
+		self._execute_semantic_action("analysis_next_line")
 
 	def _step_variation_backward(self) -> None:
-		self._step_variation_sound("analysis_prev_line")
-
-	def _step_variation_sound(self, command: str) -> None:
-		viewer = self._variation_navigator
-		previous_ply = viewer.current_ply if viewer is not None else None
-		self._run_workspace_command(BoardCommand(command))
-		if (
-			self._sound_feedback is None
-			or viewer is None
-			or viewer.current_ply == previous_ply
-		):
-			return
-		move = viewer.current_move()
-		if move is not None:
-			self._sound_feedback.moves(
-				self._analysis_job_workspace_id,
-				(move,),
-				origin=FeedbackOrigin.VARIATION,
-				move_ids=(f"variation-navigation:{uuid4().hex}",),
-			)
+		self._execute_semantic_action("analysis_prev_line")
 
 	def _return_from_line_preview(self) -> bool:
 		viewer = self._variation_navigator

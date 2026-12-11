@@ -117,7 +117,7 @@ def test_headless_harness_records_production_engine_speech_and_sound_effects() -
 		)
 		assert announcement is not None
 		harness.announce(announcement.text)
-		assert harness.speech_events == ["Black played e5."]
+		assert harness.speech_events == ["Black pawn e5."]
 
 		assert harness.sound_feedback.moves(
 			harness.workspace_id,

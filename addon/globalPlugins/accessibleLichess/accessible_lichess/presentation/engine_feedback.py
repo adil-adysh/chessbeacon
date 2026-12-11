@@ -23,7 +23,7 @@ from ..engine.models import (
 )
 from ..engine.settings import prefetch_block_reason
 from ..policies.capabilities import PolicyError
-from .move_speech import Verbosity, describe_move, describe_san
+from .move_speech import Verbosity, describe_move, describe_san, verbosity_from_setting
 
 __all__ = [
 	"EngineFeedbackPresenter",
@@ -164,24 +164,26 @@ def _line_descriptions(
 
 def format_evaluation(variation: Variation, *, explicit: bool = False, verbosity: Verbosity = Verbosity.STANDARD) -> str:
 	"""One sentence describing an evaluation, with no engine jargon by default."""
-	return _score_sentence(variation.score_cp, variation.mate, explicit=explicit, verbosity=Verbosity(verbosity))
+	return _score_sentence(variation.score_cp, variation.mate, explicit=explicit, verbosity=verbosity_from_setting(verbosity))
 
 
 def format_variation(
 	variation: Variation,
 	root_fen: str | None = None,
 	verbosity: Verbosity = Verbosity.STANDARD,
+	*,
+	full_line: bool = False,
 ) -> str:
 	"""Describe one candidate line: choice, first move, evaluation and suggested continuation."""
-	verbosity = Verbosity(verbosity)
+	verbosity = verbosity_from_setting(verbosity)
 	evaluation = format_evaluation(variation, verbosity=verbosity)
-	descriptions = _line_descriptions(variation, root_fen, Verbosity.MINIMAL if verbosity is Verbosity.MINIMAL else Verbosity.STANDARD)
+	descriptions = _line_descriptions(variation, root_fen, verbosity)
 	if not descriptions:
 		return f"{_choice(variation.rank)}: no move is available. {evaluation}"
-	if verbosity is Verbosity.MINIMAL:
+	if verbosity is Verbosity.ADVANCED and not full_line:
 		return f"{descriptions[0]}, {evaluation}"
 	text = f"{_choice(variation.rank)}: {descriptions[0]}. {evaluation}"
-	if verbosity is Verbosity.DETAILED:
+	if full_line or verbosity is Verbosity.BEGINNER:
 		text += f" Suggested line: {'. '.join(descriptions)}."
 		if variation.depth is not None:
 			text += f" Depth {variation.depth}."
@@ -208,10 +210,10 @@ def describe_exploration_line(
 	root_fen: str | None = None,
 	verbosity: Verbosity = Verbosity.STANDARD,
 ) -> str:
-	verbosity = Verbosity(verbosity)
+	verbosity = verbosity_from_setting(verbosity)
 	if isinstance(line, Variation):
 		return format_variation(line, root_fen, verbosity)
-	descriptions = _line_descriptions(line, root_fen, Verbosity.MINIMAL if verbosity is Verbosity.MINIMAL else Verbosity.STANDARD)
+	descriptions = _line_descriptions(line, root_fen, verbosity)
 	evaluation = _exploration_evaluation(line)
 	if not descriptions:
 		return f"{_choice(line.rank)}: no move is available. {evaluation}"
@@ -280,12 +282,13 @@ def describe_exploration_summary(result: ExplorationResult) -> str:
 def describe_line_details(
 	line: ExplorationLineResult | Variation,
 	root_fen: str | None = None,
+	verbosity: Verbosity = Verbosity.INTERMEDIATE,
 ) -> str:
 	"""Advanced details, shown only when the user asks for them."""
 	if isinstance(line, Variation):
-		return format_variation(line, root_fen, Verbosity.DETAILED)
+		return format_variation(line, root_fen, verbosity, full_line=True)
 	decisions = {decision.ply: decision for decision in line.decisions}
-	descriptions = _line_descriptions(line, root_fen, Verbosity.STANDARD)
+	descriptions = _line_descriptions(line, root_fen, verbosity)
 	parts: list[str] = []
 	for ply, description in enumerate(descriptions, start=1):
 		decision = decisions.get(ply)
@@ -297,7 +300,7 @@ def describe_line_details(
 		depth = f" Depth {decision.variation.depth}." if decision.variation.depth is not None else ""
 		choice = f" {_choice(decision.variation.rank)} after the previous move."
 		parts.append(f"Move {ply} of this line: {description}.{choice} {provenance} {score}{depth}")
-	parts.append(f"End of the suggested line. {describe_exploration_line(line, root_fen)}")
+	parts.append(f"End of the suggested line. {describe_exploration_line(line, root_fen, verbosity)}")
 	return " ".join(parts)
 
 
@@ -378,7 +381,7 @@ class EngineFeedbackPresenter:
 		self._verbosity = verbosity or (lambda: Verbosity.STANDARD)
 
 	def _current(self) -> Verbosity:
-		return Verbosity(self._verbosity())
+		return verbosity_from_setting(self._verbosity())
 
 	def evaluation(self, variation: Variation, *, explicit: bool = False) -> str:
 		return format_evaluation(variation, explicit=explicit, verbosity=self._current())
@@ -391,15 +394,15 @@ class EngineFeedbackPresenter:
 
 	def best_move_only(self, variation: Variation, root_fen: str | None = None) -> str:
 		"""Name the first choice alone, for the shortest announcement mode."""
-		descriptions = _line_descriptions(variation, root_fen, Verbosity.MINIMAL)
+		descriptions = _line_descriptions(variation, root_fen, self._current())
 		if not descriptions:
 			return "No best move is available for this position."
 		return f"Best move: {_sentence(descriptions[0])}"
 
 	def evaluation_summary(self, variation: Variation, root_fen: str | None = None) -> str:
 		"""First choice plus its evaluation, without the suggested continuation."""
-		descriptions = _line_descriptions(variation, root_fen, Verbosity.MINIMAL)
-		evaluation = format_evaluation(variation, explicit=True, verbosity=Verbosity.STANDARD)
+		descriptions = _line_descriptions(variation, root_fen, self._current())
+		evaluation = format_evaluation(variation, explicit=True, verbosity=self._current())
 		if not descriptions:
 			return f"No best move is available for this position. {evaluation}"
 		return f"Best move: {_sentence(descriptions[0])} {evaluation}"
@@ -426,7 +429,7 @@ class EngineFeedbackPresenter:
 		return describe_exploration_summary(result)
 
 	def line_details(self, line: ExplorationLineResult | Variation, root_fen: str | None = None) -> str:
-		return describe_line_details(line, root_fen)
+		return describe_line_details(line, root_fen, self._current())
 
 	def settings_summary(
 		self,

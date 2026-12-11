@@ -48,13 +48,14 @@ from .accessible_lichess.presentation.speech import (
 	AnnouncementCategory,
 	AnnouncementPriority,
 	SpeechCoordinator,
-	SpeechEvent,
+	announce_speech_text,
 )
 from .accessible_lichess.sessions.broadcast_round import BroadcastRoundSession
 from .accessible_lichess.ui.account_control_state import account_control_state_from_snapshot
 from .accessible_lichess.ui.account_dialog import LichessAccountDialog
 from .accessible_lichess.ui.broadcast_dialog import OfficialBroadcastsDialog
 from .accessible_lichess.ui.engine_manager_dialog import EngineManagerDialog
+from .accessible_lichess.ui.line_document_view import present_text_document
 from .accessible_lichess.ui.main_menu import MainMenuDialog
 from .accessible_lichess.ui.main_thread_watchdog import MainThreadWatchdog
 from .accessible_lichess.ui.my_games_dialog import MyGamesDialog
@@ -64,7 +65,7 @@ from .accessible_lichess.ui.navigation import (
 	ContinueSource,
 	NavigationModel,
 	OngoingGameSummary,
-	context_help_text,
+	context_help_report,
 	continue_game_choices,
 )
 from .accessible_lichess.ui.nvda_speech import deliver_speech_message as _deliver_speech_message
@@ -279,7 +280,9 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		self._my_games_window: MyGamesDialog | None = None
 		self._account_window: LichessAccountDialog | None = None
 		self._navigation = NavigationModel()
-		self._speech = SpeechCoordinator()
+		self._speech = SpeechCoordinator(
+			verbosity=lambda: self._shared_engine_settings().verbosity,
+		)
 		self._sound_preferences = create_sound_preferences_store()
 		self._sound_sink = NVDAWaveSoundSink(
 			Path(__file__).parent / "sounds" / "chessbeacon",
@@ -983,20 +986,41 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		except Exception:  # closing a half-built window must not raise
 			log.warning("Could not destroy a workspace that failed to open", exc_info=True)
 
+	def _help_parent(self, activity: Activity):
+		if activity is Activity.MAIN_MENU:
+			return self._menu
+		preferred = (
+			self._offline_dialog
+			if activity in {Activity.OFFLINE, Activity.SETTINGS}
+			else self._review_dialog
+			if activity is Activity.REVIEW_ANALYZE
+			else self._dialog
+		)
+		for dialog in (preferred, self._offline_dialog, self._review_dialog, self._dialog):
+			if dialog is not None and dialog.IsShown():
+				return dialog
+		return self._menu
+
 	def _show_context_help(self, activity: Activity) -> None:
-		wx.MessageBox(context_help_text(activity), "ChessBeacon Help", wx.OK | wx.ICON_INFORMATION, self._menu)
-		if self._menu is not None and self._menu.IsShown():
+		parent = self._help_parent(activity)
+		prior_focus = wx.Window.FindFocus()
+		present_text_document(context_help_report(activity), self._announce_application, parent=parent)
+		if (
+			activity is Activity.MAIN_MENU
+			and self._menu is not None
+			and self._menu.IsShown()
+			and prior_focus is None
+		):
 			wx.CallAfter(self._menu.focus)
 
 	def _announce_application(self, text: str) -> None:
-		self._speech.announce(
-			SpeechEvent(
-				text,
-				AnnouncementCategory.APPLICATION_STATE,
-				AnnouncementPriority.NORMAL,
-				"application",
-			),
+		announce_speech_text(
+			self._speech,
+			text,
 			lambda message: _deliver_speech_message(message, AnnouncementPriority.NORMAL),
+			source="application",
+			category=AnnouncementCategory.APPLICATION_STATE,
+			priority=AnnouncementPriority.NORMAL,
 		)
 
 	def _continue_game(self) -> None:

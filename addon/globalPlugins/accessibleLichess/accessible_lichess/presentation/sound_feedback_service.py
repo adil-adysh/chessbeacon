@@ -1,10 +1,15 @@
 from __future__ import annotations
 
 from ..application.sound_coordinator import SoundCoordinator
-from ..application.sound_events import FeedbackOrigin, SoundCue, SoundEvent
+from ..application.sound_events import (
+	FeedbackOrigin,
+	NavigationDirection,
+	SoundCue,
+	SoundEvent,
+)
 from ..application.sound_preferences import SoundPreferencesStore
 from ..chess_core.board import MoveRecord
-from .sound_feedback import MoveFeedbackContext, plan_move_sounds
+from .sound_feedback import MoveFeedbackContext, plan_boundary_sound, plan_move_sounds
 
 
 class SoundFeedbackService:
@@ -22,10 +27,15 @@ class SoundFeedbackService:
 		origin: FeedbackOrigin,
 		confirmed: bool = True,
 		pinned: bool = False,
+		direction: NavigationDirection | None = None,
 		move_ids: tuple[str, ...] | None = None,
 	) -> int:
 		preferences = self._preferences.current()
-		cues = plan_move_sounds(moves, MoveFeedbackContext(origin, confirmed, pinned), preferences)
+		cues = plan_move_sounds(
+			moves,
+			MoveFeedbackContext(origin, confirmed, pinned, direction=direction),
+			preferences,
+		)
 		identities = move_ids or tuple(str(index) for index in range(len(moves)))
 		if len(identities) != len(moves):
 			raise ValueError("Move identity count must match move count")
@@ -34,9 +44,26 @@ class SoundFeedbackService:
 			identities = identities[-1:]
 		played = 0
 		for identity, cue in zip(identities, cues):
-			event = SoundEvent(f"{identity}:{cue.value}", workspace_id, cue)
+			event = SoundEvent(
+				f"{identity}:{cue.value}", workspace_id, cue, fallback_to_bundled=direction is not None,
+			)
 			played += self._coordinator.emit(event, preferences)
 		return played
+
+	def boundary(
+		self,
+		workspace_id: str,
+		*,
+		origin: FeedbackOrigin = FeedbackOrigin.ALERT,
+		event_id: str,
+	) -> bool:
+		preferences = self._preferences.current()
+		cue = plan_boundary_sound(origin, preferences)
+		if cue is None:
+			return False
+		return self._coordinator.emit(
+			SoundEvent(event_id, workspace_id, cue, fallback_to_bundled=True), preferences
+		)
 
 	def cue(self, workspace_id: str, cue: SoundCue, *, event_id: str) -> bool:
 		preferences = self._preferences.current()

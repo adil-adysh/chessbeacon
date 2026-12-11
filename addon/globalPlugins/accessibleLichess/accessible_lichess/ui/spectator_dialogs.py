@@ -30,7 +30,9 @@ from ..application.position_sources import (
 	OfficialBroadcastPositionSource,
 	SpectatorPositionSource,
 )
-from ..application.sound_events import FeedbackOrigin, SoundCue
+from ..application.sound_events import (
+	spectator_result_cue,
+)
 from ..application.workspace import (
 	DisplayPosition,
 	PositionRef,
@@ -60,7 +62,7 @@ from ..engine.models import (
 from ..engine.selection import EngineSelectionService
 from ..engine.service import EngineService
 from ..engine.settings import EngineSettingsStore, resolve_candidate_search
-from ..engine.variation import VariationNavigator, legal_variation_moves
+from ..engine.variation import VariationNavigator
 from ..lichess.broadcasts import (
 	BroadcastGame,
 	broadcast_game_snapshot,
@@ -87,6 +89,7 @@ from ..policies.capabilities import Capability, GameContext, PolicyAction, Polic
 from ..policies.service import PolicyRequest
 from ..presentation.announcements import (
 	format_coordinate_move,
+	format_legal_move_list,
 	format_move_announcement,
 	format_online_result,
 	format_square,
@@ -94,7 +97,7 @@ from ..presentation.announcements import (
 )
 from ..presentation.board_view import BoardViewDriver, apply_display_projection
 from ..presentation.command_feedback import describe_branch_choices
-from ..presentation.command_help import format_command_help
+from ..presentation.command_help import resolve_command_help
 from ..presentation.connection_status import (
 	plan_pgn_export_message,
 	plan_spectator_connection_announcement,
@@ -114,9 +117,8 @@ from ..presentation.engine_feedback import (
 )
 from ..presentation.game_clock import format_time_control, project_clock_reading
 from ..presentation.history_controls import project_history_controls
-from ..presentation.inspection import describe_inspection
+from ..presentation.inspection import inspect_position
 from ..presentation.move_speech import (
-	Verbosity,
 	describe_move,
 	format_history_move,
 	format_navigation_move,
@@ -129,11 +131,17 @@ from ..presentation.speech import (
 	AnnouncementPriority,
 	FeedbackKind,
 	SpeechCoordinator,
-	SpeechEvent,
+	announce_speech_text,
 	feedback_level,
 	format_interaction_mode,
 )
-from ..presentation.workspace_feedback import present_navigation_result
+from ..presentation.workspace_feedback import (
+	present_board_edge_feedback,
+	present_history_boundary,
+	present_history_step,
+	present_hypothetical_move_sound,
+	present_navigation_result,
+)
 from ..sessions.broadcast_round import BroadcastRoundSession, BroadcastRoundSnapshot
 from ..sessions.spectator import (
 	SpectatorAnalysisPositionSource,
@@ -147,12 +155,14 @@ from ..ui.dialog_lifecycle import dismiss_dialog
 from ..ui.spectator_view_state import SpectatorBoardViewState, TournamentGameListState
 from .board_grid import BoardGrid
 from .command_field import CommandField
-from .command_result_presenter import present_command_result
+from .command_result_presenter import announce_user_query, present_command_result
 from .control_visibility import set_control_visibility
 from .engine_line_control_view import EngineLineControlView
 from .focus import focus_if_available, focus_is_within
-from .keyboard_adapter import key_gesture_from_event, wx_special_key_map
-from .line_document_view import present_move_document
+from .keyboard_adapter import is_unmodified_f1, key_gesture_from_event, wx_special_key_map
+from .line_document_view import present_move_document, present_text_document
+from .navigation import Activity, broadcast_watcher_help_report, context_help_report
+from .nvda_speech import current_speech_verbosity
 from .nvda_speech import deliver_speech_message as _deliver_speech_message
 
 log = logHandler.log
@@ -171,16 +181,15 @@ def _announce_browser_status(
 	session_id: str | None = None,
 ) -> None:
 	event_id = hashlib.sha256(f"{source}\0{text}".encode()).hexdigest()[:24]
-	speech.announce(
-		SpeechEvent(
-			text,
-			AnnouncementCategory.APPLICATION_STATE,
-			AnnouncementPriority.NORMAL,
-			source,
-			session_id=session_id,
-			event_id=event_id,
-		),
+	announce_speech_text(
+		speech,
+		text,
 		lambda message: _deliver_speech_message(message, AnnouncementPriority.NORMAL),
+		source=source,
+		category=AnnouncementCategory.APPLICATION_STATE,
+		priority=AnnouncementPriority.NORMAL,
+		session_id=session_id,
+		event_id=event_id,
 	)
 
 
@@ -589,6 +598,14 @@ class WatchLiveDialog(_EngineOptionsSource, wx.Dialog):
 				self._refresh_games()
 			elif self.FindFocus() is self.game_list:
 				self._watch_selected_game()
+		elif is_unmodified_f1(event, wx):
+			present_text_document(
+				context_help_report(Activity.WATCH_LIVE),
+				lambda text: _announce_browser_status(
+					self._speech, text, source="watch-live", session_id=self._speech_session_id
+				),
+				parent=self,
+			)
 		elif event.GetKeyCode() == wx.WXK_ESCAPE:
 			self._dismiss()
 		else:
@@ -662,7 +679,7 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 		self._engine_settings = engine_settings
 		self._engine_selection = engine_selection
 		self._engine_presenter = EngineFeedbackPresenter(
-			lambda: Verbosity(self._current_engine_options().verbosity),
+			lambda: current_speech_verbosity(self),
 		)
 		self._engine_announcements = EngineAnnouncementPlanner()
 		# Set while a search asks for more candidate lines than the saved MultiPV.
@@ -795,9 +812,10 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 		self._square_accessibility = board_grid.accessibility
 		self._board_grid_view = board_grid
 		board_layout.Add(self.board_panel, 1, wx.ALL | wx.EXPAND, 5)
+		board_layout.Add(wx.StaticText(board_panel, label="Command input"), 0, wx.LEFT | wx.RIGHT | wx.TOP, 5)
 		self.command_input = wx.TextCtrl(board_panel, style=wx.TE_PROCESS_ENTER)
 		self._command_field = CommandField(
-			self.command_input, self._execute_command, lambda: self._focus_square(self._focused_square),
+			self.command_input, self._execute_command_field, lambda: self._focus_square(self._focused_square),
 			self._present_command_result,
 		)
 		board_layout.Add(self.command_input, 0, wx.ALL | wx.EXPAND, 5)
@@ -990,9 +1008,9 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 			stop_analysis=self._stop_workspace_analysis,
 			leave_line_preview=self._return_from_line_preview,
 			format_line_summary=self._describe_line_summary,
-			format_inspection=describe_inspection,
+			format_inspection=inspect_position,
 			format_line_details=self._describe_line_details,
-			format_branch_choices=describe_branch_choices,
+			format_branch_choices=lambda moves: describe_branch_choices(moves, current_speech_verbosity(self)),
 			fallback=self._execute_source_semantic_action,
 			policy_revision=lambda: self.analysis_source.policy_service.revision,
 			diagnostic_sink=self.analysis_job_manager.diagnostic_sink,
@@ -1229,11 +1247,16 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 			self._update_game_info(snapshot)
 			self._update_history_controls()
 		self.status_info.SetLabel("Validated live broadcast PGN history is available through the latest update.")
-		if snapshot.status not in (None, "started", "created") and self._sound_feedback is not None:
+		if (
+			previous is not None
+			and previous.status in (None, "started", "created")
+			and snapshot.status not in (None, "started", "created")
+			and self._sound_feedback is not None
+		):
 			self._sound_feedback.cue(
 				self._speech_session_id,
-				SoundCue.GAME_COMPLETED,
-				event_id=f"result:{game.game_id}:{snapshot.status}:{snapshot.winner}",
+				spectator_result_cue(snapshot.status, snapshot.winner, result=game.result),
+				event_id=f"result:{game.game_id}:{game.result}:{snapshot.status}:{snapshot.winner}",
 			)
 		if previous is None:
 			self._announce(
@@ -1357,6 +1380,8 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 				self._ensure_position_source()
 				latest = accepted_batch[-1]
 				self._last_snapshot = latest
+				if latest.status in (None, "started", "created"):
+					self._saw_live_spectator_active = True
 		if batch:
 			feedback_view = self._live_feedback_view(was_displaying_live)
 			updates = _public_spectator_move_updates(previous, accepted_batch) if previous is not None else ()
@@ -1414,6 +1439,17 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 					describe_moves=feedback_view is SpectatorLiveView.LIVE_BOARD and len(records) == 1,
 				)
 				announced_sync = reconnected and announced_move
+			if (
+				previous is not None
+				and previous.status in (None, "started", "created")
+				and latest.status not in (None, "started", "created")
+				and self._sound_feedback is not None
+			):
+				self._sound_feedback.cue(
+					self._speech_session_id,
+					spectator_result_cue(latest.status, latest.winner),
+					event_id=f"result:{latest.game_id}:{latest.status}:{latest.winner}",
+				)
 		connection = self.session.connection_state
 		if connection is not self._last_connection:
 			self._connection_revision += 1
@@ -1427,10 +1463,14 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 				result_text = format_online_result(
 					self._last_snapshot.status, self._last_snapshot.winner
 				)
-				if self._sound_feedback is not None:
+				if self._sound_feedback is not None and getattr(
+					self, "_saw_live_spectator_active", False
+				):
 					self._sound_feedback.cue(
 						self._speech_session_id,
-						SoundCue.GAME_COMPLETED,
+						spectator_result_cue(
+							self._last_snapshot.status, self._last_snapshot.winner
+						),
 						event_id=(
 							f"result:{self._last_snapshot.game_id}:"
 							f"{self._last_snapshot.status}:{self._last_snapshot.winner}"
@@ -1636,6 +1676,7 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 			reconnected=reconnected,
 			describe_moves=describe_moves,
 			source_prefix=source_prefix,
+			verbosity=current_speech_verbosity(self),
 		)
 		if announcement is None:
 			return False
@@ -1683,7 +1724,7 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 		else:
 			move = self._display_last_move()
 			if move is not None:
-				view_text = format_history_move(move)
+				view_text = format_history_move(move, current_speech_verbosity(self))
 			else:
 				view_text = describe_position_without_move(
 					ply=view.ply,
@@ -2063,14 +2104,15 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 				move = next(candidate for candidate in moves if candidate.promotion == piece_type)
 			finally:
 				dialog.Destroy()
-		result = self.workspace_session.dispatch(BoardCommand("move", move.uci()))
-		if result.accepted and result.move is not None and self._sound_feedback is not None:
-			self._sound_feedback.moves(
-				self._speech_session_id,
-				(result.move,),
-				origin=FeedbackOrigin.HYPOTHETICAL,
-				move_ids=(f"branch:{branch.source_position_id}:{branch.current_node_id}",),
-			)
+		move_command = BoardCommand("move", move.uci())
+		result = self.workspace_session.dispatch(move_command)
+		present_hypothetical_move_sound(
+			move_command,
+			result,
+			workspace_id=self._speech_session_id,
+			sound_feedback=self._sound_feedback,
+			event_id=f"branch:{branch.source_position_id}:{branch.current_node_id}",
+		)
 		if result.message:
 			self._announce(result.message, category=AnnouncementCategory.USER_REQUESTED)
 
@@ -2082,6 +2124,9 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 		button.SetFocus()
 
 	def _on_key(self, event: wx.KeyEvent) -> None:
+		if is_unmodified_f1(event, wx):
+			self._open_context_help()
+			return
 		if self.FindFocus() is self.command_input:
 			self._command_field.on_key(event)
 			return
@@ -2123,9 +2168,15 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 			file_index = min(7, max(0, ord(self._focused_square[0]) - 97 + file_delta))
 			rank_index = min(7, max(0, int(self._focused_square[1]) - 1 + rank_delta))
 			target = f"{chr(97 + file_index)}{rank_index + 1}"
-			self._focus_square(target)
-			if target == previous_square:
-				self._announce(f"Board edge. {square_accessible_name(self._display_board, target)}")
+			if target != previous_square:
+				self._focus_square(target)
+			else:
+				present_board_edge_feedback(
+					workspace_id=self._speech_session_id,
+					square_name=square_accessible_name(self._display_board, target),
+					announce=self._announce,
+					sound_feedback=self._sound_feedback,
+				)
 		elif action.name == "command_input":
 			self.command_input.SetFocus()
 			self.command_input.SetSelection(-1, -1)
@@ -2163,7 +2214,13 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 			if target == previous:
 				self._announce(format_square(self._display_board, target))
 
+	def _execute_command_field(self, command: BoardCommand) -> bool | CommandResult:
+		return WatchGameDialog._dispatch_command(self, command, present_here=False)
+
 	def _execute_command(self, command: BoardCommand) -> bool | CommandResult:
+		return WatchGameDialog._dispatch_command(self, command, present_here=True)
+
+	def _dispatch_command(self, command: BoardCommand, *, present_here: bool) -> bool | CommandResult:
 		if command.kind is CommandKind.BOARD:
 			if command.argument is not None:
 				if command.argument not in self.square_buttons:
@@ -2173,7 +2230,25 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 					self._analysis_square = command.argument
 			return CommandResult(True, True, focus_target="board")
 		if command.kind is CommandKind.HELP:
-			self._announce(format_command_help(command.argument, available_topics=_SPECTATOR_HELP_TOPICS))
+			report, hint = resolve_command_help(
+				command.argument,
+				available_topics=_SPECTATOR_HELP_TOPICS,
+				title_prefix=self._help_title_prefix(),
+			)
+			if report is not None:
+				return CommandResult(True, True, report=report)
+			return CommandResult(False, False, hint)
+		if command.kind is CommandKind.READ_MOVES:
+			history = self.cursor.validated_history()
+			if history is None or not history.moves:
+				return CommandResult(False, False, "No confirmed move history is available yet.")
+			document = LineHistory.from_uci(history.fens[0], history.moves).followed_by(())
+			title = "Game moves" if self.cursor.view.history_complete else "Available confirmed game moves"
+			if not present_here:
+				return CommandResult(True, True, document=document)
+			present_move_document(
+				document, self._announce, title=title, parent=self, verbosity=current_speech_verbosity(self),
+			)
 			return True
 		if command.kind is CommandKind.ANNOUNCE_POSITION_STATUS:
 			self._announce_live_position_status()
@@ -2198,11 +2273,37 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 			and command.category is not CommandCategory.GAME_INFORMATION
 			and command.kind not in {CommandKind.BOARD, CommandKind.PIECES, CommandKind.SCAN}
 		):
-			return self._run_workspace_command(command)
+			if present_here:
+				return self._run_workspace_command(command)
+			return WatchGameDialog._dispatch_workspace_command(self, command)
 		raise ValueError("That command is unavailable in the read-only spectator workspace.")
 
 	def _execute_semantic_action(self, name: str, argument: str | None = None) -> bool:
 		return self._run_workspace_command(BoardCommand(name, argument))
+
+	def _dispatch_workspace_command(self, command: BoardCommand, *, _line_ready: bool = False) -> bool | CommandResult:
+		if (
+			not _line_ready
+			and command.name == "analysis_select_line"
+			and self.analysis_modes.engine_line_viewer is None
+		):
+			return self._open_engine_line_rank(command.argument)
+		result = self.workspace_session.dispatch(command)
+		present_hypothetical_move_sound(
+			command,
+			result,
+			workspace_id=self._speech_session_id,
+			sound_feedback=self._sound_feedback,
+		)
+		presented = present_navigation_result(
+			command,
+			result,
+			workspace_id=self._speech_session_id,
+			announce=self._announce,
+			sound_feedback=self._sound_feedback,
+			verbosity=current_speech_verbosity(self),
+		)
+		return CommandResult(result.accepted, result.clear_input) if presented else result
 
 	def _run_workspace_command(self, command: BoardCommand, *, _line_ready: bool = False) -> bool:
 		if (
@@ -2212,23 +2313,37 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 		):
 			return self._open_engine_line_rank(command.argument)
 		result = self.workspace_session.dispatch(command)
+		present_hypothetical_move_sound(
+			command,
+			result,
+			workspace_id=self._speech_session_id,
+			sound_feedback=self._sound_feedback,
+		)
 		presented = present_navigation_result(
 			command,
 			result,
 			workspace_id=self._speech_session_id,
 			announce=self._announce,
 			sound_feedback=self._sound_feedback,
+			verbosity=current_speech_verbosity(self),
 		)
 		if not presented:
 			self._present_command_result(result)
 		return result.accepted
 
 	def _present_command_result(self, result: CommandResult) -> None:
-		"""Open a move list when the command produced one, otherwise speak its message."""
+		"""Open a move list or read-only text document when produced, otherwise speak its message."""
+		def speak(message: str) -> None:
+			announce_user_query(self._announce, message)
+
 		present_command_result(
 			result,
 			self._announce,
-			lambda document: present_move_document(document, self._announce),
+			lambda document: present_move_document(
+				document, speak, parent=self, verbosity=current_speech_verbosity(self),
+			),
+			lambda report: present_text_document(report, speak, parent=self),
+			verbosity=current_speech_verbosity(self),
 		)
 
 	def _line_history(self) -> LineHistory:
@@ -2243,11 +2358,27 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 		ply = min(self.cursor.view.ply, len(history.moves))
 		return LineHistory.from_uci(history.fens[0], history.moves[:ply])
 
+	def _help_title_prefix(self) -> str:
+		if getattr(self, "_broadcast_mode", False):
+			return "Broadcast game command help"
+		return "Watch Game command help"
+
 	def _read_command_help(self) -> None:
-		self._announce(
-			format_command_help(None, available_topics=_SPECTATOR_HELP_TOPICS),
-			kind=FeedbackKind.USER_QUERY,
+		report, _hint = resolve_command_help(
+			None,
+			available_topics=_SPECTATOR_HELP_TOPICS,
+			title_prefix=self._help_title_prefix(),
 		)
+		if report is not None:
+			present_text_document(report, self._announce, parent=self)
+
+	def _open_context_help(self) -> None:
+		if getattr(self, "_broadcast_mode", False):
+			game_id = getattr(getattr(self, "session", None), "game_id", None)
+			report = broadcast_watcher_help_report(game_id)
+		else:
+			report = context_help_report(Activity.WATCH_LIVE)
+		present_text_document(report, self._announce, parent=self)
 
 	def _execute_source_semantic_action(self, command: BoardCommand) -> bool | CommandResult:
 		name, argument = command.name, command.argument
@@ -2255,9 +2386,9 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 			raise ValueError("Moves cannot be submitted from Watch Game. Switch to Analyze mode for hypothetical moves.")
 		if name == "first_position":
 			return self._first_position()
-		if name == "previous_move":
+		if name in {"previous_move", "previous_board_move"}:
 			return self._previous_move()
-		if name == "next_move":
+		if name in {"next_move", "next_board_move"}:
 			return self._next_move()
 		if name == "latest_position":
 			return self._latest_position()
@@ -2303,27 +2434,32 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 			self.analysis_source.set_analysis_position(None, None)
 		focus_board = command.name == "return_live" and self._focused_button_coordinate() is not None
 		self._render_position(focus_board=focus_board)
-		if command.name in {"previous_move", "next_move"} and self._sound_feedback is not None:
-			move = self.cursor.last_move_record
-			if move is not None:
-				self._sound_feedback.moves(
-					self._speech_session_id,
-					(move,),
-					origin=FeedbackOrigin.HISTORY,
-					move_ids=(f"spectator-history-navigation:{uuid4().hex}",),
-				)
 		if command.name == "return_live":
 			self._announce(
 				"Following the latest available position."
 				if was_following_live
 				else "Returned to live position."
 			)
+		elif command.name in {"previous_move", "next_move"}:
+			backward = command.name == "previous_move"
+			cursor = getattr(self, "cursor", None)
+			crossed_move = None
+			if cursor is not None and cursor.position_available:
+				ply = cursor.view.ply
+				crossed_move = cursor.move_record_at(ply + 1 if backward else ply)
+			if crossed_move is not None:
+				present_history_step(
+					crossed_move,
+					backward=backward,
+					workspace_id=self._speech_session_id,
+					verbosity=current_speech_verbosity(self),
+					announce=self._announce,
+					sound_feedback=self._sound_feedback,
+				)
+			else:
+				self._announce_view(navigation_backward=backward)
 		else:
-			self._announce_view(
-			navigation_backward=command.name == "previous_move"
-			if command.name in {"previous_move", "next_move"}
-			else None
-			)
+			self._announce_view(navigation_backward=None)
 
 	def _start_branch_exploration(self, name: str, request: ExplorationRequest) -> bool:
 		try:
@@ -2579,13 +2715,22 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 			if not result.variations or not result.variations[0].uci_moves:
 				self._announce("No best move is available from the current analysis.")
 				return
-			move_result = self.workspace_session.dispatch(
-				BoardCommand("analysis_engine_move", result.variations[0].uci_moves[0])
-			)
+			move_command = BoardCommand("analysis_engine_move", result.variations[0].uci_moves[0])
+			move_result = self.workspace_session.dispatch(move_command)
 			if not move_result.accepted:
 				self._announce(move_result.message or "Could not apply the engine move to the analysis branch.")
 				return
-			self._announce(f"{describe_move(move_result.move)}." if move_result.move is not None else "The engine move was added to the analysis branch.")
+			present_hypothetical_move_sound(
+				move_command,
+				move_result,
+				workspace_id=self._speech_session_id,
+				sound_feedback=self._sound_feedback,
+				event_id=f"branch:{branch.source_position_id}:{branch.current_node_id}",
+			)
+			self._announce(
+				f"{describe_move(move_result.move, current_speech_verbosity(self))}."
+				if move_result.move is not None else "The engine move was added to the analysis branch."
+			)
 			return
 		if action == "evaluation":
 			self._announce(
@@ -2744,94 +2889,95 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 			priority = kind_priority if priority is None else priority
 		category = AnnouncementCategory.GAME_EVENT if category is None else category
 		priority = AnnouncementPriority.NORMAL if priority is None else priority
-		self._speech.announce(
-			SpeechEvent(
-				text=message,
-				category=category,
-				priority=priority,
-				source="spectator-workspace",
-				session_id=self._speech_session_id,
-				revision=revision,
-				event_id=event_id,
-			),
-			lambda message: _deliver_speech_message(message, priority),
+		announce_speech_text(
+			self._speech,
+			message,
+			lambda value: _deliver_speech_message(value, priority),
+			source="spectator-workspace",
+			category=category,
+			priority=priority,
+			session_id=self._speech_session_id,
+			revision=revision,
+			event_id=event_id,
 		)
 
 	def _previous_move(self) -> bool:
-		self._view_snapshot_override = None
-		if not self.cursor.previous_move():
-			self._announce("Earlier game history is unavailable.")
-			return False
-		self._suppress_auto_engine_speech = True
-		self._leave_variation()
-		self._play_history_navigation_sound()
-		self._render_position()
-		self._announce_view()
-		return True
+		return self._step_history(backward=True)
 
 	def _next_move(self) -> bool:
+		return self._step_history(backward=False)
+
+	def _step_history(self, *, backward: bool) -> bool:
 		self._view_snapshot_override = None
-		if not self.cursor.next_move():
-			self._announce("No later position is available in the exported game history.")
+		moved = self.cursor.previous_move() if backward else self.cursor.next_move()
+		if not moved:
+			present_history_boundary(
+				"Earlier game history is unavailable."
+				if backward else "No later position is available in the exported game history.",
+				workspace_id=self._speech_session_id,
+				announce=self._announce,
+				sound_feedback=self._sound_feedback,
+			)
 			return False
 		self._suppress_auto_engine_speech = True
 		self._leave_variation()
-		self._play_history_navigation_sound()
 		self._render_position()
-		self._announce_view()
+		ply = self.cursor.view.ply
+		move = self.cursor.move_record_at(ply + 1 if backward else ply)
+		if move is None:
+			self._announce_view()
+		else:
+			present_history_step(
+				move,
+				backward=backward,
+				workspace_id=self._speech_session_id,
+				verbosity=current_speech_verbosity(self),
+				announce=self._announce,
+				sound_feedback=self._sound_feedback,
+			)
 		return True
 
 	def _first_position(self) -> bool:
 		self._view_snapshot_override = None
-		if self.cursor.first_position():
-			self._leave_variation()
-			self._render_position()
-			self._announce_view()
-			return True
-		else:
+		if not self.cursor.first_position():
 			self._announce("Full move history is unavailable.")
 			return False
+		self._leave_variation()
+		self._render_position()
+		self._announce_view()
+		return True
 
 	def _latest_position(self) -> bool:
 		self._view_snapshot_override = None
-		if self.cursor.latest_position():
-			self._leave_variation()
-			self._render_position()
-			self._announce_view()
-			return True
-		else:
+		if not self.cursor.latest_position():
 			self._announce("Full move history is unavailable.")
 			return False
+		self._leave_variation()
+		self._render_position()
+		self._announce_view()
+		return True
 
 	def _return_live(self) -> bool:
 		self._view_snapshot_override = None
 		was_reviewing = not self.cursor.view.following_live
-		if self.cursor.return_to_live():
-			self._leave_variation()
-			self._render_position(focus_board=self._focused_button_coordinate() is not None)
-			self._announce("Returned to live position." if was_reviewing else "Following the latest available position.")
-			return True
-		self._announce("Live position is unavailable.")
-		return False
-
-	def _play_history_navigation_sound(self) -> None:
-		move = self.cursor.last_move_record
-		if self._sound_feedback is not None and move is not None:
-			self._sound_feedback.moves(
-				self._speech_session_id,
-				(move,),
-				origin=FeedbackOrigin.HISTORY,
-				move_ids=(f"manual-history:{uuid4().hex}",),
-			)
+		if not self.cursor.return_to_live():
+			self._announce("Live position is unavailable.")
+			return False
+		self._leave_variation()
+		self._render_position(focus_board=self._focused_button_coordinate() is not None)
+		self._announce("Returned to live position." if was_reviewing else "Following the latest available position.")
+		return True
 
 	def _announce_view(self, *, navigation_backward: bool | None = None) -> None:
 		view = self.cursor.view
 		move = self._display_last_move()
 		if move is not None:
 			text = (
-				format_navigation_move(move, backward=navigation_backward)
+				format_navigation_move(
+					move, backward=navigation_backward, verbosity=current_speech_verbosity(self),
+				)
 				if navigation_backward is not None
-				else format_history_move(move)
+				else format_history_move(move, current_speech_verbosity(self))
 			)
 			self._announce(text, kind=FeedbackKind.USER_QUERY)
 		elif view.history_available:
@@ -2847,7 +2993,10 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 	def _announce_last_move(self) -> None:
 		move = self._display_last_move()
 		if move is not None:
-			self._announce(format_move_announcement(move, self._display_board), kind=FeedbackKind.USER_QUERY)
+			self._announce(
+				format_move_announcement(move, self._display_board, verbosity=current_speech_verbosity(self)),
+				kind=FeedbackKind.USER_QUERY,
+			)
 		elif self._last_snapshot is not None and self._last_snapshot.fen == self._display_board.fen and self._last_snapshot.last_move:
 			self._announce(format_coordinate_move(self._last_snapshot.last_move), kind=FeedbackKind.USER_QUERY)
 		else:
@@ -2870,15 +3019,13 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 			self._announce("Capture details are unavailable for the last move.", kind=FeedbackKind.USER_QUERY)
 
 	def _announce_legal_moves(self, *, captures_only: bool) -> None:
-		moves = legal_variation_moves(self._display_board.board, self._focused_square, captures_only=captures_only)
-		if moves:
-			label = "Legal captures" if captures_only else "Legal moves"
-			self._announce(f"{label} from {self._focused_square}: " + ", ".join(moves), kind=FeedbackKind.USER_QUERY)
-		else:
-			self._announce(
-				"No legal captures." if captures_only else "No legal moves from this square.",
-				kind=FeedbackKind.USER_QUERY,
-			)
+		self._announce(
+			format_legal_move_list(
+				self._display_board, self._focused_square,
+				captures_only=captures_only, verbosity=current_speech_verbosity(self),
+			),
+			kind=FeedbackKind.USER_QUERY,
+		)
 
 	def _flip_board(self) -> None:
 		self._white_at_bottom = not self._white_at_bottom

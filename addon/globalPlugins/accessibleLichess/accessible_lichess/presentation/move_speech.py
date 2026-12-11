@@ -9,10 +9,10 @@ promotion can never be described differently in two workspaces.
 from __future__ import annotations
 
 import re
-from enum import Enum
 
 from ..chess_core.board import MoveRecord
 from ..chess_core.move_line import describe_uci_line
+from ..speech_levels import Verbosity, verbosity_from_setting
 
 __all__ = [
 	"Verbosity",
@@ -21,13 +21,8 @@ __all__ = [
 	"describe_uci_moves",
 	"format_history_move",
 	"move_notation",
+	"verbosity_from_setting",
 ]
-
-
-class Verbosity(str, Enum):
-	MINIMAL = "minimal"
-	STANDARD = "standard"
-	DETAILED = "detailed"
 
 
 _PIECE_NAMES = {"K": "king", "Q": "queen", "R": "rook", "B": "bishop", "N": "knight"}
@@ -71,7 +66,7 @@ def describe_move_facts(
 	verbosity: Verbosity = Verbosity.STANDARD,
 ) -> str:
 	"""Name one move at the requested verbosity; the color is always present."""
-	verbosity = Verbosity(verbosity)
+	verbosity = verbosity_from_setting(verbosity)
 	side = _named(color)
 	piece = piece or "piece"
 	if castling is not None:
@@ -80,21 +75,25 @@ def describe_move_facts(
 		subject = f"{side} {piece}"
 		if capture:
 			target = f"the {captured_piece}" if captured_piece else "a piece"
-			origin = f"from {from_square} " if from_square else ""
-			if verbosity is Verbosity.MINIMAL:
+			origin = (
+				f"from {from_square} "
+				if from_square and verbosity is Verbosity.BEGINNER
+				else ""
+			)
+			if verbosity is Verbosity.ADVANCED:
 				text = f"{subject} {origin}takes {to_square}"
 			else:
 				rule = "en passant " if en_passant else ""
 				text = f"{subject} {origin}captures {target} {rule}on {to_square}"
-		elif verbosity is Verbosity.MINIMAL or from_square is None:
+		elif verbosity is Verbosity.INTERMEDIATE:
+			text = f"{subject} {to_square}"
+		elif from_square is None:
 			text = f"{subject} to {to_square}"
 		else:
 			text = f"{subject} from {from_square} to {to_square}"
 		if promotion:
 			text += f" and becomes a {promotion}"
 	text += _suffix(check=check, checkmate=checkmate)
-	if verbosity is Verbosity.DETAILED and move_number is not None:
-		text = f"Move {move_number}, {text}"
 	return text
 
 
@@ -102,6 +101,12 @@ def describe_move(record: MoveRecord, verbosity: Verbosity = Verbosity.STANDARD)
 	"""Name a recorded move; the record already carries its number and color."""
 	if not isinstance(record, MoveRecord):
 		raise TypeError("A move record is required")
+	verbosity = verbosity_from_setting(verbosity)
+	if verbosity is Verbosity.ADVANCED:
+		text = f"{_named(record.color)} {record.san}"
+		if record.en_passant:
+			text += " en passant"
+		return text
 	return describe_move_facts(
 		color=record.color,
 		piece=record.piece_name,
@@ -139,6 +144,8 @@ def describe_san(
 	if not isinstance(san, str) or not san.strip():
 		raise ValueError("Standard algebraic notation is required")
 	value = san.strip()
+	if verbosity_from_setting(verbosity) is Verbosity.ADVANCED:
+		return f"{_named(color)} {value.replace('0', 'O')}"
 	checkmate = value.endswith("#")
 	check = checkmate or value.endswith("+")
 	if check:
@@ -191,20 +198,20 @@ def describe_san(
 	)
 
 
-def format_history_move(record: MoveRecord) -> str:
+def format_history_move(record: MoveRecord, verbosity: Verbosity = Verbosity.STANDARD) -> str:
 	"""Name a reviewed move by its own number; color and piece come from the record."""
 	if not isinstance(record, MoveRecord):
 		raise TypeError("A move record is required")
-	return f"Move {record.move_number}: {describe_move(record)}."
+	return f"{record.move_number}. {describe_move(record, verbosity)}."
 
 
-def format_navigation_move(record: MoveRecord, *, backward: bool) -> str:
+def format_navigation_move(
+	record: MoveRecord, *, backward: bool, verbosity: Verbosity = Verbosity.STANDARD,
+) -> str:
 	"""Describe a history step as either an applied move or the move being undone."""
 	if not isinstance(record, MoveRecord):
 		raise TypeError("A move record is required")
-	if backward:
-		return f"Back. {describe_move(record)} undone."
-	return f"Forward. {format_history_move(record)}"
+	return format_history_move(record, verbosity)
 
 
 def move_notation(record: MoveRecord) -> str:

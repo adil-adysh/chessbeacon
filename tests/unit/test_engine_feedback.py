@@ -39,7 +39,7 @@ def _variation(rank: int, uci: tuple[str, ...], san: tuple[str, ...], score: int
 def test_engine_line_from_a_black_to_move_root_names_black_and_keeps_numbering() -> None:
 	variation = _variation(1, ("a7a6", "f1b5"), ("a6", "Bb5"))
 	assert format_variation(variation, BLACK_ROOT, "standard") == (
-		"First choice: Black pawn from a7 to a6. White is slightly better."
+		"First choice: Black pawn a6. White is slightly better."
 	)
 	assert "Suggested line: Black pawn from a7 to a6. White bishop from f1 to b5." in format_variation(
 		variation, BLACK_ROOT, "detailed"
@@ -55,20 +55,20 @@ def test_engine_line_starting_at_move_twenty_five_keeps_its_number() -> None:
 
 def test_engine_line_describes_castling_and_promotion_from_the_root() -> None:
 	castling = _variation(1, ("e1g1",), ("O-O",))
-	assert format_variation(castling, CASTLING_ROOT, "minimal").startswith("White castles kingside")
+	assert format_variation(castling, CASTLING_ROOT, "advanced").startswith("White O-O")
 	promotion = _variation(1, ("a7a8q",), ("a8=Q#",))
 	assert format_variation(promotion, PROMOTION_ROOT, "minimal").startswith(
-		"White pawn to a8 and becomes a queen, checkmate"
+		"White a8=Q#"
 	)
 
 
 def test_minimal_and_standard_speech_keep_color_and_drop_engine_jargon() -> None:
 	variation = _variation(1, ("g1f3",), ("Nf3",))
 	assert format_variation(variation, START, "minimal") == (
-		"White knight to f3, White is slightly better."
+		"White Nf3, White is slightly better."
 	)
 	assert format_variation(variation, START) == (
-		"First choice: White knight from g1 to f3. White is slightly better."
+		"First choice: White knight f3. White is slightly better."
 	)
 
 
@@ -107,7 +107,7 @@ def test_evaluation_uses_advantage_bands_and_friendly_units() -> None:
 
 def test_mate_is_announced_without_converting_to_pawns() -> None:
 	variation = Variation(1, None, 3, ("g1f3",), ("Nf3",), 12)
-	assert format_variation(variation, START) == "First choice: White knight from g1 to f3. White mates in 3."
+	assert format_variation(variation, START) == "First choice: White knight f3. White mates in 3."
 	black_mate = Variation(1, None, -2, ("g1f3",), ("Nf3",), 12)
 	assert format_evaluation(black_mate) == "Black mates in 2."
 
@@ -115,7 +115,7 @@ def test_mate_is_announced_without_converting_to_pawns() -> None:
 def test_unreplayable_engine_line_falls_back_to_san_with_the_root_color() -> None:
 	variation = _variation(1, ("badmove",), ("Nf3",))
 	text = format_variation(variation, START)
-	assert text.startswith("First choice: White knight to f3.")
+	assert text.startswith("First choice: White knight f3.")
 	assert "badmove" not in text
 
 
@@ -146,12 +146,12 @@ def test_exploration_summary_reports_ready_or_partial_lines_without_jargon() -> 
 
 def test_exploration_line_and_details_describe_moves_not_plies() -> None:
 	line = _exploration_line()
-	assert describe_exploration_line(line, START).startswith("First choice: White knight from g1 to f3.")
+	assert describe_exploration_line(line, START).startswith("First choice: White knight f3.")
 	details = describe_line_details(line, START)
-	assert details.startswith("Move 1 of this line: White knight from g1 to f3.")
+	assert details.startswith("Move 1 of this line: White knight f3.")
 	assert "Ply" not in details
 	assert "cached" not in details
-	assert details.endswith("End of the suggested line. First choice: White knight from g1 to f3. "
+	assert details.endswith("End of the suggested line. First choice: White knight f3. "
 		"White is slightly better.")
 
 

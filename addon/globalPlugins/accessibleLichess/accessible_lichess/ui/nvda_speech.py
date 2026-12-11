@@ -6,6 +6,13 @@ import speech
 import ui
 
 from ..presentation.speech import AnnouncementPriority
+from ..speech_levels import Verbosity
+
+
+def current_speech_verbosity(surface: object) -> Verbosity:
+	"""Resolve a surface's current speech level, including standalone adapters."""
+	coordinator = getattr(surface, "_speech", None)
+	return getattr(coordinator, "verbosity", Verbosity.INTERMEDIATE)
 
 
 def deliver_speech_message(text: str, priority: AnnouncementPriority) -> None:

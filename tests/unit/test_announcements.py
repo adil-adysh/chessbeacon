@@ -30,7 +30,7 @@ def test_standard_announcement_reports_piece_turn_and_last_move() -> None:
 	board = BoardState()
 	board.push_uci("e2e4")
 	assert format_position(position_announcement(board, "e4")) == (
-		"E4, white pawn. Black to move. Last move: White pawn to e4."
+		"E4, white pawn. Black to move. Last move: White pawn e4."
 	)
 
 
@@ -53,22 +53,22 @@ def test_move_announcement_names_the_moving_piece_for_played_and_undone_capture(
 	for uci in ("e2e4", "d7d5"):
 		board.push_uci(uci)
 	move = board.push_uci("e4d5")
-	assert "White pawn from e4 captures the black pawn on d5" in format_move_announcement(move, board)
+	assert "White pawn captures the black pawn on d5" in format_move_announcement(move, board)
 	assert format_move_announcement(move, board, action="undone") == (
-		"Undid: White pawn from e4 captures the black pawn on d5."
+		"Undid: White pawn captures the black pawn on d5."
 	)
 
 
 def test_history_move_announcement_names_move_number_color_and_origin() -> None:
 	board = BoardState("7k/8/8/8/8/5n2/8/K7 b - - 0 18")
 	move = board.push_uci("f3d4")
-	assert format_history_move(move) == "Move 18: Black knight from f3 to d4."
+	assert format_history_move(move) == "18. Black knight d4."
 
 
 def test_non_capture_announcement_names_the_moving_piece_and_san() -> None:
 	board = BoardState()
 	move = board.push_uci("e2e4")
-	assert format_move_announcement(move, board).startswith("White pawn from e2 to e4:")
+	assert format_move_announcement(move, board).startswith("White pawn e4.")
 
 
 def test_pgn_boundary_announcement_is_directional_and_handles_no_loaded_game() -> None:
@@ -97,7 +97,7 @@ def test_game_announcement_reports_side_move_capture_check_and_terminal_result()
 	for uci in ("e2e4", "d7d5"):
 		board.push_uci(uci)
 	move = board.push_uci("e4d5")
-	assert "White pawn from e4 captures the black pawn on d5" in format_move_announcement(move, board)
+	assert "White pawn captures the black pawn on d5" in format_move_announcement(move, board)
 	assert "Black to move. Game status: active." == format_game_status(side_to_move="black", status="active")
 	assert "White to move. Analysis board." == format_game_status(side_to_move="white", status="analysis board")
 	assert "Game status: engine error." in format_game_status(side_to_move="white", status="engineError")

@@ -52,14 +52,15 @@ class NVDAWaveSoundSink:
 		self._worker = threading.Thread(target=self._run, name="ChessBeaconSounds", daemon=True)
 		self._worker.start()
 
-	def play(self, event: SoundEvent, volume: float) -> None:
+	def play(self, event: SoundEvent, volume: float) -> bool:
 		if not 0.0 <= volume <= 1.0:
-			return
+			return False
 		with self._lock:
 			if self._closed or event.workspace_id in self._cancelled_workspaces:
-				return
+				return False
 			try:
 				self._queue.put_nowait((event, volume))
+				return True
 			except queue.Full:
 				important = {
 					SoundCue.GAME_START,
@@ -70,7 +71,7 @@ class NVDAWaveSoundSink:
 					SoundCue.LOW_TIME,
 				}
 				if event.cue not in important:
-					return
+					return False
 				queued: list[tuple[SoundEvent, float] | None] = []
 				evicted = False
 				while True:
@@ -86,6 +87,8 @@ class NVDAWaveSoundSink:
 					self._queue.put_nowait(item)
 				if evicted or not self._queue.full():
 					self._queue.put_nowait((event, volume))
+					return True
+				return False
 
 	def cancel_workspace(self, workspace_id: str) -> None:
 		"""Stop active playback, drop queued cues and reject late workspace events."""
@@ -145,6 +148,8 @@ class NVDAWaveSoundSink:
 				)
 				volume = preferences.volume
 			path = self._asset_path(event)
+			if path is None and event.fallback_to_bundled and event.theme != "chessbeacon":
+				path = self._asset_path(replace(event, theme="chessbeacon"))
 			if path is None:
 				continue
 			player = None
@@ -163,7 +168,7 @@ class NVDAWaveSoundSink:
 					if self._closed or event.workspace_id in self._cancelled_workspaces:
 						self._stop_player(player)
 				player.idle()
-			except (OSError, RuntimeError, ValueError):
+			except (OSError, RuntimeError, ValueError, wave.Error, EOFError):
 				pass
 			finally:
 				if player is not None:
@@ -193,7 +198,7 @@ class NVDAWaveSoundSink:
 			return None
 		try:
 			return self._asset_resolver.resolve(root, event.cue)
-		except (OSError, ValueError):
+		except (OSError, TypeError, ValueError):
 			return None
 
 

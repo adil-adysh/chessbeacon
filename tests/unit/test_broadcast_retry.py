@@ -615,7 +615,7 @@ def test_broadcast_viewer_reconciles_skipped_correction_before_new_move_feedback
 	assert dlg._last_snapshot.fen == latest.fen
 	assert dlg.cursor.validated_history().moves == latest.uci_moves
 	assert len(announcements) == 1
-	assert announcements[0] == "Black played e5."
+	assert announcements[0] == "Black pawn e5."
 	assert len(sound_sink.events) == 2
 	assert all(event.cue is SoundCue.MOVE for event, _volume in sound_sink.events)
 	assert sound_sink.events[0][0].event_id != sound_sink.events[1][0].event_id
@@ -1070,20 +1070,20 @@ def test_public_spectator_announces_and_sounds_latest_move_during_analysis(monke
 	assert next_branch.root_fen == e5.fen
 	assert coordinator.analysis_workspace.owns_branch(old_branch)
 	assert old_branch.current_node.san == "d5"
-	assert spoken == ["Black played e5."]
+	assert spoken == ["Black pawn e5."]
 	assert len(sink.events) == 1
 	assert sink.events[0][0].cue is SoundCue.MOVE
 	assert ":ply:2:e7e5:" in sink.events[0][0].event_id
 
 	dlg.stream.snapshots.append(latest)
 	spectator_dialogs.WatchGameDialog._poll_stream(dlg, None)
-	assert spoken == ["Black played e5."]
+	assert spoken == ["Black pawn e5."]
 	assert len(sink.events) == 1
 
 	dlg.stream.snapshots.extend((intermediate, catchup))
 	spectator_dialogs.WatchGameDialog._poll_stream(dlg, None)
 	assert cursor.view.fen == latest_a6.fen
-	assert spoken == ["Black played e5.", "Black played a6."]
+	assert spoken == ["Black pawn e5.", "Black pawn a6."]
 	assert len(sink.events) == 2
 	assert ":ply:6:a7a6:" in sink.events[-1][0].event_id
 
@@ -1099,7 +1099,7 @@ def test_public_spectator_announces_and_sounds_latest_move_during_analysis(monke
 	)
 	dlg.stream.snapshots.extend((gap_end, latest_after_gap))
 	spectator_dialogs.WatchGameDialog._poll_stream(dlg, None)
-	assert spoken == ["Black played e5.", "Black played a6."]
+	assert spoken == ["Black pawn e5.", "Black pawn a6."]
 	assert len(sink.events) == 2
 
 	coordinator.set_mode(InteractionMode.VIEW)
@@ -1686,7 +1686,7 @@ def test_engine_line_navigation_feedback_matches_typed_shortcut_and_native_butto
 
 	assert typed == keyboard == button
 	assert typed[0] is True
-	assert typed[1] == ["Back. White knight from g1 to f3 undone. Position 0 of 3 in this engine line."]
+	assert typed[1] == ["1. White knight f3. Position 0 of 3 in this engine line."]
 	assert typed[2] == [((record,), FeedbackOrigin.VARIATION)]
 
 
@@ -1749,7 +1749,7 @@ def test_spectator_engine_line_navigation_uses_the_same_move_outcome_for_each_ad
 	keyboard = invoke("keyboard")
 	button = invoke("button")
 	assert typed == keyboard == button
-	assert typed[1] == ["Back. White knight from g1 to f3 undone. Position 0 of 3 in this engine line."]
+	assert typed[1] == ["1. White knight f3. Position 0 of 3 in this engine line."]
 	assert typed[2] == [((record,), FeedbackOrigin.VARIATION)]
 
 
@@ -2954,11 +2954,11 @@ def test_watch_dialog_batches_midgame_stream_burst_into_single_announcement(engi
 		dlg._poll_stream(None)
 		assert dlg._variation_navigator is preview
 		expected = (
-			"Live game. White played d4. Black played Nf6. White played Nf3. Black played e6. "
-			"White played Bg5. Black played Be7. White played Bh4. Black played O-O. White played c3. "
-			"Black played c5. White played e3. Black played b6. White played Nbd2. Black played Bb7. "
-			"White played Rc1. Black played d6. White played Bd3. Black played Nbd7. White played O-O. "
-			"Black played Qc7. White played Qe2. Black played e5. White played dxe5."
+			"Live game. White pawn d4. Black knight f6. White knight f3. Black pawn e6. "
+			"White bishop g5. Black bishop e7. White bishop h4. Black castles kingside. White pawn c3. "
+			"Black pawn c5. White pawn e3. Black pawn b6. White knight d2. Black bishop b7. "
+			"White rook c1. Black pawn d6. White bishop d3. Black knight d7. White castles kingside. "
+			"Black queen c7. White queen e2. Black pawn e5. White pawn captures the black pawn on e5."
 		)
 		assert spoken == [expected]
 		assert [event.cue for event, _ in sounds.events] == [SoundCue.CAPTURE]
@@ -3109,3 +3109,566 @@ def test_engine_controls_accept_the_float_durations_the_model_stores(monkeypatch
 	assert spins["engine_depth"].values == [0]
 	assert spins["engine_nodes"].values == [0]
 	assert dlg.engine_path.last == ""
+
+
+def test_workspace_and_spectator_dialogs_share_read_only_viewer_for_inspection_reports(monkeypatch):
+	from accessible_lichess.application.commands import CommandResult, parse_board_command
+	from accessible_lichess.application.inspection_spec import InspectionReport
+
+	monkeypatch.setitem(sys.modules, "config", SimpleNamespace(conf={}))
+	from accessible_lichess.ui import line_document_view, spectator_dialogs, workspace_dialog
+
+	shown: list[tuple[object, str, str, str | None]] = []
+	monkeypatch.setattr(
+		line_document_view,
+		"show_read_only_document",
+		lambda parent, title, contents, *, copy_text=None: shown.append((parent, title, contents, copy_text)),
+	)
+	report = InspectionReport("Rank 4", "Rank 4 details", "Rank 4 details")
+
+	class FakeWorkspace:
+		def dispatch(self, command):
+			assert command.name == "inspect"
+			assert command.argument == "rank"
+			assert command.details is True
+			return CommandResult(True, True, "Rank 4.", report=report)
+
+	ws_spoken: list[str] = []
+	ws_dlg = SimpleNamespace(
+		workspace_session=FakeWorkspace(),
+		_last_command_presentation=None,
+		_speech_session_id="ws-inspect",
+		_announce=ws_spoken.append,
+		_sound_feedback=None,
+	)
+	ws_dlg._present_command_result = lambda result: workspace_dialog.ChessDialog._present_command_result(
+		ws_dlg, result
+	)
+	ws_dlg._run_workspace_command = lambda command: workspace_dialog.ChessDialog._run_workspace_command(
+		ws_dlg, command
+	)
+
+	sp_spoken: list[str] = []
+	sp_dlg = SimpleNamespace(
+		workspace_session=FakeWorkspace(),
+		_speech_session_id="sp-inspect",
+		_announce=sp_spoken.append,
+		_sound_feedback=None,
+	)
+	sp_dlg._present_command_result = lambda result: spectator_dialogs.WatchGameDialog._present_command_result(
+		sp_dlg, result
+	)
+	sp_dlg._run_workspace_command = lambda command: spectator_dialogs.WatchGameDialog._run_workspace_command(
+		sp_dlg, command
+	)
+
+	assert workspace_dialog.ChessDialog._execute_command(ws_dlg, parse_board_command("rank 4 details")) is True
+	assert spectator_dialogs.WatchGameDialog._execute_command(sp_dlg, parse_board_command("rank 4 details")) is True
+	assert shown == [
+		(ws_dlg, "Rank 4", "Rank 4 details", "Rank 4 details"),
+		(sp_dlg, "Rank 4", "Rank 4 details", "Rank 4 details"),
+	]
+
+
+def test_help_entry_points_open_shared_viewer_without_post_close_speech(monkeypatch):
+	from accessible_lichess.application.commands import parse_board_command
+	from accessible_lichess.ui import (
+		broadcast_dialog,
+		line_document_view,
+		spectator_dialogs,
+		workspace_dialog,
+	)
+
+	_ensure_fake_wx_and_nvda()
+	monkeypatch.setitem(sys.modules, "config", SimpleNamespace(conf={}))
+	monkeypatch.setattr(spectator_dialogs.wx, "NOT_FOUND", -1, raising=False)
+
+	opened: list[tuple[object, str, str, str | None]] = []
+	monkeypatch.setattr(
+		line_document_view,
+		"show_read_only_document",
+		lambda parent, title, contents, *, copy_text=None: opened.append((parent, title, contents, copy_text)),
+	)
+
+	ws_spoken: list[str] = []
+	ws_dlg = SimpleNamespace(
+		workspace_session=SimpleNamespace(),
+		_last_command_presentation=None,
+		_speech_session_id="ws-help",
+		_announce=ws_spoken.append,
+		_sound_feedback=None,
+	)
+	ws_dlg._present_command_result = lambda result: workspace_dialog.ChessDialog._present_command_result(
+		ws_dlg, result
+	)
+	ws_dlg._run_workspace_command = lambda command: workspace_dialog.ChessDialog._run_workspace_command(
+		ws_dlg, command
+	)
+
+	for cmd in ("help", "help line", "help all"):
+		result = workspace_dialog.ChessDialog._execute_command(ws_dlg, parse_board_command(cmd))
+		assert result.accepted and result.report is not None
+		ws_dlg._present_command_result(result)
+	workspace_dialog.ChessDialog._read_command_help(ws_dlg)
+	assert ws_spoken == []
+
+	bad_result = workspace_dialog.ChessDialog._execute_command(ws_dlg, parse_board_command("help teleport"))
+	assert bad_result.accepted is False and bad_result.report is None
+	ws_dlg._present_command_result(bad_result)
+	assert len(ws_spoken) == 1 and "Did you mean" not in ws_spoken[0] and "Available topics:" in ws_spoken[0]
+
+	sp_spoken: list[str] = []
+	sp_dlg = SimpleNamespace(
+		_speech_session_id="sp-help",
+		_announce=sp_spoken.append,
+		_broadcast_mode=False,
+		session=SimpleNamespace(game_id="arena-1"),
+	)
+	sp_dlg._help_title_prefix = lambda: spectator_dialogs.WatchGameDialog._help_title_prefix(sp_dlg)
+	sp_dlg._present_command_result = lambda result: spectator_dialogs.WatchGameDialog._present_command_result(
+		sp_dlg, result
+	)
+	for cmd in ("help", "help navigation", "help all"):
+		result = spectator_dialogs.WatchGameDialog._execute_command(sp_dlg, parse_board_command(cmd))
+		assert result.accepted and result.report is not None
+		sp_dlg._present_command_result(result)
+	spectator_dialogs.WatchGameDialog._read_command_help(sp_dlg)
+	spectator_dialogs.WatchGameDialog._open_context_help(sp_dlg)
+	assert sp_spoken == []
+
+	bc_watch_dlg = SimpleNamespace(
+		_speech_session_id="bc-watch-help",
+		_announce=sp_spoken.append,
+		_broadcast_mode=True,
+		session=SimpleNamespace(game_id="bc-game-99"),
+	)
+	bc_watch_dlg._help_title_prefix = lambda: spectator_dialogs.WatchGameDialog._help_title_prefix(bc_watch_dlg)
+	bc_watch_dlg._present_command_result = lambda result: spectator_dialogs.WatchGameDialog._present_command_result(
+		bc_watch_dlg, result
+	)
+	bc_cmd_res = spectator_dialogs.WatchGameDialog._execute_command(bc_watch_dlg, parse_board_command("help"))
+	assert bc_cmd_res.accepted and bc_cmd_res.report is not None
+	bc_watch_dlg._present_command_result(bc_cmd_res)
+	spectator_dialogs.WatchGameDialog._open_context_help(bc_watch_dlg)
+	assert sp_spoken == []
+
+	restricted_result = spectator_dialogs.WatchGameDialog._execute_command(sp_dlg, parse_board_command("help moves"))
+	assert restricted_result.accepted is False and restricted_result.report is None
+	sp_dlg._present_command_result(restricted_result)
+	assert len(sp_spoken) == 1 and "Available topics:" in sp_spoken[0]
+
+	bc_spoken: list[str] = []
+	bc_dlg = SimpleNamespace(
+		_speech=SimpleNamespace(announce=lambda event, _deliver: bc_spoken.append(event.text)),
+		_speech_session_id="bc-help",
+		_navigate_back=lambda: None,
+	)
+	monkeypatch.setattr(broadcast_dialog.wx, "WXK_F1", 340, raising=False)
+	monkeypatch.setattr(broadcast_dialog.wx.Window, "FindFocus", staticmethod(lambda: None), raising=False)
+	f1_event = SimpleNamespace(
+		GetKeyCode=lambda: 340,
+		AltDown=lambda: False,
+		ControlDown=lambda: False,
+		ShiftDown=lambda: False,
+	)
+	broadcast_dialog.OfficialBroadcastsDialog._on_key(bc_dlg, f1_event)
+	assert bc_spoken == []
+
+	wl_spoken: list[str] = []
+	wl_dlg = SimpleNamespace(
+		_speech=SimpleNamespace(announce=lambda event, _deliver: wl_spoken.append(event.text)),
+		_speech_session_id="wl-help",
+		FindFocus=lambda: None,
+	)
+	monkeypatch.setattr(spectator_dialogs.wx, "WXK_RETURN", 13, raising=False)
+	monkeypatch.setattr(spectator_dialogs.wx, "WXK_NUMPAD_ENTER", 370, raising=False)
+	monkeypatch.setattr(spectator_dialogs.wx, "WXK_F1", 340, raising=False)
+	spectator_dialogs.WatchLiveDialog._on_key(wl_dlg, f1_event)
+	assert wl_spoken == []
+
+	monkeypatch.setitem(
+		sys.modules,
+		"globalPluginHandler",
+		types.SimpleNamespace(GlobalPlugin=type("GlobalPlugin", (), {})),
+	)
+	monkeypatch.setitem(sys.modules, "gui", types.SimpleNamespace(mainFrame=None))
+	monkeypatch.setitem(sys.modules, "scriptHandler", types.SimpleNamespace(script=lambda **_kw: (lambda fn: fn)))
+	import globalPlugins.accessibleLichess.accessible_lichess.ui.line_document_view as nvda_line_view
+	import globalPlugins.accessibleLichess.nvda_integration as nvda_mod
+
+	monkeypatch.setattr(
+		nvda_line_view,
+		"show_read_only_document",
+		lambda parent, title, contents, *, copy_text=None: opened.append((parent, title, contents, copy_text)),
+	)
+	menu_calls: list[str] = []
+	app_spoken: list[str] = []
+	fake_menu = SimpleNamespace(IsShown=lambda: True, focus=lambda: menu_calls.append("menu_focus"))
+	fake_open_button = SimpleNamespace(name="open_button")
+	fake_offline = SimpleNamespace(IsShown=lambda: True)
+	plugin = SimpleNamespace(
+		_menu=fake_menu,
+		_offline_dialog=fake_offline,
+		_review_dialog=None,
+		_dialog=None,
+		_announce_application=app_spoken.append,
+	)
+	plugin._help_parent = lambda activity: nvda_mod.GlobalPlugin._help_parent(plugin, activity)
+	monkeypatch.setattr(nvda_mod.wx, "CallAfter", lambda fn, *a: fn(*a), raising=False)
+	monkeypatch.setattr(nvda_mod.wx.Window, "FindFocus", staticmethod(lambda: fake_open_button), raising=False)
+	nvda_mod.GlobalPlugin._show_context_help(plugin, nvda_mod.Activity.MAIN_MENU)
+	assert menu_calls == []  # Preserves button focus instead of forcing activity_list focus.
+	monkeypatch.setattr(nvda_mod.wx.Window, "FindFocus", staticmethod(lambda: None), raising=False)
+	nvda_mod.GlobalPlugin._show_context_help(plugin, nvda_mod.Activity.MAIN_MENU)
+	assert menu_calls == ["menu_focus"]
+	nvda_mod.GlobalPlugin._show_context_help(plugin, nvda_mod.Activity.OFFLINE)
+	assert app_spoken == []
+
+	assert [item[0] for item in opened] == [
+		ws_dlg, ws_dlg, ws_dlg, ws_dlg,
+		sp_dlg, sp_dlg, sp_dlg, sp_dlg, sp_dlg,
+		bc_watch_dlg, bc_watch_dlg,
+		bc_dlg,
+		wl_dlg,
+		fake_menu,
+		fake_menu,
+		fake_offline,
+	]
+	assert opened[0][1] == "Command help"
+	assert opened[1][1] == "Command help: Ranked exploration"
+	assert opened[2][1] == "All command help"
+	assert opened[4][1] == "Watch Game command help"
+	assert opened[9][1] == "Broadcast game command help"
+	assert opened[10][1] == "ChessBeacon Help — Official broadcast game bc-game-99"
+	assert opened[11][1] == "ChessBeacon Help — Official broadcasts"
+	assert opened[13][1] == "ChessBeacon Help — Main menu"
+	assert opened[15][1] == "ChessBeacon Help — Offline game"
+
+
+def test_unmodified_f1_opens_help_from_command_input_without_clobbering_text(monkeypatch):
+	from accessible_lichess.ui import spectator_dialogs, workspace_dialog
+	from accessible_lichess.ui.navigation import Activity
+
+	_ensure_fake_wx_and_nvda()
+	monkeypatch.setitem(sys.modules, "config", SimpleNamespace(conf={}))
+	monkeypatch.setattr(workspace_dialog.wx, "WXK_F1", 340, raising=False)
+	monkeypatch.setattr(spectator_dialogs.wx, "WXK_F1", 340, raising=False)
+
+	class FakeTextCtrl:
+		def __init__(self, text: str):
+			self.text = text
+
+	monkeypatch.setattr(workspace_dialog.wx, "TextCtrl", FakeTextCtrl, raising=False)
+	monkeypatch.setattr(spectator_dialogs.wx, "TextCtrl", FakeTextCtrl, raising=False)
+
+	ws_cmd_input = FakeTextCtrl("e2e")
+	ws_forwarded: list[int] = []
+	ws_help_calls: list[Activity] = []
+	ws_dlg = SimpleNamespace(
+		command_input=ws_cmd_input,
+		_activity=Activity.OFFLINE,
+		_command_field=SimpleNamespace(on_key=lambda evt: ws_forwarded.append(evt.GetKeyCode())),
+		_on_help=ws_help_calls.append,
+		FindFocus=lambda: ws_cmd_input,
+	)
+
+	unmodified_f1 = SimpleNamespace(
+		GetKeyCode=lambda: 340, ShiftDown=lambda: False, ControlDown=lambda: False, AltDown=lambda: False,
+	)
+	shift_f1 = SimpleNamespace(
+		GetKeyCode=lambda: 340, ShiftDown=lambda: True, ControlDown=lambda: False, AltDown=lambda: False,
+	)
+	normal_key = SimpleNamespace(
+		GetKeyCode=lambda: ord("4"), ShiftDown=lambda: False, ControlDown=lambda: False, AltDown=lambda: False,
+	)
+
+	workspace_dialog.ChessDialog._on_key(ws_dlg, unmodified_f1)
+	assert ws_help_calls == [Activity.OFFLINE]
+	assert ws_cmd_input.text == "e2e"
+	assert ws_forwarded == []
+
+	workspace_dialog.ChessDialog._on_key(ws_dlg, shift_f1)
+	workspace_dialog.ChessDialog._on_key(ws_dlg, normal_key)
+	assert ws_help_calls == [Activity.OFFLINE]
+	assert ws_forwarded == [340, ord("4")]
+
+	sp_cmd_input = FakeTextCtrl("nf")
+	sp_forwarded: list[int] = []
+	sp_help_calls: list[str] = []
+	sp_dlg = SimpleNamespace(
+		command_input=sp_cmd_input,
+		_command_field=SimpleNamespace(on_key=lambda evt: sp_forwarded.append(evt.GetKeyCode())),
+		_open_context_help=lambda: sp_help_calls.append("opened"),
+		FindFocus=lambda: sp_cmd_input,
+	)
+
+	spectator_dialogs.WatchGameDialog._on_key(sp_dlg, unmodified_f1)
+	assert sp_help_calls == ["opened"]
+	assert sp_cmd_input.text == "nf"
+	assert sp_forwarded == []
+
+	spectator_dialogs.WatchGameDialog._on_key(sp_dlg, shift_f1)
+	spectator_dialogs.WatchGameDialog._on_key(sp_dlg, normal_key)
+	assert sp_help_calls == ["opened"]
+	assert sp_forwarded == [340, ord("4")]
+
+
+def test_normal_command_field_submission_i_shortcut_inspection_whatif_and_viewer_order(monkeypatch):
+	from accessible_lichess.application.analysis_modes import AnalysisModeCoordinator
+	from accessible_lichess.application.board_workspace import BoardWorkspaceSession
+	from accessible_lichess.application.interaction_mode import InteractionMode, InteractionModeState
+	from accessible_lichess.application.workspace import (
+		DisplayKind,
+		DisplayPosition,
+		PositionRef,
+		SourceIdentity,
+		WorkspaceSnapshot,
+	)
+	from accessible_lichess.chess_core.board import BoardState
+	from accessible_lichess.presentation.inspection import inspect_position
+	from accessible_lichess.presentation.speech import AnnouncementPriority, SpeechCoordinator
+	from accessible_lichess.ui import command_field as cf_mod
+	from accessible_lichess.ui import line_document_view, spectator_dialogs, workspace_dialog
+
+	_ensure_fake_wx_and_nvda()
+	monkeypatch.setitem(sys.modules, "config", SimpleNamespace(conf={}))
+	for wx_mod in (spectator_dialogs.wx, workspace_dialog.wx):
+		for code, attr in enumerate(
+			(
+				"WXK_F1", "WXK_UP", "WXK_DOWN", "WXK_LEFT", "WXK_RIGHT", "WXK_SPACE",
+				"WXK_RETURN", "WXK_NUMPAD_ENTER", "WXK_ESCAPE", "WXK_PAGEUP", "WXK_PAGEDOWN",
+				"WXK_HOME", "WXK_END",
+			),
+			start=300,
+		):
+			if not hasattr(wx_mod, attr):
+				monkeypatch.setattr(wx_mod, attr, code, raising=False)
+
+	delivered: list[tuple[str, AnnouncementPriority]] = []
+	monkeypatch.setattr(
+		spectator_dialogs,
+		"_deliver_speech_message",
+		lambda message, priority: delivered.append((message, priority)),
+	)
+	monkeypatch.setattr(
+		workspace_dialog,
+		"_deliver_speech_message",
+		lambda message, priority: delivered.append((message, priority)),
+	)
+
+	opened_docs: list[tuple[str, str]] = []
+	monkeypatch.setattr(
+		line_document_view,
+		"show_read_only_document",
+		lambda parent, title, contents, *, copy_text=None, **_kwargs: opened_docs.append((title, field_box.value)),
+	)
+
+	class FakeCommandTextCtrl:
+		def __init__(self):
+			self.value = ""
+			self.focused = False
+			self.selected: tuple[int, int] | None = None
+			self.name = ""
+			self.hint = ""
+			self.enter_handler = None
+			self.focus_calls = 0
+
+		def SetName(self, name):
+			self.name = name
+
+		def SetHint(self, hint):
+			self.hint = hint
+
+		def Bind(self, _event, handler):
+			self.enter_handler = handler
+
+		def GetValue(self):
+			return self.value
+
+		def ChangeValue(self, value):
+			self.value = value
+
+		def SetInsertionPointEnd(self):
+			pass
+
+		def SetFocus(self):
+			self.focused = True
+			self.focus_calls += 1
+
+		def SetSelection(self, start, end):
+			self.selected = (start, end)
+
+	def build_real_workspace(fen: str, session_id: str, speech: SpeechCoordinator):
+		state = InteractionModeState(InteractionMode.VIEW)
+		modes = AnalysisModeCoordinator(
+			session_id,
+			state,
+			get_source_position=lambda: PositionRef(SourceIdentity("src"), "0", fen),
+			get_view_snapshot=lambda: None,
+			restore_view=lambda _snap: None,
+			show_branch=lambda _node: None,
+			show_engine_line=lambda _line: None,
+			can_analyze=lambda: True,
+			can_use_engine=lambda: True,
+			analyze_denial=lambda: "denied",
+			engine_denial=lambda: "denied",
+			can_play=lambda: False,
+			announce_mode=lambda _m: None,
+		)
+		return BoardWorkspaceSession(
+			session_id,
+			modes,
+			snapshot_provider=lambda rev: WorkspaceSnapshot(
+				session_id,
+				rev,
+				PositionRef(SourceIdentity("src"), "0", fen),
+				DisplayPosition(PositionRef(SourceIdentity("src"), "0", fen), "e4", True, DisplayKind.SOURCE),
+				InteractionMode.VIEW,
+			),
+			before_mode_change=lambda _m: None,
+			before_branch_change=lambda: None,
+			on_branch_position_changed=lambda _n: None,
+			start_exploration=lambda _r, _q: False,
+			request_branch_analysis=lambda _r, _p: False,
+			cycle_engine_variation=lambda _p: False,
+			stop_analysis=lambda: False,
+			format_line_summary=lambda _l: "",
+			format_inspection=inspect_position,
+			format_line_details=lambda _l: "",
+			format_branch_choices=lambda _m: "",
+			fallback=lambda _c: False,
+		)
+
+	# 1. Verify board shortcut `I` focuses command_input & selects text in both WatchGameDialog and ChessDialog,
+	#    while typing `i` inside command_input skips back to native TextCtrl entry.
+	def verify_shortcut_i(dialog_cls) -> None:
+		cmd_ctrl = FakeCommandTextCtrl()
+		board_btn = object()
+		focused = [board_btn]
+		skipped: list[str] = []
+		dlg = dialog_cls.__new__(dialog_cls)
+		dlg.command_input = cmd_ctrl
+		dlg._activity = None
+		dlg.square_buttons = {"e4": board_btn}
+		dlg._engine_analysis_controls = ()
+		dlg.stop_analysis_button = object()
+		dlg.engine_results = object()
+		if dialog_cls is spectator_dialogs.WatchGameDialog:
+			dlg.analysis_status = object()
+		else:
+			dlg.engine_status = object()
+		dlg._variation_navigator = None
+		dlg._command_field = cf_mod.CommandField(cmd_ctrl, lambda _c: False, lambda: None, lambda _r: None)
+		dlg.FindFocus = lambda: focused[0]
+		if dialog_cls is workspace_dialog.ChessDialog:
+			dlg._gesture_from_event = lambda evt: workspace_dialog.key_gesture_from_event(
+				evt, workspace_dialog.wx_special_key_map(workspace_dialog.wx)
+			)
+
+		i_event = SimpleNamespace(
+			GetKeyCode=lambda: ord("I"),
+			ShiftDown=lambda: False,
+			ControlDown=lambda: False,
+			AltDown=lambda: False,
+			Skip=lambda: skipped.append("skipped"),
+		)
+		dialog_cls._on_key(dlg, i_event)
+		assert cmd_ctrl.focused is True
+		assert cmd_ctrl.selected == (-1, -1)
+		assert skipped == []
+
+		focused[0] = cmd_ctrl
+		dialog_cls._on_key(dlg, i_event)
+		assert skipped == ["skipped"]
+
+	for dialog_cls in (spectator_dialogs.WatchGameDialog, workspace_dialog.ChessDialog):
+		verify_shortcut_i(dialog_cls)
+
+	# 2. Verify normal CommandField Enter flow in WatchGameDialog (broadcast watcher) for
+	#    control/access/file/rank, illegal whatif Nf3, legal whatif Nf3, uncontrolled viewer, and help.
+	speech = SpeechCoordinator()
+	session_id = "watch-broadcast-field"
+	speech.set_foreground_session(session_id)
+
+	field_box = FakeCommandTextCtrl()
+	# Board position after 1. e4 e5 2. Nf3? No, start position first so Nf3 is legal, then after 1. e4 (Black to move) Nf3 is illegal.
+	sp_dlg = spectator_dialogs.WatchGameDialog.__new__(spectator_dialogs.WatchGameDialog)
+	sp_dlg._speech = speech
+	sp_dlg._speech_session_id = session_id
+	sp_dlg._broadcast_mode = True
+	sp_dlg.session = SimpleNamespace(game_id="bc-live-1")
+	sp_dlg._sound_feedback = None
+	sp_dlg.analysis_modes = SimpleNamespace(engine_line_viewer=None)
+	sp_dlg.workspace_session = build_real_workspace(BoardState().fen, session_id, speech)
+	sp_dlg._help_title_prefix = lambda: spectator_dialogs.WatchGameDialog._help_title_prefix(sp_dlg)
+	sp_dlg._announce = lambda message, **kwargs: spectator_dialogs.WatchGameDialog._announce(sp_dlg, message, **kwargs)
+	sp_dlg._present_command_result = lambda result: spectator_dialogs.WatchGameDialog._present_command_result(
+		sp_dlg, result
+	)
+	sp_dlg._dispatch_command = lambda cmd, *, present_here: spectator_dialogs.WatchGameDialog._dispatch_command(
+		sp_dlg, cmd, present_here=present_here
+	)
+	sp_dlg._execute_command_field = lambda cmd: spectator_dialogs.WatchGameDialog._execute_command_field(sp_dlg, cmd)
+	adapter = cf_mod.CommandField(
+		field_box,
+		sp_dlg._execute_command_field,
+		lambda: None,
+		sp_dlg._present_command_result,
+	)
+
+	enter_event = SimpleNamespace(StopPropagation=lambda: None)
+	for cmd_text in ("control d5", "access d5", "file c", "rank 7", "whatif Nf3"):
+		field_box.value = cmd_text
+		field_box.enter_handler(enter_event)
+		assert field_box.value == ""
+	assert len(delivered) == 5
+	assert all(priority is AnnouncementPriority.USER_REQUESTED for _msg, priority in delivered)
+	assert "Nf3" in delivered[-1][0]
+
+	# Now switch to black-to-move (after 1. e4) so `whatif Nf3` is illegal.
+	black_board = BoardState()
+	black_board.push_san("e4")
+	sp_dlg.workspace_session = build_real_workspace(black_board.fen, session_id, speech)
+	delivered.clear()
+	field_box.value = "whatif Nf3"
+	field_box.enter_handler(enter_event)
+	assert field_box.value == ""
+	assert len(delivered) == 1
+	assert delivered[0][1] is AnnouncementPriority.USER_REQUESTED
+	assert "Nf3" in delivered[0][0]
+	# Illegal whatif command was NOT stored in CommandHistory; previous legal whatif remains at top.
+	assert adapter._history.recall("", previous=True) == "whatif Nf3"
+
+	# Opening uncontrolled and help through CommandField clears field_box BEFORE ShowModal runs,
+	# and restores/focuses once rather than double-focusing after close.
+	field_box.focus_calls = 0
+	for viewer_cmd in ("uncontrolled", "help"):
+		field_box.value = viewer_cmd
+		field_box.enter_handler(enter_event)
+	assert opened_docs == [("Uncontrolled squares (either side)", ""), ("Broadcast game command help", "")]
+	assert field_box.focus_calls == 2
+
+	# 3. Verify ChessDialog._execute_command_field follows the same deferred USER_REQUESTED path.
+	ws_session_id = "workspace-field"
+	speech.set_foreground_session(ws_session_id)
+	ws_dlg = workspace_dialog.ChessDialog.__new__(workspace_dialog.ChessDialog)
+	ws_dlg._speech = speech
+	ws_dlg._speech_session_id = ws_session_id
+	ws_dlg._sound_feedback = None
+	ws_dlg.analysis_modes = SimpleNamespace(engine_line_viewer=None)
+	ws_dlg.workspace_session = build_real_workspace(black_board.fen, ws_session_id, speech)
+	ws_dlg._announce = lambda message, **kwargs: workspace_dialog.ChessDialog._announce(ws_dlg, message, **kwargs)
+	ws_dlg._present_command_result = lambda result: workspace_dialog.ChessDialog._present_command_result(
+		ws_dlg, result
+	)
+	ws_dlg._execute_command_field = lambda cmd: workspace_dialog.ChessDialog._execute_command_field(ws_dlg, cmd)
+	ws_box = FakeCommandTextCtrl()
+	cf_mod.CommandField(ws_box, ws_dlg._execute_command_field, lambda: None, ws_dlg._present_command_result)
+	delivered.clear()
+	for cmd_text in ("control d5", "whatif Nf3"):
+		ws_box.value = cmd_text
+		ws_box.enter_handler(enter_event)
+		assert ws_box.value == ""
+	assert len(delivered) == 2
+	assert all(priority is AnnouncementPriority.USER_REQUESTED for _msg, priority in delivered)
+	assert "Nf3" in delivered[1][0]

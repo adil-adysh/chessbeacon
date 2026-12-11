@@ -12,6 +12,7 @@ from .engine_feedback import (
 	describe_exploration_summary,
 	describe_line_details,
 )
+from .move_speech import Verbosity
 
 
 class AnnouncementCategory(str, Enum):
@@ -66,7 +67,13 @@ class SpeechEvent:
 class SpeechCoordinator:
 	"""Apply session, priority and semantic deduplication rules before calling NVDA speech."""
 
-	def __init__(self, *, background_quiet_period: float = 2.0, clock: Callable[[], float] = monotonic):
+	def __init__(
+		self,
+		*,
+		background_quiet_period: float = 2.0,
+		clock: Callable[[], float] = monotonic,
+		verbosity: Callable[[], Verbosity] | None = None,
+	):
 		if background_quiet_period < 0:
 			raise ValueError("Background quiet period cannot be negative")
 		self._foreground_session: str | None = None
@@ -74,7 +81,12 @@ class SpeechCoordinator:
 		self._seen_events: dict[tuple[str | None, str, int | str | None, str], None] = {}
 		self._background_quiet_period = background_quiet_period
 		self._clock = clock
+		self._verbosity = verbosity
 		self._last_user_requested_at: float | None = None
+
+	@property
+	def verbosity(self) -> Verbosity:
+		return self._verbosity() if self._verbosity is not None else Verbosity.STANDARD
 
 	@property
 	def foreground_session(self) -> str | None:
@@ -120,6 +132,50 @@ class SpeechCoordinator:
 			self._last_user_requested_at = now
 		sink(event.text)
 		return True
+
+	def announce_text(
+		self,
+		text: str,
+		sink: Callable[[str], None],
+		*,
+		source: str,
+		category: AnnouncementCategory = AnnouncementCategory.GAME_EVENT,
+		priority: AnnouncementPriority = AnnouncementPriority.NORMAL,
+		session_id: str | None = None,
+		revision: int | str | None = None,
+		event_id: str | None = None,
+	) -> bool:
+		"""Build and route one speech event through the shared policy authority."""
+		return announce_speech_text(
+			self,
+			text,
+			sink,
+			source=source,
+			category=category,
+			priority=priority,
+			session_id=session_id,
+			revision=revision,
+			event_id=event_id,
+		)
+
+
+def announce_speech_text(
+	speech: SpeechCoordinator,
+	text: str,
+	sink: Callable[[str], None],
+	*,
+	source: str,
+	category: AnnouncementCategory = AnnouncementCategory.GAME_EVENT,
+	priority: AnnouncementPriority = AnnouncementPriority.NORMAL,
+	session_id: str | None = None,
+	revision: int | str | None = None,
+	event_id: str | None = None,
+) -> bool:
+	"""Create the canonical speech event and send it through a coordinator."""
+	return speech.announce(
+		SpeechEvent(text, category, priority, source, session_id, revision, event_id),
+		sink,
+	)
 
 
 def format_interaction_mode(mode: str) -> str:

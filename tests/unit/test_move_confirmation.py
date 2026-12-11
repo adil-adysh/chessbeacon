@@ -36,7 +36,7 @@ def test_confirmation_announces_number_color_and_move() -> None:
 		pending_uci="e2e4",
 	)
 	assert record is not None
-	assert describe_confirmation(record) == "Move 1, White pawn from e2 to e4: confirmed."
+	assert describe_confirmation(record) == "Move 1, White pawn e4: confirmed."
 
 
 def test_confirmation_rejects_a_history_that_no_longer_matches_the_submission() -> None:

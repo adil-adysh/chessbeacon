@@ -25,8 +25,8 @@ def test_online_move_announcement_planner_describes_opponent_capture_from_move_f
 	)
 
 	assert [move.text for move in planned] == [
-		"Black pawn from d7 to d5",
-		"Black queen from d8 captures the white pawn on d5",
+		"Black pawn d5",
+		"Black queen captures the white pawn on d5",
 	]
 	assert planned[-1].event_id == "online-move:game-1:ply:4:d8d5"
 

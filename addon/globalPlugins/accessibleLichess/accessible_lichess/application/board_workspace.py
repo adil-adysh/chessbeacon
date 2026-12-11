@@ -8,12 +8,15 @@ from ..chess_core.move_line import describe_uci_line
 from ..engine.branch import AnalysisBranch, AnalysisNode
 from ..policies.capabilities import Capability, GameContext, PolicyError
 from .analysis_modes import AnalysisModeCoordinator
-from .commands import INSPECTION_ARITY, BoardCommand, CommandKind, CommandResult, NavigationEffect
+from .commands import BoardCommand, CommandKind, CommandResult, NavigationEffect
 from .diagnostics import DiagnosticEvent, DiagnosticKind, DiagnosticSink, record_diagnostic
 from .exploration_dsl import ExplorationRequest
+from .inspection_spec import InspectionQuery, InspectionResult, build_inspection_query
 from .interaction_mode import InteractionMode
 from .line_document import LineHistory
 from .position_sources import HistoryNavigator, HistoryState, MoveSubmitter, PositionReader
+from .sound_events import FeedbackOrigin
+from .spatial_dsl import SpatialQuery
 
 log = logging.getLogger(__name__)
 from .workspace import (
@@ -48,7 +51,7 @@ class BoardWorkspaceSession:
 		cycle_engine_variation: Callable[[bool], _CommandOutcome],
 		stop_analysis: Callable[[], _CommandOutcome],
 		format_line_summary: Callable[[object], str],
-		format_inspection: Callable[[str, str, tuple[str, ...]], str],
+		format_inspection: Callable[[str, InspectionQuery | SpatialQuery], InspectionResult | str],
 		format_line_details: Callable[[object], str],
 		format_branch_choices: Callable[[tuple[MoveRecord, ...]], str],
 		fallback: Callable[[BoardCommand], _CommandOutcome],
@@ -358,7 +361,8 @@ class BoardWorkspaceSession:
 				CommandKind.LATEST_POSITION: "The latest history position is unavailable.",
 				CommandKind.RETURN_LIVE: "The latest live position is unavailable.",
 			}[kind]
-			return self._navigation_outcome(False, False, message)
+			origin = FeedbackOrigin.HISTORY if kind in (CommandKind.PREVIOUS_MOVE, CommandKind.NEXT_MOVE) else None
+			return self._navigation_outcome(False, False, message, origin=origin)
 		if returning_to_spectator_live:
 			self._show_spectator_live(command, was_following_live)
 			return self._navigation_outcome(True, True)
@@ -388,7 +392,8 @@ class BoardWorkspaceSession:
 			except PolicyError:
 				if self.analysis_modes.mode_state.mode is InteractionMode.ANALYZE:
 					self._change_mode(InteractionMode.VIEW)
-		return self._navigation_outcome(True, True)
+		origin = FeedbackOrigin.HISTORY if kind in (CommandKind.PREVIOUS_MOVE, CommandKind.NEXT_MOVE) else None
+		return self._navigation_outcome(True, True, origin=origin)
 
 	def _show_spectator_live(self, command: BoardCommand, was_following_live: bool) -> None:
 		self._before_branch_change()
@@ -438,13 +443,23 @@ class BoardWorkspaceSession:
 
 	def _dispatch_common(self, command: BoardCommand) -> CommandResult | None:
 		name = command.name
-		if name.startswith("inspect_"):
-			action = name.removeprefix("inspect_")
-			if INSPECTION_ARITY.get(action) != len(command.inspection_squares):
-				return CommandResult(False, False, "Enter a valid inspection command.")
+		if name == CommandKind.INSPECT.value or name.startswith("inspect_"):
+			query = command.spatial_query or command.inspection
+			if query is None:
+				action = name.removeprefix("inspect_") if name.startswith("inspect_") else (command.argument or "")
+				args = command.inspection_squares or ((command.argument,) if command.argument is not None and not name.startswith("inspect_") else ())
+				query = build_inspection_query(action, args, details=command.details)
 			self.analysis_modes.require_engine_access()
 			fen = self.snapshot().display_position.position.fen
-			return CommandResult(True, True, self._format_inspection(fen, action, command.inspection_squares))
+			raw = self._format_inspection(fen, query)
+			inspection = raw if isinstance(raw, InspectionResult) else InspectionResult(summary=str(raw))
+			open_report = query.details or command.details or inspection.open_viewer
+			return CommandResult(
+				True,
+				True,
+				inspection.summary,
+				report=inspection.to_report() if open_report else None,
+			)
 		if (
 			name == "move"
 			and self.analysis_modes.mode_state.mode is InteractionMode.PLAY
@@ -635,7 +650,7 @@ class BoardWorkspaceSession:
 				)
 				if at_boundary:
 					message = "End of this engine line." if name == "analysis_next_line" else "At the start of this engine line."
-					return CommandResult(False, False, message)
+					return self._navigation_outcome(False, False, message, origin=FeedbackOrigin.VARIATION)
 				record = (
 					self.analysis_modes.next_line_move()
 					if name == "analysis_next_line"
@@ -643,13 +658,13 @@ class BoardWorkspaceSession:
 				)
 				if record is None:
 					message = "End of this engine line." if name == "analysis_next_line" else "At the start of this engine line."
-					return CommandResult(False, False, message)
+					return self._navigation_outcome(False, False, message, origin=FeedbackOrigin.VARIATION)
 				total = len(viewer.selected_line.uci_moves)
 				if viewer.current_ply == 0:
 					progress = "Starting position of this engine line."
 				else:
 					progress = f"Position {viewer.current_ply} of {total} in this engine line."
-				return CommandResult(True, True, progress, move=record)
+				return self._navigation_outcome(True, True, progress, move=record, origin=FeedbackOrigin.VARIATION)
 			if self.analysis_modes.mode_state.mode is InteractionMode.ANALYZE:
 				self._require_valid_branch_context()
 			return self._as_result(self._cycle_engine_variation(name == "analysis_next_line"))
@@ -741,13 +756,16 @@ class BoardWorkspaceSession:
 				"analysis_redo": lambda: self.analysis_modes.analysis_workspace.redo(branch),
 			}[action]()
 		if node is None:
-			return self._navigation_outcome(False, False, "No branch move is available in that direction.")
+			return self._navigation_outcome(
+				False, False, "No branch move is available in that direction.", origin=FeedbackOrigin.HYPOTHETICAL
+			)
 		if node.node_id == previous_node.node_id:
 			return self._navigation_outcome(
 				True,
 				False,
 				"Analysis branch root." if node.parent_node_id is None else None,
 				move=self._node_move(branch, node),
+				origin=FeedbackOrigin.HYPOTHETICAL,
 			)
 		self._before_branch_change()
 		self.analysis_modes.clear_exploration_lines()
@@ -755,7 +773,7 @@ class BoardWorkspaceSession:
 		stepped_back = action in {"analysis_parent", "analysis_undo"}
 		record = None if action == "analysis_root" else self._node_move(branch, previous_node if stepped_back else node)
 		message = "Analysis branch root." if record is None and node.parent_node_id is None else None
-		return self._navigation_outcome(True, True, message, move=record)
+		return self._navigation_outcome(True, True, message, move=record, origin=FeedbackOrigin.HYPOTHETICAL)
 
 	def _node_move(self, branch: AnalysisBranch, node: AnalysisNode) -> MoveRecord | None:
 		"""Describe the move that led to a branch node, from its parent position."""
@@ -773,6 +791,7 @@ class BoardWorkspaceSession:
 		message: str | None = None,
 		*,
 		move: MoveRecord | None = None,
+		origin: FeedbackOrigin | None = None,
 	) -> CommandResult:
 		if not accepted:
 			effect = NavigationEffect.REJECTED
@@ -780,7 +799,9 @@ class BoardWorkspaceSession:
 			effect = NavigationEffect.CHANGED
 		else:
 			effect = NavigationEffect.UNCHANGED
-		return CommandResult(accepted, accepted, message, navigation_effect=effect, move=move)
+		return CommandResult(
+			accepted, accepted, message, navigation_effect=effect, move=move, navigation_origin=origin
+		)
 
 	@staticmethod
 	def _as_result(result: _CommandOutcome) -> CommandResult:

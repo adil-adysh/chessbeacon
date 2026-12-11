@@ -308,6 +308,13 @@ class SpectatorCursor:
 			if self._snapshot is None or not self._history_available:
 				return None
 			ply = self._snapshot.turns if self._viewed_ply is None else self._viewed_ply
+			return self.move_record_at(ply)
+
+	def move_record_at(self, ply: int) -> MoveRecord | None:
+		"""Return the validated move record that produced ``ply`` in the export history."""
+		with self._lock:
+			if self._snapshot is None or not self._history_available:
+				return None
 			if ply <= 0 or ply > len(self._moves) or ply >= len(self._fens):
 				return None
 			try:

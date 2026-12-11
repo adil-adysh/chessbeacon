@@ -73,10 +73,42 @@ def test_real_branch_undo_outcome_uses_hypothetical_sound_preference() -> None:
 		)
 
 		assert result.move is not None
-		assert result.move is not None
-		assert spoken == [format_navigation_move(result.move, backward=True)]
+		assert spoken == ["1. Black pawn e5."]
+		spoken.clear()
 		assert len(harness.sound_sink.events) == 1
-		assert harness.sound_sink.events[0][0].cue is SoundCue.MOVE
+		assert harness.sound_sink.events[0][0].cue is SoundCue.MOVE_BACK
+
+		# When hypothetical audio is disabled, undo falls back to spoken navigation feedback.
+		harness.sound_preferences.update(play_hypothetical=False)
+		undo_e4 = harness.workspace.dispatch(BoardCommand("analysis_undo"))
+		assert present_navigation_result(
+			BoardCommand("analysis_undo"), undo_e4,
+			workspace_id=harness.workspace_id,
+			announce=spoken.append,
+			sound_feedback=harness.sound_feedback,
+		)
+		assert undo_e4.move is not None
+		assert spoken == [format_navigation_move(undo_e4.move, backward=True)]
+		assert len(harness.sound_sink.events) == 1
+
+		# At root, failed undo emits a boundary cue (or speech when disabled).
+		at_root = harness.workspace.dispatch(BoardCommand("analysis_undo"))
+		assert present_navigation_result(
+			BoardCommand("analysis_undo"), at_root,
+			workspace_id=harness.workspace_id,
+			announce=spoken.append,
+			sound_feedback=harness.sound_feedback,
+		)
+		assert spoken == [format_navigation_move(undo_e4.move, backward=True), at_root.message]
+		harness.sound_preferences.update(play_hypothetical=True)
+		assert present_navigation_result(
+			BoardCommand("analysis_undo"), at_root,
+			workspace_id=harness.workspace_id,
+			announce=spoken.append,
+			sound_feedback=harness.sound_feedback,
+		)
+		assert harness.sound_sink.events[-1][0].cue is SoundCue.BOUNDARY
+		assert len(spoken) == 2
 	finally:
 		harness.close()
 		session.close()

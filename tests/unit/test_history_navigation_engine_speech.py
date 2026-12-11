@@ -189,7 +189,7 @@ def test_the_workspace_announcement_selector_decides_whether_and_how_it_speaks(m
 		monkeypatch, EngineAnnouncementPolicy(EngineAnnouncementMode.BEST_MOVE)
 	)
 	short._on_engine_result(_sample_result())
-	assert short.spoken == ["Analysis complete. Best move: White pawn to e4."]
+	assert short.spoken == ["Analysis complete. Best move: White pawn e4."]
 
 
 def test_the_workspace_announcement_controls_map_to_the_saved_policy(monkeypatch):
@@ -257,7 +257,7 @@ def test_the_spectator_uses_the_saved_announcement_policy(monkeypatch):
 		)
 	)
 	dlg._on_engine_result(_sample_result())
-	assert dlg.spoken == ["Analysis complete. Best move: White pawn to e4."]
+	assert dlg.spoken == ["Analysis complete. Best move: White pawn e4."]
 
 
 def test_the_watch_dialog_saves_the_announcement_policy_for_every_workspace(monkeypatch):

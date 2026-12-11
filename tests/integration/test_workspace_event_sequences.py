@@ -166,7 +166,7 @@ def test_broadcast_correction_and_delayed_workspace_consumer_stays_coherent() ->
 		)
 		assert announcement is not None
 		harness.announce(announcement.text)
-		assert harness.speech_events.count("White played c4.") == 1
+		assert harness.speech_events.count("White pawn c4.") == 1
 
 		before_feedback = len(harness.sound_sink.events)
 		assert harness.sound_feedback.moves(

@@ -11,7 +11,7 @@ from .sound_events import SoundEvent, SoundPreferences
 class SoundSink(Protocol):
 	"""Playback adapter; implementations own their queue and audio resource lifecycle."""
 
-	def play(self, event: SoundEvent, volume: float) -> None: ...
+	def play(self, event: SoundEvent, volume: float) -> bool | None: ...
 
 	def cancel_workspace(self, workspace_id: str) -> None: ...
 
@@ -29,22 +29,21 @@ class SoundCoordinator:
 		self._lock = threading.RLock()
 
 	def emit(self, event: SoundEvent, preferences: SoundPreferences) -> bool:
-		"""Queue one cue once; muted events are not remembered so preview can retry later."""
+		"""Queue one cue once; muted or unavailable events are not remembered so fallback/retry works."""
 		if not preferences.enabled or preferences.volume == 0:
 			return False
+		resolved = replace(event, theme=preferences.theme, custom_pack_path=preferences.custom_pack_path)
 		with self._lock:
-			if event.workspace_id in self._cancelled_workspaces:
+			if resolved.workspace_id in self._cancelled_workspaces:
 				return False
-			key = (event.workspace_id, event.event_id)
+			key = (resolved.workspace_id, resolved.event_id)
 			if key in self._seen:
+				return False
+			if self._sink.play(resolved, preferences.volume) is False:
 				return False
 			self._seen[key] = None
 			while len(self._seen) > self._history_limit:
 				self._seen.popitem(last=False)
-			self._sink.play(
-				replace(event, theme=preferences.theme, custom_pack_path=preferences.custom_pack_path),
-				preferences.volume,
-			)
 			return True
 
 	def cancel_workspace(self, workspace_id: str) -> None:

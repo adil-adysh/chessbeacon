@@ -6,7 +6,7 @@ import chess
 
 from ..chess_core.board import MoveRecord
 from ..chess_core.move_line import describe_uci_line
-from .move_speech import describe_move
+from .move_speech import Verbosity, describe_move
 
 
 def confirmed_move_record(
@@ -34,8 +34,8 @@ def confirmed_move_record(
 	return records[-1] if records else None
 
 
-def describe_confirmation(record: MoveRecord) -> str:
+def describe_confirmation(record: MoveRecord, verbosity: Verbosity = Verbosity.STANDARD) -> str:
 	"""Name the move that was accepted, with its own number and color."""
 	if not isinstance(record, MoveRecord):
 		raise TypeError("A move record is required")
-	return f"Move {record.move_number}, {describe_move(record)}: confirmed."
+	return f"Move {record.move_number}, {describe_move(record, verbosity)}: confirmed."

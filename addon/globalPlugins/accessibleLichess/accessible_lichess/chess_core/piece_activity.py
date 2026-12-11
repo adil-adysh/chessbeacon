@@ -50,12 +50,12 @@ def inspect_piece(board: chess.Board, square: chess.Square, *, include_exchanges
 		tuple(board.attackers(piece.color, square)),
 		tuple(board.san(move) for move in legal_moves if move.from_square == square)
 		if piece.color == board.turn else None,
-		_capture_exchanges(board, square, legal_moves) if include_exchanges and piece.color != board.turn else (),
+		capture_exchanges(board, square, legal_moves) if include_exchanges and piece.color != board.turn else (),
 		board.is_pinned(piece.color, square),
 	)
 
 
-def _capture_exchanges(
+def capture_exchanges(
 	board: chess.Board, square: chess.Square, moves: tuple[chess.Move, ...],
 ) -> tuple[CaptureExchange, ...]:
 	exchanges = []
@@ -75,3 +75,6 @@ def _capture_exchanges(
 		)
 		exchanges.append(CaptureExchange(board.san(capture), recaptures))
 	return tuple(exchanges)
+
+
+_capture_exchanges = capture_exchanges

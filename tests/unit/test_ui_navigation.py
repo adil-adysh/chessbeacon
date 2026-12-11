@@ -19,6 +19,8 @@ from addon.globalPlugins.accessibleLichess.accessible_lichess.ui.navigation impo
 	OngoingGameSummary,
 	WorkspacePage,
 	account_status_label,
+	broadcast_watcher_help_report,
+	context_help_report,
 	context_help_text,
 	continue_game_choices,
 	menu_accessible_labels,
@@ -431,3 +433,20 @@ def test_context_help_explains_the_current_activity() -> None:
 	assert "Escape" in context_help_text(Activity.MAIN_MENU)
 	assert "tournament" in context_help_text(Activity.WATCH_LIVE).casefold()
 	assert "study:read" in context_help_text(Activity.OFFICIAL_BROADCASTS)
+
+
+def test_context_help_report_builds_line_navigable_document_for_every_activity() -> None:
+	for activity in Activity:
+		report = context_help_report(activity)
+		assert report.title.startswith("ChessBeacon Help")
+		assert report.contents.splitlines()[0] == report.title
+		assert report.copy_text == report.contents
+	broadcast = context_help_report(Activity.OFFICIAL_BROADCASTS)
+	assert "Ctrl+R:" in broadcast.contents
+	assert "study:read" in broadcast.contents
+
+	watcher_with_id = broadcast_watcher_help_report("bc-42")
+	assert watcher_with_id.title == "ChessBeacon Help — Official broadcast game bc-42"
+	assert "Retry broadcast" in watcher_with_id.contents
+	watcher_no_id = broadcast_watcher_help_report()
+	assert watcher_no_id.title == "ChessBeacon Help — Official broadcast game"

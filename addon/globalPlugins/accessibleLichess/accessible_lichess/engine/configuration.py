@@ -2,6 +2,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Protocol
 
+from ..speech_levels import verbosity_from_setting
 from .models import EngineAnnouncementMode, EngineAnnouncementPolicy, EngineAnnouncementTrigger, EngineOptions
 
 TIME_LIMIT_MIN_SECONDS = 1
@@ -19,6 +20,7 @@ class ConfigSection(Protocol):
 
 def load_engine_options(settings: ConfigSection) -> EngineOptions:
 	"""Build an immutable preference snapshot from NVDA's configuration map."""
+	stored_verbosity = str(settings["verbosity"])
 	return EngineOptions(
 		path=(settings["path"] or None),
 		threads=int(settings["threads"]),
@@ -28,7 +30,7 @@ def load_engine_options(settings: ConfigSection) -> EngineOptions:
 		depth_limit=int(settings["depthLimit"]) or None,
 		node_limit=int(settings["nodeLimit"]) or None,
 		pv_length=int(settings["pvLength"]),
-		verbosity=str(settings["verbosity"]),
+		verbosity=verbosity_from_setting(stored_verbosity).value,
 		prefetch=bool(settings["prefetch"]),
 	)
 
@@ -69,9 +71,11 @@ def validate_engine_options(options: EngineOptions) -> EngineOptions:
 		raise EngineConfigurationError("Analysis node limit must be an integer from 1 to 100 million")
 	if not _is_int_in_range(options.pv_length, 1, 256):
 		raise EngineConfigurationError("Principal variation length must be an integer from 1 to 256")
-	if options.verbosity not in {"minimal", "standard", "detailed"}:
-		raise EngineConfigurationError("Speech verbosity must be minimal, standard, or detailed")
-	return replace(options, path=path_value, time_limit=float(time_limit))
+	try:
+		verbosity = verbosity_from_setting(options.verbosity).value
+	except ValueError as error:
+		raise EngineConfigurationError("Speech verbosity must be beginner, intermediate, or advanced") from error
+	return replace(options, path=path_value, time_limit=float(time_limit), verbosity=verbosity)
 
 
 def serialize_engine_options(options: EngineOptions) -> dict[str, int | str | bool]:

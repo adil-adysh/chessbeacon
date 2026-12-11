@@ -55,6 +55,9 @@ from ..ui.dialog_lifecycle import dismiss_dialog
 from .accessibility import NamedAccessible as _NamedAccessible
 from .accessible_list import AccessibleListAdapter, AccessibleListItem
 from .dialog_lifecycle import safe_end_modal
+from .keyboard_adapter import is_unmodified_f1
+from .line_document_view import present_text_document
+from .navigation import Activity, context_help_report
 from .spectator_dialogs import (
 	WatchGameDialog,
 	_announce_browser_status,
@@ -1962,11 +1965,13 @@ class OfficialBroadcastsDialog(wx.Dialog):
 			key_code == wx.WXK_LEFT and getattr(event, "AltDown", lambda: False)()
 		):
 			self._navigate_back()
-		elif key_code == getattr(wx, "WXK_F1", -1):
-			self._set_status(
-				"Broadcast browser help: filter the current list, use Enter to open the highlighted item, "
-				"Escape or Alt+Left to go back, and Ctrl+R to refresh or retry.",
-				announce=True,
+		elif is_unmodified_f1(event, wx):
+			present_text_document(
+				context_help_report(Activity.OFFICIAL_BROADCASTS),
+				lambda text: _announce_browser_status(
+					self._speech, text, source="official-broadcast-browser", session_id=self._speech_session_id
+				),
+				parent=self,
 			)
 		elif getattr(event, "ControlDown", lambda: False)() and key_code in {ord("f"), ord("F")}:
 			filter_control = {

@@ -14,6 +14,8 @@ Source adapters expose only the operations they structurally support: PGN, Arena
 
 The chess core and bundled python-chess own board state, legal moves, FEN, PGN parsing, outcomes and square queries. A shared typed session contract carries immutable snapshots, actions, request IDs and semantic events. `OfflineGameSession` owns local game state, player roles, clock, move history, results, undo and lifecycle; `OfflineGameController` renders accepted snapshots and routes actions while `ChessController` retains square focus, move origin, orientation, board navigation and independent PGN review. Offline session changes are marshalled to wx with `wx.CallAfter`, and engine moves update the board without moving focus. The NVDA dialog exposes 64 persistent native `wx.Button` square controls and a read-only position summary.
 
+`SpeechCoordinator` is composed once by the global plugin and reads the saved app-wide verbosity at presentation time. `presentation.move_speech` is the shared authority for Beginner, Intermediate and Advanced move wording across offline, PGN, online, Arena, broadcast, command and engine feedback. History navigation speaks the numbered crossed move while independently routing its directional sound cue; event priority, session filtering and deduplication remain owned by the coordinator.
+
 `offline.persistence` serializes sessions as PGN with player/result/time-control metadata, per-move `%clk` comments when clock snapshots are available, and final remaining times. Collection parsing returns separate validated review objects and invalid-entry reports; it never changes a session. Resume is limited to unfinished offline games and restores clocks paused. Review cursors keep a copied board separate from the active game.
 
 Persistence keeps clear boundaries: offline games and review use the established PGN format, preferences use NVDA's configuration map, OAuth bearer tokens and active-game protection markers stay in Windows Credential Manager (never in `redb` or logs), and `lichess.persistent_store.PersistentLichessStore` stores schema-versioned local `redb` cache data (account profile metadata, completed-game metadata/secondary indexes/cursors/PGNs partitioned by account ID, and normalized public broadcast events/rounds/search pages) in NVDA's per-user config directory (`chessbeacon/lichess_cache.redb`) with ACID transactions, corrupt-file quarantine/recovery, LRU budget eviction, and safe in-memory fallback. Clearing downloaded cache preserves user PGNs, preferences, credentials, and fair-play markers. `redb` is imported lazily at storage initialization rather than plugin import time. See [redb migration report](redb_migration_report.md) for schema and compatibility details. Analysis branches and temporary engine views remain session-only. `application.diagnostics` publishes immutable, optional lifecycle and outcome events through an injected sink. The logging adapter records only event kind, operation, outcome, stable reason code and correlation ID; it excludes move text, FEN, account/game IDs, credentials and raw exception messages. Sink failures are contained so diagnostics cannot alter command, policy or analysis behavior.
@@ -111,6 +113,14 @@ Inspection commands run through the same authorization boundary and use bundled 
 Use `python scripts/benchmark_exploration.py ENGINE --trials 10` to compare cold and warm cache latency. Each pair uses one persistent engine with one thread, a 32 MB hash, and a 100 ms search limit. The script records median, p95, raw samples, and cache hit and miss counts. These measurements cover service delivery; live NVDA key handling and speech are validated separately.
 
 The plug-in retains separate online, offline, and review workspaces. Only the online workspace owns Lichess account and game streams. Public spectator analysis uses its own lazy UCI service and permits analysis independently of the online workspace. A watcher that identifies the viewed game as the user's own active game applies the online restrictions to that source.
+
+Spatial Analysis routes six typed command families through the same workspace
+authorization and displayed-position snapshot. The shared position facts provide
+occupancy, geometric attacks, and legal moves. The core owns predefined region
+intersections, comparative measurements, and connected components. Presentation
+formats speech and native read-only reports through the existing inspection
+result and document interfaces.
+
 
 ## Shared Render Projection and Round Identity
 

@@ -9,6 +9,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from .commands import CommandKind
+from .inspection_spec import inspection_help_aliases, inspection_help_examples
+from .spatial_dsl import spatial_help_aliases, spatial_help_examples
 
 __all__ = [
 	"COMMAND_HELP",
@@ -29,6 +31,20 @@ class CommandHelpEntry:
 	shortcuts: tuple[str, ...] = ()
 
 
+def _inspection_entry() -> CommandHelpEntry:
+	return CommandHelpEntry(
+		topic="inspection",
+		label="Position inspection",
+		summary=(
+			"Describe piece activity, square control, legal access, predefined regions, "
+			"connected control zones, or hypothetical whatif changes. Use full for a read-only report."
+		),
+		examples=(*inspection_help_examples(), *spatial_help_examples()),
+		aliases=(*inspection_help_aliases(), *spatial_help_aliases()),
+		shortcuts=("I (from board to focus Command input)",),
+	)
+
+
 COMMAND_HELP: tuple[CommandHelpEntry, ...] = (
 	CommandHelpEntry(
 		topic="moves",
@@ -41,15 +57,16 @@ COMMAND_HELP: tuple[CommandHelpEntry, ...] = (
 		label="Board inspection",
 		summary="Focus squares, list pieces by type, or scan a rank or file.",
 		examples=("b e4", "board e4", "p k", "pieces", "s e", "scan e"),
-		aliases=("b", "board", "square", "p", "pieces", "s", "scan"),
+		aliases=("b", "board", "p", "pieces", "s", "scan"),
+		shortcuts=("I (from board to focus Command input)",),
 	),
 	CommandHelpEntry(
 		topic="navigation",
 		label="Game navigation",
-		summary="Move through source history, return to the latest live position, or stop engine work.",
-		examples=("prev", "next", "live", "return live", "stop"),
-		aliases=("prev", "next", "live", "return live", "stop"),
-		shortcuts=("Shift+A / Shift+D", "Page Up / Page Down"),
+		summary="Move through source history, return to live, or open confirmed spectator moves with readmoves.",
+		examples=("prev", "next", "live", "return live", "readmoves", "stop"),
+		aliases=("prev", "next", "live", "return live", "readmoves", "stop"),
+		shortcuts=("Shift+A / Shift+D", "Page Up / Page Down", "Home on spectator boards"),
 	),
 	CommandHelpEntry(
 		topic="modes",
@@ -88,13 +105,7 @@ COMMAND_HELP: tuple[CommandHelpEntry, ...] = (
 		examples=("branch", "branch 2", "parent", "root", "back", "undo", "redo"),
 		aliases=("branch", "parent", "root", "back", "undo", "redo"),
 	),
-	CommandHelpEntry(
-		topic="inspection",
-		label="Position inspection",
-		summary="Describe piece value, threats, mobility, comparisons, or vulnerable pieces.",
-		examples=("value e4", "threats d5", "mobility f3", "compare e4 d5", "weakpieces"),
-		aliases=("value", "threats", "mobility", "compare", "weakpieces"),
-	),
+	_inspection_entry(),
 	CommandHelpEntry(
 		topic="game",
 		label="Game information",
@@ -107,6 +118,7 @@ COMMAND_HELP: tuple[CommandHelpEntry, ...] = (
 		label="Command help",
 		summary="Show concise topics, detailed syntax for one topic, or all syntax examples.",
 		examples=("help", "help line", "help all"),
+		shortcuts=("I (from board to focus Command input)", "F1 (context help)"),
 	),
 )
 
@@ -117,14 +129,29 @@ _ALIAS_INDEX = {
 }
 
 
+_HELP_BASE_SPEC_COUNT = len(inspection_help_aliases())
+
+
+def _resolved_help_entries() -> tuple[CommandHelpEntry, ...]:
+	if len(inspection_help_aliases()) == _HELP_BASE_SPEC_COUNT:
+		return COMMAND_HELP
+	return tuple(_inspection_entry() if entry.topic == "inspection" else entry for entry in COMMAND_HELP)
+
+
 def help_entry(topic: str | None) -> CommandHelpEntry | None:
 	if topic is None:
 		return None
-	return _ALIAS_INDEX.get(topic.strip().lower())
+	normalized = topic.strip().lower()
+	entry = _ALIAS_INDEX.get(normalized)
+	if entry is not None:
+		return _inspection_entry() if entry.topic == "inspection" and len(inspection_help_aliases()) != _HELP_BASE_SPEC_COUNT else entry
+	if normalized in inspection_help_aliases():
+		return _inspection_entry()
+	return None
 
 
 def help_topics() -> tuple[CommandHelpEntry, ...]:
-	return COMMAND_HELP
+	return _resolved_help_entries()
 
 
 COMMAND_HELP_TOPIC: dict[CommandKind, str] = {
@@ -138,6 +165,7 @@ COMMAND_HELP_TOPIC: dict[CommandKind, str] = {
 	CommandKind.FIRST_POSITION: "navigation",
 	CommandKind.LATEST_POSITION: "navigation",
 	CommandKind.RETURN_LIVE: "navigation",
+	CommandKind.READ_MOVES: "navigation",
 	CommandKind.ANALYSIS_STOP: "navigation",
 	CommandKind.MODE_VIEW: "modes",
 	CommandKind.MODE_ANALYZE: "modes",
@@ -163,6 +191,7 @@ COMMAND_HELP_TOPIC: dict[CommandKind, str] = {
 	CommandKind.ANALYSIS_REDO: "branches",
 	CommandKind.PIECES: "board",
 	CommandKind.SCAN: "board",
+	CommandKind.INSPECT: "inspection",
 	CommandKind.INSPECT_VALUE: "inspection",
 	CommandKind.INSPECT_THREATS: "inspection",
 	CommandKind.INSPECT_MOBILITY: "inspection",

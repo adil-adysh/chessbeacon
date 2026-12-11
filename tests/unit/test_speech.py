@@ -221,7 +221,7 @@ def test_same_text_with_distinct_semantic_events_is_announced_twice() -> None:
 
 def test_board_line_speech_accepts_an_ordinary_engine_variation():
 	line = Variation(1, 34, None, ("e2e4",), ("e4",), 18)
-	assert format_exploration_line(line, START) == "First choice: White pawn from e2 to e4. White is slightly better."
+	assert format_exploration_line(line, START) == "First choice: White pawn e4. White is slightly better."
 
 
 def test_exploration_failure_speech_distinguishes_stage_and_command_deadlines():

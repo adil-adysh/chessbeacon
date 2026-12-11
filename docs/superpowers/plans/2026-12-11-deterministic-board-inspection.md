@@ -1,0 +1,7 @@
+# Deterministic Board Inspection Implementation Plan
+
+1. Add regression cases to the positional inspection and command tests. Cover pinned controllers, pawn pushes, promotion, en passant, half-open files and blocked rays, both color filters, and viewed versus live source. Keep existing command spellings and the existing inspection fair-play guard.
+2. Introduce per-position chess facts in chess_core, reusing piece_activity and python-chess. Separate geometric control from legal moves, generate legal moves at most once per root query, use real turn and preserve source board. Improve threats, mobility and weakpieces presentation.
+3. Add a single explicit inspection specification for parsing and command help. Use a typed result made of spoken summary and optional detailed report. Route via BoardWorkspace and share the existing native wx read-only viewer between workspace and spectator.
+4. Implement control <square>, access <square>, uncontrolled [white|black], files, file <file>, diagonal <square>, rank <rank>, and whatif <SAN/UCI>. Use rank as the extension example. For whatif use existing move notation resolution on a copy and deterministic differences in controls, defensive relationships, lines and check. Preserve compare <square> <square>.
+5. Document syntax and eligibility, run targeted and full tests, Ruff, architecture validation, SCons and package validation. Keep pending native move-viewer work intact.

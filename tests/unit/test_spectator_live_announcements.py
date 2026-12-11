@@ -38,7 +38,7 @@ def test_single_live_move_uses_validated_color_and_san() -> None:
 		game_id="game1", revision=2, view=SpectatorLiveView.LIVE_BOARD, moves=(move,), source_prefix="broadcast",
 	)
 	assert announcement is not None
-	assert announcement.text == "Black played Nf6."
+	assert announcement.text == "Black knight f6."
 	assert announcement.category is AnnouncementCategory.GAME_EVENT
 	assert announcement.event_id == "broadcast-move:game1:2"
 
@@ -54,7 +54,7 @@ def test_catchup_speaks_every_confirmed_move_in_order(view: SpectatorLiveView) -
 	)
 	assert announcement is not None
 	prefix = "Live game. " if view is SpectatorLiveView.ENGINE_PREVIEW else ""
-	assert announcement.text == prefix + "White played e4. Black played e5. White played Nf3."
+	assert announcement.text == prefix + "White pawn e4. Black pawn e5. White knight f3."
 
 
 def test_empty_updates_and_plain_history_are_quiet() -> None:
@@ -96,4 +96,4 @@ def test_speech_coordinator_deduplicates_planned_announcement() -> None:
 	)
 	assert coordinator.announce(event, spoken.append) is True
 	assert coordinator.announce(event, spoken.append) is False
-	assert spoken == ["White played e4."]
+	assert spoken == ["White pawn e4."]
