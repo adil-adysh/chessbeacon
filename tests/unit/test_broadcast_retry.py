@@ -3151,6 +3151,7 @@ def test_game_action_dispatches_from_the_latest_offline_session_state(monkeypatc
 def test_analysis_button_dispatches_from_current_engine_work_state(monkeypatch):
 	_ensure_fake_wx_and_nvda()
 	monkeypatch.setitem(sys.modules, "config", SimpleNamespace(conf={}))
+	from accessible_lichess.application.interaction_mode import InteractionMode
 	from accessible_lichess.engine.models import AnalysisStatus
 	from accessible_lichess.ui.workspace_dialog import ChessDialog
 
@@ -3160,10 +3161,11 @@ def test_analysis_button_dispatches_from_current_engine_work_state(monkeypatch):
 	dlg.analysis_orchestrator = SimpleNamespace(active_search_id=None)
 	dlg.engine_exploration = SimpleNamespace(has_active_job=False)
 	dlg.engine_service = SimpleNamespace(get_analysis_status=lambda: status[0])
+	dlg.controller = SimpleNamespace(interaction_mode=InteractionMode.VIEW)
 	status = [AnalysisStatus.IDLE]
 	performed = []
 	dlg._start_engine_analysis = lambda _event=None: performed.append("start")
-	dlg._stop_engine_analysis = lambda _event=None: performed.append("stop")
+	dlg._stop_workspace_analysis = lambda: performed.append("stop")
 
 	ChessDialog._activate_engine_analysis_toggle(dlg)
 	status[0] = AnalysisStatus.ANALYZING

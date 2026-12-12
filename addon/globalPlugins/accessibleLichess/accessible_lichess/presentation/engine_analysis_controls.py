@@ -3,10 +3,15 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Literal
 
 from ..engine.models import AnalysisStatus
 
-__all__ = ["EngineAnalysisControls", "project_engine_analysis_controls"]
+__all__ = [
+	"EngineAnalysisControls",
+	"engine_analysis_toggle_target",
+	"project_engine_analysis_controls",
+]
 
 _ACTIVE_SEARCH_STATUSES = frozenset({
 	AnalysisStatus.STARTING,
@@ -20,6 +25,19 @@ class EngineAnalysisControls:
 	label: str
 	action: str | None
 	enabled: bool
+
+
+def engine_analysis_toggle_target(
+	controls: EngineAnalysisControls,
+	*,
+	analyze_mode: bool,
+) -> Literal["stop", "branch", "position"] | None:
+	"""Resolve the stateful toggle to the work type shown in the active mode."""
+	if controls.action == "stop":
+		return "stop"
+	if controls.action == "start":
+		return "branch" if analyze_mode else "position"
+	return None
 
 
 def project_engine_analysis_controls(

@@ -1,5 +1,7 @@
 from globalPlugins.accessibleLichess.accessible_lichess.engine.models import AnalysisStatus
 from globalPlugins.accessibleLichess.accessible_lichess.presentation.engine_analysis_controls import (
+	EngineAnalysisControls,
+	engine_analysis_toggle_target,
 	project_engine_analysis_controls,
 )
 
@@ -77,3 +79,20 @@ def test_one_engine_control_changes_from_analyze_to_stop_with_work_state() -> No
 	assert (idle.label, idle.action, idle.enabled) == ("Analyze current position", "start", True)
 	assert (active.label, active.action, active.enabled) == ("Stop analysis", "stop", True)
 	assert (stopping.label, stopping.action, stopping.enabled) == ("Stopping analysis", None, False)
+
+
+def test_stateful_control_starts_analysis_for_the_active_position_type() -> None:
+	start = EngineAnalysisControls("Analyze current position", "start", True)
+
+	assert engine_analysis_toggle_target(start, analyze_mode=True) == "branch"
+	assert engine_analysis_toggle_target(start, analyze_mode=False) == "position"
+
+
+def test_stateful_control_stop_always_targets_all_active_engine_work() -> None:
+	stop = EngineAnalysisControls("Stop analysis", "stop", True)
+
+	assert engine_analysis_toggle_target(stop, analyze_mode=True) == "stop"
+	assert engine_analysis_toggle_target(stop, analyze_mode=False) == "stop"
+	assert engine_analysis_toggle_target(
+		EngineAnalysisControls("Stopping analysis", None, False), analyze_mode=True
+	) is None

@@ -98,9 +98,13 @@ from ..presentation.connection_status import (
 	plan_pgn_export_message,
 	plan_spectator_connection_announcement,
 )
-from ..presentation.engine_analysis_controls import project_engine_analysis_controls
+from ..presentation.engine_analysis_controls import (
+	engine_analysis_toggle_target,
+	project_engine_analysis_controls,
+)
 from ..presentation.engine_announcements import (
 	EngineAnnouncementPlanner,
+	describe_announcement_policy,
 )
 from ..presentation.engine_feedback import (
 	EngineFeedbackPresenter,
@@ -871,15 +875,23 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 		self._engine_analysis_controls = []
 		self._engine_analysis_control_names = {}
 		self.engine_analysis_toggle_button = wx.Button(analysis.GetStaticBox(), label="Analyze current position")
-		self.engine_analysis_toggle_button.SetName("Enable automatic analysis of the viewed position")
+		self.engine_analysis_toggle_button.SetName("Start engine analysis of the current position")
 		self.engine_analysis_toggle_button.Bind(wx.EVT_BUTTON, self._toggle_engine_analysis_button)
 		self._engine_analysis_controls.append(self.engine_analysis_toggle_button)
 		self._engine_analysis_control_names[self.engine_analysis_toggle_button] = (
-			"Enable automatic analysis of the viewed position"
+			"Start engine analysis of the current position"
 		)
 		analysis_buttons.Add(self.engine_analysis_toggle_button, 0, wx.RIGHT | wx.BOTTOM, 4)
+		for label, name, handler in (
+			("Read status", "Read engine analysis status", self._read_engine_status),
+			("Read settings", "Read effective engine settings", self._read_engine_settings),
+		):
+			button = wx.Button(analysis.GetStaticBox(), label=label)
+			button.SetName(name)
+			button.Bind(wx.EVT_BUTTON, handler)
+			analysis_buttons.Add(button, 0, wx.RIGHT | wx.BOTTOM, 4)
 		analysis.Add(analysis_buttons, 0, wx.ALL, 5)
-		manage_engines = wx.Button(analysis.GetStaticBox(), label="Manage chess engines and analysis preferences…")
+		manage_engines = wx.Button(analysis.GetStaticBox(), label="Manage chess engines…")
 		manage_engines.SetName("Open shared chess engine and analysis preferences")
 		manage_engines.Bind(wx.EVT_BUTTON, self._open_engine_manager)
 		analysis.Add(manage_engines, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 5)
@@ -1755,7 +1767,7 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 			controls.enabled and (controls.action == "stop" or allowed)
 		)
 		name = {
-			"start": "Enable automatic analysis of the viewed position",
+			"start": "Start engine analysis of the current position",
 			"stop": "Stop engine analysis",
 			None: "Engine analysis is stopping",
 		}[controls.action]
@@ -1765,6 +1777,9 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 		self.engine_analysis_toggle_button.SetName(name)
 
 	def _toggle_engine_analysis_button(self, event: wx.CommandEvent) -> None:
+		self._toggle_analysis()
+
+	def _toggle_analysis(self) -> None:
 		controls = project_engine_analysis_controls(
 			automatic_enabled=self.engine_controller.auto_analysis_enabled,
 			branch_auto_enabled=self._branch_analysis_auto,
@@ -1772,10 +1787,24 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 			exploration_active=self.engine_exploration.has_active_job,
 			search_status=self._engine_service.get_analysis_status(),
 		)
-		if controls.action == "stop":
+		target = engine_analysis_toggle_target(
+			controls,
+			analyze_mode=self._analysis_mode_state.mode is InteractionMode.ANALYZE,
+		)
+		if target == "stop":
 			self._stop_workspace_analysis()
-		elif controls.action == "start":
-			self._start_analysis(event)
+		elif target == "branch":
+			if not self._guard_analysis_mode():
+				return
+			self._branch_analysis_auto = True
+			self._analyze_branch_position("evaluation")
+			if self._branch_analysis_search_id is None:
+				self._branch_analysis_auto = False
+			else:
+				self._announce("Automatic analysis enabled for the current analysis branch.")
+			self._update_engine_analysis_controls()
+		elif target == "position":
+			self._start_analysis()
 
 	def _update_engine_line_controls(self) -> None:
 		if not hasattr(self, "_engine_line_control_view"):
@@ -3134,6 +3163,22 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 		self._on_manage_engines(self)
 		self._engine_announcements.update_policy(self._engine_settings.current().announcements)
 
+	def _read_engine_status(self, _event: wx.CommandEvent | None = None) -> None:
+		status = self._engine_service.get_analysis_status().value.replace("_", " ")
+		self._announce(f"Engine analysis status: {status}.")
+
+	def _read_engine_settings(self, _event: wx.CommandEvent | None = None) -> None:
+		snapshot = self._engine_settings.current()
+		self._announce(
+			self._engine_presenter.settings_summary(
+				self._current_engine_options(),
+				self._engine_service.capabilities(),
+				snapshot.exploration_budgets,
+			)
+			+ " "
+			+ describe_announcement_policy(snapshot.announcements)
+		)
+
 	def _start_analysis(self, _event: wx.CommandEvent | None = None) -> None:
 		try:
 			options = self._current_engine_options()
@@ -3163,27 +3208,6 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 			self._update_engine_analysis_controls()
 			self._announce("Unable to start engine analysis. Check the engine path and settings.")
 
-	def _toggle_analysis(self) -> None:
-		if self._analysis_mode_state.mode is InteractionMode.ANALYZE:
-			if self._branch_analysis_auto:
-				self._branch_analysis_auto = False
-				self._stop_branch_analysis()
-				self._announce("Stopped analysis of the current branch position.")
-			else:
-				if not self._guard_analysis_mode():
-					return
-				self._branch_analysis_auto = True
-				self._analyze_branch_position("evaluation")
-				if self._branch_analysis_search_id is None:
-					self._branch_analysis_auto = False
-					return
-				self._announce("Automatic analysis enabled for the current analysis branch.")
-			return
-		if self.engine_controller.auto_analysis_enabled:
-			self._stop_analysis()
-		else:
-			self._start_analysis()
-
 	def _stop_workspace_analysis(self) -> bool:
 		was_auto_running = self._branch_analysis_auto
 		self._branch_analysis_auto = False
@@ -3192,6 +3216,7 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 			was_running = was_auto_running or exploration_stopped or self._branch_analysis_search_id is not None
 			was_running = self.engine_controller.stop_analysis() or was_running
 			self._stop_branch_analysis()
+			self._update_engine_analysis_controls()
 			self._announce(
 				"Stopped analysis of the current branch."
 				if was_running

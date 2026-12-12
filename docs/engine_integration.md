@@ -10,7 +10,7 @@ The same configured UCI executable can play the engine-opponent side of an offli
 
 1. Open **Chess engines** from the ChessBeacon main menu. Download Stockfish from the [official Stockfish site](https://stockfishchess.org/download/) and use **Add existing engine…**, or use **Download an engine…** to install a supported Stockfish build.
 2. Set the default analysis or opponent engine. Use **Configure selected engine…** for per-engine Threads, Hash memory and UCI options, and **Analysis preferences…** for shared search limits, exploration budgets, prefetch and announcement preferences.
-3. In **Review & Analyze**, activate **Analyze current position**. The button becomes **Stop analysis** while work is active and **Stopping analysis** while cancellation completes. Focus the same button and press **L** to toggle it.
+3. In **Review & Analyze** or a **Watch Game** window, activate **Analyze current position**. The button becomes **Stop analysis** while work is active and **Stopping analysis** while cancellation completes. Focus the same button and press **L** to toggle it. In Analyze mode, the action applies to the current analysis branch; in View mode, it applies to the viewed position. Both activities provide **Read status**, **Read settings**, and a link to the shared Chess engines manager.
 
 ChessBeacon checks that the selected path points to a file and waits for the UCI engine to initialize. Missing files, unsupported options, startup failures and engine crashes are reported in the dialog and through speech. The process starts only when automatic analysis is enabled or an engine move is requested. On Windows, it starts with `CREATE_NO_WINDOW`, so it does not open a console window.
 
