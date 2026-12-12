@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from ..lichess.challenges import ChallengeSummary
 from ..lichess.models import OnlineGameSnapshot
 
 __all__ = [
@@ -19,6 +20,45 @@ __all__ = [
 ]
 
 _ONLINE_GAME_ACTIVE_STATUS = "started"
+
+
+@dataclass(frozen=True)
+class ChallengeFilter:
+	opponent: str = ""
+	minimum_rating: int | None = None
+	maximum_rating: int | None = None
+	game_format: str | None = None
+	rated: bool | None = None
+
+	def matches(self, challenge: ChallengeSummary) -> bool:
+		rating = challenge.opponent_rating
+		return (
+			self.opponent.casefold().strip() in challenge.opponent.casefold()
+			and (self.minimum_rating is None or rating is not None and rating >= self.minimum_rating)
+			and (self.maximum_rating is None or rating is not None and rating <= self.maximum_rating)
+			and self.game_format in (None, challenge.time_control_type, challenge.speed)
+			and self.rated in (None, challenge.rated)
+		)
+
+
+def format_challenge_row(challenge: ChallengeSummary, direction: str) -> str:
+	parts = [f"{direction}: {challenge.opponent}"]
+	if challenge.opponent_rating is not None:
+		parts.append(f"rating {challenge.opponent_rating}")
+	if challenge.speed:
+		parts.append(challenge.speed.capitalize())
+	if challenge.initial_seconds is not None and challenge.increment_seconds is not None:
+		minutes, seconds = divmod(challenge.initial_seconds, 60)
+		clock = f"{minutes}:{seconds:02d}" if seconds else f"{minutes} minutes"
+		parts.append(f"{clock} plus {challenge.increment_seconds} seconds")
+	elif challenge.time_control_type == "correspondence":
+		if challenge.days_per_turn is not None:
+			days = "day" if challenge.days_per_turn == 1 else "days"
+			parts.append(f"{challenge.days_per_turn} {days} per turn")
+	elif challenge.time_control_type == "unlimited":
+		parts.append("No clock")
+	parts.extend((challenge.variant.capitalize(), "rated" if challenge.rated else "casual"))
+	return ", ".join(parts)
 
 
 @dataclass(frozen=True)

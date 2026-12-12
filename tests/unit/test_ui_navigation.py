@@ -431,6 +431,10 @@ def test_continue_game_lists_all_distinct_sessions_with_online_details() -> None
 def test_context_help_explains_the_current_activity() -> None:
 	assert "Lichess" in context_help_text(Activity.ONLINE)
 	assert "engine" in context_help_text(Activity.REVIEW_ANALYZE).casefold()
+	settings_help = context_help_text(Activity.SETTINGS)
+	assert "speech verbosity" in settings_help.casefold()
+	assert "Escape returns to the main menu" in settings_help
+	assert "immediately" in settings_help
 	assert "Escape" in context_help_text(Activity.MAIN_MENU)
 	assert "tournament" in context_help_text(Activity.WATCH_LIVE).casefold()
 	assert "study:read" in context_help_text(Activity.OFFICIAL_BROADCASTS)

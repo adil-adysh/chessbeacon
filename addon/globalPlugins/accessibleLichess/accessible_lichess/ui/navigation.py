@@ -94,6 +94,9 @@ class OngoingGameSummary:
 	variant: str
 	rated: bool
 	is_my_turn: bool
+	opponent_rating: int | None = None
+	speed: str | None = None
+	board_compatible: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -139,7 +142,15 @@ def continue_game_choices(
 def format_ongoing_game_label(game: OngoingGameSummary) -> str:
 	rating = "rated" if game.rated else "casual"
 	turn = "your turn" if game.is_my_turn else "opponent turn"
-	return f"{game.opponent}, {game.color}, {rating}, {game.variant}, {turn}"
+	parts = [game.opponent]
+	if game.opponent_rating is not None:
+		parts.append(f"rating {game.opponent_rating}")
+	if game.speed:
+		parts.append(game.speed.capitalize())
+	parts.extend((game.color, rating, game.variant, turn))
+	if game.board_compatible is False:
+		parts.append("unavailable in the Board API")
+	return ", ".join(parts)
 
 
 MAIN_MENU_ENTRIES = (
@@ -199,7 +210,9 @@ def context_help_text(activity: Activity) -> str:
 			"opponent. Use Continue a game to resume an existing game. Escape returns to the menu."
 		),
 		Activity.ONLINE: (
-			"Play Online: review active challenges and ongoing games, create a challenge, or play a live game. "
+			"Play Online: press Enter on an ongoing game to open it. Browse and filter pending challenges, "
+			"then use Accept on an incoming challenge. Find a public standard game searches for an opponent "
+			"without a username. Set your clock and optional opponent rating range before starting the search. "
 			"Moves are confirmed by the Lichess game stream. Manage sign-in or sign-out from Lichess Account. "
 			"Escape returns to the menu without resigning."
 		),
@@ -222,8 +235,10 @@ def context_help_text(activity: Activity) -> str:
 			"test engines, check for updates, and remove engines. Escape or Back returns to the main menu."
 		),
 		Activity.SETTINGS: (
-			"Settings: edit default offline opponent, color, clock, increment, and orientation. Engine preferences "
-			"are shared with eligible analysis."
+			"Settings: speech verbosity applies across ChessBeacon. Chess sounds, volume, and optional sound cues "
+			"are saved immediately. Edit offline game defaults, open Chess engines to configure engines, or clear "
+			"downloaded Lichess cache while preserving saved PGNs and preferences. "
+			"Save search and exploration options in Review & Analyze. Escape returns to the main menu."
 		),
 		Activity.HELP: "Choose an activity from the main menu or press NVDA+Alt+C to reopen it.",
 		Activity.WATCH_LIVE: (
@@ -269,6 +284,9 @@ _CONTEXT_HELP_DETAILS: dict[Activity, tuple[str, tuple[str, ...], tuple[str, ...
 	Activity.ONLINE: (
 		"ChessBeacon Help — Play online",
 		(
+			"Enter in Ongoing games: open the selected game. A new public match is selected if no game is already selected.",
+			"Find a public standard game: search using clock, color, rated or casual, and opponent rating",
+			"Cancel search: stop public matchmaking",
 			"Arrow keys: move around the 8x8 board",
 			"Space / Enter: select a piece or submit a move when following live",
 			"Shift+A / Shift+D: review online game history",

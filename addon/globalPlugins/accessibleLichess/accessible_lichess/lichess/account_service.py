@@ -267,6 +267,13 @@ class LichessAccountService:
 	def refresh_fence(self) -> AccountRefreshFence:
 		return self._refresh_fence
 
+	@property
+	def event_stream_connected(self) -> bool:
+		"""Whether the verified account is receiving server-side game events."""
+		with self._lock:
+			service = self._account_events
+			return self._state.is_verified and service is not None and service.state is AccountConnectionState.CONNECTED
+
 	def authenticated_client(self) -> AuthenticatedLichessClient | None:
 		with self._lock:
 			if not self._state.is_verified:

@@ -8,6 +8,10 @@ from globalPlugins.accessibleLichess.accessible_lichess.lichess.challenges impor
 	ChallengeLists,
 	LichessChallenges,
 )
+from globalPlugins.accessibleLichess.accessible_lichess.presentation.online_controls import (
+	ChallengeFilter,
+	format_challenge_row,
+)
 
 
 class FakeAPI:
@@ -29,7 +33,7 @@ class FakeAPI:
 		self.calls.append(("POST", path, values))
 		return b"{}"
 
-	def open_stream(self, path, *, method="GET", form=None):
+	def open_stream(self, path, *, method="GET", form=None, read_timeout=None):
 		self.calls.append((method, path, form))
 		return "challenge-stream"
 
@@ -59,6 +63,46 @@ def test_create_challenge_uses_supported_keepalive_form_and_action_endpoints() -
 		("POST", "/api/challenge/incoming-1/decline", {"reason": "later"}),
 		("POST", "/api/challenge/outgoing-1/cancel", None),
 	]
+
+
+def test_public_seek_uses_standard_realtime_form_and_returns_owned_stream() -> None:
+	api = FakeAPI()
+	stream = LichessChallenges(api).seek(
+		minutes=10, increment_seconds=3, rated=False, color="black", rating_range=(1200, 1800)
+	)
+	assert stream == "challenge-stream"
+	assert api.calls == [
+		("POST", "/api/board/seek", {
+			"time": "10", "increment": "3", "rated": "false", "variant": "standard",
+			"color": "black", "ratingRange": "1200-1800",
+		})
+	]
+	with pytest.raises(ValueError, match="rapid or classical"):
+		LichessChallenges(api).seek(minutes=5, increment_seconds=3, rated=False)
+	assert len(api.calls) == 1
+
+
+def test_challenge_summary_retains_clock_variant_and_opponent_rating() -> None:
+	api = FakeAPI()
+	api.get_json = lambda path: {
+		"in": [{
+			"id": "in1", "status": "created", "rated": True,
+			"challenger": {"name": "Opponent", "rating": 1642},
+			"variant": {"key": "standard"}, "speed": "blitz",
+			"timeControl": {"type": "clock", "limit": 330, "increment": 2},
+		}],
+		"out": [],
+	}
+	item = LichessChallenges(api).list_challenges().incoming[0]
+	assert (item.variant, item.initial_seconds, item.increment_seconds, item.opponent_rating) == (
+		"standard", 330, 2, 1642
+	)
+	assert format_challenge_row(item, "Incoming") == (
+		"Incoming: Opponent, rating 1642, Blitz, 5:30 plus 2 seconds, Standard, rated"
+	)
+	assert ChallengeFilter("opponent", 1600, 1700, "blitz", True).matches(item)
+	assert not ChallengeFilter(game_format="rapid").matches(item)
+	assert not ChallengeFilter(maximum_rating=1600).matches(item)
 
 
 def test_challenge_validation_rejects_unsupported_time_controls_and_reasons() -> None:

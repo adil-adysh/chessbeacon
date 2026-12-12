@@ -3490,6 +3490,112 @@ def test_global_menu_gesture_uses_nvda_popup_lifecycle(monkeypatch, fail_to_show
 	assert nvda_integration.GlobalPlugin._active_modal_dialog(plugin) is None
 
 
+def test_public_seek_can_be_canceled_before_open_and_blocks_a_duplicate(monkeypatch):
+	_ensure_fake_wx_and_nvda()
+	monkeypatch.setitem(sys.modules, "config", SimpleNamespace(conf={}))
+	from accessible_lichess.ui import workspace_dialog as module
+
+	callbacks, workers, requests = [], [], []
+	monkeypatch.setattr(module.wx, "CallAfter", lambda fn, *args: callbacks.append((fn, args)))
+	state = SimpleNamespace(account_id="account-1", session_generation=3)
+	dlg = SimpleNamespace(
+		_seek_cancel=None, _seek_stream=None, _ongoing_games=(),
+		_challenges=SimpleNamespace(seek=lambda **options: requests.append(options)),
+		_online_account=SimpleNamespace(id="account-1"), _online_api=object(),
+		_online_closed=False, _logout_pending=False,
+		_platform=SimpleNamespace(account_service=SimpleNamespace(state=lambda: state, event_stream_connected=True)),
+		_challenge_streams_lock=threading.Lock(),
+		_start_online_worker=lambda fn, _name: workers.append(fn) or True,
+		_announce=lambda _text: None, _update_seek_controls=lambda: None,
+		seek_minutes=SimpleNamespace(GetValue=lambda: 10), seek_increment=SimpleNamespace(GetValue=lambda: 0),
+		seek_color=SimpleNamespace(GetSelection=lambda: 0), seek_rated=SimpleNamespace(GetValue=lambda: False),
+		seek_rating_min=SimpleNamespace(GetValue=lambda: 1200), seek_rating_max=SimpleNamespace(GetValue=lambda: 1800),
+	)
+	dlg._finish_public_seek = lambda *args: module.ChessDialog._finish_public_seek(dlg, *args)
+	module.ChessDialog._start_public_seek(dlg)
+	module.ChessDialog._cancel_public_seek(dlg)
+	module.ChessDialog._start_public_seek(dlg)
+
+	assert len(workers) == 1
+	workers[0]()
+	assert requests == []
+	callback, args = callbacks.pop()
+	callback(*args)
+	assert dlg._seek_cancel is None
+
+
+@pytest.mark.parametrize("initial_selection, expected_selection", [(-1, 1), (0, 0)])
+def test_public_match_is_selected_only_if_no_ongoing_game_is_selected(
+	monkeypatch, initial_selection, expected_selection,
+):
+	_ensure_fake_wx_and_nvda()
+	monkeypatch.setitem(sys.modules, "config", SimpleNamespace(conf={}))
+	from accessible_lichess.ui import workspace_dialog as module
+
+	selection = [initial_selection]
+	labels = [""]
+	game = module.OngoingGame("existing", "white", True, False, "standard", "Opponent", "")
+	match_game = module.OngoingGame("match", "black", False, False, "standard", "Matched opponent", "")
+
+	def set_labels(updated):
+		labels[:] = updated
+		selection[0] = -1
+
+	dlg = SimpleNamespace(
+		_matched_seek_game_id="match", _ongoing_games=[game],
+		ongoing_games=SimpleNamespace(
+			GetSelection=lambda: selection[0], GetStrings=lambda: labels, Set=set_labels,
+			SetSelection=lambda index: selection.__setitem__(0, index),
+		),
+		_on_ongoing_game_selected=lambda _event: None,
+	)
+	module.ChessDialog._render_ongoing_games(dlg, (game,))
+	assert dlg._matched_seek_game_id == "match"
+	module.ChessDialog._render_ongoing_games(dlg, (game, match_game))
+	assert selection[0] == expected_selection
+	assert dlg._matched_seek_game_id is None
+
+
+def test_challenge_that_disappears_never_reaches_accept_endpoint(monkeypatch):
+	_ensure_fake_wx_and_nvda()
+	monkeypatch.setitem(sys.modules, "config", SimpleNamespace(conf={}))
+	from accessible_lichess.ui import workspace_dialog as module
+
+	actions, accepted = [], []
+	dlg = SimpleNamespace(
+		_selected_challenge_id=lambda: "challenge-1",
+		_online_account=object(), _seek_cancel=None, _platform=None,
+		_eligible_challenge_ids={"challenge-1"},
+		_challenges=SimpleNamespace(list_challenges=lambda **_options: module.ChallengeLists((), ()), accept=accepted.append),
+		_run_online_action=lambda action, _message, **_kwargs: actions.append(action),
+		_refresh_challenges_after_action=lambda: None,
+	)
+	module.ChessDialog._accept_challenge(dlg)
+	with pytest.raises(ValueError, match="no longer available"):
+		actions[0]()
+	assert accepted == []
+
+
+def test_settings_escape_returns_to_menu_without_acting_on_a_retained_preview(monkeypatch):
+	_ensure_fake_wx_and_nvda()
+	monkeypatch.setitem(sys.modules, "config", SimpleNamespace(conf={}))
+	from accessible_lichess.ui import workspace_dialog
+
+	calls = []
+	dlg = SimpleNamespace(
+		_activity=workspace_dialog.Activity.SETTINGS,
+		_variation_navigator=object(),
+		_on_menu=lambda: calls.append("menu"),
+		_execute_semantic_action=calls.append,
+		command_input=object(),
+		square_buttons={},
+		FindFocus=lambda: object(),
+	)
+	event = SimpleNamespace(GetKeyCode=lambda: workspace_dialog.wx.WXK_ESCAPE, Skip=lambda: calls.append("skip"))
+	workspace_dialog.ChessDialog._on_key(dlg, event)
+	assert calls == ["menu"]
+
+
 def test_unmodified_f1_opens_help_from_command_input_without_clobbering_text(monkeypatch):
 	from accessible_lichess.ui import spectator_dialogs, workspace_dialog
 	from accessible_lichess.ui.navigation import Activity

@@ -32,6 +32,13 @@ class ChallengeSummary:
 	opponent: str
 	status: str
 	rated: bool
+	variant: str = "standard"
+	initial_seconds: int | None = None
+	increment_seconds: int | None = None
+	opponent_rating: int | None = None
+	time_control_type: str = "unknown"
+	speed: str | None = None
+	days_per_turn: int | None = None
 
 
 @dataclass(frozen=True)
@@ -68,7 +75,24 @@ def _parse_challenge_list(value: object, opponent_key: str) -> tuple[ChallengeSu
 		status = item.get("status", "unknown")
 		if not isinstance(name, str) or not isinstance(status, str):
 			raise ValueError("Lichess challenge entry contains invalid player or status data")
-		result.append(ChallengeSummary(item["id"], name, status, item.get("rated") is True))
+		variant_data = item.get("variant")
+		variant = variant_data.get("key", "unknown") if isinstance(variant_data, dict) else "unknown"
+		clock = item.get("timeControl")
+		limit = clock.get("limit") if isinstance(clock, dict) and clock.get("type") == "clock" else None
+		increment = clock.get("increment") if isinstance(clock, dict) and clock.get("type") == "clock" else None
+		rating = person.get("rating")
+		time_control_type = clock.get("type", "unknown") if isinstance(clock, dict) else "unknown"
+		days = clock.get("daysPerTurn") if time_control_type == "correspondence" else None
+		speed = item.get("speed")
+		result.append(ChallengeSummary(
+			item["id"], name, status, item.get("rated") is True, variant,
+			limit if isinstance(limit, int) and not isinstance(limit, bool) else None,
+			increment if isinstance(increment, int) and not isinstance(increment, bool) else None,
+			rating if isinstance(rating, int) and not isinstance(rating, bool) else None,
+			time_control_type if isinstance(time_control_type, str) else "unknown",
+			speed if isinstance(speed, str) else None,
+			days if type(days) is int and days > 0 else None,
+		))
 	return tuple(result)
 
 
@@ -155,6 +179,44 @@ class LichessChallenges:
 			)
 		finally:
 			self.invalidate_cache()
+
+	def seek(
+		self,
+		*,
+		minutes: int,
+		increment_seconds: int,
+		rated: bool,
+		color: str = "random",
+		rating_range: tuple[int, int] | None = None,
+	):
+		"""Open a standard real-time public seek; the returned stream owns its lifetime."""
+		if not isinstance(minutes, int) or isinstance(minutes, bool) or not 1 <= minutes <= 180:
+			raise ValueError("minutes must be from 1 to 180")
+		if not isinstance(increment_seconds, int) or isinstance(increment_seconds, bool) or not 0 <= increment_seconds <= 180:
+			raise ValueError("increment must be from 0 to 180 seconds")
+		if 60 * minutes + 40 * increment_seconds < 480:
+			raise ValueError("Public Board matchmaking requires a rapid or classical clock. Try 10 minutes.")
+		if not isinstance(rated, bool):
+			raise ValueError("rated must be a boolean")
+		if color not in {"random", "white", "black"}:
+			raise ValueError("color must be random, white, or black")
+		form = {
+			"time": str(minutes),
+			"increment": str(increment_seconds),
+			"rated": str(rated).lower(),
+			"variant": "standard",
+		}
+		if color != "random":
+			form["color"] = color
+		if rating_range is not None:
+			if (
+				not isinstance(rating_range, tuple) or len(rating_range) != 2
+				or any(not isinstance(value, int) or isinstance(value, bool) or not 0 <= value <= 4000 for value in rating_range)
+				or rating_range[0] > rating_range[1]
+			):
+				raise ValueError("rating range must be an ordered pair from 0 to 4000")
+			form["ratingRange"] = f"{rating_range[0]}-{rating_range[1]}"
+		return self._api.open_stream("/api/board/seek", method="POST", form=form, read_timeout=30.0)
 
 	def accept(self, challenge_id: str, color: str | None = None) -> None:
 		path = self._challenge_path(challenge_id, "accept")

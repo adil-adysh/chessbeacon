@@ -16,6 +16,9 @@ class OngoingGame:
 	variant: str
 	opponent: str
 	fen: str
+	opponent_rating: int | None = None
+	speed: str | None = None
+	board_compatible: bool | None = None
 
 
 def parse_ongoing_games(data: object) -> tuple[OngoingGame, ...]:
@@ -36,7 +39,14 @@ def parse_ongoing_games(data: object) -> tuple[OngoingGame, ...]:
 			raise ValueError("Ongoing game is missing opponent information")
 		if not isinstance(fen, str):
 			raise ValueError("Ongoing game is missing its FEN")
-		games.append(OngoingGame(item["gameId"], color, is_my_turn, rated, variant["key"], opponent["username"], fen))
+		rating, speed, compatibility = opponent.get("rating"), item.get("speed"), item.get("compat")
+		board = compatibility.get("board") if isinstance(compatibility, dict) else None
+		games.append(OngoingGame(
+			item["gameId"], color, is_my_turn, rated, variant["key"], opponent["username"], fen,
+			rating if type(rating) is int else None,
+			speed if isinstance(speed, str) else None,
+			board if isinstance(board, bool) else None,
+		))
 	return tuple(games)
 
 

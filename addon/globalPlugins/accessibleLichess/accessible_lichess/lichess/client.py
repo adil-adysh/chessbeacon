@@ -387,13 +387,16 @@ class AuthenticatedLichessClient:
 		method: str = "GET",
 		form: dict[str, str] | None = None,
 		accept: str = "application/x-ndjson",
+		read_timeout: float | None = None,
 	) -> LichessStream:
 		self._validate_path(path)
 		if method not in {"GET", "POST"} or (method == "GET" and form is not None):
 			raise ValueError("streams support GET or form-encoded POST requests")
+		if read_timeout is not None and read_timeout <= 0:
+			raise ValueError("read_timeout must be greater than zero")
 		body = urlencode(form).encode("utf-8") if form is not None else None
 		content_type = "application/x-www-form-urlencoded" if body is not None else None
-		response = self._open_stream_request(path, method, body, accept, content_type)
+		response = self._open_stream_request(path, method, body, accept, content_type, read_timeout=read_timeout)
 		return LichessStream(response)
 
 	def open_text_stream(
