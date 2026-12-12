@@ -831,6 +831,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 				spectator_stream_factory=platform.spectator_stream,
 				tournament_discovery=platform.tournament_discovery,
 				engine_selection=self._shared_engine_selection(),
+				on_manage_engines=self._open_chess_engines_modal,
 			)
 			self._watch_live_window = browser
 			try:
@@ -928,6 +929,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 					on_retry_broadcast=on_retry,
 					sound_feedback=self._sound_feedback,
 					engine_selection=self._shared_engine_selection(),
+					on_manage_engines=self._open_chess_engines_modal,
 				),
 			)
 			self._broadcast_window = browser
@@ -973,7 +975,6 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 					sound_feedback=self._sound_feedback,
 					sound_preferences=self._sound_preferences,
 					lichess_platform=platform,
-					on_open_account=self._open_lichess_account,
 					engine_settings=self._shared_engine_settings(),
 					analysis_job_manager=self._shared_analysis_job_manager(),
 					engine_selection=self._shared_engine_selection(),

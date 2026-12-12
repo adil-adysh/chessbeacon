@@ -3,7 +3,6 @@ from __future__ import annotations
 import hashlib
 import threading
 from collections.abc import Callable
-from dataclasses import replace
 from pathlib import Path
 from time import monotonic
 from uuid import uuid4
@@ -52,9 +51,6 @@ from ..engine.exploration import EngineExplorationService
 from ..engine.models import (
 	AnalysisResult,
 	AnalysisStatus,
-	EngineAnnouncementMode,
-	EngineAnnouncementPolicy,
-	EngineAnnouncementTrigger,
 	EngineOptions,
 	EngineRole,
 	ExplorationResult,
@@ -104,10 +100,7 @@ from ..presentation.connection_status import (
 )
 from ..presentation.engine_analysis_controls import project_engine_analysis_controls
 from ..presentation.engine_announcements import (
-	ANNOUNCEMENT_MODE_LABELS,
-	ANNOUNCEMENT_TRIGGER_LABELS,
 	EngineAnnouncementPlanner,
-	describe_announcement_policy,
 )
 from ..presentation.engine_feedback import (
 	EngineFeedbackPresenter,
@@ -302,11 +295,13 @@ class WatchLiveDialog(_EngineOptionsSource, wx.Dialog):
 		spectator_stream_factory: Callable[[object, str], object] | None = None,
 		tournament_discovery: Callable[[], TournamentDiscoveryPort] | None = None,
 		engine_selection: EngineSelectionService | None = None,
+		on_manage_engines: Callable[[wx.Window], None] | None = None,
 	):
 		super().__init__(parent, title="ChessBeacon — Watch Live", size=(760, 640))
 		self._account_guard = account_guard
 		self._engine_settings = engine_settings
 		self._engine_selection = engine_selection
+		self._on_manage_engines = on_manage_engines
 		self._speech = speech or SpeechCoordinator()
 		self._analysis_job_manager = analysis_job_manager or AnalysisJobManager()
 		self._sound_feedback = sound_feedback
@@ -362,10 +357,10 @@ class WatchLiveDialog(_EngineOptionsSource, wx.Dialog):
 		self.game_list.Bind(wx.EVT_LISTBOX, self._on_game_selected)
 		self.game_list.Bind(wx.EVT_LISTBOX_DCLICK, lambda _event: self._watch_selected_game())
 		game_column.Add(self.game_list, 1, wx.EXPAND)
-		self.refresh_games_button = wx.Button(self, label="Load games in selected tournament")
-		self.refresh_games_button.SetName("Load games in the selected Arena tournament")
+		self.refresh_games_button = wx.Button(self, label="Refresh games")
+		self.refresh_games_button.SetName("Refresh running games in the selected Arena tournament")
 		self.refresh_games_button.Bind(wx.EVT_BUTTON, self._refresh_games)
-		self.refresh_games_button.Disable()
+		self._update_games_refresh_control()
 		game_column.Add(self.refresh_games_button, 0, wx.TOP, 6)
 		columns.Add(game_column, 1, wx.ALL | wx.EXPAND, 8)
 		layout.Add(columns, 1, wx.EXPAND)
@@ -429,9 +424,11 @@ class WatchLiveDialog(_EngineOptionsSource, wx.Dialog):
 		try:
 			request_id = self._service.refresh_games(tournament.id)
 			self._game_list_state = self._game_list_state.begin_request(request_id)
+			self._update_games_refresh_control()
 		except RuntimeError as error:
+			self._update_games_refresh_control()
 			self._set_status(
-				f"Wait for the current tournament request to finish before loading games. {error}",
+				f"Wait for the current tournament request to finish before refreshing games. {error}",
 				announce=True,
 			)
 
@@ -446,7 +443,7 @@ class WatchLiveDialog(_EngineOptionsSource, wx.Dialog):
 				self._auto_load_timer = None
 			if tournament_id is not None:
 				self._auto_load_timer = wx.CallLater(300, self._auto_load_selected_tournament, tournament_id)
-		self.refresh_games_button.Enable(tournament_id is not None)
+		self._update_games_refresh_control()
 
 	def _auto_load_selected_tournament(self, expected_id: str) -> None:
 		self._auto_load_timer = None
@@ -459,6 +456,11 @@ class WatchLiveDialog(_EngineOptionsSource, wx.Dialog):
 		self._game_ids.clear()
 		self.game_list.Clear()
 		self.watch_button.Disable()
+
+	def _update_games_refresh_control(self) -> None:
+		loading = self._game_list_state.active_request_id is not None
+		self.refresh_games_button.SetLabel("Loading games…" if loading else "Refresh games")
+		self.refresh_games_button.Enable(self._selected_tournament_id() is not None and not loading)
 
 	def _on_game_selected(self, _event: wx.CommandEvent) -> None:
 		self.watch_button.Enable(self._selected_game_id() is not None)
@@ -479,6 +481,8 @@ class WatchLiveDialog(_EngineOptionsSource, wx.Dialog):
 					f"Scanned {event.processed_games} tournament games; {len(self._games)} are in progress…"
 				)
 			elif event.kind == "games_complete" and self._game_list_state.accepts(event):
+				self._game_list_state = self._game_list_state.finish_request(event)
+				self._update_games_refresh_control()
 				count = len(self._games)
 				message = (
 					"No games are currently in progress in the selected tournament."
@@ -490,11 +494,14 @@ class WatchLiveDialog(_EngineOptionsSource, wx.Dialog):
 				(event.tournament_id is not None and self._game_list_state.accepts(event))
 				or (event.tournament_id is None and event.request_id == self._tournament_request_id)
 			):
+				if event.tournament_id is not None:
+					self._game_list_state = self._game_list_state.finish_request(event)
+					self._update_games_refresh_control()
 				self._set_status(
 					f"Tournament request failed: {event.error or 'Lichess returned an error.'} Refresh to try again.",
 					announce=True,
 				)
-				self.refresh_games_button.Enable(self.tournament_list.GetSelection() != wx.NOT_FOUND)
+				self._update_games_refresh_control()
 
 	def _show_tournaments(self, tournaments) -> None:
 		selected = self._selected_tournament_id()
@@ -515,7 +522,7 @@ class WatchLiveDialog(_EngineOptionsSource, wx.Dialog):
 			self._game_list_state = self._game_list_state.select_tournament(selected_after_refresh)
 			self._service.cancel_games()
 			self._clear_game_list()
-		self.refresh_games_button.Enable(selected_after_refresh is not None)
+		self._update_games_refresh_control()
 		if not self._tournaments:
 			message = "No Arena tournaments are currently in progress. Refresh to check again."
 			self._set_status(message, announce=True)
@@ -530,7 +537,7 @@ class WatchLiveDialog(_EngineOptionsSource, wx.Dialog):
 		else:
 			message = (
 				f"Found {len(self._tournaments)} Arena tournaments in progress. "
-				"Choose one, then load its games."
+				"Choose a tournament to load its running games. Selecting one loads games automatically."
 			)
 			self._set_status(message, announce=True)
 
@@ -581,6 +588,7 @@ class WatchLiveDialog(_EngineOptionsSource, wx.Dialog):
 			sound_feedback=self._sound_feedback,
 			spectator_stream_factory=self._spectator_stream_factory,
 			engine_selection=self._engine_selection,
+			on_manage_engines=self._on_manage_engines,
 		)
 		self._watcher = watcher
 		try:
@@ -672,12 +680,14 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 		sound_feedback: SoundFeedbackService | None = None,
 		spectator_stream_factory: Callable[[object, str], object] | None = None,
 		engine_selection: EngineSelectionService | None = None,
+		on_manage_engines: Callable[[wx.Window], None] | None = None,
 	):
 		title = "Watch Official Broadcast Game" if broadcast_game is not None else "Watch Lichess Game"
 		super().__init__(parent, title=title, size=(1120, 760), style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER)
 		self._account_guard = account_guard
 		self._engine_settings = engine_settings
 		self._engine_selection = engine_selection
+		self._on_manage_engines = on_manage_engines
 		self._engine_presenter = EngineFeedbackPresenter(
 			lambda: current_speech_verbosity(self),
 		)
@@ -860,63 +870,19 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 		analysis_buttons = wx.BoxSizer(wx.HORIZONTAL)
 		self._engine_analysis_controls = []
 		self._engine_analysis_control_names = {}
-		for label, name, callback in (
-			("Analyze current position", "Enable automatic analysis of the viewed position", "analysis_start"),
-			("Stop analysis", "Disable automatic analysis of the viewed position", "analysis_stop"),
-		):
-			button = wx.Button(analysis.GetStaticBox(), label=label)
-			button.SetName(name)
-			button.Bind(wx.EVT_BUTTON, lambda _event, action=callback: self._execute_semantic_action(action))
-			if callback == "analysis_start":
-				self._engine_analysis_controls.append(button)
-				self._engine_analysis_control_names[button] = name
-			elif callback == "analysis_stop":
-				self.stop_analysis_button = button
-			analysis_buttons.Add(button, 0, wx.RIGHT | wx.BOTTOM, 4)
+		self.engine_analysis_toggle_button = wx.Button(analysis.GetStaticBox(), label="Analyze current position")
+		self.engine_analysis_toggle_button.SetName("Enable automatic analysis of the viewed position")
+		self.engine_analysis_toggle_button.Bind(wx.EVT_BUTTON, self._toggle_engine_analysis_button)
+		self._engine_analysis_controls.append(self.engine_analysis_toggle_button)
+		self._engine_analysis_control_names[self.engine_analysis_toggle_button] = (
+			"Enable automatic analysis of the viewed position"
+		)
+		analysis_buttons.Add(self.engine_analysis_toggle_button, 0, wx.RIGHT | wx.BOTTOM, 4)
 		analysis.Add(analysis_buttons, 0, wx.ALL, 5)
-		announcement_row = wx.BoxSizer(wx.HORIZONTAL)
-		announcement_label = "Automatic engine announcements"
-		announcement_row.Add(
-			wx.StaticText(analysis.GetStaticBox(), label=announcement_label),
-			0,
-			wx.ALIGN_CENTER_VERTICAL | wx.RIGHT,
-			4,
-		)
-		self.announcement_mode = wx.Choice(
-			analysis.GetStaticBox(),
-			choices=[label for _mode, label in ANNOUNCEMENT_MODE_LABELS],
-			name=announcement_label,
-		)
-		self.announcement_mode.SetName(announcement_label)
-		announcement_row.Add(self.announcement_mode, 0, wx.RIGHT, 8)
-		trigger_label = "Repeat engine announcements"
-		announcement_row.Add(
-			wx.StaticText(analysis.GetStaticBox(), label=trigger_label),
-			0,
-			wx.ALIGN_CENTER_VERTICAL | wx.RIGHT,
-			4,
-		)
-		self.announcement_trigger = wx.Choice(
-			analysis.GetStaticBox(),
-			choices=[label for _trigger, label in ANNOUNCEMENT_TRIGGER_LABELS],
-			name=trigger_label,
-		)
-		self.announcement_trigger.SetName(trigger_label)
-		announcement_row.Add(self.announcement_trigger, 0)
-		analysis.Add(announcement_row, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 5)
-		policy = self._engine_settings.current().announcements
-		self.announcement_mode.SetSelection(
-			{member.value: index for index, (member, _label) in enumerate(ANNOUNCEMENT_MODE_LABELS)}.get(
-				policy.mode.value, len(ANNOUNCEMENT_MODE_LABELS) - 1
-			)
-		)
-		self.announcement_trigger.SetSelection(
-			{member.value: index for index, (member, _label) in enumerate(ANNOUNCEMENT_TRIGGER_LABELS)}.get(
-				policy.trigger.value, 0
-			)
-		)
-		self.announcement_mode.Bind(wx.EVT_CHOICE, lambda _event: self._save_announcement_policy())
-		self.announcement_trigger.Bind(wx.EVT_CHOICE, lambda _event: self._save_announcement_policy())
+		manage_engines = wx.Button(analysis.GetStaticBox(), label="Manage chess engines and analysis preferences…")
+		manage_engines.SetName("Open shared chess engine and analysis preferences")
+		manage_engines.Bind(wx.EVT_BUTTON, self._open_engine_manager)
+		analysis.Add(manage_engines, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 5)
 		self.analysis_status = wx.StaticText(analysis.GetStaticBox(), label="Engine analysis is not running")
 		self.analysis_status.SetName("Spectator engine analysis status")
 		analysis.Add(self.analysis_status, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 5)
@@ -1773,7 +1739,7 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 		)
 
 	def _update_engine_analysis_controls(self) -> None:
-		if not hasattr(self, "stop_analysis_button"):
+		if not hasattr(self, "engine_analysis_toggle_button"):
 			return
 		controls = project_engine_analysis_controls(
 			automatic_enabled=self.engine_controller.auto_analysis_enabled,
@@ -1782,7 +1748,34 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 			exploration_active=self.engine_exploration.has_active_job,
 			search_status=self._engine_service.get_analysis_status(),
 		)
-		self.stop_analysis_button.Enable(controls.stop_enabled)
+		availability = self.workspace_session.availability()
+		allowed = self.cursor.position_available and availability.is_enabled(WorkspaceOperation.ENGINE_ANALYSIS)
+		self.engine_analysis_toggle_button.SetLabel(controls.label)
+		self.engine_analysis_toggle_button.Enable(
+			controls.enabled and (controls.action == "stop" or allowed)
+		)
+		name = {
+			"start": "Enable automatic analysis of the viewed position",
+			"stop": "Stop engine analysis",
+			None: "Engine analysis is stopping",
+		}[controls.action]
+		if controls.action == "start" and not allowed:
+			reason = availability.denial_reason(WorkspaceOperation.ENGINE_ANALYSIS)
+			name += f"; unavailable: {reason or 'waitingForPosition'}"
+		self.engine_analysis_toggle_button.SetName(name)
+
+	def _toggle_engine_analysis_button(self, event: wx.CommandEvent) -> None:
+		controls = project_engine_analysis_controls(
+			automatic_enabled=self.engine_controller.auto_analysis_enabled,
+			branch_auto_enabled=self._branch_analysis_auto,
+			branch_search_active=self._branch_analysis_search_id is not None,
+			exploration_active=self.engine_exploration.has_active_job,
+			search_status=self._engine_service.get_analysis_status(),
+		)
+		if controls.action == "stop":
+			self._stop_workspace_analysis()
+		elif controls.action == "start":
+			self._start_analysis(event)
 
 	def _update_engine_line_controls(self) -> None:
 		if not hasattr(self, "_engine_line_control_view"):
@@ -1836,11 +1829,14 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 			allowed = availability.is_enabled(WorkspaceOperation.ENGINE_ANALYSIS)
 			reason = availability.denial_reason(WorkspaceOperation.ENGINE_ANALYSIS)
 		for control in getattr(self, "_engine_analysis_controls", ()):
+			if control is getattr(self, "engine_analysis_toggle_button", None):
+				continue
 			control.Enable(allowed)
 			name = self._engine_analysis_control_names[control]
 			control.SetName(name if allowed else f"{name}; unavailable: {reason or 'policyRestricted'}")
 		if hasattr(self, "engine_results"):
 			self.engine_results.Enable(allowed)
+		self._update_engine_analysis_controls()
 
 	def _mode_source_position(self) -> tuple[str, str]:
 		if self._variation_navigator is not None and self._variation_root_fen and self._variation_root_position_id:
@@ -2142,7 +2138,6 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 		board_focused = self.FindFocus() in self.square_buttons.values()
 		engine_controls_focused = self.FindFocus() in {
 			*self._engine_analysis_controls,
-			self.stop_analysis_button,
 			self.engine_results,
 			self.analysis_status,
 		}
@@ -3132,25 +3127,12 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 				return
 		self._announce(f"No {symbol} piece is on the board.")
 
-	def _save_announcement_policy(self) -> None:
-		"""Persist the announcement choices made in this window for every workspace."""
-		mode_index = self.announcement_mode.GetSelection()
-		trigger_index = self.announcement_trigger.GetSelection()
-		mode = (
-			ANNOUNCEMENT_MODE_LABELS[mode_index][0]
-			if 0 <= mode_index < len(ANNOUNCEMENT_MODE_LABELS)
-			else EngineAnnouncementMode.LINE
-		)
-		trigger = (
-			ANNOUNCEMENT_TRIGGER_LABELS[trigger_index][0]
-			if 0 <= trigger_index < len(ANNOUNCEMENT_TRIGGER_LABELS)
-			else EngineAnnouncementTrigger.EVERY_RESULT
-		)
-		policy = EngineAnnouncementPolicy(mode, trigger)
-		snapshot = self._engine_settings.current()
-		self._engine_settings.save(replace(snapshot, announcements=policy))
-		self._engine_announcements.update_policy(policy)
-		self._announce(describe_announcement_policy(policy))
+	def _open_engine_manager(self, _event: wx.CommandEvent) -> None:
+		if self._on_manage_engines is None:
+			self._announce("Open Chess engines from the main menu to change shared engine settings.")
+			return
+		self._on_manage_engines(self)
+		self._engine_announcements.update_policy(self._engine_settings.current().announcements)
 
 	def _start_analysis(self, _event: wx.CommandEvent | None = None) -> None:
 		try:

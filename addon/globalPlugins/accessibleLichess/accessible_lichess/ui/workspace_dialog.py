@@ -77,9 +77,6 @@ from ..engine.exploration import EngineExplorationService
 from ..engine.models import (
 	AnalysisResult,
 	AnalysisStatus,
-	EngineAnnouncementMode,
-	EngineAnnouncementPolicy,
-	EngineAnnouncementTrigger,
 	EngineOptions,
 	EngineRole,
 	ExplorationBudgets,
@@ -91,7 +88,6 @@ from ..engine.service import EngineService
 from ..engine.settings import (
 	EngineSettingsSnapshot,
 	EngineSettingsStore,
-	prefetch_block_reason,
 	resolve_candidate_search,
 )
 from ..engine.variation import (
@@ -169,12 +165,7 @@ from ..presentation.connection_status import (
 	plan_pgn_export_message,
 )
 from ..presentation.engine_analysis_controls import project_engine_analysis_controls
-from ..presentation.engine_announcements import (
-	ANNOUNCEMENT_MODE_LABELS,
-	ANNOUNCEMENT_TRIGGER_LABELS,
-	EngineAnnouncementPlanner,
-	describe_announcement_policy,
-)
+from ..presentation.engine_announcements import EngineAnnouncementPlanner, describe_announcement_policy
 from ..presentation.engine_feedback import (
 	EngineFeedbackPresenter,
 	describe_engine_error,
@@ -243,7 +234,6 @@ from .challenge_dialog import ChallengeCreationForm
 from .command_field import CommandField
 from .command_result_presenter import announce_user_query, present_command_result
 from .control_visibility import set_control_visibility
-from .engine_configuration_dialog import EngineConfigurationDialog
 from .engine_line_control_view import EngineLineControlView
 from .focus import focus_if_available, focus_is_within
 from .keyboard_adapter import is_unmodified_f1, key_gesture_from_event, wx_special_key_map
@@ -252,54 +242,12 @@ from .nvda_speech import current_speech_verbosity
 from .nvda_speech import deliver_speech_message as _deliver_speech_message
 from .online_activity_view import OnlineActivityView
 from .settings_adapter import (
-	ENGINE_CONFIG_SECTION as _ENGINE_CONFIG_SECTION,
-)
-from .settings_adapter import (
 	GAME_CONFIG_SECTION as _GAME_CONFIG_SECTION,
 )
 from .settings_adapter import create_engine_settings_store
 from .settings_view import SettingsView
 
 log = logHandler.log
-
-
-def _label_index(labels, member, default: int) -> int:
-	"""Index of ``member`` among the labelled choices, or a safe default."""
-	for index, (candidate, _label) in enumerate(labels):
-		if candidate is member:
-			return index
-	return default
-
-
-def _apply_announcement_policy(dialog, policy: EngineAnnouncementPolicy) -> None:
-	"""Show a saved policy in the two announcement choices, when they exist."""
-	mode_control = getattr(dialog, "engine_announcement_mode", None)
-	if mode_control is not None:
-		mode_control.SetSelection(
-			_label_index(ANNOUNCEMENT_MODE_LABELS, policy.mode, len(ANNOUNCEMENT_MODE_LABELS) - 1)
-		)
-	trigger_control = getattr(dialog, "engine_announcement_trigger", None)
-	if trigger_control is not None:
-		trigger_control.SetSelection(
-			_label_index(ANNOUNCEMENT_TRIGGER_LABELS, policy.trigger, 0)
-		)
-
-
-def _choice_member(dialog, attribute: str, labels, default):
-	"""Map a wx.Choice selection back to its enum member, defaulting safely.
-
-	The controls do not exist until the dialog is built, and reading a destroyed
-	control raises, so both cases fall back to the caller's default instead of
-	failing the whole settings save.
-	"""
-	control = getattr(dialog, attribute, None)
-	try:
-		selection = control.GetSelection() if control is not None else -1
-	except (RuntimeError, AttributeError):
-		selection = -1
-	if 0 <= selection < len(labels):
-		return labels[selection][0]
-	return default
 
 
 def _create_game_stream(platform, api, session, game_id):
@@ -363,7 +311,6 @@ class ChessDialog(wx.Dialog):
 		sound_feedback: SoundFeedbackService | None = None,
 		sound_preferences: SoundPreferencesStore | None = None,
 		lichess_platform: LichessPlatform | None = None,
-		on_open_account: Callable[[], None] | None = None,
 		engine_settings: EngineSettingsStore | None = None,
 		analysis_job_manager: AnalysisJobManager | None = None,
 		engine_selection: EngineSelectionService | None = None,
@@ -379,7 +326,6 @@ class ChessDialog(wx.Dialog):
 		account_enabled = not (review_only or offline_only)
 		self._platform = lichess_platform if account_enabled else None
 		self._platform_for_cache = lichess_platform
-		self._on_open_account = on_open_account
 		self._offline_game_archive = offline_game_archive
 		self._archived_session_ids: set[str] = set()
 		self.SetMinSize((min(size[0], 960), min(size[1], 640)))
@@ -1273,7 +1219,6 @@ class ChessDialog(wx.Dialog):
 		board_focused = self.FindFocus() in self.square_buttons.values()
 		engine_controls_focused = self.FindFocus() in {
 			*self._engine_analysis_controls,
-			self.stop_analysis_button,
 			self.engine_results,
 			self.engine_status,
 		}
@@ -1538,7 +1483,7 @@ class ChessDialog(wx.Dialog):
 		self._update_engine_analysis_controls()
 
 	def _update_engine_analysis_controls(self) -> None:
-		if not hasattr(self, "stop_analysis_button"):
+		if not hasattr(self, "engine_analysis_toggle_button"):
 			return
 		controls = project_engine_analysis_controls(
 			automatic_enabled=self.engine_controller.auto_analysis_enabled,
@@ -1547,14 +1492,41 @@ class ChessDialog(wx.Dialog):
 			exploration_active=self.engine_exploration.has_active_job,
 			search_status=self.engine_service.get_analysis_status(),
 		)
-		changed = self._set_control_visibility(
-			self.stop_analysis_button,
-			controls.stop_enabled,
-			self.engine_results,
+		availability = self.workspace_session.availability() if hasattr(self, "workspace_session") else None
+		allowed = (
+			availability is not None
+			and availability.is_enabled(WorkspaceOperation.ENGINE_ANALYSIS)
 		)
-		self.stop_analysis_button.Enable(controls.stop_enabled)
-		if changed:
-			self.review_panel.Layout()
+		self.engine_analysis_toggle_button.SetLabel(controls.label)
+		self.engine_analysis_toggle_button.Enable(
+			controls.enabled and (controls.action == "stop" or allowed)
+		)
+		name = {
+			"start": "Enable automatic engine analysis",
+			"stop": "Stop engine analysis",
+			None: "Engine analysis is stopping",
+		}[controls.action]
+		if controls.action == "start" and not allowed:
+			reason = (
+				availability.denial_reason(WorkspaceOperation.ENGINE_ANALYSIS)
+				if availability is not None
+				else None
+			)
+			name += f"; unavailable: {reason or 'policyRestricted'}"
+		self.engine_analysis_toggle_button.SetName(name)
+
+	def _activate_engine_analysis_toggle(self, event: wx.CommandEvent | None = None) -> None:
+		controls = project_engine_analysis_controls(
+			automatic_enabled=self.engine_controller.auto_analysis_enabled,
+			branch_auto_enabled=self._branch_analysis_auto,
+			branch_search_active=self._branch_analysis_search_id is not None,
+			exploration_active=self.engine_exploration.has_active_job,
+			search_status=self.engine_service.get_analysis_status(),
+		)
+		if controls.action == "stop":
+			self._stop_engine_analysis(event)
+		elif controls.action == "start":
+			self._start_engine_analysis(event)
 
 	def _update_history_controls(self) -> None:
 		if not hasattr(self, "previous_game_move_button") or not hasattr(self, "workspace_session"):
@@ -1575,11 +1547,14 @@ class ChessDialog(wx.Dialog):
 		allowed = availability.is_enabled(WorkspaceOperation.ENGINE_ANALYSIS)
 		reason = availability.denial_reason(WorkspaceOperation.ENGINE_ANALYSIS)
 		for control in getattr(self, "_engine_analysis_controls", ()):
+			if control is getattr(self, "engine_analysis_toggle_button", None):
+				continue
 			control.Enable(allowed)
 			name = self._engine_analysis_control_names[control]
 			control.SetName(name if allowed else f"{name}; unavailable: {reason or 'policyRestricted'}")
 		if hasattr(self, "engine_results"):
 			self.engine_results.Enable(allowed)
+		self._update_engine_analysis_controls()
 
 	def _render_move(self, move) -> None:
 		self.view.update_squares({square: self._square_accessible_name(square) for square in move.changed_squares})
@@ -2510,15 +2485,13 @@ class ChessDialog(wx.Dialog):
 		buttons = wx.FlexGridSizer(rows=0, cols=3, vgap=4, hgap=4)
 		for label, name, handler in (
 			("New game…", "Start a new offline game", self._new_game),
-			("Pause / resume", "Pause or resume the game", self._toggle_pause),
+			("Pause game", "Pause, resume, or restart the current game", self._perform_game_action),
 			("Retry engine", "Retry the engine opponent move", self._retry_engine),
 			("Undo turn", "Undo the last move or turn", self._undo_game),
 			("Resign", "Resign the current game", self._resign_game),
-			("Restart", "Restart the current game", self._restart_game),
 			("Claim draw", "Claim a valid draw", self._claim_draw),
 			("Save PGN…", "Save the current game as PGN", self._save_game),
 			("Analyze completed game", "Analyze the completed offline game", self._analyze_completed_game),
-			("Review saved games…", "Review completed offline games saved on this computer", self._review_saved_offline_games),
 			("Read status", "Read game status", self._read_game_status),
 			("Read clock", "Read remaining clock time", self._read_clock),
 			("Read last move", "Read the last game move", self._announce_last_move),
@@ -2529,16 +2502,14 @@ class ChessDialog(wx.Dialog):
 			buttons.Add(button, 0, wx.EXPAND)
 			if label == "New game…":
 				self.new_game_button = button
-			elif label == "Pause / resume":
-				self.pause_button = button
+			elif label == "Pause game":
+				self.game_action_button = button
 			elif label == "Retry engine":
 				self.retry_engine_button = button
 			elif label == "Resign":
 				self.resign_button = button
 			elif label == "Undo turn":
 				self.undo_button = button
-			elif label == "Restart":
-				self.restart_button = button
 			elif label == "Claim draw":
 				self.claim_button = button
 			elif label == "Save PGN…":
@@ -2566,14 +2537,14 @@ class ChessDialog(wx.Dialog):
 			has_moves=bool(snapshot.move_uci),
 			save_pending=self._operations.is_active(OperationKind.PGN_SAVE),
 		)
-		self.pause_button.SetLabel(controls.pause_label)
-		self.pause_button.Enable(controls.pause_enabled)
+		self.game_action_button.SetLabel(controls.game_action_label)
+		self.game_action_button.SetName(controls.game_action_label)
+		self.game_action_button.Enable(controls.game_action_enabled)
 		self._set_optional_game_control(
 			self.retry_engine_button, controls.retry_visible, self.new_game_button,
 		)
 		self.resign_button.Enable(controls.resign_enabled)
 		self.undo_button.Enable(controls.undo_enabled)
-		self.restart_button.Enable(controls.restart_enabled)
 		self.claim_button.Enable(controls.claim_draw_enabled)
 		self.save_game_button.Enable(controls.save_enabled)
 		self.analyze_completed_button.Enable(
@@ -2588,6 +2559,17 @@ class ChessDialog(wx.Dialog):
 		clock_label = project_clock_reading(self.session.clock_reading()).display_text
 		if self.clock_status.GetLabel() != clock_label:
 			self.clock_status.SetLabel(clock_label)
+
+	def _perform_game_action(self) -> None:
+		"""Run the game lifecycle action projected from the current session."""
+		controls = project_offline_game_controls(
+			actions=self.session.snapshot.actions,
+			analysis_only=self.session.settings.analysis_only,
+		)
+		if controls.game_action in {"pause", "resume"}:
+			self._toggle_pause()
+		elif controls.game_action == "restart":
+			self._restart_game()
 
 	def _set_optional_game_control(self, control: wx.Window, visible: bool, fallback: wx.Window) -> None:
 		"""Hide irrelevant actions without stranding focus on a hidden control."""
@@ -2840,7 +2822,7 @@ class ChessDialog(wx.Dialog):
 			engine_selector.SetSelection(sel_idx)
 		else:
 			engine_selector.SetSelection(0)
-		engine_path = wx.TextCtrl(panel, value=self.engine_path.GetValue())
+		engine_path = wx.TextCtrl(panel, value=self.engine_settings.current().options.path or "")
 		engine_path.SetName("Engine executable")
 		white_name = wx.TextCtrl(panel, value=defaults["whiteName"])
 		white_name.SetName("White player name")
@@ -2879,7 +2861,6 @@ class ChessDialog(wx.Dialog):
 		browse = wx.Button(panel, label="Browse for engine…")
 		browse.SetName("Browse for game engine executable")
 		browse.Bind(wx.EVT_BUTTON, lambda _event: self._browse_game_engine(dialog, engine_path))
-		configure_game_engine = wx.Button(panel, label="Configure engine…")
 		manage_game_engines = wx.Button(panel, label="Manage chess engines…")
 
 		def refresh_game_engines() -> None:
@@ -2900,48 +2881,20 @@ class ChessDialog(wx.Dialog):
 			else:
 				engine_selector.SetItems(["No engine installed"])
 				engine_selector.SetSelection(0)
-			configure_game_engine.Enable(opponent.GetSelection() == 2 and bool(engine_choices))
-
-		def on_configure_game_engine(_event: wx.CommandEvent) -> None:
-			if self._engine_selection is None or not engine_choices:
-				return
-			idx = engine_selector.GetSelection()
-			if idx == wx.NOT_FOUND or idx >= len(engine_choices):
-				return
-			eid = engine_choices[idx][1]
-			inst = self._engine_selection.registry.get_installation(eid) if eid else None
-			if inst is None:
-				return
-			profile = self._engine_selection.registry.get_profile(inst.installation_id)
-			cfg_dlg = EngineConfigurationDialog(
-				dialog,
-				inst,
-				profile,
-				on_save=self._engine_selection.save_engine_profile,
-				settings_store=self.engine_settings,
-				announce=self._announce,
-			)
-			try:
-				cfg_dlg.ShowModal()
-			finally:
-				cfg_dlg.Destroy()
 
 		def on_manage_game_engines(_event: wx.CommandEvent) -> None:
 			if self._on_manage_engines is not None:
 				self._on_manage_engines()
 				refresh_game_engines()
 
-		configure_game_engine.Bind(wx.EVT_BUTTON, on_configure_game_engine)
 		manage_game_engines.Bind(wx.EVT_BUTTON, on_manage_game_engines)
 		if self._engine_selection is not None:
 			browse.Hide()
-			engine_btn_row.Add(configure_game_engine, 0, wx.RIGHT, 8)
 			if self._on_manage_engines is not None:
 				engine_btn_row.Add(manage_game_engines, 0)
 			else:
 				manage_game_engines.Hide()
 		else:
-			configure_game_engine.Hide()
 			manage_game_engines.Hide()
 			engine_btn_row.Add(browse, 0)
 		layout.Add(engine_btn_row, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 12)
@@ -2953,7 +2906,6 @@ class ChessDialog(wx.Dialog):
 			engine_selector.Enable(engine_mode)
 			engine_path.Enable(engine_mode)
 			browse.Enable(engine_mode)
-			configure_game_engine.Enable(engine_mode and bool(engine_choices))
 			manage_game_engines.Enable(engine_mode)
 			clock_minutes.Enable(not analysis_mode)
 			increment.Enable(not analysis_mode)
@@ -2979,13 +2931,12 @@ class ChessDialog(wx.Dialog):
 				if is_engine:
 					idx = engine_selector.GetSelection()
 					sel_id = engine_choices[idx][1] if idx != wx.NOT_FOUND and idx < len(engine_choices) else None
-					engine_options = self._engine_selection.resolve_options(EngineRole.OPPONENT, installation_id=sel_id)
+					engine_options = self._offline_engine_options(installation_id=sel_id)
 			else:
 				path = engine_path.GetValue().strip()
 				if is_engine and not path:
 					self._announce("Choose an installed UCI engine executable first.")
 					return None
-				self.engine_path.SetValue(path)
 				engine_options = self._engine_options_from_controls() if is_engine else None
 				if engine_options is not None:
 					engine_options = replace(engine_options, path=path)
@@ -3033,6 +2984,20 @@ class ChessDialog(wx.Dialog):
 				path_control.SetValue(dialog.GetPath())
 		finally:
 			dialog.Destroy()
+
+	def _offline_engine_options(self, *, installation_id: str | None = None) -> EngineOptions:
+		"""Resolve the selected opponent engine and its per-engine profile."""
+		if self._engine_selection is not None:
+			if (
+				installation_id is not None
+				and self._engine_selection.registry.get_installation(installation_id) is None
+			):
+				installation_id = None
+			return self._engine_selection.resolve_options(
+				EngineRole.OPPONENT,
+				installation_id=installation_id,
+			)
+		return self.engine_settings.current().options
 
 	def _install_session(self, session: OfflineGameSession, *, dirty: bool = False) -> None:
 		if self._engine_shutdown:
@@ -3274,10 +3239,15 @@ class ChessDialog(wx.Dialog):
 		try:
 			opponent = OpponentKind(game.headers.get("ChessBeaconOpponent", "human"))
 			color = PlayerColor(game.headers.get("ChessBeaconPlayerColor", "white"))
+			engine_id = game.headers.get("ChessBeaconEngineInstallationId")
 			settings = GameSettings(
 				opponent,
 				color,
-				engine_options=self.engine_settings.current().options if opponent is OpponentKind.ENGINE else None,
+				engine_options=(
+					self._offline_engine_options(installation_id=engine_id)
+					if opponent is OpponentKind.ENGINE
+					else None
+				),
 				engine_difficulty=game.headers.get("ChessBeaconEngineDifficulty", "medium"),
 				white_name=game.headers.get("White", "White"),
 				black_name=game.headers.get("Black", "Black"),
@@ -3353,89 +3323,23 @@ class ChessDialog(wx.Dialog):
 	def _build_engine_controls(self, parent: wx.Window, layout: wx.BoxSizer) -> None:
 		self._engine_analysis_controls = []
 		self._engine_analysis_control_names = {}
-		self._engine_field_accessibility = []
-
-		def name_field(control: wx.Window, label: str) -> None:
-			accessible = _NamedAccessible(control, label)
-			control.SetAccessible(accessible)
-			self._engine_field_accessibility.append(accessible)
 		section = wx.StaticBoxSizer(wx.VERTICAL, parent, label="Engine analysis")
 		box = section.GetStaticBox()
-		settings = config.conf[_ENGINE_CONFIG_SECTION]
-		path_row = wx.BoxSizer(wx.HORIZONTAL)
-		path_label = "UCI engine executable path"
-		section.Add(wx.StaticText(box, label=path_label), 0, wx.LEFT | wx.RIGHT | wx.TOP, 5)
-		self.engine_path = wx.TextCtrl(box, value=settings["path"], name=path_label)
-		name_field(self.engine_path, path_label)
-		path_row.Add(self.engine_path, 1, wx.RIGHT, 6)
-		self.engine_browse = wx.Button(box, label="Browse for UCI engine…")
-		self.engine_browse.SetName("Browse for UCI engine executable")
-		self.engine_browse.Bind(wx.EVT_BUTTON, self._browse_engine)
-		path_row.Add(self.engine_browse, 0, wx.RIGHT, 6)
+		intro = wx.StaticText(
+			box,
+			label="Choose and configure engines and shared analysis defaults in Chess engines.",
+		)
+		intro.Wrap(560)
+		section.Add(intro, 0, wx.ALL | wx.EXPAND, 5)
 		self.manage_engines_button = wx.Button(box, label="Manage chess engines…")
+		self.manage_engines_button.SetName("Configure engines and shared analysis preferences")
 		self.manage_engines_button.Bind(wx.EVT_BUTTON, lambda _e: self._on_manage_engines() if self._on_manage_engines else None)
 		if self._on_manage_engines is None:
 			self.manage_engines_button.Hide()
-		path_row.Add(self.manage_engines_button, 0)
-		section.Add(path_row, 0, wx.ALL | wx.EXPAND, 5)
-		settings_row = wx.FlexGridSizer(cols=2, vgap=3, hgap=8)
-		for attribute, label, setting, minimum, maximum in (
-			("engine_threads", "Engine threads", "threads", 1, 128),
-			("engine_hash", "Engine hash memory in megabytes", "hashMb", 1, 65536),
-			("engine_multipv", "Number of candidate lines", "multipv", 1, 128),
-			("engine_time", "Analysis time in seconds", "timeLimit", 1, 600),
-			("engine_depth", "Analysis depth, zero disables it", "depthLimit", 0, 256),
-			("engine_nodes", "Analysis node limit, zero disables it", "nodeLimit", 0, 100000000),
-			("engine_pv_length", "Principal variation length in plies", "pvLength", 1, 256),
-			("engine_exploration_stage", "Exploration seconds per calculation", "explorationStageSeconds", 1, 600),
-			("engine_exploration_overall", "Exploration total seconds", "explorationOverallSeconds", 1, 3600),
-		):
-			settings_row.Add(wx.StaticText(box, label=label), 0, wx.ALIGN_CENTER_VERTICAL)
-			control = self._add_spin(box, label, int(settings[setting]), minimum, maximum)
-			name_field(control, label)
-			setattr(self, attribute, control)
-			settings_row.Add(control, 0)
-		announce_label = "Automatic engine announcements"
-		settings_row.Add(wx.StaticText(box, label=announce_label), 0, wx.ALIGN_CENTER_VERTICAL)
-		self.engine_announcement_mode = wx.Choice(
-			box,
-			choices=[label for _mode, label in ANNOUNCEMENT_MODE_LABELS],
-			name=announce_label,
-		)
-		name_field(self.engine_announcement_mode, announce_label)
-		self.engine_announcement_mode.SetSelection(
-			{member.value: index for index, (member, _label) in enumerate(ANNOUNCEMENT_MODE_LABELS)}.get(
-				settings["announceMode"], len(ANNOUNCEMENT_MODE_LABELS) - 1
-			)
-		)
-		settings_row.Add(self.engine_announcement_mode, 0)
-		trigger_label = "Repeat engine announcements"
-		settings_row.Add(wx.StaticText(box, label=trigger_label), 0, wx.ALIGN_CENTER_VERTICAL)
-		self.engine_announcement_trigger = wx.Choice(
-			box,
-			choices=[label for _trigger, label in ANNOUNCEMENT_TRIGGER_LABELS],
-			name=trigger_label,
-		)
-		name_field(self.engine_announcement_trigger, trigger_label)
-		self.engine_announcement_trigger.SetSelection(
-			{member.value: index for index, (member, _label) in enumerate(ANNOUNCEMENT_TRIGGER_LABELS)}.get(
-				settings["announceTrigger"], 0
-			)
-		)
-		settings_row.Add(self.engine_announcement_trigger, 0)
-		self.engine_announcement_mode.Bind(wx.EVT_CHOICE, self._on_announcement_policy_changed)
-		self.engine_announcement_trigger.Bind(wx.EVT_CHOICE, self._on_announcement_policy_changed)
-		section.Add(settings_row, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 5)
-		self.engine_prefetch = wx.CheckBox(box, label="Prefetch one likely reply after exploration")
-		self.engine_prefetch.SetValue(settings["prefetch"])
-		section.Add(self.engine_prefetch, 0, wx.ALL, 5)
-		save_options = wx.Button(box, label="Save analysis options")
-		save_options.Bind(wx.EVT_BUTTON, self._save_analysis_options)
-		section.Add(save_options, 0, wx.ALL, 5)
+		section.Add(self.manage_engines_button, 0, wx.ALL, 5)
 		buttons = wx.BoxSizer(wx.HORIZONTAL)
 		for label, name, handler in (
-			("Analyze current position", "Enable automatic engine analysis", self._start_engine_analysis),
-			("Stop analysis", "Disable automatic engine analysis", self._stop_engine_analysis),
+			("Analyze current position", "Enable automatic engine analysis", self._activate_engine_analysis_toggle),
 			("Read status", "Read engine analysis status", self._read_engine_status),
 			("Read settings", "Read effective engine settings", self._read_engine_settings),
 		):
@@ -3445,8 +3349,7 @@ class ChessDialog(wx.Dialog):
 			if label == "Analyze current position":
 				self._engine_analysis_controls.append(button)
 				self._engine_analysis_control_names[button] = name
-			elif label == "Stop analysis":
-				self.stop_analysis_button = button
+				self.engine_analysis_toggle_button = button
 			buttons.Add(button, 0, wx.RIGHT, 6)
 		section.Add(buttons, 0, wx.ALL, 5)
 		variation_row = wx.BoxSizer(wx.HORIZONTAL)
@@ -3492,10 +3395,7 @@ class ChessDialog(wx.Dialog):
 			("Review saved offline games…", "Review completed offline games saved on this computer", self._review_saved_offline_games),
 			("Return to analysis board" if self._review_only else "Return to game",
 			 "Return from PGN review", self._return_to_game),
-			("Resume saved game…", "Resume an unfinished saved offline game", self._resume_pgn),
 		):
-			if self._review_only and handler == self._resume_pgn:
-				continue
 			button = wx.Button(box, label=label)
 			button.SetName(name)
 			button.Bind(wx.EVT_BUTTON, lambda _event, callback=handler: callback())
@@ -3578,46 +3478,11 @@ class ChessDialog(wx.Dialog):
 			complete(sync_service.clear_downloaded_data(include_game_library=False), None)
 
 	def _refresh_engine_controls_from_store(self) -> None:
-		if not hasattr(self, "engine_path"):
+		if not hasattr(self, "engine_results"):
 			return
 		snapshot = self.engine_settings.current()
-		opts = snapshot.options
-		budgets = snapshot.exploration_budgets
-		self.engine_path.ChangeValue(opts.path or "")
-		self.engine_threads.SetValue(opts.threads)
-		self.engine_hash.SetValue(opts.hash_mb)
-		self.engine_multipv.SetValue(opts.multipv)
-		# The model keeps the three durations as floats, but a wx.SpinCtrl only
-		# accepts an int: passing 2.0 raises TypeError and used to abort opening
-		# the whole activity with "SpinCtrl.SetValue(): arguments did not match any
-		# overloaded call". The values are whole seconds by validation.
-		self.engine_time.SetValue(round(opts.time_limit))
-		self.engine_depth.SetValue(opts.depth_limit or 0)
-		self.engine_nodes.SetValue(opts.node_limit or 0)
-		self.engine_pv_length.SetValue(opts.pv_length)
-		self.engine_exploration_stage.SetValue(round(budgets.per_stage_seconds))
-		self.engine_exploration_overall.SetValue(round(budgets.overall_seconds))
-		if hasattr(self, "speech_verbosity"):
-			self.speech_verbosity.SetSelection(
-				{"beginner": 0, "intermediate": 1, "advanced": 2}.get(opts.verbosity, 1)
-			)
-		self.engine_prefetch.SetValue(opts.prefetch)
-		_apply_announcement_policy(self, snapshot.announcements)
-
-	def _save_analysis_options(self, _event: wx.CommandEvent | None = None) -> None:
-		try:
-			snapshot = self._engine_settings_from_controls()
-			self._publish_engine_settings(snapshot)
-		except ValueError:
-			self._announce("Engine settings could not be saved. Check the option values.")
-			return
-		reason = prefetch_block_reason(snapshot.options) if snapshot.options.prefetch else None
-		note = {
-			"depth_limit": " Prefetch is inactive while a depth limit is set.",
-			"node_limit": " Prefetch is inactive while a node limit is set.",
-			"time_limit": " Prefetch is inactive while analysis time exceeds two seconds.",
-		}.get(reason, "")
-		self._announce(f"Engine settings saved.{note}")
+		self._engine_announcements.update_policy(snapshot.announcements)
+		self._update_engine_analysis_controls()
 
 	def _build_online_controls(self, parent: wx.Window, layout: wx.BoxSizer) -> None:
 		account_section = wx.StaticBoxSizer(wx.VERTICAL, parent, label="Lichess account")
@@ -3631,11 +3496,6 @@ class ChessDialog(wx.Dialog):
 		self.disconnect_lichess_button = self.account_controls.disconnect_button
 		if self._platform is not None:
 			self.disconnect_lichess_button.Hide()
-			if self._on_open_account is not None:
-				manage_account = wx.Button(account_box, label="Lichess account…")
-				manage_account.SetName("Open centralized Lichess account management")
-				manage_account.Bind(wx.EVT_BUTTON, lambda _event: self._on_open_account())
-				connection_buttons.Add(manage_account, 0, wx.RIGHT, 5)
 		account_section.Add(connection_buttons, 0, wx.ALL, 5)
 		layout.Add(account_section, 0, wx.ALL | wx.EXPAND, 8)
 
@@ -6650,83 +6510,22 @@ class ChessDialog(wx.Dialog):
 		control.SetName(name)
 		return control
 
-	def _browse_engine(self, _event: wx.CommandEvent) -> None:
-		dialog = wx.FileDialog(
-			self,
-			message="Choose an installed UCI chess engine",
-			wildcard="Executable files (*.exe)|*.exe|All files (*.*)|*.*",
-			style=wx.FD_OPEN | wx.FD_FILE_MUST_EXIST,
-		)
-		try:
-			if dialog.ShowModal() == wx.ID_OK:
-				self.engine_path.SetValue(dialog.GetPath())
-		finally:
-			dialog.Destroy()
-
 	def _engine_options_from_controls(self) -> EngineOptions:
-		depth_limit = self.engine_depth.GetValue() or None
-		verbosity = current_speech_verbosity(self).value
-		opts = EngineOptions(
-			path=self.engine_path.GetValue().strip() or None,
-			threads=self.engine_threads.GetValue(),
-			hash_mb=self.engine_hash.GetValue(),
-			multipv=self.engine_multipv.GetValue(),
-			time_limit=self.engine_time.GetValue(),
-			depth_limit=depth_limit,
-			node_limit=self.engine_nodes.GetValue() or None,
-			pv_length=self.engine_pv_length.GetValue(),
-			verbosity=verbosity,
-			prefetch=self.engine_prefetch.GetValue(),
+		opts = self.engine_settings.current().options
+		if self._engine_selection is None:
+			return replace(opts, verbosity=current_speech_verbosity(self).value)
+		return self._engine_selection.resolve_options(
+			EngineRole.ANALYSIS,
+			installation_id=self._selected_analysis_engine_id,
+			base_options=opts,
 		)
-		if self._engine_selection is not None:
-			resolved = self._engine_selection.resolve_options(
-				EngineRole.ANALYSIS,
-				installation_id=self._selected_analysis_engine_id,
-				base_options=opts,
-			)
-			return replace(
-				opts,
-				installation_id=resolved.installation_id,
-				version=resolved.version,
-				executable_fingerprint=resolved.executable_fingerprint,
-				uci_options=resolved.uci_options,
-			)
-		return opts
 
 	def _exploration_budgets_from_controls(self) -> ExplorationBudgets:
-		return ExplorationBudgets(
-			per_stage_seconds=self.engine_exploration_stage.GetValue(),
-			overall_seconds=self.engine_exploration_overall.GetValue(),
-		)
-
-	def _on_announcement_policy_changed(self, _event: wx.CommandEvent | None = None) -> None:
-		"""Save the policy as soon as it changes so every window follows it."""
-		policy = self._current_engine_announcement_policy()
-		self.engine_settings.save(replace(self.engine_settings.current(), announcements=policy))
-		self._engine_announcements.update_policy(policy)
-		self._announce(describe_announcement_policy(policy))
-
-	def _current_engine_announcement_policy(self) -> EngineAnnouncementPolicy:
-		"""Read the announcement controls, falling back to the saved defaults."""
-		mode = _choice_member(self, "engine_announcement_mode", ANNOUNCEMENT_MODE_LABELS, EngineAnnouncementMode.LINE)
-		trigger = _choice_member(
-			self,
-			"engine_announcement_trigger",
-			ANNOUNCEMENT_TRIGGER_LABELS,
-			EngineAnnouncementTrigger.EVERY_RESULT,
-		)
-		return EngineAnnouncementPolicy(mode, trigger)
+		return self.engine_settings.current().exploration_budgets
 
 	def _engine_settings_from_controls(self) -> EngineSettingsSnapshot:
-		# The saved policy is the authority shared with spectator windows; showing
-		# it here means a change made in a watched game cannot be written back as a
-		# stale value when this dialog next saves.
-		_apply_announcement_policy(self, self.engine_settings.current().announcements)
-		return EngineSettingsSnapshot(
-			options=self._engine_options_from_controls(),
-			exploration_budgets=self._exploration_budgets_from_controls(),
-			announcements=self._current_engine_announcement_policy(),
-		)
+		current = self.engine_settings.current()
+		return replace(current, options=self._engine_options_from_controls())
 
 	def _current_engine_verbosity(self) -> Verbosity:
 		return current_speech_verbosity(self)
@@ -6747,9 +6546,8 @@ class ChessDialog(wx.Dialog):
 			snapshot = self._engine_settings_from_controls()
 			options = snapshot.options
 			if options.path is None:
-				self._announce("Choose an installed UCI engine executable first.")
+				self._announce("Choose a default analysis engine in Chess engines first.")
 				return
-			self._publish_engine_settings(snapshot)
 			self.engine_results.Clear()
 			self._analysis_result = None
 			if self._variation_navigator is not None:

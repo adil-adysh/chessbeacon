@@ -17,12 +17,12 @@ def test_active_game_actions_enable_live_game_controls() -> None:
 		analysis_only=False,
 	)
 
-	assert controls.pause_label == "Pause"
-	assert controls.pause_enabled is True
+	assert controls.game_action == "pause"
+	assert controls.game_action_label == "Pause game"
+	assert controls.game_action_enabled is True
 	assert controls.resign_enabled is True
 	assert controls.undo_enabled is True
 	assert controls.claim_draw_enabled is True
-	assert controls.restart_enabled is True
 	assert controls.retry_visible is False
 
 
@@ -32,11 +32,12 @@ def test_completed_game_disables_actions_that_no_longer_apply() -> None:
 		analysis_only=False,
 	)
 
-	assert controls.pause_enabled is False
+	assert controls.game_action == "restart"
+	assert controls.game_action_label == "Restart game"
+	assert controls.game_action_enabled is True
 	assert controls.resign_enabled is False
 	assert controls.undo_enabled is False
 	assert controls.claim_draw_enabled is False
-	assert controls.restart_enabled is True
 	assert controls.retry_visible is False
 
 
@@ -51,9 +52,9 @@ def test_engine_failure_exposes_retry_and_pause_is_unavailable() -> None:
 	)
 
 	assert controls.retry_visible is True
-	assert controls.pause_enabled is False
+	assert controls.game_action == "restart"
+	assert controls.game_action_enabled is True
 	assert controls.resign_enabled is True
-	assert controls.pause_label == "Pause"
 
 
 def test_paused_game_labels_the_resume_action() -> None:
@@ -62,8 +63,9 @@ def test_paused_game_labels_the_resume_action() -> None:
 		analysis_only=False,
 	)
 
-	assert controls.pause_label == "Resume"
-	assert controls.pause_enabled is True
+	assert controls.game_action == "resume"
+	assert controls.game_action_label == "Resume game"
+	assert controls.game_action_enabled is True
 
 
 def test_analysis_board_never_offers_resign_or_draw_claims() -> None:
@@ -74,7 +76,7 @@ def test_analysis_board_never_offers_resign_or_draw_claims() -> None:
 
 	assert controls.resign_enabled is False
 	assert controls.claim_draw_enabled is False
-	assert controls.pause_enabled is True
+	assert controls.game_action == "pause"
 
 
 def test_save_requires_a_played_game() -> None:

@@ -504,16 +504,21 @@ def test_broadcast_account_change_closes_stream_and_invalidates_account_work(mon
 
 def test_watch_game_initial_render_uses_initialized_engine_service():
 	dlg = spectator_dialogs.WatchGameDialog.__new__(spectator_dialogs.WatchGameDialog)
-	dlg.stop_analysis_button = sys.modules["wx"].Button()
+	dlg.engine_analysis_toggle_button = sys.modules["wx"].Button()
 	dlg.engine_controller = SimpleNamespace(auto_analysis_enabled=False)
 	dlg._branch_analysis_auto = False
 	dlg.analysis_orchestrator = SimpleNamespace(active_search_id=None)
 	dlg.engine_exploration = SimpleNamespace(has_active_job=False)
 	dlg._engine_service = SimpleNamespace(get_analysis_status=lambda: AnalysisStatus.IDLE)
+	dlg.workspace_session = SimpleNamespace(
+		availability=lambda: SimpleNamespace(is_enabled=lambda _op: True, denial_reason=lambda _op: None)
+	)
+	dlg.cursor = SimpleNamespace(position_available=True)
 
 	dlg._update_engine_analysis_controls()
 
-	assert dlg.stop_analysis_button.IsEnabled() is False
+	assert dlg.engine_analysis_toggle_button.IsEnabled() is True
+	assert dlg.engine_analysis_toggle_button.GetLabel() == "Analyze current position"
 
 
 def test_watch_game_position_listener_handles_early_initial_snapshot():
@@ -3095,94 +3100,76 @@ def test_save_pgn_runs_as_a_runtime_task(monkeypatch, tmp_path):
 	finally:
 		runtime.shutdown(timeout=2.0)
 
-def test_engine_controls_accept_the_float_durations_the_model_stores(monkeypatch):
-	"""A wx.SpinCtrl takes ints; the options and budgets store whole-second floats.
-
-	The installed build raised ``TypeError: SpinCtrl.SetValue(): arguments did not
-	match any overloaded call`` inside ``_refresh_engine_controls_from_store`` and
-	aborted opening the activity. The fake controls below reject a float exactly
-	like wx does, so this fails if the conversion is dropped again.
-	"""
+def test_engine_manager_preferences_refresh_analysis_workspace(monkeypatch):
 	monkeypatch.setitem(sys.modules, "config", SimpleNamespace(conf={}))
-	from accessible_lichess.engine.models import (
-		EngineAnnouncementPolicy,
-		EngineOptions,
-		ExplorationBudgets,
-	)
 	from accessible_lichess.ui import workspace_dialog
 
-	class StrictSpin:
-		def __init__(self, name: str) -> None:
-			self.name = name
-			self.values: list[int] = []
-			self.last = None
+	class Planner:
+		policy = None
+		def update_policy(self, policy) -> None:
+			self.policy = policy
 
-		def SetValue(self, value) -> None:
-			if isinstance(value, bool) or not isinstance(value, int):
-				raise TypeError(
-					f"SpinCtrl.SetValue(): arguments did not match any overloaded call: "
-					f"{self.name} got {type(value).__name__}"
-				)
-			self.values.append(value)
-
-	class StrictText:
-		last = None
-
-		def ChangeValue(self, value) -> None:
-			self.last = value
-
-	class StrictCheck:
-		last = None
-
-		def SetValue(self, value) -> None:
-			self.last = value
-
-	class StrictChoice:
-		last = None
-
-		def SetSelection(self, value) -> None:
-			self.last = value
-
-	spins = {
-		name: StrictSpin(name)
-		for name in (
-			"engine_threads",
-			"engine_hash",
-			"engine_multipv",
-			"engine_time",
-			"engine_depth",
-			"engine_nodes",
-			"engine_pv_length",
-			"engine_exploration_stage",
-			"engine_exploration_overall",
-		)
-	}
-	options = EngineOptions(time_limit=2.0, depth_limit=None, node_limit=None)
-	budgets = ExplorationBudgets(per_stage_seconds=10.0, overall_seconds=60.0)
+	policy = object()
+	refreshes = []
 	dlg = SimpleNamespace(
-		engine_path=StrictText(),
-		engine_verbosity=StrictChoice(),
-		engine_announcements=StrictChoice(),
-		engine_announcement_trigger=StrictChoice(),
-		engine_prefetch=StrictCheck(),
+		engine_results=object(),
+		_engine_announcements=Planner(),
+		_update_engine_analysis_controls=lambda: refreshes.append(True),
 		engine_settings=SimpleNamespace(
-			current=lambda: SimpleNamespace(
-				options=options,
-				exploration_budgets=budgets,
-				announcements=EngineAnnouncementPolicy(),
-			)
+			current=lambda: SimpleNamespace(announcements=policy)
 		),
-		**spins,
 	)
 
 	workspace_dialog.ChessDialog._refresh_engine_controls_from_store(dlg)
 
-	assert spins["engine_time"].values == [2]
-	assert spins["engine_exploration_stage"].values == [10]
-	assert spins["engine_exploration_overall"].values == [60]
-	assert spins["engine_depth"].values == [0]
-	assert spins["engine_nodes"].values == [0]
-	assert dlg.engine_path.last == ""
+	assert dlg._engine_announcements.policy is policy
+	assert refreshes == [True]
+
+
+def test_game_action_dispatches_from_the_latest_offline_session_state(monkeypatch):
+	_ensure_fake_wx_and_nvda()
+	monkeypatch.setitem(sys.modules, "config", SimpleNamespace(conf={}))
+	from accessible_lichess.sessions.models import SessionAction
+	from accessible_lichess.ui.workspace_dialog import ChessDialog
+
+	dlg = ChessDialog.__new__(ChessDialog)
+	dlg.session = SimpleNamespace(
+		snapshot=SimpleNamespace(actions=frozenset({SessionAction.PAUSE})),
+		settings=SimpleNamespace(analysis_only=False),
+	)
+	performed = []
+	dlg._toggle_pause = lambda: performed.append("pause")
+	dlg._restart_game = lambda: performed.append("restart")
+
+	ChessDialog._perform_game_action(dlg)
+	dlg.session.snapshot = SimpleNamespace(actions=frozenset({SessionAction.RESTART}))
+	ChessDialog._perform_game_action(dlg)
+
+	assert performed == ["pause", "restart"]
+
+
+def test_analysis_button_dispatches_from_current_engine_work_state(monkeypatch):
+	_ensure_fake_wx_and_nvda()
+	monkeypatch.setitem(sys.modules, "config", SimpleNamespace(conf={}))
+	from accessible_lichess.engine.models import AnalysisStatus
+	from accessible_lichess.ui.workspace_dialog import ChessDialog
+
+	dlg = ChessDialog.__new__(ChessDialog)
+	dlg.engine_controller = SimpleNamespace(auto_analysis_enabled=False)
+	dlg._branch_analysis_auto = False
+	dlg.analysis_orchestrator = SimpleNamespace(active_search_id=None)
+	dlg.engine_exploration = SimpleNamespace(has_active_job=False)
+	dlg.engine_service = SimpleNamespace(get_analysis_status=lambda: status[0])
+	status = [AnalysisStatus.IDLE]
+	performed = []
+	dlg._start_engine_analysis = lambda _event=None: performed.append("start")
+	dlg._stop_engine_analysis = lambda _event=None: performed.append("stop")
+
+	ChessDialog._activate_engine_analysis_toggle(dlg)
+	status[0] = AnalysisStatus.ANALYZING
+	ChessDialog._activate_engine_analysis_toggle(dlg)
+
+	assert performed == ["start", "stop"]
 
 
 def test_workspace_and_spectator_dialogs_share_read_only_viewer_for_inspection_reports(monkeypatch):

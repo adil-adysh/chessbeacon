@@ -25,6 +25,10 @@ class TournamentGameListState:
 	request_id: int | None = None
 	games: tuple[TournamentGame, ...] = ()
 
+	@property
+	def active_request_id(self) -> int | None:
+		return self.request_id
+
 	def select_tournament(self, tournament_id: str | None) -> TournamentGameListState:
 		if tournament_id == self.selected_tournament_id:
 			return self
@@ -54,3 +58,8 @@ class TournamentGameListState:
 			self.request_id,
 			self.games + (event.game,),
 		)
+
+	def finish_request(self, event: TournamentWatchEvent) -> TournamentGameListState:
+		if not self.accepts(event):
+			return self
+		return TournamentGameListState(self.selected_tournament_id, games=self.games)

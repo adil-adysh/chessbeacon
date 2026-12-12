@@ -54,7 +54,7 @@ def test_offline_game_controls_follow_the_session_lifecycle() -> None:
 
 	assert active.resign_enabled and active.save_enabled and not active.retry_visible
 	assert not completed.resign_enabled and not completed.undo_enabled and completed.save_enabled
-	assert engine_error.retry_visible and not engine_error.pause_enabled
+	assert engine_error.retry_visible and engine_error.game_action == "restart"
 
 
 def test_online_draw_controls_follow_offer_and_game_lifecycle() -> None:
@@ -133,9 +133,9 @@ def test_engine_stop_state_tracks_work_lifecycle() -> None:
 		search_status=AnalysisStatus.CANCELLED,
 	)
 
-	assert idle.stop_enabled is False
-	assert running.stop_enabled is True
-	assert stopped.stop_enabled is False
+	assert idle.action == "start" and idle.label == "Analyze current position"
+	assert running.action == "stop" and running.label == "Stop analysis"
+	assert stopped.action == "start"
 
 
 def test_stateful_offline_game_sequence_keeps_controls_consistent() -> None:

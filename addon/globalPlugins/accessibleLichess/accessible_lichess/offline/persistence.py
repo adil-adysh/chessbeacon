@@ -61,6 +61,8 @@ def serialize_session_state(
 	game.headers["ChessBeaconPlayerColor"] = human_color
 	game.headers["ChessBeaconAnalysisOnly"] = str(settings.analysis_only).lower()
 	game.headers["ChessBeaconEngineDifficulty"] = settings.engine_difficulty.value
+	if settings.engine_options is not None and settings.engine_options.installation_id:
+		game.headers["ChessBeaconEngineInstallationId"] = settings.engine_options.installation_id
 	if settings.initial_seconds is not None:
 		game.headers["TimeControl"] = f"{settings.initial_seconds:g}+{settings.increment_seconds:g}"
 		game.headers["ChessBeaconInitialSeconds"] = f"{settings.initial_seconds:g}"

@@ -222,6 +222,36 @@ def test_opponent_time_is_owned_by_difficulty_not_analysis_preferences(tmp_path)
 		service.shutdown()
 
 
+def test_offline_workspace_resolves_the_selected_opponent_engine_profile(monkeypatch, tmp_path):
+	from types import SimpleNamespace
+
+	from tests.unit.test_broadcast_retry import _ensure_fake_wx_and_nvda
+
+	_ensure_fake_wx_and_nvda()
+	monkeypatch.setitem(__import__("sys").modules, "config", SimpleNamespace(conf={}))
+	from globalPlugins.accessibleLichess.accessible_lichess.engine.models import EngineRole
+	from globalPlugins.accessibleLichess.accessible_lichess.ui.workspace_dialog import ChessDialog
+
+	expected = EngineOptions(
+		path=str(tmp_path / "opponent-engine.exe"),
+		threads=6,
+		hash_mb=512,
+		installation_id="opponent-engine",
+		uci_options=(("UCI_ShowWDL", True),),
+	)
+	resolved = []
+	dialog = ChessDialog.__new__(ChessDialog)
+	dialog._engine_selection = SimpleNamespace(
+		registry=SimpleNamespace(get_installation=lambda installation_id: expected if installation_id == "opponent-engine" else None),
+		resolve_options=lambda role, *, installation_id=None: (
+			resolved.append((role, installation_id)) or expected
+		)
+	)
+
+	assert dialog._offline_engine_options(installation_id="opponent-engine") == expected
+	assert resolved == [(EngineRole.OPPONENT, "opponent-engine")]
+
+
 def test_illegal_or_missing_engine_move_returns_typed_error(tmp_path):
 	engine = FakeUciEngine(illegal=True)
 	service = _opponent_service(engine_factory=lambda *_args, **_kwargs: engine)

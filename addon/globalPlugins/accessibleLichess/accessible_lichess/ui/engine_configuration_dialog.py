@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import replace
 
 import wx
 
@@ -21,7 +20,6 @@ from ..engine.profiles import (
 	reset_profile_to_recommended,
 	validate_uci_option_value,
 )
-from ..engine.settings import EngineSettingsSnapshot, EngineSettingsStore
 from .accessibility import name_field
 
 
@@ -35,7 +33,6 @@ class EngineConfigurationDialog(wx.Dialog):
 		profile: EngineProfile,
 		*,
 		on_save: Callable[[EngineProfile], None],
-		settings_store: EngineSettingsStore | None = None,
 		announce: Callable[[str], None] | None = None,
 	) -> None:
 		super().__init__(
@@ -46,7 +43,6 @@ class EngineConfigurationDialog(wx.Dialog):
 		self._installation = installation
 		self._profile = profile
 		self._on_save = on_save
-		self._settings_store = settings_store
 		self._announce = announce or (lambda _msg: None)
 		self._advanced_controls: dict[str, tuple[EngineOptionSpec, wx.Window]] = {}
 
@@ -56,8 +52,8 @@ class EngineConfigurationDialog(wx.Dialog):
 		intro = wx.StaticText(
 			panel,
 			label=(
-				f"Configuring {installation.display_name}. Threads, Hash memory and search limits "
-				"affect performance and system resource usage."
+				f"Configuring {installation.display_name}. Threads, Hash memory and UCI options "
+				"affect engine behavior and system resource usage. Shared search limits are in Analysis preferences."
 			),
 		)
 		intro.Wrap(520)
@@ -117,22 +113,6 @@ class EngineConfigurationDialog(wx.Dialog):
 		)
 		name_field(self.hash_ctrl, h_label)
 		grid.Add(self.hash_ctrl, 0)
-
-		if settings_store is not None:
-			snap = settings_store.current()
-			opts = snap.options
-			for attr, lbl, val, lo, hi in (
-				("multipv_ctrl", "Candidate lines (1 to 128)", opts.multipv, 1, 128),
-				("time_ctrl", "Analysis time in seconds (1 to 600)", round(opts.time_limit), 1, 600),
-				("depth_ctrl", "Analysis depth limit (0 for none, 0 to 256)", opts.depth_limit or 0, 0, 256),
-				("nodes_ctrl", "Analysis node limit (0 for none)", opts.node_limit or 0, 0, 100_000_000),
-				("pv_ctrl", "Principal variation length (1 to 256)", opts.pv_length, 1, 256),
-			):
-				grid.Add(wx.StaticText(basic_parent, label=lbl), 0, wx.ALIGN_CENTER_VERTICAL)
-				ctrl = wx.SpinCtrl(basic_parent, min=lo, max=hi, initial=max(lo, min(hi, val)), name=lbl)
-				name_field(ctrl, lbl)
-				setattr(self, attr, ctrl)
-				grid.Add(ctrl, 0)
 
 		grid.AddGrowableCol(1, 1)
 		basic_box.Add(grid, 0, wx.ALL | wx.EXPAND, 8)
@@ -337,26 +317,6 @@ class EngineConfigurationDialog(wx.Dialog):
 	def _on_save_clicked(self, _event: wx.CommandEvent) -> None:
 		try:
 			profile = self._build_profile_from_controls()
-			if self._settings_store is not None:
-				snap = self._settings_store.current()
-				depth_val = self.depth_ctrl.GetValue() or None
-				nodes_val = self.nodes_ctrl.GetValue() or None
-				updated_opts = replace(
-					snap.options,
-					threads=profile.threads,
-					hash_mb=profile.hash_mb,
-					multipv=self.multipv_ctrl.GetValue(),
-					time_limit=float(self.time_ctrl.GetValue()),
-					depth_limit=depth_val,
-					node_limit=nodes_val,
-					pv_length=self.pv_ctrl.GetValue(),
-				)
-				self._settings_store.save(
-					EngineSettingsSnapshot(
-						options=updated_opts,
-						exploration_budgets=snap.exploration_budgets,
-					)
-				)
 			self._on_save(profile)
 		except (EngineConfigurationError, ValueError) as error:
 			self._announce(str(error))

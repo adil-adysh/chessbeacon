@@ -58,6 +58,17 @@ def test_save_load_round_trip_preserves_moves_players_result_and_clock_metadata(
 	assert "ChessBeaconBlackSeconds" in pgn
 
 
+def test_saved_engine_game_records_the_selected_engine_installation():
+	settings = GameSettings(
+		OpponentKind.ENGINE,
+		PlayerColor.WHITE,
+		engine_options=EngineOptions(path="engine.exe", installation_id="opponent-engine"),
+	)
+	loaded = parse_pgn_collection(serialize_session(OfflineGameSession(settings)))[0]
+
+	assert loaded.headers["ChessBeaconEngineInstallationId"] == "opponent-engine"
+
+
 def test_load_collection_keeps_games_independent_and_reports_malformed_entries():
 	collection = """
 [Event "First"]

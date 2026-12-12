@@ -17,7 +17,9 @@ _ACTIVE_SEARCH_STATUSES = frozenset({
 
 @dataclass(frozen=True)
 class EngineAnalysisControls:
-	stop_enabled: bool
+	label: str
+	action: str | None
+	enabled: bool
 
 
 def project_engine_analysis_controls(
@@ -28,13 +30,16 @@ def project_engine_analysis_controls(
 	exploration_active: bool,
 	search_status: AnalysisStatus,
 ) -> EngineAnalysisControls:
-	"""Stop is meaningful only while some engine work can be cancelled."""
-	return EngineAnalysisControls(
-		stop_enabled=(
-			automatic_enabled
-			or branch_auto_enabled
-			or branch_search_active
-			or exploration_active
-			or search_status in _ACTIVE_SEARCH_STATUSES
-		)
+	"""Project the current engine state into one stateful Analyze/Stop control."""
+	can_stop = (
+		automatic_enabled
+		or branch_auto_enabled
+		or branch_search_active
+		or exploration_active
+		or search_status in _ACTIVE_SEARCH_STATUSES
 	)
+	if search_status is AnalysisStatus.STOPPING:
+		return EngineAnalysisControls("Stopping analysis", None, False)
+	if can_stop:
+		return EngineAnalysisControls("Stop analysis", "stop", True)
+	return EngineAnalysisControls("Analyze current position", "start", True)

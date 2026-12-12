@@ -192,24 +192,19 @@ def test_the_workspace_announcement_selector_decides_whether_and_how_it_speaks(m
 	assert short.spoken == ["Analysis complete. Best move: White pawn e4."]
 
 
-def test_the_workspace_announcement_controls_map_to_the_saved_policy(monkeypatch):
-	from globalPlugins.accessibleLichess.accessible_lichess.engine.models import (
-		EngineAnnouncementMode,
-		EngineAnnouncementPolicy,
-		EngineAnnouncementTrigger,
-	)
+def test_workspace_refreshes_announcement_policy_from_shared_settings(monkeypatch):
+	from globalPlugins.accessibleLichess.accessible_lichess.engine.models import EngineAnnouncementPolicy
 
 	dlg = _workspace_dialog_for_policy(monkeypatch, EngineAnnouncementPolicy())
-	dlg.engine_announcement_mode = SimpleNamespace(GetSelection=lambda: 1)
-	dlg.engine_announcement_trigger = SimpleNamespace(GetSelection=lambda: 1)
-
-	assert dlg._current_engine_announcement_policy() == EngineAnnouncementPolicy(
-		EngineAnnouncementMode.BEST_MOVE, EngineAnnouncementTrigger.POSITION_CHANGE
+	dlg.engine_results = object()
+	updated = []
+	dlg._engine_announcements = SimpleNamespace(update_policy=updated.append)
+	workspace_dialog = __import__(
+		"globalPlugins.accessibleLichess.accessible_lichess.ui.workspace_dialog",
+		fromlist=["ChessDialog"],
 	)
-	# Missing controls fall back to the saved defaults instead of raising.
-	dlg.engine_announcement_mode = None
-	dlg.engine_announcement_trigger = None
-	assert dlg._current_engine_announcement_policy() == EngineAnnouncementPolicy()
+	workspace_dialog.ChessDialog._refresh_engine_controls_from_store(dlg)
+	assert updated == [EngineAnnouncementPolicy()]
 
 
 def test_the_spectator_uses_the_saved_announcement_policy(monkeypatch):
@@ -260,7 +255,7 @@ def test_the_spectator_uses_the_saved_announcement_policy(monkeypatch):
 	assert dlg.spoken == ["Analysis complete. Best move: White pawn e4."]
 
 
-def test_the_watch_dialog_saves_the_announcement_policy_for_every_workspace(monkeypatch):
+def test_the_watch_dialog_opens_shared_engine_manager_and_refreshes_policy(monkeypatch):
 	from tests.unit.test_broadcast_retry import _ensure_fake_wx_and_nvda
 
 	_ensure_fake_wx_and_nvda()
@@ -269,35 +264,20 @@ def test_the_watch_dialog_saves_the_announcement_policy_for_every_workspace(monk
 	from globalPlugins.accessibleLichess.accessible_lichess.engine.models import (
 		EngineAnnouncementMode,
 		EngineAnnouncementPolicy,
-		EngineAnnouncementTrigger,
-		EngineOptions,
 	)
-	from globalPlugins.accessibleLichess.accessible_lichess.engine.settings import EngineSettingsSnapshot
 	from globalPlugins.accessibleLichess.accessible_lichess.presentation.engine_announcements import (
 		EngineAnnouncementPlanner,
 	)
 	from globalPlugins.accessibleLichess.accessible_lichess.ui import spectator_dialogs
 
 	dlg = spectator_dialogs.WatchGameDialog.__new__(spectator_dialogs.WatchGameDialog)
+	policy = EngineAnnouncementPolicy(EngineAnnouncementMode.BEST_MOVE)
 	dlg._engine_announcements = EngineAnnouncementPlanner()
-	# Index 1 is "Best move only"; index 1 of the triggers is "Only when the position changes".
-	dlg.announcement_mode = SimpleNamespace(GetSelection=lambda: 1)
-	dlg.announcement_trigger = SimpleNamespace(GetSelection=lambda: 1)
-	dlg.spoken = []
-	dlg._announce = lambda msg, **_kw: dlg.spoken.append(msg)
-	saved: dict[str, object] = {}
-	dlg._engine_settings = SimpleNamespace(
-		current=lambda: EngineSettingsSnapshot(EngineOptions()),
-		save=lambda snapshot: saved.__setitem__("snapshot", snapshot),
-	)
-
-	dlg._save_announcement_policy()
-
-	policy = saved["snapshot"].announcements
-	assert policy == EngineAnnouncementPolicy(
-		EngineAnnouncementMode.BEST_MOVE, EngineAnnouncementTrigger.POSITION_CHANGE
-	)
+	dlg._engine_settings = SimpleNamespace(current=lambda: SimpleNamespace(announcements=policy))
+	managed = []
+	dlg._on_manage_engines = lambda parent: managed.append(parent)
+	dlg._open_engine_manager(None)
+	assert managed == [dlg]
 	assert dlg._engine_announcements.policy == policy
-	assert dlg.spoken == ["Engine announcements: best move only, once per position."]
 
 

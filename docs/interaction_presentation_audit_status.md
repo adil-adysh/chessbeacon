@@ -37,3 +37,15 @@ This file tracks the 16 acceptance criteria from the consolidated ChessBeacon UI
 1. Online challenge accept/decline/cancel, active-game draw/resign and the fair-play guard during a live game need an eligible signed-in account and game. Follow [online_live_acceptance.md](online_live_acceptance.md) and record observed evidence before closing criteria 2 and 16.
 
 No criterion is claimed complete without the evidence listed above.
+
+## Follow-up activity UX audit (2026-12-12)
+
+The follow-up reviewed Main Menu, Offline, Continue a game, Play Online, My Games, Watch Live, Watch Game, Official broadcasts, Review & Analyze, Chess engines, Settings, and Lichess account.
+
+- Offline game lifecycle and engine analysis each use one stateful action whose label and enabled state come from the live session/search state. Retry, undo, resign, draw claim, save, and completed-game analysis remain separate because they are different operations with different eligibility.
+- Review & Analyze owns saved offline-game review; Continue a game owns unfinished-game resume. Engine installation and shared analysis preferences have one editor in Chess engines. Settings and analysis workspaces link to that editor rather than copying its controls.
+- Play Online no longer repeats the main-menu account-management shortcut. My Games retains its contextual account route because its refresh and older-game actions require authentication. Broadcast sign-in remains contextual so protected searches and round actions can resume in place.
+- Watch Live loads games automatically on tournament selection. Its separate Refresh games action is only for retry/on-demand refresh, shows a loading label, and disables while its request is active. Completion and error events clear the same request state.
+- List activation and explicit buttons remain available together where they provide native keyboard/screen-reader access; filters, paging, remote loading, and detail views remain separate when they act on different data or scopes.
+
+Automated regression coverage added for tournament request completion and refresh state. This follow-up is code-reviewed and unit-tested; it has not been manually revalidated under NVDA, so it does not close the live accessibility criteria above.

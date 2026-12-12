@@ -19,6 +19,7 @@ from ..presentation.engine_manager_view import (
 from .accessibility import name_field
 from .dialog_lifecycle import is_window_alive
 from .engine_configuration_dialog import EngineConfigurationDialog
+from .engine_preferences_dialog import EnginePreferencesDialog
 
 
 class DownloadEngineDialog(wx.Dialog):
@@ -284,6 +285,9 @@ class EngineManagerDialog(wx.Dialog):
 		self.download_button = self._add_button(panel, grid, "Download an engine…", self._on_download)
 		self.add_existing_button = self._add_button(panel, grid, "Add existing engine…", self._on_add_existing)
 		self.configure_button = self._add_button(panel, grid, "Configure selected engine…", self._on_configure)
+		self.analysis_preferences_button = self._add_button(
+			panel, grid, "Analysis preferences…", self._on_analysis_preferences
+		)
 		self.default_analysis_button = self._add_button(
 			panel, grid, "Set as default analysis engine", lambda _e: self._on_set_default(EngineRole.ANALYSIS)
 		)
@@ -433,6 +437,7 @@ class EngineManagerDialog(wx.Dialog):
 		self.download_button.Enable(actions.can_download)
 		self.add_existing_button.Enable(actions.can_add_existing)
 		self.configure_button.Enable(actions.can_configure)
+		self.analysis_preferences_button.Enable(self._controller.selection.settings_store is not None)
 		self.default_analysis_button.Enable(actions.can_set_default_analysis)
 		self.default_opponent_button.Enable(actions.can_set_default_opponent)
 		self.test_button.Enable(actions.can_test)
@@ -478,7 +483,6 @@ class EngineManagerDialog(wx.Dialog):
 			selected,
 			profile,
 			on_save=self._controller.save_profile,
-			settings_store=self._controller.selection.settings_store,
 			announce=self._announce,
 		)
 		try:
@@ -486,6 +490,19 @@ class EngineManagerDialog(wx.Dialog):
 				self._announce(f"Saved configuration for {selected.display_name}.")
 		finally:
 			dlg.Destroy()
+		self.focus()
+
+	def _on_analysis_preferences(self, _event: wx.CommandEvent) -> None:
+		settings = self._controller.selection.settings_store
+		if settings is None:
+			self._announce("Analysis preferences are unavailable.")
+			return
+		dlg = EnginePreferencesDialog(self, settings, self._announce)
+		try:
+			dlg.ShowModal()
+		finally:
+			dlg.Destroy()
+		self._controller.selection.notify_changed()
 		self.focus()
 
 	def _on_set_default(self, role: EngineRole) -> None:

@@ -16,12 +16,12 @@ __all__ = ["OfflineGameControls", "project_offline_game_controls"]
 
 @dataclass(frozen=True)
 class OfflineGameControls:
-	pause_label: str
-	pause_enabled: bool
+	game_action: str | None
+	game_action_label: str
+	game_action_enabled: bool
 	resign_enabled: bool
 	undo_enabled: bool
 	claim_draw_enabled: bool
-	restart_enabled: bool
 	retry_visible: bool
 	save_enabled: bool
 
@@ -34,13 +34,21 @@ def project_offline_game_controls(
 	save_pending: bool = False,
 ) -> OfflineGameControls:
 	"""Derive control labels and availability from one session action snapshot."""
+	if SessionAction.PAUSE in actions:
+		game_action, game_action_label = "pause", "Pause game"
+	elif SessionAction.RESUME in actions:
+		game_action, game_action_label = "resume", "Resume game"
+	elif SessionAction.RESTART in actions:
+		game_action, game_action_label = "restart", "Restart game"
+	else:
+		game_action, game_action_label = None, "Game action unavailable"
 	return OfflineGameControls(
-		pause_label="Resume" if SessionAction.RESUME in actions else "Pause",
-		pause_enabled=SessionAction.PAUSE in actions or SessionAction.RESUME in actions,
+		game_action=game_action,
+		game_action_label=game_action_label,
+		game_action_enabled=game_action is not None,
 		resign_enabled=SessionAction.RESIGN in actions and not analysis_only,
 		undo_enabled=SessionAction.UNDO in actions,
 		claim_draw_enabled=SessionAction.CLAIM_DRAW in actions and not analysis_only,
-		restart_enabled=SessionAction.RESTART in actions,
 		retry_visible=SessionAction.RETRY_ENGINE in actions,
 		save_enabled=not analysis_only and has_moves and not save_pending,
 	)

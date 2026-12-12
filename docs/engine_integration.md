@@ -8,10 +8,9 @@ The same configured UCI executable can play the engine-opponent side of an offli
 
 ## Install and configure Stockfish
 
-1. Download Stockfish from the [official Stockfish site](https://stockfishchess.org/download/) and extract it to a location you control.
-2. Open ChessBeacon with **NVDA+Alt+C** and go to the **Engine analysis** section.
-3. Activate **Browse for UCI engine…** and select `stockfish.exe`, or type its full path in the executable field.
-4. Set the requested Threads and Hash MB, then activate **Analyze current position**. This enables automatic analysis for each eligible position until stopped. Focus an engine control and press **L** to toggle it, or use the labeled controls.
+1. Open **Chess engines** from the ChessBeacon main menu. Download Stockfish from the [official Stockfish site](https://stockfishchess.org/download/) and use **Add existing engine…**, or use **Download an engine…** to install a supported Stockfish build.
+2. Set the default analysis or opponent engine. Use **Configure selected engine…** for per-engine Threads, Hash memory and UCI options, and **Analysis preferences…** for shared search limits, exploration budgets, prefetch and announcement preferences.
+3. In **Review & Analyze**, activate **Analyze current position**. The button becomes **Stop analysis** while work is active and **Stopping analysis** while cancellation completes. Focus the same button and press **L** to toggle it.
 
 ChessBeacon checks that the selected path points to a file and waits for the UCI engine to initialize. Missing files, unsupported options, startup failures and engine crashes are reported in the dialog and through speech. The process starts only when automatic analysis is enabled or an engine move is requested. On Windows, it starts with `CREATE_NO_WINDOW`, so it does not open a console window.
 
@@ -23,9 +22,9 @@ Engine-opponent strength uses advertised `UCI_LimitStrength` with `UCI_Elo`, or 
 
 - Candidate lines defaults to 3 and can be set from 1 to 128; the engine's advertised maximum still applies.
 - Set a time in seconds, or set Depth and/or Nodes above zero to use those limits. Depth and node limits replace the time limit for that search: the time value is not sent to the engine, and the readback says so. The ten-minute service safety bound still applies. When both depth and nodes are set, the engine may stop at either.
-- Exploration has separate per-calculation and total time budgets; defaults are 10 seconds and 60 seconds. They are configured in the same Engine analysis section and do not change ordinary analysis time.
-- Threads, Hash MB, PV display length and speech verbosity are configurable.
-- **Automatic engine announcements** decides what is spoken unasked: Off (only when you ask), Best move only, Evaluation and best move, or Full line. **Repeat engine announcements** decides when: after every completed analysis, or only when the position changes. Both are saved preferences shown in the main Engine analysis section and in the Watch Game engine box; the saved value is the authority for every workspace, so changing it in a watched game applies to the offline board as well.
+- Exploration has separate per-calculation and total time budgets; defaults are 10 seconds and 60 seconds. Configure them in **Chess engines → Analysis preferences…**; they do not change ordinary analysis time.
+- Threads, Hash MB and advanced UCI options are configurable per engine. Candidate count, time/depth/nodes, PV display length, prefetch and announcement preferences are shared analysis defaults in **Analysis preferences…**.
+- **Automatic engine announcements** decides what is spoken unasked: Off (only when you ask), Best move only, Evaluation and best move, or Full line. **Repeat engine announcements** decides when: after every completed analysis, or only when the position changes. These preferences are edited centrally and apply to Review & Analyze, Watch Live and Official Broadcast game viewers.
 - Explicit requests — `V`, `G`, the `eval`/`best` commands and selecting a candidate — always speak, whatever the announcement policy says. Automatic errors, cancellations and policy denials are also always announced, because they are not analysed moves.
 - Preferences are saved in NVDA's user configuration, outside the add-on installation directory.
 - MultiPV ranks alternative first moves from one search. The list contains only engine-provided principal variations; it does not generate substitute moves.
@@ -38,7 +37,7 @@ Minimal speech gives the move and score. Standard speech identifies the candidat
 
 Engine preferences have one resolution point per operation. Ordinary analysis and automatic analysis use the visible Engine analysis controls; enabling automatic analysis keeps reading those controls, so a changed thread count, hash, time, depth, node limit, MultiPV or verbosity applies to the next search without stopping and restarting analysis. Exploration captures one options snapshot plus its budgets when the job starts and keeps them for every stage. An in-flight search is never reconfigured mid-calculation.
 
-Saved settings are the authority for consumers that have no editor: a newly opened spectator or broadcast workspace resolves the saved snapshot for each analysis request instead of retaining a copy from construction, and a resumed or newly created engine game uses the saved executable and resources. Changing the executable retires the old process on the next search. Changing analysis settings can never change an engine-opponent game's strength or thinking time: opponent play is governed only by the selected difficulty (Beginner to Maximum) and its difficulty-specific search time.
+Saved settings are the authority for consumers that have no editor: a newly opened spectator or broadcast workspace resolves the saved snapshot for each analysis request instead of retaining a copy from construction. New offline engine games resolve the selected opponent engine and its per-engine profile; saved games retain that engine installation ID and reuse its profile when it remains registered, otherwise they use the current default opponent engine. Changing analysis settings does not change an engine-opponent game's strength or thinking time: opponent play is governed by the selected difficulty (Beginner to Maximum) and its difficulty-specific search time.
 
 The announcement policy follows the same rule: both board workspaces and both spectator windows read it from the saved snapshot when a result arrives, so a policy changed in any of them takes effect everywhere on the next result, and a dialog whose controls are older than the store cannot write a stale value back.
 
@@ -119,7 +118,8 @@ Activate **Add existing engine…** and choose any local UCI `.exe`. ChessBeacon
 
 ### Per-engine configuration and defaults
 
-- **Configure selected engine…** opens per-engine resource presets (**Lightweight**, **Balanced**, **Performance**, **Custom**), **Threads** and **Hash** limits, global analysis limits, and advanced UCI options dynamically generated from the engine's advertised capabilities.
+- **Configure selected engine…** opens per-engine resource presets (**Lightweight**, **Balanced**, **Performance**, **Custom**), **Threads** and **Hash** limits, and advanced UCI options dynamically generated from the engine's advertised capabilities.
+- **Analysis preferences…** edits the shared search limits, exploration budgets, prefetch behavior, and automatic announcement policy.
 - **Set as default analysis engine** and **Set as default opponent engine** can point to different installed engines or versions. Every eligible activity (analysis board, PGN review, Watch Live, Official Broadcasts, and New Offline Game) resolves the active engine and profile from the centralized `EngineSelectionService`.
 - **Check for updates** and **Update selected engine** install newer Stockfish versions side by side so you can roll back to an earlier version at any time.
 - **Test selected engine** runs a bounded UCI handshake and capability probe (deferred automatically if an active competitive online game is in progress).

@@ -13,7 +13,7 @@ def _project(**overrides) -> bool:
 		"search_status": AnalysisStatus.IDLE,
 	}
 	values.update(overrides)
-	return project_engine_analysis_controls(**values).stop_enabled
+	return project_engine_analysis_controls(**values).action == "stop"
 
 
 def test_idle_engine_with_no_automatic_work_cannot_be_stopped() -> None:
@@ -49,3 +49,31 @@ def test_completed_or_stopping_search_cannot_be_stopped_again() -> None:
 		AnalysisStatus.STOPPING,
 	):
 		assert _project(search_status=status) is False
+
+
+def test_one_engine_control_changes_from_analyze_to_stop_with_work_state() -> None:
+	idle = project_engine_analysis_controls(
+		automatic_enabled=False,
+		branch_auto_enabled=False,
+		branch_search_active=False,
+		exploration_active=False,
+		search_status=AnalysisStatus.IDLE,
+	)
+	active = project_engine_analysis_controls(
+		automatic_enabled=True,
+		branch_auto_enabled=False,
+		branch_search_active=False,
+		exploration_active=False,
+		search_status=AnalysisStatus.ANALYZING,
+	)
+	stopping = project_engine_analysis_controls(
+		automatic_enabled=False,
+		branch_auto_enabled=False,
+		branch_search_active=False,
+		exploration_active=False,
+		search_status=AnalysisStatus.STOPPING,
+	)
+
+	assert (idle.label, idle.action, idle.enabled) == ("Analyze current position", "start", True)
+	assert (active.label, active.action, active.enabled) == ("Stop analysis", "stop", True)
+	assert (stopping.label, stopping.action, stopping.enabled) == ("Stopping analysis", None, False)

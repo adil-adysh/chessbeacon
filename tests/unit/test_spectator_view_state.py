@@ -48,3 +48,18 @@ def test_tournament_game_list_clears_when_refreshed_tournament_disappears() -> N
 	assert state.selected_tournament_id is None
 	assert state.request_id is None
 	assert state.games == ()
+
+
+def test_tournament_game_list_finishes_a_request_without_discarding_its_games() -> None:
+	game = TournamentGame("game0001", "White", "Black", "standard", "blitz", True)
+	game_event = TournamentWatchEvent("game", game=game, request_id=9, tournament_id="arena001")
+	complete_event = TournamentWatchEvent("games_complete", request_id=9, tournament_id="arena001")
+	state = TournamentGameListState().select_tournament("arena001").begin_request(9)
+	state = state.add_event(game_event)
+
+	finished = state.finish_request(complete_event)
+
+	assert finished.games == (game,)
+	assert finished.active_request_id is None
+	assert finished.accepts(game_event) is False
+	assert state.active_request_id == 9
