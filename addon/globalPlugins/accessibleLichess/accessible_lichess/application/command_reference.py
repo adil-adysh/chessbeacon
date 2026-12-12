@@ -15,6 +15,7 @@ from .spatial_dsl import spatial_help_aliases, spatial_help_examples
 __all__ = [
 	"COMMAND_HELP",
 	"CommandHelpEntry",
+	"available_command_topics",
 	"command_help_topic",
 	"help_entry",
 	"help_topics",
@@ -152,6 +153,23 @@ def help_entry(topic: str | None) -> CommandHelpEntry | None:
 
 def help_topics() -> tuple[CommandHelpEntry, ...]:
 	return _resolved_help_entries()
+
+
+def available_command_topics(
+	*,
+	move_available: bool,
+	engine_allowed: bool,
+	hypothetical_allowed: bool,
+) -> frozenset[str]:
+	"""Project useful help topics from the same move and policy gates as execution."""
+	topics = {"board", "navigation", "modes", "game", "help"}
+	if move_available or hypothetical_allowed:
+		topics.add("moves")
+	if engine_allowed:
+		topics.update({"analysis", "exploration", "results"})
+	if hypothetical_allowed:
+		topics.add("branches")
+	return frozenset(topics)
 
 
 COMMAND_HELP_TOPIC: dict[CommandKind, str] = {

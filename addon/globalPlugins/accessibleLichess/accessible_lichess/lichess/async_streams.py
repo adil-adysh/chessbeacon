@@ -336,6 +336,7 @@ class AsyncOnlineGameStreamService:
 		self._terminal_reason: StreamTerminalReason | None = None
 		self._submission: Submission | None = None
 		self._closed = False
+		self._session_closed = False
 
 	@property
 	def terminal_reason(self) -> StreamTerminalReason | None:
@@ -362,17 +363,43 @@ class AsyncOnlineGameStreamService:
 		except queue.Empty:
 			return None
 
-	def close(self) -> None:
-		"""Request cancellation and retire the session; never joins a thread."""
+	def publish_recovered_snapshot(self, snapshot: OnlineGameSnapshot) -> bool:
+		"""Queue a validated terminal recovery from the completed-game export."""
+		if snapshot.game_id != self._game_id:
+			raise ValueError("Recovered snapshot belongs to a different game")
 		with self._lock:
 			if self._closed:
-				return
-			self._closed = True
-			submission = self._submission
-			self._submission = None
+				return False
+		while True:
+			try:
+				self._snapshots.put_nowait(snapshot)
+				return True
+			except queue.Full:
+				try:
+					self._snapshots.get_nowait()
+				except queue.Empty:
+					continue
+
+	def stop(self, *, preserve_session: bool = False) -> None:
+		"""Request cancellation; optionally retain the session for a retry."""
+		with self._lock:
+			if not self._closed:
+				self._closed = True
+				submission = self._submission
+				self._submission = None
+			else:
+				submission = None
+			close_session = not preserve_session and not self._session_closed
+			if close_session:
+				self._session_closed = True
 		if submission is not None:
 			submission.cancel()
-		self._session.close()
+		if close_session:
+			self._session.close()
+
+	def close(self) -> None:
+		"""Cancel the task and retire its session without joining the UI thread."""
+		self.stop()
 
 	async def _run(self) -> None:
 		policy = RetryPolicy(

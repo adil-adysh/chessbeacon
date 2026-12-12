@@ -55,7 +55,12 @@ def _valid_transport(url: str, timeout: float, headers: dict, method: str, body:
 			).encode(),
 		)
 	if url.endswith("/api/account"):
-		return HTTPResponse(200, {}, b'{"id":"acc-1","username":"PlayerOne"}')
+		return HTTPResponse(
+			200,
+			{},
+			b'{"id":"acc-1","username":"PlayerOne","perfs":{"bullet":{"rating":1300},'
+			b'"blitz":{"rating":1500},"rapid":{"rating":1700},"classical":{"rating":1800}}}',
+		)
 	if url.endswith("/api/token") and method == "DELETE":
 		return HTTPResponse(204, {}, b"")
 	return HTTPResponse(404, {}, b"")
@@ -219,6 +224,9 @@ def test_account_service_blocks_sign_out_when_game_is_actively_playing_and_saves
 			can_sign_out_check=lambda: "Finish or resign first.",
 		)
 		assert svc.restore_saved_account().status is AccountAuthStatus.VERIFIED
+		assert svc.state().perf_ratings == (
+			("bullet", 1300), ("blitz", 1500), ("rapid", 1700), ("classical", 1800),
+		)
 		outcomes: list[tuple[bool, str | None]] = []
 		assert svc.sign_out(on_complete=lambda ok, msg: outcomes.append((ok, msg))) is False
 		assert outcomes == [(False, "Finish or resign first.")]

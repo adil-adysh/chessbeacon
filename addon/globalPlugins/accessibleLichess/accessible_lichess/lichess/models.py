@@ -14,6 +14,7 @@ class OnlineSessionState(str, Enum):
 	WAITING_FOR_GAME = "waitingForGame"
 	PLAYING = "playing"
 	RECONNECTING = "reconnecting"
+	FINALIZING = "finalizing"
 	COMPLETED = "completed"
 	ERROR = "error"
 	CLOSED = "closed"

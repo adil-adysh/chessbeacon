@@ -14,8 +14,12 @@ from ..lichess.models import OnlineGameSnapshot
 
 __all__ = [
 	"ChallengeControls",
+	"MatchmakingControls",
+	"OngoingGameOpenability",
 	"OnlineGameControls",
 	"project_challenge_controls",
+	"project_matchmaking_controls",
+	"project_ongoing_game_openability",
 	"project_online_game_controls",
 ]
 
@@ -78,10 +82,12 @@ def project_online_game_controls(
 	*,
 	connected: bool,
 	busy: bool,
+	actions_allowed: bool = True,
 ) -> OnlineGameControls:
 	"""Derive draw and resignation affordances from the authoritative game snapshot."""
 	active = (
 		connected
+		and actions_allowed
 		and snapshot is not None
 		and snapshot.status == _ONLINE_GAME_ACTIVE_STATUS
 	)
@@ -102,7 +108,7 @@ def project_online_game_controls(
 	)
 	offer_available = snapshot.draw_offered_by is None and not busy
 	return OnlineGameControls(
-		offer_draw_visible=True,
+		offer_draw_visible=snapshot.draw_offered_by is None,
 		offer_draw_enabled=offer_available,
 		accept_draw_visible=incoming_offer,
 		accept_draw_enabled=incoming_offer and not busy,
@@ -117,9 +123,86 @@ def project_online_game_controls(
 class ChallengeControls:
 	create_visible: bool
 	create_enabled: bool
+	accept_visible: bool
 	accept_enabled: bool
+	decline_visible: bool
 	decline_enabled: bool
+	cancel_visible: bool
 	cancel_enabled: bool
+
+
+@dataclass(frozen=True)
+class MatchmakingControls:
+	configure_visible: bool
+	configure_enabled: bool
+	configuration_visible: bool
+	start_visible: bool
+	start_enabled: bool
+	cancel_configuration_visible: bool
+	progress_visible: bool
+	cancel_visible: bool
+	cancel_enabled: bool
+
+
+@dataclass(frozen=True)
+class OngoingGameOpenability:
+	"""Whether the selected active game can be opened by this Board API client."""
+	available: bool
+	unavailable_reason: str | None = None
+
+
+def project_ongoing_game_openability(
+	game,
+	*,
+	account_ready: bool,
+	current_game_id: str | None,
+) -> OngoingGameOpenability:
+	"""Share ongoing-game button and execution eligibility in one pure rule."""
+	if not account_ready:
+		return OngoingGameOpenability(False, "Connect to Lichess before opening a game.")
+	if game is None:
+		return OngoingGameOpenability(False, "Select an ongoing game first.")
+	if game.board_compatible is False:
+		return OngoingGameOpenability(False, "Lichess marks this game unavailable in the Board API.")
+	if game.variant != "standard":
+		return OngoingGameOpenability(
+			False,
+			f"This game uses the unsupported {game.variant} variant.",
+		)
+	if current_game_id is not None and current_game_id != game.game_id:
+		return OngoingGameOpenability(False, "Another online game session is still active.")
+	return OngoingGameOpenability(True)
+
+
+def project_matchmaking_controls(
+	*,
+	account_ready: bool,
+	event_stream_ready: bool,
+	active_game: bool,
+	operation_busy: bool,
+	configuration_open: bool,
+	searching: bool,
+	canceling: bool,
+) -> MatchmakingControls:
+	"""Project one public seek lifecycle from account and operation state."""
+	eligible = (
+		account_ready
+		and event_stream_ready
+		and not active_game
+		and not operation_busy
+		and not searching
+	)
+	return MatchmakingControls(
+		configure_visible=account_ready and not active_game and not searching and not configuration_open,
+		configure_enabled=eligible and not configuration_open,
+		configuration_visible=configuration_open and account_ready and not active_game and not searching,
+		start_visible=configuration_open and account_ready and not active_game and not searching,
+		start_enabled=eligible and configuration_open,
+		cancel_configuration_visible=configuration_open and not searching,
+		progress_visible=searching,
+		cancel_visible=searching,
+		cancel_enabled=searching and not canceling,
+	)
 
 
 def project_challenge_controls(
@@ -129,13 +212,17 @@ def project_challenge_controls(
 	outgoing_challenge_ids: frozenset[str],
 	busy: bool,
 	connected: bool = True,
+	repository_fresh: bool = True,
 ) -> ChallengeControls:
 	"""Bind challenge actions to a selection that belongs to the right direction."""
-	selected = selected_challenge_id
+	selected = selected_challenge_id if repository_fresh else None
 	return ChallengeControls(
 		create_visible=connected,
 		create_enabled=connected and not busy,
+		accept_visible=selected is not None and selected in incoming_challenge_ids,
 		accept_enabled=not busy and selected is not None and selected in incoming_challenge_ids,
+		decline_visible=selected is not None and selected in incoming_challenge_ids,
 		decline_enabled=not busy and selected is not None and selected in incoming_challenge_ids,
+		cancel_visible=selected is not None and selected in outgoing_challenge_ids,
 		cancel_enabled=not busy and selected is not None and selected in outgoing_challenge_ids,
 	)

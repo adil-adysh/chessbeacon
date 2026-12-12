@@ -103,6 +103,7 @@ class AccountStateSnapshot:
 	status: AccountAuthStatus = AccountAuthStatus.SIGNED_OUT
 	account_id: str | None = None
 	username: str | None = None
+	perf_ratings: tuple[tuple[str, int], ...] = ()
 	granted_scopes: frozenset[str] = field(default_factory=frozenset)
 	session_generation: int = 0
 	message: str | None = None

@@ -226,7 +226,7 @@ def context_help_text(activity: Activity) -> str:
 			"and permissions, or sign out and revoke access. Sign-out is blocked while an active game is playing."
 		),
 		Activity.REVIEW_ANALYZE: (
-			"Review and Analyze: open a PGN and navigate its move history, or explore a position on the local "
+			"Review and Analyze: open a PGN or a saved offline game and navigate its move history, or explore a position on the local "
 			"analysis board. Configure a local UCI engine for evaluation and candidate moves."
 		),
 		Activity.CHESS_ENGINES: (

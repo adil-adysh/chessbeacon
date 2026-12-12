@@ -41,6 +41,7 @@ from .accessible_lichess.lichess.credentials import WindowsCredentialStore
 from .accessible_lichess.lichess.persistent_store import StorageReadiness
 from .accessible_lichess.lichess.streaming import retirement
 from .accessible_lichess.lichess.sync_service import LichessPlatform
+from .accessible_lichess.offline.archive import OfflineGameArchive
 from .accessible_lichess.policies.capabilities import PolicyError
 from .accessible_lichess.policies.service import PolicyService, decode_protected_account_marker
 from .accessible_lichess.presentation.sound_feedback_service import SoundFeedbackService
@@ -116,6 +117,11 @@ def _engines_data_dir() -> Path:
 		pass
 	base = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA") or str(Path.home())
 	return Path(base) / "ChessBeacon" / "engines"
+
+
+def _offline_games_data_dir() -> Path:
+	"""Resolve completed local games beside other per-user ChessBeacon data."""
+	return _engines_data_dir().parent / "offline_games"
 
 
 def _persistent_cache_db_path() -> Path | None:
@@ -968,10 +974,10 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 					sound_preferences=self._sound_preferences,
 					lichess_platform=platform,
 					on_open_account=self._open_lichess_account,
-					on_open_my_games=self._open_my_games,
 					engine_settings=self._shared_engine_settings(),
 					analysis_job_manager=self._shared_analysis_job_manager(),
 					engine_selection=self._shared_engine_selection(),
+					offline_game_archive=OfflineGameArchive(_offline_games_data_dir()),
 					on_manage_engines=lambda: self._open_chess_engines_modal(workspace),
 				)
 				if offline_only:

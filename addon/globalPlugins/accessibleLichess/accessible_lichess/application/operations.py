@@ -8,6 +8,13 @@ from enum import Enum
 
 class OperationKind(str, Enum):
 	GAME_IMPORT = "game_import"
+	GAME_OPEN = "game_open"
+	PUBLIC_MATCHMAKING = "public_matchmaking"
+	CHALLENGE_MUTATION = "challenge_mutation"
+	MOVE_SUBMISSION = "move_submission"
+	ONLINE_GAME_ACTION = "online_game_action"
+	FINAL_GAME_SYNC = "final_game_sync"
+	COMPLETED_GAME_EXPORT = "completed_game_export"
 	PGN_LOAD = "pgn_load"
 	PGN_SAVE = "pgn_save"
 	BROADCAST_DISCOVERY = "broadcast_discovery"

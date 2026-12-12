@@ -6,6 +6,7 @@ import asyncio
 import logging
 import threading
 from collections.abc import Callable, Iterable
+from dataclasses import replace
 from time import monotonic
 from typing import Protocol
 
@@ -1201,6 +1202,7 @@ class LichessAccountService:
 			status=AccountAuthStatus.VERIFIED,
 			account_id=validated.account.id,
 			username=validated.account.username,
+			perf_ratings=validated.account.perf_ratings,
 			granted_scopes=validated.granted_scopes,
 			session_generation=generation,
 			last_verified_at=verified_at,
@@ -1364,6 +1366,13 @@ class LichessAccountService:
 	def _set_state_locked(
 		self, snapshot: AccountStateSnapshot
 	) -> tuple[AccountStateSnapshot, tuple[Callable[[AccountStateSnapshot], None], ...]]:
+		if (
+			snapshot.account_id is not None
+			and snapshot.account_id == self._state.account_id
+			and not snapshot.perf_ratings
+			and self._state.perf_ratings
+		):
+			snapshot = replace(snapshot, perf_ratings=self._state.perf_ratings)
 		self._state = snapshot
 		return snapshot, tuple(self._state_listeners)
 

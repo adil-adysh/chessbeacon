@@ -2,6 +2,7 @@ import chess
 import pytest
 from globalPlugins.accessibleLichess.accessible_lichess.application.command_reference import (
 	COMMAND_HELP,
+	available_command_topics,
 	command_help_topic,
 	help_entry,
 )
@@ -36,6 +37,29 @@ def test_every_command_kind_maps_to_a_published_help_topic() -> None:
 		topic = command_help_topic(kind)
 		assert topic is not None, kind
 		assert help_entry(topic) is not None, (kind, topic)
+
+
+def test_command_discovery_tracks_move_and_policy_availability() -> None:
+	read_only_online = available_command_topics(
+		move_available=False,
+		engine_allowed=False,
+		hypothetical_allowed=False,
+	)
+	assert {"board", "navigation", "game", "help"} <= read_only_online
+	assert not {"moves", "analysis", "exploration", "results", "branches"} & read_only_online
+	report, _hint = resolve_command_help(None, available_topics=read_only_online)
+	assert report is not None
+	assert "- analysis:" not in report.contents
+	assert "- moves:" not in report.contents
+	assert resolve_command_help("analysis", available_topics=read_only_online)[0] is None
+
+	completed_review = available_command_topics(
+		move_available=False,
+		engine_allowed=True,
+		hypothetical_allowed=True,
+	)
+	assert {"analysis", "exploration", "results", "branches"} <= completed_review
+	assert "moves" in completed_review
 
 
 def test_help_accepts_common_command_names_as_topic_aliases() -> None:

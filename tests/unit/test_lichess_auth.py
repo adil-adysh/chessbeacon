@@ -68,13 +68,19 @@ def test_successful_callback_checks_scope_and_account_before_persisting() -> Non
 		if url.endswith("/api/token/test"):
 			return HTTPResponse(200, {}, b'{"secret-token":{"userId":"chessuser","scopes":"board:play,challenge:read,challenge:write,study:read","expires":null}}')
 		if url.endswith("/api/account"):
-			return HTTPResponse(200, {}, b'{"id":"chessuser","username":"ChessUser"}')
+			return HTTPResponse(
+				200,
+				{},
+				b'{"id":"chessuser","username":"ChessUser","perfs":{"bullet":{"rating":1200},'
+				b'"blitz":{"rating":1500},"rapid":{"rating":1700},"classical":{"rating":1800}}}',
+			)
 		raise AssertionError(url)
 
 	oauth = LichessOAuth("chessbeacon-nvda", credentials, transport=transport)
 	request = oauth.begin("http://127.0.0.1:43121/callback")
 	account = oauth.complete(request, f"http://127.0.0.1:43121/callback?code=auth-code&state={request.state}")
 	assert (account.id, account.username) == ("chessuser", "ChessUser")
+	assert account.perf_ratings == (("bullet", 1200), ("blitz", 1500), ("rapid", 1700), ("classical", 1800))
 	assert credentials.load() == "secret-token"
 	assert calls[0][1] == "POST"
 	assert b"code_verifier=" in (calls[0][2] or b"")

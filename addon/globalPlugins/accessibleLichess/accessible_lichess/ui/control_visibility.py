@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Protocol
 
+from .focus import focus_if_available
+
 __all__ = ["ControlLike", "set_control_visibility"]
 
 
@@ -24,6 +26,6 @@ def set_control_visibility(control: ControlLike, visible: bool, fallback: Contro
 	if control.IsShown() == visible:
 		return False
 	if not visible and control.HasFocus():
-		fallback.SetFocus()
+		focus_if_available(fallback)
 	control.Show(visible)
 	return True

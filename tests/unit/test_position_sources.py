@@ -242,7 +242,7 @@ def test_paused_offline_engine_practice_keeps_analysis_context() -> None:
 	session.close()
 
 
-def test_human_vs_human_source_never_grants_engine_recommendations_including_after_completion() -> None:
+def test_human_vs_human_source_grants_engine_recommendations_after_completion_only() -> None:
 	policy = PolicyService()
 	session = OfflineGameSession(
 		GameSettings(OpponentKind.HUMAN, PlayerColor.WHITE), policy_service=policy
@@ -255,17 +255,38 @@ def test_human_vs_human_source_never_grants_engine_recommendations_including_aft
 	session.perform_action(SessionAction.RESIGN)
 
 	assert source.policy_context is GameContext.COMPLETED_GAME_REVIEW
-	assert Capability.ENGINE_RECOMMENDATIONS not in source.capabilities
-	with pytest.raises(PolicyError) as error:
-		policy.require(
-			PolicyRequest(
-				action=PolicyAction.CAPABILITY_ACCESS,
-				context=source.policy_context,
-				source_capabilities=source.capabilities,
-				capability=Capability.ENGINE_RECOMMENDATIONS,
-			)
+	assert Capability.ENGINE_RECOMMENDATIONS in source.capabilities
+	assert Capability.MOVE_SUBMISSION not in source.capabilities
+	policy.require(
+		PolicyRequest(
+			action=PolicyAction.CAPABILITY_ACCESS,
+			context=source.policy_context,
+			source_capabilities=source.capabilities,
+			capability=Capability.ENGINE_RECOMMENDATIONS,
 		)
-	assert error.value.reason_code is PolicyReasonCode.SOURCE_CAPABILITY_UNAVAILABLE
+	)
+	source.close()
+	session.close()
+
+
+def test_online_game_source_allows_analysis_after_authoritative_game_end() -> None:
+	session = OnlineGameSession(FakeAPI(), "me")
+	session.apply_event(game_full())
+	source = OnlineGamePositionSource(session, game_id="game-1")
+	assert Capability.ENGINE_RECOMMENDATIONS not in source.capabilities
+
+	session.apply_event({
+		"type": "gameState",
+		"moves": "e2e4",
+		"wtime": 299000,
+		"btime": 300000,
+		"status": "mate",
+		"winner": "white",
+	})
+
+	assert source.policy_context is GameContext.COMPLETED_GAME_REVIEW
+	assert Capability.ENGINE_RECOMMENDATIONS in source.capabilities
+	assert Capability.MOVE_SUBMISSION not in source.capabilities
 	source.close()
 	session.close()
 
@@ -320,7 +341,7 @@ def test_offline_adapter_checks_shared_policy_before_delegating_read_only_move(m
 	with pytest.raises(PolicyError) as error:
 		source.submit_move("e2e4", position)
 
-	assert error.value.reason_code is PolicyReasonCode.POSITION_NOT_WRITABLE
+	assert error.value.reason_code is PolicyReasonCode.SOURCE_CAPABILITY_UNAVAILABLE
 	assert session.snapshot.move_uci == ()
 	source.close()
 	session.close()
@@ -341,11 +362,13 @@ def test_online_adapter_preserves_server_revision_live_follow_and_request_identi
 	request_id = source.submit_move("e2e4", initial)
 	assert request_id == session.pending_move.request_id
 	assert source.move_writable is False
+	assert Capability.MOVE_SUBMISSION not in source.capabilities
 	assert source.current_position == initial
 	assert source.default_mode_intent is InteractionMode.PLAY
 	assert source.play_ready is True
 	session.apply_event({"type": "gameState", "moves": "e2e4", "wtime": 299000, "btime": 300000, "status": "started"})
 	assert source.move_writable is False  # The server-confirmed turn belongs to the opponent.
+	assert Capability.MOVE_SUBMISSION not in source.capabilities
 	assert source.current_position.fen == AFTER_E4
 	assert source.current_position.revision == session.snapshot.revision
 	assert changes[-1] == source.current_position
@@ -369,6 +392,7 @@ def test_online_adapter_preserves_server_revision_live_follow_and_request_identi
 	assert source.default_mode_intent is InteractionMode.PLAY
 	assert source.current_position.fen == AFTER_E5
 	assert source.move_writable is True
+	assert Capability.MOVE_SUBMISSION in source.capabilities
 	session.mark_reconnecting()
 	assert source.move_writable is False
 	assert source.play_ready is False
@@ -440,6 +464,29 @@ def test_online_adapter_can_bind_workspace_identity_without_changing_server_requ
 	assert Capability.MOVE_SUBMISSION in source.capabilities
 	request_id = source.submit_move("e2e4", source.current_position)
 	assert request_id == session.pending_move.request_id
+	source.close()
+
+
+@pytest.mark.parametrize("account_state", ("clear", "active", "unknown"))
+def test_completed_online_source_exposes_analysis_only_after_account_activity_is_safe(account_state: str) -> None:
+	policy = PolicyService()
+	if account_state == "active":
+		policy.register_active_competitive_game("other-game")
+	elif account_state == "unknown":
+		policy.mark_account_activity_unknown()
+	session = OnlineGameSession(FakeAPI(), "me", policy_service=policy)
+	session.apply_event(game_full())
+	session.apply_event({"type": "gameState", "moves": "", "status": "resign", "winner": "black"})
+	source = OnlineGamePositionSource(session, game_id="game-1")
+
+	if account_state == "clear":
+		assert source.policy_context is GameContext.COMPLETED_GAME_REVIEW
+		assert Capability.ENGINE_RECOMMENDATIONS in source.capabilities
+		assert Capability.HYPOTHETICAL_BRANCH_EDITING in source.capabilities
+	else:
+		assert source.policy_context is GameContext.ACTIVE_COMPETITIVE_GAME
+		assert Capability.ENGINE_RECOMMENDATIONS not in source.capabilities
+		assert Capability.HYPOTHETICAL_BRANCH_EDITING not in source.capabilities
 	source.close()
 
 

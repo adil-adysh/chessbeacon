@@ -10,10 +10,11 @@ from globalPlugins.accessibleLichess.accessible_lichess.application.position_sou
 from globalPlugins.accessibleLichess.accessible_lichess.application.workspace import (
 	WorkspaceSourceBinding,
 )
-from globalPlugins.accessibleLichess.accessible_lichess.controller.controller import ChessController
+from globalPlugins.accessibleLichess.accessible_lichess.controller.controller import AppMode, ChessController
 from globalPlugins.accessibleLichess.accessible_lichess.lichess.client import LichessHTTPError
 from globalPlugins.accessibleLichess.accessible_lichess.lichess.models import MoveSubmissionState
 from globalPlugins.accessibleLichess.accessible_lichess.lichess.online_session import OnlineGameSession
+from globalPlugins.accessibleLichess.accessible_lichess.policies.capabilities import Capability, GameContext
 
 from tests.support.headless_workspace import HeadlessWorkspaceHarness
 
@@ -49,13 +50,14 @@ def _game_full(game_id: str) -> dict:
 	}
 
 
-def _game_state(moves: str, *, status: str = "started") -> dict:
+def _game_state(moves: str, *, status: str = "started", winner: str | None = None) -> dict:
 	return {
 		"type": "gameState",
 		"moves": moves,
 		"wtime": 299_000,
 		"btime": 298_000,
 		"status": status,
+		"winner": winner,
 	}
 
 
@@ -175,7 +177,6 @@ def test_online_queued_snapshots_reconnect_rejection_and_source_replacement() ->
 			play_ready=True,
 		)
 		harness.workspace.set_position_source(binding)
-		source.close()
 		source = second_source
 		mode["value"] = harness.analysis_modes.mode_state.mode
 		assert harness.workspace.snapshot().source_position.source_id == second_source.source_identity
@@ -185,8 +186,15 @@ def test_online_queued_snapshots_reconnect_rejection_and_source_replacement() ->
 		assert second_session.apply_event(_game_state("", status="aborted"))
 		terminal = second_session.snapshot
 		assert terminal is not None and terminal.status == "aborted"
+		second_controller.register_active_competitive_game("another-game")
+		assert second_source.policy_context is GameContext.ACTIVE_COMPETITIVE_GAME
+		assert Capability.MOVE_SUBMISSION not in second_source.capabilities
 		assert harness.workspace.snapshot().source_position.revision == terminal.revision
 		workspace_event_count = len(harness.workspace_events)
+		second_controller.finish_online_game("online002", "aborted")
+		assert second_source.policy_context is GameContext.ACTIVE_COMPETITIVE_GAME
+		second_controller.finish_online_game("another-game", "mate")
+		assert second_source.policy_context is GameContext.COMPLETED_GAME_REVIEW
 		harness.close()
 		second_source.close()
 		assert not second_session.apply_event(_game_state("", status="mate"))
@@ -194,4 +202,59 @@ def test_online_queued_snapshots_reconnect_rejection_and_source_replacement() ->
 		assert harness.workspace_events[-1].kind.value == "closed"
 	finally:
 		harness.close()
+		source.close()
+
+
+def test_account_finish_before_terminal_snapshot_and_retry_preserve_final_game() -> None:
+	"""Account completion, stream recovery, and late events stay fenced to one game."""
+	controller = ChessController()
+	controller.begin_online_game("finish001")
+	controller.register_active_competitive_game("other001")
+	session = OnlineGameSession(_OnlineAPI(), "me", controller, monotonic=lambda: 100.0)
+	assert session.apply_event(_game_full("finish001"))
+	initial = session.snapshot
+	assert initial is not None
+	assert controller.apply_online_snapshot(initial)
+	source = OnlineGamePositionSource(session, game_id="finish001")
+	try:
+		pending = session.submit_move("e2e4")
+		assert pending.state is MoveSubmissionState.PENDING_CONFIRMATION
+		# Account state can report completion before the game stream's final event.
+		assert controller.reconcile_active_competitive_games(("other001",)) == ()
+		session.mark_finalizing()
+		assert session.state.value == "finalizing"
+		assert source.move_writable is False
+		assert source.current_position.fen == initial.fen
+		assert controller.capability_allowed(Capability.ENGINE_RECOMMENDATIONS) is False
+
+		# A failed final stream remains inspectable; reconnect and accept the terminal snapshot.
+		session.mark_error()
+		session.mark_reconnecting()
+		session.begin_connection()
+		assert session.apply_event(_game_state("e2e4", status="resign", winner="black"))
+		terminal = session.snapshot
+		assert terminal is not None
+		assert terminal.status == "resign"
+		assert terminal.winner == "black"
+		assert terminal.moves == ("e2e4",)
+		assert session.pending_move is not None
+		assert session.pending_move.state is MoveSubmissionState.CONFIRMED
+		assert controller.apply_online_snapshot(terminal)
+		controller.finish_online_game(terminal.game_id, terminal.status)
+		assert source.current_position.fen == terminal.fen
+		assert source.previous_position()
+		assert source.current_position.fen == initial.fen
+		assert source.return_to_live()
+		assert source.current_position.fen == terminal.fen
+		assert controller.active_competitive_game_ids == frozenset({"other001"})
+		assert controller.capability_allowed(Capability.ENGINE_RECOMMENDATIONS) is False
+
+		# Duplicate terminal events and late old-session events cannot alter the result.
+		assert session.apply_event(_game_state("e2e4", status="resign", winner="black")) is False
+		assert controller.apply_online_snapshot(terminal) is False
+		controller.begin_online_game("newgame1")
+		assert controller.apply_online_snapshot(terminal) is False
+		assert controller.mode is AppMode.ONLINE_GAME
+		assert controller.active_competitive_game_ids == frozenset({"other001", "newgame1"})
+	finally:
 		source.close()

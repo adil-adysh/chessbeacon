@@ -65,6 +65,183 @@ def test_online_workspace_uses_the_semantic_game_update_classifier() -> None:
 	assert "if previous is not None and update.confirmed_moves:" in source
 
 
+def test_online_activity_rendering_is_delegated_to_its_view() -> None:
+	tree = ast.parse((UI / "workspace_dialog.py").read_text(encoding="utf-8"))
+	dialog = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "ChessDialog")
+	method = next(
+		node for node in dialog.body
+		if isinstance(node, ast.FunctionDef) and node.name == "_update_online_activity_surfaces"
+	)
+	assert any(
+		isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+		and node.func.attr == "render"
+		for node in ast.walk(method)
+	)
+	assert not any(
+		isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+		and node.func.attr in {"Show", "Hide", "_set_control_visibility"}
+		for node in ast.walk(method)
+	)
+
+
+def test_direct_challenge_form_is_built_by_its_focused_view() -> None:
+	source = (UI / "workspace_dialog.py").read_text(encoding="utf-8")
+	assert "ChallengeCreationForm(challenges_box, self._create_challenge)" in source
+	assert "self.challenge_username = wx.TextCtrl" not in source
+	assert 'name_field(self.seek_minutes, "Public seek clock minutes"' in source
+	assert source.index('wx.StaticText(games_box, label="Seek minutes")') < source.index(
+		"self.seek_minutes = wx.SpinCtrl(games_box"
+	)
+	assert "SetLabelFor" not in source
+	challenge = (UI / "challenge_dialog.py").read_text(encoding="utf-8")
+	assert 'name_field(self.username, "Username to challenge"' in challenge
+	assert 'name_field(self.minutes, "Challenge initial clock in minutes"' in challenge
+
+
+def test_public_seek_rating_defaults_follow_the_clock_until_user_edits_them() -> None:
+	source = (UI / "workspace_dialog.py").read_text(encoding="utf-8")
+	assert "self.seek_minutes.Bind(wx.EVT_SPINCTRL, self._on_seek_clock_changed)" in source
+	assert "self.seek_increment.Bind(wx.EVT_SPINCTRL, self._on_seek_clock_changed)" in source
+	assert "self.seek_rating_min.Bind(wx.EVT_TEXT, self._on_seek_rating_range_changed)" in source
+	assert "self.seek_rating_max.Bind(wx.EVT_SPINCTRL, self._on_seek_rating_range_changed)" in source
+	assert "self._update_default_seek_rating_range()" in source
+	assert "self._seek_rating_user_modified" in source
+	assert "current != self._seek_rating_auto_range" in source
+	assert '(minimum, maximum) != (0, 0) and minimum > maximum' in source
+
+
+def test_public_matchmaking_configuration_has_a_cancel_path() -> None:
+	tree = ast.parse((UI / "workspace_dialog.py").read_text(encoding="utf-8"))
+	dialog = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "ChessDialog")
+	methods = {node.name: node for node in dialog.body if isinstance(node, ast.FunctionDef)}
+	assert any(
+		isinstance(node, ast.Constant) and node.value == "Cancel"
+		for node in ast.walk(methods["_build_online_controls"])
+	)
+	cancel = methods["_cancel_seek_configuration"]
+	attributes = {
+		node.attr for node in ast.walk(cancel)
+		if isinstance(node, ast.Attribute)
+	}
+	assert "_seek_configuration_open" in attributes
+	assert "_update_seek_controls" in attributes
+	assert "find_public_game_button" in attributes
+	seek_update = methods["_update_seek_controls"]
+	assert any(
+		isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+		and node.func.attr == "Layout" and isinstance(node.func.value, ast.Attribute)
+		and node.func.value.attr == "online_panel"
+		for node in ast.walk(seek_update)
+	)
+
+
+def test_account_connection_transitions_refresh_online_action_projection() -> None:
+	tree = ast.parse((UI / "workspace_dialog.py").read_text(encoding="utf-8"))
+	dialog = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "ChessDialog")
+	poll = next(node for node in dialog.body if isinstance(node, ast.FunctionDef) and node.name == "_poll_online")
+	account_transition = next(
+		node for node in ast.walk(poll)
+		if isinstance(node, ast.If) and isinstance(node.test, ast.Compare)
+		and isinstance(node.test.left, ast.Name) and node.test.left.id == "account_state"
+		and any(isinstance(op, ast.IsNot) for op in node.test.ops)
+		and any(isinstance(value, ast.Attribute) and value.attr == "_last_account_connection" for value in node.test.comparators)
+	)
+	assert any(
+		isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+		and node.func.attr == "_update_online_action_controls"
+		for node in ast.walk(account_transition)
+	)
+
+
+def test_pending_match_identity_is_cleared_only_when_account_identity_changes() -> None:
+	tree = ast.parse((UI / "workspace_dialog.py").read_text(encoding="utf-8"))
+	dialog = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "ChessDialog")
+	apply_state = next(
+		node for node in dialog.body
+		if isinstance(node, ast.FunctionDef) and node.name == "_apply_platform_account_state"
+	)
+	clear_match = next(
+		node for node in ast.walk(apply_state)
+		if isinstance(node, ast.If)
+		and any(
+			isinstance(child, ast.Assign)
+			and any(
+				isinstance(target, ast.Attribute) and target.attr == "_matched_seek_game_id"
+				for target in ast.walk(child)
+				if isinstance(target, ast.Attribute)
+				)
+			and isinstance(child.value, ast.Constant) and child.value.value is None
+			for child in ast.walk(node)
+		)
+	)
+	assert ast.unparse(clear_match.test) == "state.account_id != prev_id"
+
+
+def test_workspace_command_help_uses_current_source_and_policy_availability() -> None:
+	source = (UI / "workspace_dialog.py").read_text(encoding="utf-8")
+	assert "self._available_command_topics()" in source
+	assert "available_topics=(" in source
+	assert "def _available_command_topics(self)" in source
+	assert "source.move_writable" in source
+	controller = Path("addon/globalPlugins/accessibleLichess/accessible_lichess/controller/controller.py").read_text(
+		encoding="utf-8"
+	)
+	assert "def command_help_topics(self, *, move_available: bool)" in controller
+	assert "Capability.ENGINE_RECOMMENDATIONS" in controller
+	assert "Capability.HYPOTHETICAL_BRANCH_EDITING" in controller
+
+
+def test_challenge_mutations_share_execution_time_account_and_freshness_fences() -> None:
+	tree = ast.parse((UI / "workspace_dialog.py").read_text(encoding="utf-8"))
+	dialog = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "ChessDialog")
+	methods = {node.name: node for node in dialog.body if isinstance(node, ast.FunctionDef)}
+	for name in ("_accept_challenge", "_decline_challenge", "_cancel_challenge"):
+		assert any(
+			isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+			and node.func.attr == "_run_challenge_mutation"
+			for node in ast.walk(methods[name])
+		)
+	mutation = methods["_run_challenge_mutation"]
+	attributes = {
+		node.attr for node in ast.walk(mutation)
+		if isinstance(node, ast.Attribute)
+	}
+	assert "list_challenges" in attributes
+	assert "is_verified" in attributes
+	assert "session_generation" in attributes
+	assert any(
+		isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+		and node.func.id == "action"
+		for node in ast.walk(mutation)
+	)
+	block_reason = methods["_challenge_mutation_block_reason"]
+	block_attributes = {
+		node.attr for node in ast.walk(block_reason)
+		if isinstance(node, ast.Attribute)
+	}
+	assert "active_competitive_game_ids" in block_attributes
+	assert "_seek_cancel" in block_attributes
+
+
+def test_account_refresh_reuses_ongoing_game_openability_projection() -> None:
+	tree = ast.parse((UI / "workspace_dialog.py").read_text(encoding="utf-8"))
+	dialog = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "ChessDialog")
+	methods = {node.name: node for node in dialog.body if isinstance(node, ast.FunctionDef)}
+	account_update = methods["_update_account_controls"]
+	assert any(
+		isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+		and node.func.attr == "_on_ongoing_game_selected"
+		for node in ast.walk(account_update)
+	)
+	assert not any(
+		isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+		and node.func.attr == "Enable"
+		and isinstance(node.func.value, ast.Attribute)
+		and node.func.value.attr == "resume_game_button"
+		for node in ast.walk(account_update)
+	)
+
+
 def test_accessible_list_adapter_remains_testable_without_wx_or_nvda() -> None:
 	imports = _imports(UI / "accessible_list.py")
 	assert not any(module == "wx" or module.startswith(("NVDAObjects", "api", "speech")) for module in imports)

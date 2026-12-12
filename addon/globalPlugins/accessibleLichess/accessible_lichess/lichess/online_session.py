@@ -254,6 +254,7 @@ class OnlineGameSession:
 		self._pending: PendingMove | None = None
 		self._move_requests: dict[str, PendingMove] = {}
 		self._state = OnlineSessionState.DISCONNECTED
+		self._finalization_requested = False
 		self._lock = threading.RLock()
 		self._snapshot_listeners: list[Callable[[OnlineGameSnapshot], None]] = []
 		self._connection_generation = 0
@@ -312,6 +313,16 @@ class OnlineGameSession:
 				self._state = OnlineSessionState.RECONNECTING
 				self._clock.mark_reconnecting()
 
+	def mark_finalizing(self) -> None:
+		"""Fence competitive actions while retaining the last confirmed position."""
+		with self._lock:
+			if self._state not in {
+				OnlineSessionState.COMPLETED, OnlineSessionState.CLOSED,
+			}:
+				self._finalization_requested = True
+				self._state = OnlineSessionState.FINALIZING
+				self._clock.mark_stale()
+
 	def mark_error(self) -> None:
 		with self._lock:
 			if self._state not in {OnlineSessionState.COMPLETED, OnlineSessionState.CLOSED}:
@@ -334,6 +345,14 @@ class OnlineGameSession:
 		with self._lock:
 			if self._state is OnlineSessionState.CLOSED:
 				return False
+			if self._finalization_requested:
+				state = event.get("state") if type_value == "gameFull" else event
+				if (
+					self._snapshot is not None
+					and isinstance(state, dict)
+					and state.get("status") == "started"
+				):
+					return False
 			if (
 				self._state is OnlineSessionState.COMPLETED
 				and self._snapshot is not None
@@ -707,4 +726,10 @@ class OnlineGameSession:
 				or snapshot.status != "started"
 			):
 				self._replace_pending_state(self._pending, MoveSubmissionState.REJECTED)
-		self._state = OnlineSessionState.PLAYING if snapshot.status == "started" else OnlineSessionState.COMPLETED
+		self._state = (
+			OnlineSessionState.COMPLETED if snapshot.status != "started"
+			else OnlineSessionState.FINALIZING if self._finalization_requested
+			else OnlineSessionState.PLAYING
+		)
+		if self._state is OnlineSessionState.FINALIZING:
+			self._clock.mark_stale()

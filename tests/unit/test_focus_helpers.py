@@ -48,3 +48,11 @@ def test_only_live_shown_enabled_controls_receive_focus() -> None:
 		None,
 	):
 		assert focus_if_available(invalid) is False
+
+
+def test_focus_rejects_controls_inside_hidden_or_disabled_parents() -> None:
+	hidden_parent = _Window(shown=False)
+	disabled_parent = _Window(enabled=False)
+	for child in (_Window(parent=hidden_parent), _Window(parent=disabled_parent)):
+		assert focus_if_available(child) is False
+		assert child.focus_calls == 0

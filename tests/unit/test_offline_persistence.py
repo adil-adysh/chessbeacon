@@ -4,6 +4,7 @@ import globalPlugins.accessibleLichess  # noqa: F401 - adds the bundled chess pa
 import pytest
 from globalPlugins.accessibleLichess.accessible_lichess.chess_core.pgn import InvalidPGNError, PGNReview
 from globalPlugins.accessibleLichess.accessible_lichess.engine.models import EngineOptions
+from globalPlugins.accessibleLichess.accessible_lichess.offline.archive import OfflineGameArchive
 from globalPlugins.accessibleLichess.accessible_lichess.offline.game_settings import (
 	GameSettings,
 	OpponentKind,
@@ -342,3 +343,27 @@ def test_atomic_pgn_write_failure_preserves_the_previous_file(tmp_path, monkeypa
 
 	assert path.read_text(encoding="utf-8") == "old"
 	assert [entry.name for entry in tmp_path.iterdir()] == ["game.pgn"]
+
+
+def test_offline_archive_persists_games_for_later_review(tmp_path):
+	session = OfflineGameSession(
+		GameSettings(OpponentKind.HUMAN, PlayerColor.WHITE, white_name="Ada", black_name="Turing"),
+		session_id="local-session-1",
+	)
+	session.request_move("e2e4", 0)
+	session.perform_action("resign")
+	archive = OfflineGameArchive(tmp_path / "offline_games")
+
+	path = archive.save_state(session.snapshot.session_id, session.persistence_state())
+	loaded = archive.load_all()
+
+	assert path.exists()
+	assert len(loaded) == 1
+	assert loaded[0].headers["White"] == "Ada"
+	assert loaded[0].headers["Result"] != "*"
+	assert loaded[0].review is not None
+	assert loaded[0].review.move_count == 1
+
+
+def test_offline_archive_returns_empty_when_no_games_are_saved(tmp_path):
+	assert OfflineGameArchive(tmp_path / "missing").load_all() == ()

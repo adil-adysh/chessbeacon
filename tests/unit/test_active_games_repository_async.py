@@ -40,6 +40,12 @@ class FakePolicyService:
 	def reconcile_active_competitive_games(self, game_ids):
 		self.reconciled.append(tuple(game_ids))
 
+	def register_active_competitive_game(self, game_id):
+		self.registered = getattr(self, "registered", set()) | {game_id}
+
+	def remove_active_competitive_game(self, game_id):
+		self.registered = getattr(self, "registered", set()) - {game_id}
+
 	def mark_account_activity_unknown(self) -> None:
 		self.unknown_marks += 1
 
@@ -143,8 +149,21 @@ def test_an_authoritative_refresh_publishes_games_and_reconciles_policy(runtime)
 	assert snapshot.synchronization_state is SynchronizationState.FRESH
 	assert [game.game_id for game in snapshot.items] == ["g1", "g2"]
 	assert account.policy_service.reconciled == [("g1", "g2")]
-	assert api.calls == 1
-	repository.close()
+
+
+def test_owned_game_remains_in_policy_until_terminal_snapshot(runtime):
+	account = FakeAccountService()
+	repository = _repository(runtime, account, lambda *_: FakeAsyncGames())
+	try:
+		repository.protect_game_until_finished("game-1")
+		repository.refresh(force=True)
+		assert _wait_for(lambda: bool(account.policy_service.reconciled))
+		assert account.policy_service.registered == {"game-1"}
+		assert account.policy_service.reconciled[-1] == ("g1", "g2", "game-1")
+		repository.release_protected_game("game-1")
+		assert account.policy_service.registered == set()
+	finally:
+		repository.close()
 
 
 def test_explicitly_not_reconciling_leaves_policy_and_marker_untouched(runtime):

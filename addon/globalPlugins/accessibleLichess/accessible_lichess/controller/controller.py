@@ -5,6 +5,7 @@ from functools import wraps
 
 import chess
 
+from ..application.command_reference import available_command_topics
 from ..application.interaction_mode import InteractionMode, InteractionModeState
 from ..chess_core.board import BoardState, MoveRecord, parse_square, resolve_move_notation
 from ..chess_core.pgn import PGNReview
@@ -60,6 +61,7 @@ class ChessController:
 		self._session_snapshot_key: tuple[object, ...] | None = None
 		self._change_listeners: list[Callable[[], None]] = []
 		self._online_game_id: str | None = None
+		self._online_game_terminal = False
 		self._online_revision = -1
 		self._online_history_game_id: str | None = None
 		self._online_moves: tuple[str, ...] = ()
@@ -208,6 +210,7 @@ class ChessController:
 			self._online_initial_fen = None
 		self._online_history_game_id = game_id
 		self._online_game_id = game_id
+		self._online_game_terminal = False
 		self._online_revision = -1
 		self._context = GameContext.ACTIVE_COMPETITIVE_GAME
 		self._interaction_mode.set_mode(
@@ -251,6 +254,14 @@ class ChessController:
 		current = set(game_ids)
 		if any(not isinstance(game_id, str) or not game_id for game_id in current):
 			raise ValueError("active game ids must be nonempty strings")
+		# Keep the currently owned stream protected until its terminal snapshot is
+		# processed. /account/playing can update before the game stream delivers it.
+		if (
+			self._mode is AppMode.ONLINE_GAME
+			and self._online_game_id is not None
+			and not self._online_game_terminal
+		):
+			current.add(self._online_game_id)
 		previous = self._policy_service.active_competitive_game_ids
 		removed = self._policy_service.reconcile_active_competitive_games(current)
 		if current and self._online_game_id not in current:
@@ -259,7 +270,7 @@ class ChessController:
 				can_analyze=lambda: False,
 				can_play=lambda: False,
 			)
-		if self._online_game_id not in current:
+		if self._online_game_id not in current and not self._online_game_terminal:
 			self._online_game_id = None
 			if self._mode is AppMode.ONLINE_GAME:
 				self._mode = AppMode.OFFLINE_BOARD
@@ -327,15 +338,13 @@ class ChessController:
 
 	@_controller_locked
 	def finish_online_game(self, game_id: str, server_status: str) -> None:
-		if game_id not in self._policy_service.active_competitive_game_ids:
+		if self._online_game_id != game_id and game_id not in self._policy_service.active_competitive_game_ids:
 			raise ValueError("game_id is not tracked as active")
 		if not server_status or server_status == "started":
 			raise ValueError("Online game can finish only after a server terminal status")
 		self._policy_service.remove_active_competitive_game(game_id)
 		if self._online_game_id == game_id:
-			self._online_game_id = None
-			self._online_revision = -1
-			self._mode = AppMode.OFFLINE_BOARD
+			self._online_game_terminal = True
 			self._move_origin = None
 			self._session_snapshot_key = None
 			self._interaction_mode.set_mode(
@@ -632,6 +641,15 @@ class ChessController:
 			# A query, not an attempt: the UI asks this on every render.
 			record_denial=False,
 		).allowed
+
+	@_controller_locked
+	def command_help_topics(self, *, move_available: bool) -> frozenset[str]:
+		"""Expose help topics using the same capability policy as command execution."""
+		return available_command_topics(
+			move_available=move_available,
+			engine_allowed=self.capability_allowed(Capability.ENGINE_RECOMMENDATIONS),
+			hypothetical_allowed=self.capability_allowed(Capability.HYPOTHETICAL_BRANCH_EDITING),
+		)
 
 	@_controller_locked
 	def require_capability(self, capability: Capability) -> None:

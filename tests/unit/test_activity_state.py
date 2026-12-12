@@ -59,3 +59,8 @@ def test_settings_activity_hides_the_chessboard() -> None:
 	assert shows_board(Activity.ONLINE) is True
 	assert shows_board(Activity.REVIEW_ANALYZE) is True
 
+
+def test_online_activity_only_shows_a_board_when_its_source_exists() -> None:
+	assert shows_board(Activity.ONLINE, has_position_source=False) is False
+	assert shows_board(Activity.ONLINE, has_position_source=True) is True
+

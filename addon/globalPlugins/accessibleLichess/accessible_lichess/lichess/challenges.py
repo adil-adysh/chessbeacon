@@ -10,6 +10,33 @@ from .async_gateway import AsyncLichessApiGateway
 from .cache import LichessDataCache
 from .gateway import LichessApiGateway, RequestIdentity
 
+
+def perf_type_for_time_control(minutes: int, increment_seconds: int) -> str:
+	"""Return Lichess's standard perf bucket for a clock using its 40-move estimate."""
+	if type(minutes) is not int or minutes < 1:
+		raise ValueError("minutes must be a positive integer")
+	if type(increment_seconds) is not int or increment_seconds < 0:
+		raise ValueError("increment must be a non-negative integer")
+	estimated_seconds = minutes * 60 + increment_seconds * 40
+	if estimated_seconds <= 179:
+		return "bullet"
+	if estimated_seconds <= 479:
+		return "blitz"
+	if estimated_seconds <= 1499:
+		return "rapid"
+	return "classical"
+
+
+def default_opponent_rating_range(
+	perf_ratings: tuple[tuple[str, int], ...], minutes: int, increment_seconds: int,
+) -> tuple[int, int] | None:
+	"""Use the user's current rating for the selected clock, with a bounded 100 point margin."""
+	perf_type = perf_type_for_time_control(minutes, increment_seconds)
+	rating = dict(perf_ratings).get(perf_type)
+	if type(rating) is not int or not 0 <= rating <= 4000:
+		return None
+	return max(0, rating - 100), min(4000, rating + 100)
+
 _REALTIME_LIMITS = {0, 15, 30, 45, 60, 90}
 _DECLINE_REASONS = {
 	"generic",

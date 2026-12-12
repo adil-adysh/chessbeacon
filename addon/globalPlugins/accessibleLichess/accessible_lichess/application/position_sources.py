@@ -20,6 +20,7 @@ from ..policies.capabilities import (
 	PolicyAction,
 	PolicyError,
 	PolicyReasonCode,
+	capability_allowed,
 )
 from ..policies.service import PolicyRequest, PolicyService
 from ..sessions.base import GameSession
@@ -227,11 +228,15 @@ class OfflineGamePositionSource:
 		}
 		snapshot = self._session.snapshot
 		if (
-			getattr(getattr(self._session, "settings", None), "analysis_only", False)
+			snapshot.status is SessionStatus.COMPLETED
+			or getattr(getattr(self._session, "settings", None), "analysis_only", False)
 			or PlayerKind.ENGINE in (snapshot.white.kind, snapshot.black.kind)
 		):
 			capabilities.add(Capability.ENGINE_RECOMMENDATIONS)
-		if not getattr(getattr(self._session, "settings", None), "analysis_only", False):
+		if (
+			not getattr(getattr(self._session, "settings", None), "analysis_only", False)
+			and snapshot.status is not SessionStatus.COMPLETED
+		):
 			capabilities.add(Capability.MOVE_SUBMISSION)
 		return frozenset(capabilities)
 
@@ -485,6 +490,15 @@ class OnlineGamePositionSource:
 
 	@property
 	def policy_context(self) -> GameContext:
+		with self._lock:
+			completed = self._snapshot.status != "started"
+		activity = self._session.policy_service.account_activity
+		if (
+			completed
+			and not activity.active_game_ids
+			and (not activity.relevant or activity.authoritative)
+		):
+			return GameContext.COMPLETED_GAME_REVIEW
 		return GameContext.ACTIVE_COMPETITIVE_GAME
 
 	@property
@@ -533,13 +547,17 @@ class OnlineGamePositionSource:
 
 	@property
 	def capabilities(self) -> frozenset[Capability]:
-		return frozenset(
-			{
-				Capability.BOARD_INSPECTION,
-				Capability.SOURCE_HISTORY_NAVIGATION,
-				Capability.MOVE_SUBMISSION,
-			}
-		)
+		capabilities = {Capability.BOARD_INSPECTION, Capability.SOURCE_HISTORY_NAVIGATION}
+		if self.move_writable:
+			capabilities.add(Capability.MOVE_SUBMISSION)
+		context = self.policy_context
+		for capability in (
+			Capability.ENGINE_RECOMMENDATIONS,
+			Capability.HYPOTHETICAL_BRANCH_EDITING,
+		):
+			if capability_allowed(context, capability):
+				capabilities.add(capability)
+		return frozenset(capabilities)
 
 	@property
 	def current_position(self) -> PositionRef:

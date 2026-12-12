@@ -95,6 +95,7 @@ class AuthorizationRequest:
 class LichessAccount:
 	id: str
 	username: str
+	perf_ratings: tuple[tuple[str, int], ...] = ()
 
 
 class _CallbackServer(http.server.HTTPServer):
@@ -479,7 +480,17 @@ def interpret_account_record(token: str, token_records: Any, account_data: Any) 
 		raise OAuthRevokedError("Lichess did not validate the access token")
 	if token_info.get("userId") != account_id:
 		raise OAuthRevokedError("Lichess account does not match the validated token")
-	return LichessAccount(account_id, username)
+	perfs = account_data.get("perfs")
+	ratings: list[tuple[str, int]] = []
+	if isinstance(perfs, dict):
+		for perf_type in ("bullet", "blitz", "rapid", "classical"):
+			perf = perfs.get(perf_type)
+			if not isinstance(perf, dict):
+				continue
+			rating = perf.get("rating")
+			if type(rating) is int and 0 <= rating <= 4000:
+				ratings.append((perf_type, rating))
+	return LichessAccount(account_id, username, tuple(ratings))
 
 
 class AsyncLichessOAuthValidation:

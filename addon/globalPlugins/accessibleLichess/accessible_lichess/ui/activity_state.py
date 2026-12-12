@@ -53,6 +53,10 @@ def resolve_activity_page(
 	return page
 
 
-def shows_board(activity: Activity) -> bool:
-	"""The settings activity is a preference surface, not a board workspace."""
-	return activity is not Activity.SETTINGS
+def shows_board(activity: Activity, *, has_position_source: bool = True) -> bool:
+	"""Project board visibility from both the selected activity and its source."""
+	if activity is Activity.SETTINGS:
+		return False
+	if activity is Activity.ONLINE:
+		return has_position_source
+	return True

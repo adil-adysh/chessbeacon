@@ -1,6 +1,8 @@
 from globalPlugins.accessibleLichess.accessible_lichess.lichess.models import OnlineGameSnapshot
 from globalPlugins.accessibleLichess.accessible_lichess.presentation.online_controls import (
 	project_challenge_controls,
+	project_matchmaking_controls,
+	project_ongoing_game_openability,
 	project_online_game_controls,
 )
 
@@ -40,6 +42,18 @@ def test_finished_game_hides_actions_even_when_the_session_is_connected() -> Non
 	assert controls.resign_visible is False
 
 
+def test_finalizing_connection_hides_actions_even_when_last_snapshot_is_started() -> None:
+	controls = project_online_game_controls(
+		_snapshot(), connected=True, busy=False, actions_allowed=False
+	)
+	assert not any((
+		controls.offer_draw_visible,
+		controls.accept_draw_visible,
+		controls.decline_draw_visible,
+		controls.resign_visible,
+	))
+
+
 def test_active_game_offers_draw_and_resignation() -> None:
 	controls = project_online_game_controls(_snapshot(), connected=True, busy=False)
 
@@ -56,6 +70,7 @@ def test_incoming_draw_offer_exposes_accept_and_decline() -> None:
 
 	assert controls.offer_draw_enabled is False
 	assert controls.accept_draw_visible is True
+	assert controls.offer_draw_visible is False
 	assert controls.accept_draw_enabled is True
 	assert controls.decline_draw_visible is True
 	assert controls.decline_draw_enabled is True
@@ -66,13 +81,14 @@ def test_own_draw_offer_does_not_expose_accept_or_decline() -> None:
 
 	assert controls.accept_draw_visible is False
 	assert controls.decline_draw_visible is False
+	assert controls.offer_draw_visible is False
 	assert controls.offer_draw_enabled is False
 
 
 def test_busy_online_action_disables_controls_without_hiding_them() -> None:
 	controls = project_online_game_controls(_snapshot(offered_by="black"), connected=True, busy=True)
 
-	assert controls.offer_draw_visible is True
+	assert controls.offer_draw_visible is False
 	assert controls.offer_draw_enabled is False
 	assert controls.accept_draw_visible is True
 	assert controls.accept_draw_enabled is False
@@ -92,6 +108,11 @@ def test_challenge_actions_depend_on_selection_direction() -> None:
 		True,
 		False,
 	)
+	assert (incoming.accept_visible, incoming.decline_visible, incoming.cancel_visible) == (
+		True,
+		True,
+		False,
+	)
 	assert incoming.create_visible is True
 	assert incoming.create_enabled is True
 
@@ -106,6 +127,11 @@ def test_challenge_actions_depend_on_selection_direction() -> None:
 		False,
 		True,
 	)
+	assert (outgoing.accept_visible, outgoing.decline_visible, outgoing.cancel_visible) == (
+		False,
+		False,
+		True,
+	)
 
 
 def test_challenge_actions_require_selection_and_an_idle_account() -> None:
@@ -116,6 +142,7 @@ def test_challenge_actions_require_selection_and_an_idle_account() -> None:
 		busy=False,
 	)
 	assert not any((controls.accept_enabled, controls.decline_enabled, controls.cancel_enabled))
+	assert not any((controls.accept_visible, controls.decline_visible, controls.cancel_visible))
 
 	busy = project_challenge_controls(
 		selected_challenge_id="incoming-1",
@@ -125,6 +152,14 @@ def test_challenge_actions_require_selection_and_an_idle_account() -> None:
 	)
 	assert not any((busy.accept_enabled, busy.decline_enabled, busy.cancel_enabled))
 	assert busy.create_enabled is False
+	stale = project_challenge_controls(
+		selected_challenge_id="incoming-1",
+		incoming_challenge_ids=frozenset({"incoming-1"}),
+		outgoing_challenge_ids=frozenset({"outgoing-1"}),
+		busy=False,
+		repository_fresh=False,
+	)
+	assert not any((stale.accept_visible, stale.decline_visible, stale.cancel_visible))
 
 
 def test_challenge_creation_requires_a_connected_account() -> None:
@@ -137,3 +172,77 @@ def test_challenge_creation_requires_a_connected_account() -> None:
 	)
 	assert disconnected.create_visible is False
 	assert disconnected.create_enabled is False
+
+
+def test_matchmaking_configuration_requires_ready_account_stream_and_idle_game() -> None:
+	ready = project_matchmaking_controls(
+		account_ready=True,
+		event_stream_ready=True,
+		active_game=False,
+		operation_busy=False,
+		configuration_open=False,
+		searching=False,
+		canceling=False,
+	)
+	assert ready.configure_visible and ready.configure_enabled
+	assert not ready.configuration_visible and not ready.start_visible
+	assert not ready.cancel_configuration_visible
+
+	for state, expected_visible in (
+		({"account_ready": False, "event_stream_ready": True, "active_game": False}, False),
+		({"account_ready": True, "event_stream_ready": False, "active_game": False}, True),
+		({"account_ready": True, "event_stream_ready": True, "active_game": True}, False),
+	):
+		blocked = project_matchmaking_controls(
+			**state,
+			operation_busy=False,
+			configuration_open=True,
+			searching=False,
+			canceling=False,
+		)
+		assert blocked.start_visible is expected_visible
+		assert not blocked.start_enabled
+		assert blocked.cancel_configuration_visible
+
+
+def test_matchmaking_search_uses_immutable_progress_and_canceling_state() -> None:
+	controls = project_matchmaking_controls(
+		account_ready=True,
+		event_stream_ready=True,
+		active_game=False,
+		operation_busy=False,
+		configuration_open=True,
+		searching=True,
+		canceling=True,
+	)
+	assert controls.progress_visible
+	assert not controls.configuration_visible
+	assert not controls.start_visible
+	assert not controls.cancel_configuration_visible
+	assert controls.cancel_visible
+	assert not controls.cancel_enabled
+
+
+def test_ongoing_game_openability_matches_the_lobby_button_contract() -> None:
+	from types import SimpleNamespace
+
+	game = SimpleNamespace(game_id="game-1", variant="standard", board_compatible=True)
+	assert project_ongoing_game_openability(
+		game, account_ready=True, current_game_id=None,
+	).available
+	for candidate, current_game_id, expected_reason in (
+		(SimpleNamespace(game_id="game-1", variant="standard", board_compatible=False), None, "unavailable"),
+		(SimpleNamespace(game_id="game-1", variant="chess960", board_compatible=True), None, "unsupported"),
+		(game, "game-2", "Another online game"),
+	):
+		result = project_ongoing_game_openability(
+			candidate, account_ready=True, current_game_id=current_game_id,
+		)
+		assert not result.available
+		assert expected_reason in result.unavailable_reason
+
+	unauthenticated = project_ongoing_game_openability(
+		game, account_ready=False, current_game_id=None,
+	)
+	assert not unauthenticated.available
+	assert "Connect to Lichess" in unauthenticated.unavailable_reason

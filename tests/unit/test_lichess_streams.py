@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import queue
 import threading
+from dataclasses import replace
 
 import pytest
 from globalPlugins.accessibleLichess.accessible_lichess.controller.controller import ChessController
@@ -209,6 +210,37 @@ def test_game_stream_close_cancels_publisher_blocked_by_full_queue() -> None:
 		while service.get_snapshot(timeout=0.01) is not None:
 			pass
 		publisher.join(1)
+
+
+def test_game_stream_recovered_terminal_snapshot_supersedes_stale_queue() -> None:
+	session, first, _second = _online_snapshots_for_stream_test()
+	assert session.apply_event({
+		"type": "gameState",
+		"moves": "e2e4",
+		"status": "resign",
+		"winner": "black",
+	})
+	terminal = session.snapshot
+	assert terminal is not None
+	service = OnlineGameStreamService(object(), session, "game-1", queue_limit=1)
+	service._publish(first)
+	assert service.publish_recovered_snapshot(terminal)
+	assert service.get_snapshot(timeout=0.01) == terminal
+	with pytest.raises(ValueError, match="different game"):
+		service.publish_recovered_snapshot(replace(terminal, game_id="other-game"))
+	service.close()
+	assert service.publish_recovered_snapshot(terminal) is False
+
+
+def test_game_stream_retry_stop_preserves_session_for_reconnection() -> None:
+	session, _first, _second = _online_snapshots_for_stream_test()
+	service = OnlineGameStreamService(object(), session, "game-1")
+	service.stop(preserve_session=True)
+	assert session.state.value == "playing"
+	retry_service = OnlineGameStreamService(object(), session, "game-1")
+	assert retry_service.publish_recovered_snapshot(session.snapshot)
+	service.close()
+	retry_service.close()
 
 
 def test_game_lifecycle_invalidates_refresh_when_stream_publishes_before_ui_dequeue() -> None:

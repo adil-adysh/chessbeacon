@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 from globalPlugins.accessibleLichess.accessible_lichess.application.runtime import ApplicationRuntime
@@ -207,6 +208,30 @@ def test_game_stream_publishes_snapshots(runtime):
 	assert len(session.events) == 2
 	service.close()
 	assert session.closed == 1
+
+
+def test_game_stream_retry_stop_preserves_session_until_final_close(runtime):
+	session = FakeSession()
+	service = AsyncOnlineGameStreamService(FakeAsyncClient([]), session, "game-1", runtime)
+	service.stop(preserve_session=True)
+	assert session.closed == 0
+	service.close()
+	assert session.closed == 1
+
+
+def test_async_game_stream_publishes_recovered_snapshot_without_blocking(runtime):
+	session = FakeSession()
+	service = AsyncOnlineGameStreamService(
+		FakeAsyncClient([]), session, "game-1", runtime, queue_limit=1
+	)
+	stale = SimpleNamespace(game_id="game-1", revision=1)
+	recovered = SimpleNamespace(game_id="game-1", revision=2)
+	assert service.publish_recovered_snapshot(stale)
+	assert service.publish_recovered_snapshot(recovered)
+	assert service.get_snapshot(0.01) is recovered
+	with pytest.raises(ValueError, match="different game"):
+		service.publish_recovered_snapshot(SimpleNamespace(game_id="other-game"))
+	service.close()
 
 
 def test_game_stream_rejects_a_different_game_id(runtime):

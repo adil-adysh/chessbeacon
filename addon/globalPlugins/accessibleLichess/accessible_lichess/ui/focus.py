@@ -30,13 +30,17 @@ def focus_is_within(window: Focusable | None, container: Focusable) -> bool:
 
 
 def focus_if_available(window: Focusable | None) -> bool:
-	"""Focus a live, shown and enabled control; report whether focus moved."""
-	if (
-		window is None
-		or window.IsBeingDeleted()
-		or not window.IsShown()
-		or not window.IsEnabled()
-	):
+	"""Focus a live control whose complete parent chain is shown and enabled."""
+	if window is None:
 		return False
+	current: Focusable | None = window
+	while current is not None:
+		if (
+			getattr(current, "IsBeingDeleted", lambda: False)()
+			or not getattr(current, "IsShown", lambda: True)()
+			or not getattr(current, "IsEnabled", lambda: True)()
+		):
+			return False
+		current = getattr(current, "GetParent", lambda: None)()
 	window.SetFocus()
 	return True

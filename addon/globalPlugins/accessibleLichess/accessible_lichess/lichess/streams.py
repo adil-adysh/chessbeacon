@@ -368,7 +368,28 @@ class OnlineGameStreamService:
 		except queue.Empty:
 			return None
 
-	def close(self) -> None:
+	def publish_recovered_snapshot(self, snapshot: OnlineGameSnapshot) -> bool:
+		"""Queue a validated terminal recovery from the completed-game export.
+
+		A terminal snapshot contains the complete confirmed history, so stale queued
+		intermediates may be dropped if the bounded UI queue is full.
+		"""
+		if snapshot.game_id != self._game_id:
+			raise ValueError("Recovered snapshot belongs to a different game")
+		if self._cancel.is_set():
+			return False
+		while True:
+			try:
+				self._snapshots.put_nowait(snapshot)
+				return True
+			except queue.Full:
+				try:
+					self._snapshots.get_nowait()
+				except queue.Empty:
+					continue
+
+	def stop(self, *, preserve_session: bool = False) -> None:
+		"""Stop the stream, optionally retaining its session for a retry."""
 		self._cancel.set()
 		with self._lock:
 			stream = self._active_stream
@@ -377,7 +398,11 @@ class OnlineGameStreamService:
 			stream.close()
 		if thread is not None and thread is not threading.current_thread():
 			thread.join(self._join_timeout)
-		self._session.close()
+		if not preserve_session:
+			self._session.close()
+
+	def close(self) -> None:
+		self.stop()
 
 	def _run(self) -> None:
 		path = f"/api/board/game/stream/{self._game_id}"

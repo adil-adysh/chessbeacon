@@ -2111,6 +2111,8 @@ def test_online_poll_drains_confirmed_move_before_terminal_backlog(monkeypatch):
 	dlg._announce_online_moves = lambda *_args, **_kwargs: None
 	dlg._render_all = lambda: None
 	dlg._update_online_game_controls = lambda: None
+	dlg._update_online_activity_surfaces = lambda: None
+	dlg._update_online_action_controls = lambda: None
 	dlg._persist_active_game_marker = lambda: None
 	dlg.workspace_session = SimpleNamespace(dispatch=lambda _command: None)
 	monkeypatch.setattr(workspace_dialog.threading, "Thread", InlineThread)
@@ -3497,9 +3499,12 @@ def test_public_seek_can_be_canceled_before_open_and_blocks_a_duplicate(monkeypa
 
 	callbacks, workers, requests = [], [], []
 	monkeypatch.setattr(module.wx, "CallAfter", lambda fn, *args: callbacks.append((fn, args)))
-	state = SimpleNamespace(account_id="account-1", session_generation=3)
+	monkeypatch.setattr(
+		module.wx, "CallLater", lambda *_args: SimpleNamespace(Stop=lambda: None), raising=False,
+	)
+	state = SimpleNamespace(account_id="account-1", session_generation=3, is_verified=True)
 	dlg = SimpleNamespace(
-		_seek_cancel=None, _seek_stream=None, _ongoing_games=(),
+		_seek_cancel=None, _seek_stream=None, _seek_match_generation=0, _seek_match_timer=None, _ongoing_games=(),
 		_challenges=SimpleNamespace(seek=lambda **options: requests.append(options)),
 		_online_account=SimpleNamespace(id="account-1"), _online_api=object(),
 		_online_closed=False, _logout_pending=False,
@@ -3507,6 +3512,11 @@ def test_public_seek_can_be_canceled_before_open_and_blocks_a_duplicate(monkeypa
 		_challenge_streams_lock=threading.Lock(),
 		_start_online_worker=lambda fn, _name: workers.append(fn) or True,
 		_announce=lambda _text: None, _update_seek_controls=lambda: None,
+		_update_challenge_controls=lambda: None,
+		_public_seek_availability=lambda: module.ChessDialog._public_seek_availability(dlg),
+		_stop_seek_match_timer=lambda: module.ChessDialog._stop_seek_match_timer(dlg),
+		_schedule_seek_match_expiry=lambda message: module.ChessDialog._schedule_seek_match_expiry(dlg, message),
+		_expire_seek_match_window=lambda *args: module.ChessDialog._expire_seek_match_window(dlg, *args),
 		seek_minutes=SimpleNamespace(GetValue=lambda: 10), seek_increment=SimpleNamespace(GetValue=lambda: 0),
 		seek_color=SimpleNamespace(GetSelection=lambda: 0), seek_rated=SimpleNamespace(GetValue=lambda: False),
 		seek_rating_min=SimpleNamespace(GetValue=lambda: 1200), seek_rating_max=SimpleNamespace(GetValue=lambda: 1800),
@@ -3522,6 +3532,177 @@ def test_public_seek_can_be_canceled_before_open_and_blocks_a_duplicate(monkeypa
 	callback, args = callbacks.pop()
 	callback(*args)
 	assert dlg._seek_cancel is None
+
+
+def test_platform_matchmaking_game_start_automatically_opens_the_confirmed_game(monkeypatch):
+	_ensure_fake_wx_and_nvda()
+	from accessible_lichess.ui import workspace_dialog as module
+
+	opened, canceled, refreshed = [], [], []
+	dlg = SimpleNamespace(
+		_online_closed=False,
+		_seek_cancel=None,
+		_seek_match_pending=True,
+		_seek_match_timer=None,
+		_seek_known_games=frozenset(),
+		_matched_seek_game_id=None,
+		_ongoing_games=(),
+		_cancel_public_seek=lambda **kwargs: canceled.append(kwargs),
+		_render_ongoing_games=lambda games: None,
+		_start_online_game=lambda game_id, *, announce=None: opened.append((game_id, announce)),
+		_refresh_lichess_lists=lambda **kwargs: refreshed.append(kwargs),
+		_stop_seek_match_timer=lambda: module.ChessDialog._stop_seek_match_timer(dlg),
+		_expire_seek_match_window=lambda *args: module.ChessDialog._expire_seek_match_window(dlg, *args),
+	)
+	event = SimpleNamespace(
+		kind=module.AccountEventKind.GAME_START,
+		entity_id="matched-game",
+		payload={"game": {"source": "lobby", "opponent": {"username": "Opponent"}}},
+	)
+
+	module.ChessDialog._handle_platform_account_event(dlg, event)
+
+	assert opened == [("matched-game", "Game found. Connecting to your game with Opponent.")]
+	assert canceled == [{"announce": False}]
+	assert refreshed == [{"force_challenges": False}]
+	assert dlg._matched_seek_game_id is None
+
+
+def test_public_seek_cancel_is_announced_complete_only_after_worker_finishes(monkeypatch):
+	_ensure_fake_wx_and_nvda()
+	from accessible_lichess.ui import workspace_dialog as module
+
+	announcements = []
+	cancel = threading.Event()
+	dlg = SimpleNamespace(
+		_seek_cancel=cancel,
+		_online_closed=False,
+		_seek_match_generation=1,
+		_seek_match_pending=False,
+		_seek_match_timer=None,
+		_matched_seek_game_id=None,
+		_announce=announcements.append,
+		_update_seek_controls=lambda: None,
+		_update_challenge_controls=lambda: None,
+		_refresh_lichess_lists=lambda **_kwargs: None,
+		_schedule_seek_match_expiry=lambda message: module.ChessDialog._schedule_seek_match_expiry(dlg, message),
+		_stop_seek_match_timer=lambda: module.ChessDialog._stop_seek_match_timer(dlg),
+		_expire_seek_match_window=lambda *args: module.ChessDialog._expire_seek_match_window(dlg, *args),
+	)
+	callbacks = []
+	monkeypatch.setattr(
+		module.wx,
+		"CallLater",
+		lambda delay, callback, *args: callbacks.append((delay, callback, args))
+		or SimpleNamespace(Stop=lambda: None),
+		raising=False,
+	)
+	module.ChessDialog._finish_public_seek(dlg, cancel, "Search completed.")
+	assert announcements == []
+	delay, callback, args = callbacks.pop()
+	assert delay == 1500
+	callback(*args)
+	assert announcements == ["Search completed."]
+
+	cancel.set()
+	dlg._seek_cancel = cancel
+	module.ChessDialog._finish_public_seek(dlg, cancel, "")
+	delay, callback, args = callbacks.pop()
+	callback(*args)
+	assert announcements[-1] == "Public game search canceled."
+
+
+def test_match_found_during_seek_cancellation_does_not_announce_canceled_search(monkeypatch):
+	_ensure_fake_wx_and_nvda()
+	from accessible_lichess.ui import workspace_dialog as module
+
+	announcements = []
+	cancel = threading.Event()
+	cancel.set()
+	dlg = SimpleNamespace(
+		_seek_cancel=cancel,
+		_online_closed=False,
+		_matched_seek_game_id="matched-game",
+		_announce=announcements.append,
+		_update_seek_controls=lambda: None,
+		_update_challenge_controls=lambda: None,
+		_refresh_lichess_lists=lambda **_kwargs: None,
+	)
+	module.ChessDialog._finish_public_seek(dlg, cancel, "")
+	assert dlg._seek_cancel is None
+	assert announcements == []
+
+
+def test_stale_search_completion_cannot_reset_a_new_search(monkeypatch):
+	_ensure_fake_wx_and_nvda()
+	from accessible_lichess.ui import workspace_dialog as module
+
+	old_search, current_search = threading.Event(), threading.Event()
+	announcements = []
+	dlg = SimpleNamespace(
+		_seek_cancel=current_search,
+		_online_closed=False,
+		_matched_seek_game_id=None,
+		_announce=announcements.append,
+		_update_seek_controls=lambda: None,
+		_update_challenge_controls=lambda: None,
+		_refresh_lichess_lists=lambda **_kwargs: None,
+	)
+	module.ChessDialog._finish_public_seek(dlg, old_search, "Old search ended.")
+	assert dlg._seek_cancel is current_search
+	assert announcements == []
+
+
+def test_cancel_public_seek_announces_request_without_claiming_completion(monkeypatch):
+	_ensure_fake_wx_and_nvda()
+	from accessible_lichess.ui import workspace_dialog as module
+
+	cancel = threading.Event()
+	announcements = []
+	dlg = SimpleNamespace(
+		_seek_cancel=cancel,
+		_seek_stream=None,
+		_challenge_streams_lock=threading.Lock(),
+		_update_seek_controls=lambda: None,
+		_announce=announcements.append,
+	)
+	module.ChessDialog._cancel_public_seek(dlg)
+	assert cancel.is_set()
+	assert announcements == ["Canceling public game search."]
+
+
+def test_account_event_stream_loss_cancels_a_public_search(monkeypatch):
+	_ensure_fake_wx_and_nvda()
+	monkeypatch.setitem(sys.modules, "config", SimpleNamespace(conf={}))
+	from accessible_lichess.lichess.streams import AccountConnectionState
+	from accessible_lichess.ui import workspace_dialog as module
+
+	canceled, announcements, control_updates = [], [], []
+	dlg = SimpleNamespace(
+		_online_closed=False,
+		_account_events=SimpleNamespace(
+			state=AccountConnectionState.RECONNECTING,
+			last_failure_was_clean_eof=False,
+			terminal_reason=None,
+			get_event=lambda **_kwargs: None,
+		),
+		_last_account_connection=AccountConnectionState.CONNECTED,
+		_online_event_revision=0,
+		_update_online_action_controls=lambda: control_updates.append(True),
+		_last_game_connection=None,
+		_game_session=None,
+		_game_stream=None,
+		_seek_cancel=threading.Event(),
+		controller=SimpleNamespace(policy_service=SimpleNamespace(mark_account_activity_unknown=lambda: None)),
+		_schedule_active_game_marker_persist=lambda: None,
+		_cancel_public_seek=lambda **kwargs: canceled.append(kwargs),
+		_announce=lambda text, **_kwargs: announcements.append(text),
+		_announce_connection=lambda *_args, **_kwargs: None,
+	)
+	module.ChessDialog._poll_online(dlg, None)
+	assert canceled == [{"announce": False}]
+	assert control_updates == [True]
+	assert any("event connection was lost" in message for message in announcements)
 
 
 @pytest.mark.parametrize("initial_selection, expected_selection", [(-1, 1), (0, 0)])
@@ -3543,6 +3724,7 @@ def test_public_match_is_selected_only_if_no_ongoing_game_is_selected(
 
 	dlg = SimpleNamespace(
 		_matched_seek_game_id="match", _ongoing_games=[game],
+		_update_online_activity_surfaces=lambda: None,
 		ongoing_games=SimpleNamespace(
 			GetSelection=lambda: selection[0], GetStrings=lambda: labels, Set=set_labels,
 			SetSelection=lambda index: selection.__setitem__(0, index),
@@ -3553,7 +3735,7 @@ def test_public_match_is_selected_only_if_no_ongoing_game_is_selected(
 	assert dlg._matched_seek_game_id == "match"
 	module.ChessDialog._render_ongoing_games(dlg, (game, match_game))
 	assert selection[0] == expected_selection
-	assert dlg._matched_seek_game_id is None
+	assert dlg._matched_seek_game_id == "match"
 
 
 def test_challenge_that_disappears_never_reaches_accept_endpoint(monkeypatch):
@@ -3564,16 +3746,60 @@ def test_challenge_that_disappears_never_reaches_accept_endpoint(monkeypatch):
 	actions, accepted = [], []
 	dlg = SimpleNamespace(
 		_selected_challenge_id=lambda: "challenge-1",
-		_online_account=object(), _seek_cancel=None, _platform=None,
+		_online_account=SimpleNamespace(id="account-1"), _seek_cancel=None, _platform=None,
+		_current_game_id=None,
+		_online_closed=False, _logout_pending=False,
+		_legacy_lists_fresh=True,
+		_incoming_challenge_ids={"challenge-1"}, _outgoing_challenge_ids=set(),
+		controller=SimpleNamespace(active_competitive_game_ids=()),
 		_eligible_challenge_ids={"challenge-1"},
 		_challenges=SimpleNamespace(list_challenges=lambda **_options: module.ChallengeLists((), ()), accept=accepted.append),
 		_run_online_action=lambda action, _message, **_kwargs: actions.append(action),
 		_refresh_challenges_after_action=lambda: None,
 	)
+	dlg._challenge_mutation_block_reason = module.ChessDialog._challenge_mutation_block_reason.__get__(
+		dlg, module.ChessDialog,
+	)
+	dlg._run_challenge_mutation = module.ChessDialog._run_challenge_mutation.__get__(dlg, module.ChessDialog)
 	module.ChessDialog._accept_challenge(dlg)
 	with pytest.raises(ValueError, match="no longer available"):
 		actions[0]()
 	assert accepted == []
+
+
+def test_resignation_confirmation_is_fenced_to_the_game_that_opened_it(monkeypatch):
+	_ensure_fake_wx_and_nvda()
+	monkeypatch.setitem(sys.modules, "config", SimpleNamespace(conf={}))
+	from accessible_lichess.ui import workspace_dialog as module
+
+	calls = []
+	old_session = SimpleNamespace(
+		state=module.OnlineSessionState.PLAYING,
+		snapshot=SimpleNamespace(game_id="old-game"),
+		resign=lambda **kwargs: calls.append(("old-game", kwargs)),
+	)
+	new_session = SimpleNamespace(state=module.OnlineSessionState.PLAYING, snapshot=SimpleNamespace(game_id="new-game"))
+	dlg = SimpleNamespace(
+		_game_session=old_session,
+		_announce=calls.append,
+		_run_online_action=lambda action, _message: calls.append(action),
+	)
+
+	class Confirmation:
+		def ShowModal(self):
+			dlg._game_session = new_session
+			return module.wx.ID_YES
+
+		def Destroy(self):
+			pass
+
+	monkeypatch.setattr(module.wx, "YES_NO", 0, raising=False)
+	monkeypatch.setattr(module.wx, "ICON_WARNING", 0, raising=False)
+	monkeypatch.setattr(module.wx, "ID_YES", 1, raising=False)
+	monkeypatch.setattr(module.wx, "MessageDialog", lambda *_args: Confirmation(), raising=False)
+	module.ChessDialog._resign_online_game(dlg)
+	assert len(calls) == 1
+	assert "changed" in calls[0].lower()
 
 
 def test_settings_escape_returns_to_menu_without_acting_on_a_retained_preview(monkeypatch):
@@ -3923,3 +4149,97 @@ def test_normal_command_field_submission_i_shortcut_inspection_whatif_and_viewer
 	assert len(delivered) == 2
 	assert all(priority is AnnouncementPriority.USER_REQUESTED for _msg, priority in delivered)
 	assert "Nf3" in delivered[1][0]
+
+def test_stale_online_action_completion_is_discarded_and_releases_action_lock():
+	from accessible_lichess.application.operations import OperationCoordinator, OperationKind
+	from accessible_lichess.ui import workspace_dialog
+
+	coordinator = OperationCoordinator("workspace")
+	ticket = coordinator.begin(OperationKind.ONLINE_GAME_ACTION, identity="game-1")
+	assert coordinator.start(ticket)
+	lock = threading.Lock()
+	lock.acquire()
+	announcements = []
+	updates = []
+	dlg = SimpleNamespace(
+		_online_closed=False,
+		_operations=coordinator,
+		_online_action_lock=lock,
+		_announce_online_action=announcements.append,
+		_update_online_action_controls=lambda: updates.append(True),
+	)
+	coordinator.advance_generation()
+
+	workspace_dialog.ChessDialog._finish_online_action(
+		dlg, ticket, None, None, None, "Draw accepted.", None,
+	)
+
+	assert not lock.locked()
+	assert announcements == []
+	assert updates == [True]
+
+def test_account_game_finish_before_first_position_keeps_session_finalizing(monkeypatch):
+	_ensure_fake_wx_and_nvda()
+	monkeypatch.setitem(sys.modules, "config", SimpleNamespace(conf={}))
+	from accessible_lichess.lichess.streams import AccountEvent, AccountEventKind
+	from accessible_lichess.ui import workspace_dialog
+
+	class Session:
+		state = "connecting"
+		snapshot = None
+
+		def mark_finalizing(self):
+			self.state = "finalizing"
+
+	announcements, recoveries, updates = [], [], []
+	session = Session()
+	dlg = SimpleNamespace(
+		_online_closed=False,
+		_current_game_id="game-finish",
+		_game_session=session,
+		_update_online_game_controls=lambda: updates.append(True),
+		_recover_final_game_from_export=lambda game_id: recoveries.append(game_id),
+		_announce=announcements.append,
+	)
+	workspace_dialog.ChessDialog._handle_platform_account_event(
+		dlg,
+		AccountEvent(AccountEventKind.GAME_FINISH, "game-finish", {}, "finish"),
+	)
+
+	assert session.state == "finalizing"
+	assert recoveries == ["game-finish"]
+	assert updates == [True]
+	assert announcements == ["A Lichess game has finished; synchronizing its final position."]
+
+def test_stale_completed_game_export_is_discarded_after_account_switch(monkeypatch):
+	from accessible_lichess.application.operations import OperationCoordinator, OperationKind, OperationState
+	from accessible_lichess.ui import workspace_dialog
+
+	coordinator = OperationCoordinator("workspace")
+	ticket = coordinator.begin(
+		OperationKind.COMPLETED_GAME_EXPORT,
+		identity="game-1:account-1:4:path",
+	)
+	assert coordinator.start(ticket)
+	announcements, updates = [], []
+	dlg = SimpleNamespace(
+		_online_closed=False,
+		_operations=coordinator,
+		_platform=SimpleNamespace(
+			account_service=SimpleNamespace(
+				state=lambda: SimpleNamespace(account_id="account-2", session_generation=5),
+			),
+		),
+		_last_online_snapshot=SimpleNamespace(game_id="game-1"),
+		_online_account=SimpleNamespace(id="account-2"),
+		_update_online_activity_surfaces=lambda: updates.append(True),
+		_announce_online_action=announcements.append,
+	)
+
+	workspace_dialog.ChessDialog._complete_finished_pgn_export(
+		dlg, ticket, "game.pgn", "game-1", "account-1", 4, None,
+	)
+
+	assert coordinator.status(ticket).state is OperationState.FAILED
+	assert announcements == []
+	assert updates == [True]

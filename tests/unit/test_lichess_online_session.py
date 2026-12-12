@@ -644,6 +644,45 @@ def test_terminal_and_closed_sessions_reject_late_stream_events() -> None:
 	assert session.snapshot == terminal_snapshot
 
 
+def test_finalizing_session_rejects_nonterminal_updates_but_accepts_terminal_snapshot() -> None:
+	session = OnlineGameSession(FakeAPI(), "me", ChessController())
+	session.apply_event(game_full())
+	last_confirmed = session.snapshot
+	session.mark_finalizing()
+	assert session.state is OnlineSessionState.FINALIZING
+	assert session.apply_event(
+		{"type": "gameState", "moves": "e2e4", "wtime": 299000, "btime": 300000, "status": "started"}
+	) is False
+	assert session.snapshot == last_confirmed
+	session.mark_error()
+	session.mark_reconnecting()
+	session.begin_connection()
+	assert session.apply_event(
+		{"type": "gameState", "moves": "e2e4", "wtime": 299000, "btime": 300000, "status": "started"}
+	) is False
+	assert session.apply_event(
+		{"type": "gameState", "moves": "e2e4", "wtime": 0, "btime": 300000, "status": "resign", "winner": "black"}
+	) is True
+	assert session.state is OnlineSessionState.COMPLETED
+
+
+def test_finalizing_before_first_position_keeps_connection_open_but_fences_moves() -> None:
+	session = OnlineGameSession(FakeAPI(), "me", ChessController())
+	session.mark_finalizing()
+	assert session.state is OnlineSessionState.FINALIZING
+	assert session.snapshot is None
+	assert session.apply_event(game_full()) is True
+	assert session.snapshot is not None
+	assert session.state is OnlineSessionState.FINALIZING
+	with pytest.raises(ValueError, match="No active online game"):
+		session.submit_move("e2e4")
+	assert session.apply_event({
+		"type": "gameState", "moves": "", "wtime": 300000, "btime": 300000,
+		"status": "resign", "winner": "black",
+	}) is True
+	assert session.state is OnlineSessionState.COMPLETED
+
+
 def test_game_session_locks_engine_capabilities_until_server_completion() -> None:
 	controller = ChessController()
 	session = OnlineGameSession(FakeAPI(), "me", chess_controller=controller)

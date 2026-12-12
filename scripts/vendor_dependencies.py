@@ -30,12 +30,12 @@ PINNED_REDB = PinnedWheel(
 	url="https://files.pythonhosted.org/packages/a6/d7/23fc5c7f6766e3cfed3eb5e80ee3bfefeb6b5fb96bf5cf44ee7dd2c9ec54/redb-0.6.0-cp312-abi3-win_amd64.whl",
 	wheel_sha256="ba63fdea183891033ebf3effbf11e19783977330b626d911440642044c109145",
 	file_hashes={
-		"addon/globalPlugins/accessibleLichess/vendor/redb/__init__.py": "50d4b007523836dfcc558a87bca9d099b1b8a6857c51cc53e0b5a8258ff94545",
+		"addon/globalPlugins/accessibleLichess/vendor/redb/__init__.py": "e4b7a7bdc361ea072b65abac53aa332c16228d084f71d8ef823a4918f41530cf",
 		"addon/globalPlugins/accessibleLichess/vendor/redb/redb.pyd": "4027c123689b25935613fe2e1e16a2031af89e547b3222a59b5ca053beae55cb",
 		"addon/globalPlugins/accessibleLichess/vendor/redb/LICENSE-APACHE": "1eb85fc97224598dad1852b5d6483bbcf0aa8608790dcc657a5a2a761ae9c8c6",
 		"addon/globalPlugins/accessibleLichess/vendor/redb/LICENSE-MIT": "9f6e62e68848ff457ef84db8aac2709c65979708daac38edf17f534025e5681f",
-		"addon/doc/redb-LICENSE-APACHE.txt": "1eb85fc97224598dad1852b5d6483bbcf0aa8608790dcc657a5a2a761ae9c8c6",
-		"addon/doc/redb-LICENSE-MIT.txt": "9f6e62e68848ff457ef84db8aac2709c65979708daac38edf17f534025e5681f",
+		"addon/doc/redb-LICENSE-APACHE.txt": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
+		"addon/doc/redb-LICENSE-MIT.txt": "9dc47584f810f4a0f88197b590bf428b154dc5a7f87237c06a39720241e0461f",
 	},
 )
 
@@ -69,7 +69,12 @@ def verify_vendored(repo_root: Path) -> list[str]:
 			if not target.is_file():
 				errors.append(f"Missing vendored file: {rel_path}")
 				continue
-			actual = _sha256_bytes(target.read_bytes())
+			data = target.read_bytes()
+			if target.suffix.casefold() in {".py", ".txt"}:
+				# Git may check text files out with CRLF on Windows; the pinned
+				# wheel hashes describe their canonical LF contents.
+				data = data.replace(b"\r\n", b"\n")
+			actual = _sha256_bytes(data)
 			if actual != expected:
 				errors.append(f"Hash mismatch for {rel_path}: expected {expected}, got {actual}")
 	return errors

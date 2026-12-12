@@ -168,6 +168,7 @@ class ActiveGamesRepository:
 		self._generation = 0
 		self._refresh_in_flight = False
 		self._pending_reconcile = False
+		self._protected_game_ids: set[str] = set()
 		self._listeners: list[Callable[[DataSnapshot[tuple[OngoingGame, ...]]], None]] = []
 		self._snapshot = DataSnapshot[tuple[OngoingGame, ...]](
 			items=(),
@@ -193,6 +194,21 @@ class ActiveGamesRepository:
 					self._listeners.remove(listener)
 
 		return unsubscribe
+
+	def protect_game_until_finished(self, game_id: str) -> None:
+		"""Keep an owned live session in account policy until its terminal snapshot."""
+		if not isinstance(game_id, str) or not game_id:
+			raise ValueError("game_id must not be empty")
+		with self._lock:
+			self._protected_game_ids.add(game_id)
+		self._account.policy_service.register_active_competitive_game(game_id)
+
+	def release_protected_game(self, game_id: str) -> None:
+		with self._lock:
+			self._protected_game_ids.discard(game_id)
+		# Remove after the repository lock so a refresh already in flight cannot
+		# re-add this completed game after the terminal stream transition.
+		self._account.policy_service.remove_active_competitive_game(game_id)
 
 	def invalidate(self) -> None:
 		with self._lock:
@@ -395,8 +411,10 @@ class ActiveGamesRepository:
 			if not stale:
 				if games is not None:
 					if reconcile_policy:
+						with self._lock:
+							protected_game_ids = tuple(self._protected_game_ids)
 						self._account.policy_service.reconcile_active_competitive_games(
-							g.game_id for g in games
+							tuple(dict.fromkeys([*(g.game_id for g in games), *sorted(protected_game_ids)]))
 						)
 						should_persist_marker = True
 					now = self._wall_clock()

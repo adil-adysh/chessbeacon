@@ -20,6 +20,19 @@ def test_controller_moves_selected_square_and_clamps_at_board_edges() -> None:
 	controller.select_square("a1")
 	assert controller.move_selection(-1, 0) == "a1"
 	assert controller.move_selection(0, 1) == "a2"
+
+
+def test_controller_command_help_topics_follow_fair_play_capabilities() -> None:
+	controller = ChessController()
+	assert {"analysis", "branches", "moves"} <= controller.command_help_topics(move_available=True)
+
+	controller.begin_online_game("online001")
+	active_topics = controller.command_help_topics(move_available=False)
+	assert not {"analysis", "exploration", "results", "branches", "moves"} & active_topics
+
+	controller.finish_online_game("online001", "mate")
+	completed_topics = controller.command_help_topics(move_available=False)
+	assert {"analysis", "branches", "moves"} <= completed_topics
 	controller.set_orientation(white_at_bottom=False)
 	controller.select_square("h8")
 	assert controller.move_selection(1, 0) == "g8"
@@ -291,6 +304,23 @@ def test_online_game_context_cannot_be_downgraded_before_server_completion() -> 
 	controller.finish_online_game("game-1", "mate")
 	assert controller.context is GameContext.COMPLETED_GAME_REVIEW
 	assert controller.capability_allowed(Capability.ENGINE_RECOMMENDATIONS) is True
+	assert controller.mode is AppMode.ONLINE_GAME
+
+
+def test_account_reconciliation_preserves_owned_game_until_terminal_snapshot() -> None:
+	controller = ChessController()
+	controller.begin_online_game("game-1")
+	removed = controller.reconcile_active_competitive_games(())
+	assert removed == ()
+	assert controller.mode is AppMode.ONLINE_GAME
+	assert controller.active_competitive_game_ids == frozenset({"game-1"})
+	assert controller.capability_allowed(Capability.ENGINE_RECOMMENDATIONS) is False
+	controller.finish_online_game("game-1", "mate")
+	assert controller.mode is AppMode.ONLINE_GAME
+	assert controller.active_competitive_game_ids == frozenset()
+	controller.reconcile_active_competitive_games(())
+	assert controller.active_competitive_game_ids == frozenset()
+	assert controller.mode is AppMode.ONLINE_GAME
 
 
 def test_active_account_game_blocks_direct_pgn_and_offline_snapshot_mutations() -> None:
