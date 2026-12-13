@@ -21,6 +21,7 @@ from ..application.analysis_jobs import (
 from ..application.analysis_modes import AnalysisModeCoordinator, ViewSnapshot
 from ..application.analysis_orchestrator import AnalysisOrchestrator, AnalysisResultDisposition
 from ..application.board_workspace import BoardWorkspaceSession
+from ..application.capability_probe import CapabilityProbe
 from ..application.commands import BoardCommand, CommandKind, CommandResult
 from ..application.diagnostics import DiagnosticEvent, DiagnosticKind, DiagnosticSink, record_diagnostic
 from ..application.displayed_position import (
@@ -29,6 +30,7 @@ from ..application.displayed_position import (
 	resolve_display_position,
 )
 from ..application.engine_line_viewer import EngineLineViewer, PreviewCursor
+from ..application.escape_behavior import EscapeAction, resolve_escape_action
 from ..application.exploration_dsl import ExplorationRequest
 from ..application.exploration_origin import resolve_exploration_origin
 from ..application.game_updates import GameUpdateKind, GameUpdateState, classify_game_update
@@ -182,7 +184,8 @@ from ..presentation.connection_status import (
 	plan_pgn_export_message,
 )
 from ..presentation.engine_analysis_controls import (
-	engine_analysis_toggle_target,
+	EngineToggleHandlers,
+	execute_engine_toggle,
 	project_engine_analysis_controls,
 )
 from ..presentation.engine_announcements import (
@@ -993,26 +996,18 @@ class ChessDialog(wx.Dialog):
 		self._variation_from_branch = self.analysis_modes.engine_line_origin_branch is not None
 		self._render_all()
 
+	@property
+	def _capability_probe(self) -> CapabilityProbe:
+		return CapabilityProbe(self._require_source_capability)
+
 	def _can_analyze_mode(self) -> bool:
-		try:
-			self._require_source_capability(Capability.ENGINE_RECOMMENDATIONS)
-			return True
-		except PolicyError:
-			return False
+		return self._capability_probe.allows(Capability.ENGINE_RECOMMENDATIONS)
 
 	def _can_edit_hypothetical(self) -> bool:
-		try:
-			self._require_source_capability(Capability.HYPOTHETICAL_BRANCH_EDITING)
-			return True
-		except PolicyError:
-			return False
+		return self._capability_probe.allows(Capability.HYPOTHETICAL_BRANCH_EDITING)
 
 	def _source_capability_denial(self, capability: Capability) -> PolicyError:
-		try:
-			self._require_source_capability(capability)
-		except PolicyError as error:
-			return error
-		return PolicyError(f"{capability.value} is not available for this source.")
+		return self._capability_probe.denial(capability)
 
 	def _require_source_capability(self, capability: Capability) -> None:
 		source = self._position_source
@@ -1388,15 +1383,19 @@ class ChessDialog(wx.Dialog):
 			# Let the following key event carry the modifier; native button handling may steal focus.
 			return
 		if event.GetKeyCode() == wx.WXK_ESCAPE and self.FindFocus() not in self.square_buttons.values():
-			if self._activity is Activity.SETTINGS:
+			escape = resolve_escape_action(
+				leave_immediately=self._activity is Activity.SETTINGS,
+				line_preview_open=getattr(self, "_variation_navigator", None) is not None,
+				analyze_mode=(
+					getattr(getattr(self, "controller", None), "interaction_mode", None)
+					is InteractionMode.ANALYZE
+				),
+				analysis_branch_active=getattr(self, "_analysis_branch", None) is not None,
+			)
+			if escape is EscapeAction.LEAVE_ACTIVITY:
 				self._on_menu()
-				return
-			if self._variation_navigator is not None:
-				self._execute_semantic_action("analysis_return_line")
-			elif self.controller.interaction_mode is InteractionMode.ANALYZE and self._analysis_branch is not None:
-				self._execute_semantic_action("analysis_back")
 			else:
-				self._on_menu()
+				self._execute_semantic_action(escape.value)
 			return
 		if self._activity is Activity.SETTINGS:
 			event.Skip()
@@ -1838,26 +1837,21 @@ class ChessDialog(wx.Dialog):
 			exploration_active=self.engine_exploration.has_active_job,
 			search_status=self.engine_service.get_analysis_status(),
 		)
-		target = engine_analysis_toggle_target(
+		execute_engine_toggle(
 			controls,
 			analyze_mode=self.controller.interaction_mode is InteractionMode.ANALYZE,
+			handlers=EngineToggleHandlers(
+				stop=self._stop_workspace_analysis,
+				guard_analyze=self._guard_analysis_mode,
+				set_branch_auto=self.analysis_orchestrator.set_branch_analysis_auto_enabled,
+				request_branch_evaluation=lambda: self._analyze_branch_position(
+					"evaluation", request_origin=AnalysisRequestOrigin.AUTOMATIC,
+				),
+				start_position=self._start_engine_analysis,
+				announce=self._announce,
+				update_controls=self._update_engine_analysis_controls,
+			),
 		)
-		if target == "stop":
-			self._stop_workspace_analysis()
-		elif target == "branch":
-			if not self._guard_analysis_mode():
-				return
-			self.analysis_orchestrator.set_branch_analysis_auto_enabled(True)
-			accepted = self._analyze_branch_position(
-				"evaluation", request_origin=AnalysisRequestOrigin.AUTOMATIC,
-			)
-			if not accepted:
-				self.analysis_orchestrator.set_branch_analysis_auto_enabled(False)
-			else:
-				self._announce("Automatic analysis enabled for the current analysis branch.")
-			self._update_engine_analysis_controls()
-		elif target == "position":
-			self._start_engine_analysis()
 
 	def _update_history_controls(self) -> None:
 		if not hasattr(self, "previous_game_move_button") or not hasattr(self, "workspace_session"):

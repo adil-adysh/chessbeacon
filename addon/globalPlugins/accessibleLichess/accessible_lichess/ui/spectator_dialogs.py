@@ -18,6 +18,7 @@ from ..application.analysis_jobs import (
 from ..application.analysis_modes import AnalysisModeCoordinator, ViewSnapshot
 from ..application.analysis_orchestrator import AnalysisOrchestrator, AnalysisResultDisposition
 from ..application.board_workspace import BoardWorkspaceSession
+from ..application.capability_probe import CapabilityProbe
 from ..application.clock_models import ClockFreshness, ClockReading, ClockSource, ClockState
 from ..application.commands import BoardCommand, CommandCategory, CommandKind, CommandResult
 from ..application.displayed_position import (
@@ -27,6 +28,7 @@ from ..application.displayed_position import (
 	resolve_display_position,
 )
 from ..application.engine_line_viewer import EngineLineViewer, PreviewCursor
+from ..application.escape_behavior import EscapeAction, resolve_escape_action
 from ..application.exploration_dsl import ExplorationRequest
 from ..application.exploration_origin import resolve_exploration_origin
 from ..application.interaction_mode import InteractionMode, InteractionModeState
@@ -111,7 +113,8 @@ from ..presentation.connection_status import (
 	plan_spectator_connection_announcement,
 )
 from ..presentation.engine_analysis_controls import (
-	engine_analysis_toggle_target,
+	EngineToggleHandlers,
+	execute_engine_toggle,
 	project_engine_analysis_controls,
 )
 from ..presentation.engine_announcements import (
@@ -1836,26 +1839,21 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 			exploration_active=self.engine_exploration.has_active_job,
 			search_status=self._engine_service.get_analysis_status(),
 		)
-		target = engine_analysis_toggle_target(
+		execute_engine_toggle(
 			controls,
 			analyze_mode=self._analysis_mode_state.mode is InteractionMode.ANALYZE,
+			handlers=EngineToggleHandlers(
+				stop=self._stop_workspace_analysis,
+				guard_analyze=self._guard_analysis_mode,
+				set_branch_auto=self.analysis_orchestrator.set_branch_analysis_auto_enabled,
+				request_branch_evaluation=lambda: self._analyze_branch_position(
+					"evaluation", request_origin=AnalysisRequestOrigin.AUTOMATIC,
+				),
+				start_position=self._start_analysis,
+				announce=self._announce,
+				update_controls=self._update_engine_analysis_controls,
+			),
 		)
-		if target == "stop":
-			self._stop_workspace_analysis()
-		elif target == "branch":
-			if not self._guard_analysis_mode():
-				return
-			self.analysis_orchestrator.set_branch_analysis_auto_enabled(True)
-			accepted = self._analyze_branch_position(
-				"evaluation", request_origin=AnalysisRequestOrigin.AUTOMATIC,
-			)
-			if not accepted:
-				self.analysis_orchestrator.set_branch_analysis_auto_enabled(False)
-			else:
-				self._announce("Automatic analysis enabled for the current analysis branch.")
-			self._update_engine_analysis_controls()
-		elif target == "position":
-			self._start_analysis()
 
 	def _update_engine_line_controls(self) -> None:
 		if not hasattr(self, "_engine_line_control_view"):
@@ -2007,26 +2005,18 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 		self._sync_variation_analysis_position(clear_results=viewer.current_ply > 0)
 		self._render_position()
 
+	@property
+	def _capability_probe(self) -> CapabilityProbe:
+		return CapabilityProbe(self.analysis_source.require_capability)
+
 	def _can_analyze_mode(self) -> bool:
-		try:
-			self.analysis_source.require_capability(Capability.ENGINE_RECOMMENDATIONS)
-			return True
-		except PolicyError:
-			return False
+		return self._capability_probe.allows(Capability.ENGINE_RECOMMENDATIONS)
 
 	def _can_edit_hypothetical(self) -> bool:
-		try:
-			self.analysis_source.require_capability(Capability.HYPOTHETICAL_BRANCH_EDITING)
-			return True
-		except PolicyError:
-			return False
+		return self._capability_probe.allows(Capability.HYPOTHETICAL_BRANCH_EDITING)
 
 	def _source_capability_denial(self, capability: Capability) -> PolicyError:
-		try:
-			self.analysis_source.require_capability(capability)
-		except PolicyError as error:
-			return error
-		return PolicyError(f"{capability.value} is not available for this source.")
+		return self._capability_probe.denial(capability)
 
 	def _clock_text(self, snapshot: SpectatorSnapshot) -> str:
 		# The clock belongs to the game position, not to a temporary engine board:
@@ -2213,16 +2203,18 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 			event.Skip()
 			return
 		if event.GetKeyCode() == wx.WXK_ESCAPE and self.FindFocus() not in self.square_buttons.values():
-			if getattr(self, "_variation_navigator", None) is not None:
-				self._execute_semantic_action("analysis_return_line")
-			elif (
-				getattr(getattr(self, "_analysis_mode_state", None), "mode", None)
-				is InteractionMode.ANALYZE
-				and self._analysis_branch is not None
-			):
-				self._execute_semantic_action("analysis_back")
-			else:
+			escape = resolve_escape_action(
+				line_preview_open=getattr(self, "_variation_navigator", None) is not None,
+				analyze_mode=(
+					getattr(getattr(self, "_analysis_mode_state", None), "mode", None)
+					is InteractionMode.ANALYZE
+				),
+				analysis_branch_active=self._analysis_branch is not None,
+			)
+			if escape is EscapeAction.LEAVE_ACTIVITY:
 				self.Close()
+			else:
+				self._execute_semantic_action(escape.value)
 			return
 		board_focused = self.FindFocus() in self.square_buttons.values()
 		engine_controls_focused = self.FindFocus() in {
