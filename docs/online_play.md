@@ -115,3 +115,17 @@ user terms and keeps the previous state usable.
 - Rematch is not in the Board API; the finished game page remains a browser
   action.
 - Only standard chess is supported for live games.
+
+### Ongoing-game filters
+
+The **Ongoing games** list has a filter for **All**, **My turn**, **Correspondence**, and
+**Correspondence, my turn**. Filtering is local, preserves the selected game when it
+is still visible, and announces the resulting count. Correspondence rows show days
+per move instead of a ticking clock.
+
+### Finished-game actions
+
+The completed state offers **Review & Analyze**, **Save PGN**, **Open on Lichess**
+(rematch lives on the website), **Follow opponent**, **Play again with same
+settings**, and **Return to Play Online**. **Play again** restores the last
+validated seek configuration before starting a new search.

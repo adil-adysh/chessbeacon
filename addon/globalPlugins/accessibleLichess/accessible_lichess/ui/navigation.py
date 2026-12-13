@@ -237,19 +237,23 @@ def context_help_text(activity: Activity) -> str:
 			"opponent. Use Continue a game to resume an existing game. Escape returns to the menu."
 		),
 		Activity.ONLINE: (
-			"Play Online: press Enter on an ongoing game to open it. Browse and filter pending challenges, "
-			"then use Accept on an incoming challenge. Find a public standard game searches for an opponent "
-			"without a username. Set your clock and optional opponent rating range before starting the search. "
-			"Moves are confirmed by the Lichess game stream. Manage sign-in or sign-out from Lichess Account. "
-			"Escape returns to the menu without resigning."
+			"Play Online: press Enter on an ongoing game to open it; the ongoing filter narrows the list to "
+			"your turn or correspondence games. Quick pairing presets run a native Board seek for rapid and "
+			"classical, while bullet and blitz point to Open Lichess lobby. Choose Real-time or Correspondence "
+			"in the custom editor; a correspondence seek stays active on Lichess until accepted. Browse and "
+			"filter challenges, accept or decline incoming ones, create a direct challenge, a shareable link, "
+			"or a Lichess computer game. Moves, draws, takebacks and claims are confirmed by the game stream; "
+			"completed games offer review, save, rematch on Lichess, follow opponent and play again. Manage "
+			"sign-in from Lichess Account. Escape returns to the menu without resigning."
 		),
 		Activity.FRIENDS: (
 			"Friends and Following: the list shows players you follow, with online and playing status when "
 			"Lichess reports it. Filter by presence or name without leaving the dialog. View profile reads "
-			"public ratings and account information. Unfollow changes the relationship on Lichess. Watch game "
-			"opens a followed player's public game in the existing spectator viewer. Find a player searches "
-			"Lichess usernames and lets you follow a result. Presence is refreshed when the activity opens; "
-			"press F5 or Refresh to check again."
+			"public ratings and account information and offers Challenge, Follow or Unfollow, View games on "
+			"Lichess, and Close profile. Watch game opens a followed player's public game in the existing "
+			"spectator viewer. Find a player searches Lichess usernames, Open exact username resolves a typed "
+			"name directly, and Follow changes the relationship. Presence is refreshed when the activity "
+			"opens; press F5 or Refresh to check again."
 		),
 		Activity.MY_GAMES: (
 			"My Games: browse and filter your downloaded Lichess games locally, load older history from Lichess, "
@@ -320,7 +324,13 @@ _CONTEXT_HELP_DETAILS: dict[Activity, tuple[str, tuple[str, ...], tuple[str, ...
 		"ChessBeacon Help — Play online",
 		(
 			"Enter in Ongoing games: open the selected game. A new public match is selected if no game is already selected.",
+			"Ongoing filter: All, My turn, Correspondence, or Correspondence, my turn",
+			"Quick pairing: presets fill the clock; bullet and blitz open the official Lichess lobby",
+			"Game type: switch between Real-time and Correspondence (days per move)",
 			"Find a public standard game: search using clock, color, rated or casual, and opponent rating",
+			"Create Challenge: direct real-time or correspondence challenge, open link, or Lichess computer game",
+			"Takeback and claim actions appear only when the stream state allows them",
+			"Completed game: Review & Analyze, Save PGN, Open on Lichess, Follow opponent, Play again",
 			"Cancel search: stop public matchmaking",
 			"Arrow keys: move around the 8x8 board",
 			"Space / Enter: select a piece or submit a move when following live",
