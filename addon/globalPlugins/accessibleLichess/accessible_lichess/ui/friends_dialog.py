@@ -46,7 +46,7 @@ class FriendsDialog(wx.Dialog):
 		on_open_account: Callable[[], None] | None = None,
 		on_authorize: Callable[[], None] | None = None,
 	) -> None:
-		super().__init__(parent, title="ChessBeacon — Friends and Following", size=(1020, 780))
+		super().__init__(parent, title="ChessBeacon — Friends and Following", size=(1020, 920))
 		self._controller = controller
 		self._speech = speech or SpeechCoordinator()
 		self._on_open_account = on_open_account
@@ -150,7 +150,7 @@ class FriendsDialog(wx.Dialog):
 		self.profile_label.Hide()
 		layout.Add(self.profile_label, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 10)
 		self.profile_text = wx.TextCtrl(
-			panel, style=wx.TE_MULTILINE | wx.TE_READONLY | wx.TE_RICH2,
+			panel, style=wx.TE_MULTILINE | wx.TE_READONLY | wx.TE_RICH2, size=(-1, 180),
 		)
 		self.profile_text.SetName("Player profile details")
 		self.profile_text.Hide()
@@ -181,7 +181,7 @@ class FriendsDialog(wx.Dialog):
 		search_row.Add(self.clear_search_button)
 		layout.Add(search_row, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 10)
 
-		self.search_results = wx.ListBox(panel, style=wx.LB_SINGLE)
+		self.search_results = wx.ListBox(panel, style=wx.LB_SINGLE, size=(-1, 120))
 		self.search_results.SetName("Lichess player search results")
 		self.search_results.Bind(wx.EVT_LISTBOX, self._on_search_result_selected)
 		self.search_results.Bind(wx.EVT_LISTBOX_DCLICK, lambda _event: self._open_search_profile())
@@ -279,9 +279,12 @@ class FriendsDialog(wx.Dialog):
 
 	def _render_profile(self, state: FriendsState) -> None:
 		visible = state.profile is not None or state.profile_in_progress or state.profile_error is not None
+		was_visible = self.profile_text.IsShown()
 		self.profile_text.Show(visible)
 		self.close_profile_button.Show(visible)
 		self.profile_label.Show(visible)
+		if visible != was_visible:
+			self.Layout()
 		if not visible:
 			self.profile_label.SetLabel("")
 			self.profile_text.SetValue("")
@@ -299,10 +302,18 @@ class FriendsDialog(wx.Dialog):
 		self.profile_text.SetValue(format_profile_details(state.profile, following=following))
 
 	def _render_search(self, state: FriendsState) -> None:
-		visible = bool(state.search_term) or bool(state.search_results) or state.search_in_progress
+		profile_open = (
+			state.profile is not None or state.profile_in_progress or state.profile_error is not None
+		)
+		visible = (
+			bool(state.search_term) or bool(state.search_results) or state.search_in_progress
+		) and not profile_open
+		was_visible = self.search_results.IsShown()
 		self.search_results.Show(visible)
 		for control in (self.follow_selected_button, self.search_profile_button):
 			control.Show(visible)
+		if visible != was_visible:
+			self.Layout()
 		items = tuple(
 			AccessibleListItem(hit.id, format_player_hit(hit)) for hit in state.search_results
 		)
