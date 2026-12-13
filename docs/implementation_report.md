@@ -1,7 +1,7 @@
 # Play Online and Friends implementation report
 
 Starting commit: `57f0d2f` (`main`, 2026-12-13).
-Final commit for this work: `e33cb4b` on `feature/online-social-experience`.
+Final commit for this work: `f6a4253` on `feature/online-social-experience`.
 PR #14 (`0f85d5b`) is integrated by cherry-pick onto the refactoring branch.
 
 ## 1. Official workflows investigated
@@ -145,7 +145,7 @@ exception text is not read during routine use.
 
 ## 11. Validation
 
-- `python -m pytest -q`: 2555 passed, 7 skipped (including 4 new scenario tests).
+- `python -m pytest -q`: 2556 passed, 7 skipped (including 4 new scenario tests).
 - Ruff, architecture boundaries, clean SCons build and package validation pass.
 - Live NVDA: social scope re-authorization, following/presence, Watch game,
   search/profile, preset and correspondence controls, challenge editor actions,
@@ -174,3 +174,7 @@ workers; no UI-thread blocking call was added.
 
 `D:\nvda-addons\lichess\accessibleLichess-0.1.0.nvda-addon`, installed into the
 current NVDA profile for manual review.
+
+Post-game actions also include **Follow opponent**, which uses the social
+repository and reports success only after the confirmed relationship change.
+Challenge rows now include the opponent's title and the requested colour.
