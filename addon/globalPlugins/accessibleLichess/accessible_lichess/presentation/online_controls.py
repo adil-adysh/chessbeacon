@@ -17,6 +17,7 @@ __all__ = [
 	"MatchmakingControls",
 	"OngoingGameOpenability",
 	"OnlineGameControls",
+	"format_ongoing_game_count",
 	"project_challenge_controls",
 	"project_matchmaking_controls",
 	"project_ongoing_game_openability",
@@ -24,6 +25,16 @@ __all__ = [
 ]
 
 _ONLINE_GAME_ACTIVE_STATUS = "started"
+
+
+def format_ongoing_game_count(visible: int, total: int, filter_label: str | None = None) -> str:
+	"""Say how much of the authoritative game list a filter is showing."""
+	total = max(0, total)
+	visible = max(0, min(visible, total))
+	if visible == total:
+		return f"{total} ongoing game{'s' if total != 1 else ''}"
+	label = f" ({filter_label})" if filter_label else ""
+	return f"{visible} of {total} ongoing games{label}"
 
 
 @dataclass(frozen=True)

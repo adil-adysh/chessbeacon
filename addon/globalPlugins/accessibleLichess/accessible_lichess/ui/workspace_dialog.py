@@ -233,6 +233,7 @@ from ..presentation.online_activity import (
 from ..presentation.online_controls import (
 	ChallengeFilter,
 	format_challenge_row,
+	format_ongoing_game_count,
 	project_challenge_controls,
 	project_matchmaking_controls,
 	project_ongoing_game_openability,
@@ -4678,15 +4679,23 @@ class ChessDialog(wx.Dialog):
 		challenges_snap = self._platform.challenges.snapshot()
 		c_in = len(challenges_snap.items.incoming) if challenges_snap.has_value else 0
 		c_out = len(challenges_snap.items.outgoing) if challenges_snap.has_value else 0
+		filter_choice = getattr(self, "ongoing_filter", None)
+		filter_label = (
+			filter_choice.GetStringSelection()
+			if filter_choice is not None and filter_choice.GetSelection() > 0 else None
+		)
+		game_count = format_ongoing_game_count(len(self._ongoing_games), len(games), filter_label)
 		if snapshot.last_error:
 			self.online_lists_status.SetLabel(
-				f"Showing previous ongoing games ({len(games)}). Refresh failed: {snapshot.last_error}"
+				f"Showing previous ongoing games: {game_count}. Refresh failed: {snapshot.last_error}"
 			)
 		elif snapshot.refresh_in_progress:
-			self.online_lists_status.SetLabel(f"Showing {len(games)} ongoing games. Refreshing in the background…")
+			self.online_lists_status.SetLabel(
+				f"Showing {game_count}. Refreshing in the background…"
+			)
 		else:
 			self.online_lists_status.SetLabel(
-				f"Synced: {len(games)} ongoing games, {c_in + c_out} challenges."
+				f"Synced: {game_count}, {c_in + c_out} challenges."
 			)
 
 	def _apply_challenges_snapshot(self, snapshot) -> None:
@@ -5036,8 +5045,16 @@ class ChessDialog(wx.Dialog):
 		self._last_account_list_update = datetime.now().astimezone()
 		self._legacy_lists_fresh = True
 		last_updated = self._last_account_list_update.strftime("%H:%M")
+		filter_choice = getattr(self, "ongoing_filter", None)
+		filter_label = (
+			filter_choice.GetStringSelection()
+			if filter_choice is not None and filter_choice.GetSelection() > 0 else None
+		)
+		game_count = format_ongoing_game_count(
+			len(self._filtered_ongoing_games(games)), len(games), filter_label,
+		)
 		self.online_lists_status.SetLabel(
-			f"Checked at {last_updated}: {len(games)} ongoing games and "
+			f"Checked at {last_updated}: {game_count} and "
 			f"{len(challenge_lists.incoming) + len(challenge_lists.outgoing)} challenges. "
 			"Challenge updates may be cached for up to 15 seconds."
 		)

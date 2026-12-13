@@ -122,10 +122,11 @@ The **Ongoing games** list has a filter for **All**, **My turn**, **Corresponden
 **Correspondence, my turn**. Filtering is local, preserves the selected game when it
 is still visible, and announces the resulting count. A filter that matches no
 games stays visible and announces the authoritative total, so the list cannot
-look mysteriously empty. The filter itself is restored with the lobby after a
-game, and game lookup for opening by ID uses the full ongoing collection rather
-than the filtered list. Correspondence rows show days per move instead of a
-ticking clock.
+look mysteriously empty. The status line also reports the filtered count, for
+example "1 of 3 ongoing games (My turn)". The filter itself is restored with the
+lobby after a game, and game lookup for opening by ID uses the full ongoing
+collection rather than the filtered list. Correspondence rows show days per move
+instead of a ticking clock.
 
 ### Finished-game actions
 

@@ -1,5 +1,6 @@
 from globalPlugins.accessibleLichess.accessible_lichess.lichess.models import OnlineGameSnapshot
 from globalPlugins.accessibleLichess.accessible_lichess.presentation.online_controls import (
+	format_ongoing_game_count,
 	project_challenge_controls,
 	project_matchmaking_controls,
 	project_ongoing_game_openability,
@@ -309,6 +310,14 @@ def test_matchmaking_search_uses_immutable_progress_and_canceling_state() -> Non
 	assert not controls.cancel_configuration_visible
 	assert controls.cancel_visible
 	assert not controls.cancel_enabled
+
+
+def test_ongoing_game_count_explains_an_active_filter() -> None:
+	assert format_ongoing_game_count(3, 3) == "3 ongoing games"
+	assert format_ongoing_game_count(1, 1) == "1 ongoing game"
+	assert format_ongoing_game_count(1, 3, "My turn") == "1 of 3 ongoing games (My turn)"
+	assert format_ongoing_game_count(0, 3, "My turn") == "0 of 3 ongoing games (My turn)"
+	assert format_ongoing_game_count(0, 0) == "0 ongoing games"
 
 
 def test_ongoing_game_openability_matches_the_lobby_button_contract() -> None:
