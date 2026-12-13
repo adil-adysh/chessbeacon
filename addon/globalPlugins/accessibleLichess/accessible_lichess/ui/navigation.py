@@ -19,6 +19,7 @@ class Activity(str, Enum):
 	CONTINUE_GAME = "continueGame"
 	OFFLINE = "offline"
 	ONLINE = "online"
+	FRIENDS = "friends"
 	MY_GAMES = "myGames"
 	REVIEW_ANALYZE = "reviewAnalyze"
 	LICHESS_ACCOUNT = "lichessAccount"
@@ -160,6 +161,11 @@ MAIN_MENU_ENTRIES = (
 	MenuEntry(Activity.CONTINUE_GAME, "Continue a game", "Resume an unfinished local, online, or saved game"),
 	MenuEntry(Activity.OFFLINE, "New offline game", "Choose settings and start a local chess game"),
 	MenuEntry(Activity.ONLINE, "Play online", "Manage active Lichess games and challenges"),
+	MenuEntry(
+		Activity.FRIENDS,
+		"Friends and following",
+		"See followed players, online presence, and find Lichess players",
+	),
 	MenuEntry(Activity.MY_GAMES, "My games", "Browse, filter, and review your Lichess games"),
 	MenuEntry(
 		Activity.WATCH_LIVE,
@@ -218,6 +224,14 @@ def context_help_text(activity: Activity) -> str:
 			"without a username. Set your clock and optional opponent rating range before starting the search. "
 			"Moves are confirmed by the Lichess game stream. Manage sign-in or sign-out from Lichess Account. "
 			"Escape returns to the menu without resigning."
+		),
+		Activity.FRIENDS: (
+			"Friends and Following: the list shows players you follow, with online and playing status when "
+			"Lichess reports it. Filter by presence or name without leaving the dialog. View profile reads "
+			"public ratings and account information. Unfollow changes the relationship on Lichess. Watch game "
+			"opens a followed player's public game in the existing spectator viewer. Find a player searches "
+			"Lichess usernames and lets you follow a result. Presence is refreshed when the activity opens; "
+			"press F5 or Refresh to check again."
 		),
 		Activity.MY_GAMES: (
 			"My Games: browse and filter your downloaded Lichess games locally, load older history from Lichess, "

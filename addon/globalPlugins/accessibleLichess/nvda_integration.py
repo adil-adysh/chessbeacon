@@ -27,6 +27,7 @@ from .accessible_lichess.application.engine_manager import EngineManagerControll
 from .accessible_lichess.application.my_games import MyGamesController
 from .accessible_lichess.application.operations import OperationCoordinator
 from .accessible_lichess.application.position_sources import PGNReviewPositionSource
+from .accessible_lichess.application.social import FriendsController
 from .accessible_lichess.application.sound_coordinator import SoundCoordinator
 from .accessible_lichess.application.workspace_lifecycle import WorkspacePhase
 from .accessible_lichess.chess_core.pgn import PGNReview
@@ -59,6 +60,7 @@ from .accessible_lichess.ui.account_control_state import account_control_state_f
 from .accessible_lichess.ui.account_dialog import LichessAccountDialog
 from .accessible_lichess.ui.broadcast_dialog import OfficialBroadcastsDialog
 from .accessible_lichess.ui.engine_manager_dialog import EngineManagerDialog
+from .accessible_lichess.ui.friends_dialog import FriendsDialog
 from .accessible_lichess.ui.line_document_view import present_text_document
 from .accessible_lichess.ui.main_menu import MainMenuDialog
 from .accessible_lichess.ui.main_thread_watchdog import MainThreadWatchdog
@@ -308,6 +310,8 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		self._watch_live_window: WatchLiveDialog | None = None
 		self._broadcast_window: OfficialBroadcastsDialog | None = None
 		self._my_games_window: MyGamesDialog | None = None
+		self._friends_window: FriendsDialog | None = None
+		self._last_friends_selection: str | None = None
 		self._account_window: LichessAccountDialog | None = None
 		self._navigation = NavigationModel()
 		self._speech = SpeechCoordinator(
@@ -623,7 +627,8 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		workspaces = () if registry is None else registry.instances()
 		roots = (
 			self._menu, *workspaces,
-			self._account_window, self._my_games_window, self._watch_live_window,
+			self._account_window, self._my_games_window, getattr(self, "_friends_window", None),
+			self._watch_live_window,
 			self._broadcast_window, self._engine_manager_window,
 		)
 		for dialog in wx.GetTopLevelWindows():
@@ -677,6 +682,8 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			self._continue_game()
 		elif activity is Activity.MY_GAMES:
 			self._open_my_games()
+		elif activity is Activity.FRIENDS:
+			self._open_friends()
 		elif activity is Activity.LICHESS_ACCOUNT:
 			self._open_lichess_account()
 		elif activity is Activity.WATCH_LIVE:
@@ -866,6 +873,107 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 					self._menu.set_return_action(self._navigation.can_return_to_previous_activity)
 					self._menu.show()
 					self._menu.focus()
+
+	def _open_friends(self) -> None:
+		"""Open Friends modally; watching a game returns to the same selection."""
+		if self._terminated or self._menu is None:
+			return
+		try:
+			platform = self._ensure_platform()
+			self._navigation.open(Activity.FRIENDS)
+			self._menu.hide()
+			selected_id = self._last_friends_selection
+			while not self._terminated:
+				controller = FriendsController(platform.account_service, platform.social)
+				if selected_id:
+					controller.select(selected_id)
+				dialog = FriendsDialog(
+					gui.mainFrame,
+					controller,
+					self._speech,
+					on_open_account=self._open_lichess_account,
+					on_authorize=self._authorize_friends,
+				)
+				self._friends_window = dialog
+				try:
+					dialog.ShowModal()
+				finally:
+					selected_id = controller.state().selected_id
+					self._last_friends_selection = selected_id
+					dialog.dispose()
+					_destroy_window_quietly(dialog)
+					self._friends_window = None
+				action = dialog.chosen_action
+				if action is None:
+					break
+				if action[0] == "watch":
+					if not self._watch_public_game(action[1]):
+						break
+					continue
+				if action[0] == "challenge":
+					self._open_online_challenge(action[1])
+					break
+		except Exception:
+			log.exception("Could not open Friends and Following")
+			if not self._terminated:
+				self._announce_application("Unable to open Friends and Following.")
+		finally:
+			if self._navigation.current_activity is Activity.FRIENDS:
+				self._navigation.close_current_dialog()
+			if self._menu is not None and not self._terminated:
+				self._menu.set_account_snapshot(self._ensure_platform().account_service.state())
+				self._menu.set_return_action(self._navigation.can_return_to_previous_activity)
+				self._menu.show()
+				self._menu.focus()
+
+	def _authorize_friends(self) -> None:
+		"""Request the social scopes again without disturbing existing gameplay."""
+		platform = self._ensure_platform()
+		account = platform.account_service
+		self._announce_application(
+			"Opening Lichess to request permission to read followed players and change relationships."
+		)
+
+		def failed(message: str) -> None:
+			if not self._terminated:
+				self._announce_application(message)
+
+		account.reauthorize(on_failure=failed)
+
+	def _watch_public_game(self, game_id: str) -> bool:
+		"""Open one public game in the existing spectator workspace."""
+		try:
+			platform = self._ensure_platform()
+			viewer = WatchGameDialog(
+				gui.mainFrame,
+				game_id,
+				self._spectator_guard_controller(),
+				self._shared_engine_settings(),
+				self._speech,
+				analysis_job_manager=self._shared_analysis_job_manager(),
+				sound_feedback=self._sound_feedback,
+				spectator_stream_factory=platform.spectator_stream,
+				engine_selection=self._shared_engine_selection(),
+				on_manage_engines=self._open_chess_engines_modal,
+			)
+			try:
+				viewer.ShowModal()
+			finally:
+				_destroy_window_quietly(viewer)
+			return not self._terminated
+		except Exception:
+			log.exception("Could not open the followed player's game")
+			if not self._terminated:
+				self._announce_application("That game could not be opened. It may have finished.")
+			return True
+
+	def _open_online_challenge(self, username: str) -> None:
+		"""Open Play Online with the challenge editor prefilled for a known player."""
+		if not self._show_workspace(Activity.ONLINE):
+			return
+		workspace = self._workspace_registry.instance(self._WORKSPACE_MAIN)
+		if workspace is not None:
+			workspace.show_challenge_for(username)
 
 	def _watch_live(self) -> None:
 		if self._terminated or self._menu is None:
@@ -1293,7 +1401,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 				engine_manager.shutdown()
 			except Exception:
 				log.exception("Could not stop the engine manager during add-on termination")
-		for attribute in ("_account_window", "_my_games_window", "_watch_live_window", "_broadcast_window", "_engine_manager_window"):
+		for attribute in ("_account_window", "_my_games_window", "_friends_window", "_watch_live_window", "_broadcast_window", "_engine_manager_window"):
 			window = getattr(self, attribute, None)
 			if window is None:
 				continue

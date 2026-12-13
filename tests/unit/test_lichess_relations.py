@@ -5,9 +5,10 @@ import asyncio
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
-
 from globalPlugins.accessibleLichess.accessible_lichess.lichess.relations import (
-	AsyncLichessRelations, FollowedPlayer, PlayerPresence,
+	AsyncLichessRelations,
+	FollowedPlayer,
+	PlayerPresence,
 )
 
 
@@ -34,8 +35,6 @@ class Client:
 		self.calls.append(path)
 		parts = urlsplit(path)
 		params = parse_qs(parts.query)
-		if parts.path == "/api/player/autocomplete":
-			return ["Alice", "Alice", "Alice2"]
 		return [{"id": name, "name": name, "online": True,
 			"playing": True, "playingId": "abcdefgh"}
 			for name in params["ids"][0].split(",")]
@@ -60,17 +59,8 @@ def test_following_is_streamed_and_deduplicated():
 	assert identity.accept == "application/x-ndjson"
 
 
-def test_search_and_invalid_short_term():
-	client, gateway, service = setup()
-	assert asyncio.run(service.search("Alice")) == ("Alice", "Alice2")
-	assert parse_qs(urlsplit(client.calls[0]).query)["names"] == ["true"]
-	with pytest.raises(ValueError):
-		asyncio.run(service.search("abc"))
-	assert len(client.calls) == 1
-
-
 def test_presence_batches_and_deduplicates_ids():
-	client, gateway, service = setup()
+	client, _gateway, service = setup()
 	names = tuple("user" + str(i) for i in range(101)) + ("USER0",)
 	result = asyncio.run(service.presence(names))
 	assert len(result) == 101
@@ -97,7 +87,7 @@ def test_mutations_are_account_scoped_and_not_deduplicated():
 
 
 def test_failed_request_is_not_swallowed():
-	client, gateway, service = setup()
+	client, _gateway, service = setup()
 	async def failed(path):
 		raise RuntimeError("network error")
 	client.post = failed

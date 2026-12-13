@@ -38,6 +38,8 @@ from .game_history import AsyncLichessGameExport, AsyncLichessGameHistory
 from .games import AsyncLichessGames
 from .gateway import LichessApiGateway
 from .persistent_store import PersistentLichessStore, StorageNotReadyError, StorageReadiness
+from .players import AsyncLichessPlayers
+from .relations import AsyncLichessRelations
 from .repositories import (
 	ActiveGamesRepository,
 	ArenaRepository,
@@ -46,6 +48,8 @@ from .repositories import (
 	CompletedGamesRepository,
 	GameExportRepository,
 )
+from .social import AsyncSocialClient
+from .social_repository import SocialRepository
 from .streaming.rate_limit import RateLimitAuthority
 from .streams import AccountConnectionState
 
@@ -360,6 +364,7 @@ class LichessPlatform:
 		broadcast_index_async_factory = None
 		logout_async_factory = None
 		validation_async_factory = None
+		social_async_factory = None
 		if self.async_transport is not None and self.async_gateway is not None:
 			transport = self.async_transport
 			async_gateway = self.async_gateway
@@ -432,6 +437,13 @@ class LichessPlatform:
 					blocking=blocking,
 				)
 
+			def make_social(token: str, account_id: str) -> AsyncSocialClient:
+				api = AsyncAuthenticatedLichessClient(transport, token)
+				return AsyncSocialClient(
+					AsyncLichessRelations(api, async_gateway, account_id=account_id),
+					AsyncLichessPlayers(api, gateway=async_gateway, account_id=account_id),
+				)
+
 			challenges_async_factory = make_challenges
 			games_async_factory = make_games
 			history_async_factory = make_history
@@ -440,6 +452,7 @@ class LichessPlatform:
 			broadcast_index_async_factory = make_broadcast_index
 			logout_async_factory = make_logout
 			validation_async_factory = make_validation
+			social_async_factory = make_social
 
 		self.account_service = LichessAccountService(
 			oauth=oauth,
@@ -480,6 +493,16 @@ class LichessPlatform:
 			runtime=runtime,
 			blocking=self.blocking,
 			async_api_factory=challenges_async_factory,
+		)
+		self.social = SocialRepository(
+			self.account_service,
+			self.store,
+			self.gateway,
+			runtime=runtime,
+			dispatch=dispatch,
+			async_client_factory=social_async_factory,
+			clock=clock,
+			wall_clock=effective_wall_clock,
 		)
 		self.completed_games = CompletedGamesRepository(
 			self.account_service,
@@ -594,6 +617,7 @@ class LichessPlatform:
 			getattr(self.completed_games, "restore_from_store_async", None),
 			getattr(self.arena, "restore_from_store_async", None),
 			getattr(self.broadcasts, "restore_from_store_async", None),
+			getattr(self.social, "restore_from_store_async", None),
 		):
 			if callable(restore_fn):
 				try:
@@ -730,6 +754,7 @@ class LichessPlatform:
 		self.sync_service.close()
 		self.active_games.close()
 		self.challenges.close()
+		self.social.close()
 		self.completed_games.close()
 		self.arena.close()
 		self.broadcasts.close()

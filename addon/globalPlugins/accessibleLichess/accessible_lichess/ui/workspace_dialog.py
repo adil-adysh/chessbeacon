@@ -1288,6 +1288,17 @@ class ChessDialog(wx.Dialog):
 		elif activity in {Activity.OFFLINE, Activity.REVIEW_ANALYZE}:
 			self._refresh_engine_controls_from_store()
 
+	def show_challenge_for(self, username: str) -> None:
+		"""Open Play Online with the direct challenge editor prefilled for a known player."""
+		username = (username or "").strip()
+		if not username:
+			return
+		self.show_activity(Activity.ONLINE)
+		self._challenge_creation_open = True
+		self.challenge_username.SetValue(username)
+		self._update_challenge_controls()
+		focus_if_available(self.challenge_username)
+
 	def _apply_board_visibility(self, visible: bool) -> None:
 		if self._board_container.IsShown() == visible:
 			return

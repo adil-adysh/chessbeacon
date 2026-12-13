@@ -3,6 +3,7 @@
 This adapter does not own UI state or cache data. Callers must publish results
 only for the account/session generation that initiated the operation.
 """
+
 from __future__ import annotations
 
 from contextlib import aclosing
@@ -13,10 +14,11 @@ from ..application.lichess_platform import RequestPriority
 from .async_client import AsyncAuthenticatedLichessClient
 from .async_gateway import AsyncLichessApiGateway
 from .gateway import RequestIdentity
-
+from .usernames import normalise_username, username_key
 
 FOLLOW_READ_SCOPE = "follow:read"
 FOLLOW_WRITE_SCOPE = "follow:write"
+PRESENCE_BATCH_LIMIT = 100
 
 
 @dataclass(frozen=True)
@@ -35,22 +37,13 @@ class PlayerPresence:
 	game_id: str | None = None
 
 
-def _username(value: str) -> str:
-	if not isinstance(value, str) or not value.strip():
-		raise ValueError("A username is required")
-	value = value.strip()
-	if not all(c.isascii() and (c.isalnum() or c in "_-") for c in value):
-		raise ValueError("Invalid Lichess username")
-	return value
-
-
 def _player(item: object) -> FollowedPlayer:
 	if not isinstance(item, dict):
 		raise ValueError("Invalid Lichess player record")
-	user_id = _username(item.get("id"))
-	name = _username(item.get("username") or item.get("name"))
+	user_id = username_key(item.get("id"))
+	name = normalise_username(item.get("username") or item.get("name"))
 	title = item.get("title")
-	return FollowedPlayer(user_id.lower(), name, title if isinstance(title, str) else None)
+	return FollowedPlayer(user_id, name, title if isinstance(title, str) and title else None)
 
 
 class AsyncLichessRelations:
@@ -60,7 +53,7 @@ class AsyncLichessRelations:
 			gateway: AsyncLichessApiGateway, *, account_id: str):
 		self._api = api
 		self._gateway = gateway
-		self._account_id = _username(account_id).lower()
+		self._account_id = username_key(account_id)
 
 	def _identity(self, method: str, endpoint: str, scope: str, *,
 			params: tuple[tuple[str, str], ...] = (),
@@ -85,30 +78,18 @@ class AsyncLichessRelations:
 			self._identity("GET", path, FOLLOW_READ_SCOPE, accept="application/x-ndjson"),
 			collect, priority=priority)
 
-	async def search(self, term: str) -> tuple[str, ...]:
-		term = _username(term)
-		if len(term) < 4:
-			raise ValueError("Enter at least four characters to search")
-		endpoint = "/api/player/autocomplete"
-		params = (("term", term), ("names", "true"))
-		data = await self._gateway.execute(
-			self._identity("GET", endpoint, "account", params=params),
-			lambda: self._api.get_json(endpoint + "?" + urlencode(params)))
-		if not isinstance(data, list):
-			raise ValueError("Invalid Lichess username search response")
-		return tuple(dict.fromkeys(_username(name) for name in data))
-
 	async def presence(self, usernames: tuple[str, ...], *,
 			priority: RequestPriority = RequestPriority.FOREGROUND) -> tuple[PlayerPresence, ...]:
-		ids = tuple(dict.fromkeys(_username(name).lower() for name in usernames))
+		ids = tuple(dict.fromkeys(username_key(name) for name in usernames))
 		results = []
 		endpoint = "/api/users/status"
-		for start in range(0, len(ids), 100):
-			batch = ids[start:start + 100]
+		for start in range(0, len(ids), PRESENCE_BATCH_LIMIT):
+			batch = ids[start:start + PRESENCE_BATCH_LIMIT]
 			params = (("ids", ",".join(batch)), ("withGameIds", "true"))
+			path = endpoint + "?" + urlencode(params)
 			data = await self._gateway.execute(
 				self._identity("GET", endpoint, "account", params=params),
-				lambda: self._api.get_json(endpoint + "?" + urlencode(params)),
+				lambda path=path: self._api.get_json(path),
 				priority=priority)
 			if not isinstance(data, list):
 				raise ValueError("Invalid Lichess presence response")
@@ -130,7 +111,7 @@ class AsyncLichessRelations:
 		await self._change("unfollow", username)
 
 	async def _change(self, action: str, username: str) -> None:
-		target = _username(username).lower()
+		target = username_key(username)
 		if target == self._account_id:
 			raise ValueError("You cannot follow or unfollow yourself")
 		path = "/api/rel/" + action + "/" + quote(target, safe="")
