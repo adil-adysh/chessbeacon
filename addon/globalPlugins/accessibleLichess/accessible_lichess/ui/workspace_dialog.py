@@ -4453,6 +4453,7 @@ class ChessDialog(wx.Dialog):
 			format_ongoing_game_label(OngoingGameSummary(
 				game.game_id, game.opponent, game.color, game.variant, game.rated, game.is_my_turn,
 				game.opponent_rating, game.speed, game.board_compatible,
+				game.move_number, game.seconds_left, game.days_per_turn,
 			))
 			for game in games
 		]
@@ -5297,7 +5298,7 @@ class ChessDialog(wx.Dialog):
 				f"{format_preset_announcement(preset)} This clock needs the Lichess lobby. "
 				"Use Open Lichess lobby, or choose a rapid or classical preset."
 			)
-			focus_if_available(self.open_lobby_button)
+			wx.CallLater(120, focus_if_available, self.open_lobby_button)
 		else:
 			self._announce(format_preset_announcement(preset))
 		event.Skip()

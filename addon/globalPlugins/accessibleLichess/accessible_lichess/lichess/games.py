@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+import chess
+
 from ..application.lichess_platform import RequestPriority
 from .async_gateway import AsyncLichessApiGateway
 from .gateway import LichessApiGateway, RequestIdentity
@@ -19,6 +21,11 @@ class OngoingGame:
 	opponent_rating: int | None = None
 	speed: str | None = None
 	board_compatible: bool | None = None
+	last_move: str | None = None
+	move_number: int | None = None
+	seconds_left: int | None = None
+	days_per_turn: int | None = None
+	status: str | None = None
 
 
 def parse_ongoing_games(data: object) -> tuple[OngoingGame, ...]:
@@ -41,13 +48,32 @@ def parse_ongoing_games(data: object) -> tuple[OngoingGame, ...]:
 			raise ValueError("Ongoing game is missing its FEN")
 		rating, speed, compatibility = opponent.get("rating"), item.get("speed"), item.get("compat")
 		board = compatibility.get("board") if isinstance(compatibility, dict) else None
+		last_move = item.get("lastMove")
+		seconds_left = item.get("secondsLeft")
+		days_per_turn = item.get("daysPerTurn")
+		status = item.get("status")
 		games.append(OngoingGame(
 			item["gameId"], color, is_my_turn, rated, variant["key"], opponent["username"], fen,
 			rating if type(rating) is int else None,
 			speed if isinstance(speed, str) else None,
 			board if isinstance(board, bool) else None,
+			last_move if isinstance(last_move, str) and last_move else None,
+			_move_number(fen),
+			seconds_left if type(seconds_left) is int and seconds_left >= 0 else None,
+			days_per_turn if type(days_per_turn) is int and days_per_turn > 0 else None,
+			status if isinstance(status, str) else None,
 		))
 	return tuple(games)
+
+
+def _move_number(fen: str) -> int | None:
+	"""Read the fullmove number without rejecting a malformed optional FEN."""
+	if fen == "startpos":
+		return 1
+	try:
+		return chess.Board(fen).fullmove_number
+	except ValueError:
+		return None
 
 
 class LichessGames:

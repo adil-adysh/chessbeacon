@@ -85,3 +85,24 @@ def test_async_list_ongoing_parses_and_is_never_deduplicated() -> None:
 def test_async_list_ongoing_rejects_malformed_entries() -> None:
 	with pytest.raises(ValueError, match="gameId"):
 		asyncio.run(AsyncLichessGames(FakeAsyncAPI({"nowPlaying": [{"color": "white"}]})).list_ongoing())
+
+def test_ongoing_game_exposes_move_clock_and_correspondence_details() -> None:
+	fen = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 18"
+	api = FakeAPI({"nowPlaying": [{
+		"gameId": "live1234", "color": "black", "isMyTurn": False, "rated": True,
+		"variant": {"key": "standard"}, "opponent": {"username": "Opponent", "rating": 1520},
+		"fen": fen, "lastMove": "e2e4", "secondsLeft": 252, "status": "started", "speed": "blitz",
+	}], "nbMyTurn": 0})
+	game = LichessGames(api).list_ongoing()[0]
+	assert (game.last_move, game.move_number, game.seconds_left, game.status) == (
+		"e2e4", 18, 252, "started"
+	)
+
+	correspondence = LichessGames(FakeAPI({"nowPlaying": [{
+		"gameId": "corr1234", "color": "white", "isMyTurn": True, "rated": False,
+		"variant": {"key": "standard"}, "opponent": {"username": "Friend"}, "fen": "startpos",
+		"daysPerTurn": 3, "secondsLeft": 259200, "speed": "correspondence",
+	}], "nbMyTurn": 1})).list_ongoing()[0]
+	assert (correspondence.days_per_turn, correspondence.move_number, correspondence.speed) == (
+		3, 1, "correspondence"
+	)

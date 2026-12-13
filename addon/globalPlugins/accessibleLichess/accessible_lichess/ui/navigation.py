@@ -101,6 +101,9 @@ class OngoingGameSummary:
 	opponent_rating: int | None = None
 	speed: str | None = None
 	board_compatible: bool | None = None
+	move_number: int | None = None
+	seconds_left: int | None = None
+	days_per_turn: int | None = None
 
 
 @dataclass(frozen=True)
@@ -152,9 +155,24 @@ def format_ongoing_game_label(game: OngoingGameSummary) -> str:
 	if game.speed:
 		parts.append(game.speed.capitalize())
 	parts.extend((game.color, rating, game.variant, turn))
+	if game.move_number is not None:
+		parts.append(f"move {game.move_number}")
+	if game.days_per_turn is not None:
+		parts.append(f"{game.days_per_turn} days per move")
+	elif game.seconds_left is not None and game.speed != "correspondence":
+		parts.append(f"{_remaining_time(game.seconds_left)} remaining")
 	if game.board_compatible is False:
 		parts.append("unavailable in the Board API")
 	return ", ".join(parts)
+
+
+def _remaining_time(seconds: int) -> str:
+	minutes, remainder = divmod(max(0, seconds), 60)
+	if minutes and remainder:
+		return f"{minutes} minutes {remainder} seconds"
+	if minutes:
+		return f"{minutes} minutes"
+	return f"{remainder} seconds"
 
 
 MAIN_MENU_ENTRIES = (

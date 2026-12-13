@@ -23,6 +23,7 @@ from addon.globalPlugins.accessibleLichess.accessible_lichess.ui.navigation impo
 	context_help_report,
 	context_help_text,
 	continue_game_choices,
+	format_ongoing_game_label,
 	menu_accessible_labels,
 	menu_close_action,
 	menu_key_action,
@@ -491,3 +492,21 @@ def test_restoring_an_activity_without_a_workspace_recovers_to_the_menu(restore:
 	assert menu.focus_count > menu_focus_before
 	assert workspace.visible is False
 	assert workspace.activity is None
+
+def test_ongoing_game_label_includes_move_clock_and_correspondence_deadline() -> None:
+	live = OngoingGameSummary(
+		"live1234", "Opponent", "black", "standard", True, False,
+		opponent_rating=1520, speed="blitz", board_compatible=True,
+		move_number=18, seconds_left=252,
+	)
+	assert format_ongoing_game_label(live) == (
+		"Opponent, rating 1520, Blitz, black, rated, standard, opponent turn, move 18, "
+		"4 minutes 12 seconds remaining"
+	)
+	correspondence = OngoingGameSummary(
+		"corr1234", "Friend", "white", "standard", False, True,
+		speed="correspondence", move_number=1, seconds_left=259200, days_per_turn=3,
+	)
+	assert format_ongoing_game_label(correspondence) == (
+		"Friend, Correspondence, white, casual, standard, your turn, move 1, 3 days per move"
+	)
