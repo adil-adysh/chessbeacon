@@ -23,6 +23,11 @@ from ..application.analysis_orchestrator import AnalysisOrchestrator, AnalysisRe
 from ..application.board_workspace import BoardWorkspaceSession
 from ..application.commands import BoardCommand, CommandKind, CommandResult
 from ..application.diagnostics import DiagnosticEvent, DiagnosticKind, DiagnosticSink, record_diagnostic
+from ..application.displayed_position import (
+	DisplayBranch,
+	DisplayPreview,
+	resolve_display_position,
+)
 from ..application.engine_line_viewer import EngineLineViewer, PreviewCursor
 from ..application.exploration_dsl import ExplorationRequest
 from ..application.exploration_origin import resolve_exploration_origin
@@ -779,19 +784,30 @@ class ChessDialog(wx.Dialog):
 		)
 
 	def _derive_display_position(self) -> DisplayPosition:
-		source_id = SourceIdentity(self._mode_source_session_id())
-		engine_preview = self._variation_navigator is not None
-		analysis_branch = self._analysis_branch is not None and self.controller.interaction_mode is InteractionMode.ANALYZE
-		display_kind = display_kind_for(engine_preview=engine_preview, analysis_branch=analysis_branch)
-		if engine_preview:
+		preview = None
+		if self._variation_navigator is not None:
 			variation = self._variation_navigator.selected_variation
-			display_cursor = f"{self._variation_root_position_id}:pv:{variation.rank}:{self._variation_navigator.current_ply}"
-		elif analysis_branch:
-			display_cursor = self._analysis_branch.current_node.position_id
-		else:
-			display_cursor = self.controller.position_id
-		display = PositionRef(source_id, display_cursor, self._display_board.fen)
-		return DisplayPosition(display, self._display_square, self.controller.white_at_bottom, display_kind)
+			preview = DisplayPreview(
+				self._variation_root_position_id or self._variation_navigator.source_position_id,
+				variation.rank,
+				self._variation_navigator.current_ply,
+				self._variation_navigator.board.fen(),
+			)
+		branch = (
+			DisplayBranch(self._analysis_branch.current_node.position_id, self._analysis_branch.current_fen)
+			if self._analysis_branch is not None
+			else None
+		)
+		return resolve_display_position(
+			source_id=SourceIdentity(self._mode_source_session_id()),
+			source_cursor_id=self.controller.position_id,
+			source_fen=self.controller.board.fen,
+			focused_square=self._display_square,
+			white_at_bottom=self.controller.white_at_bottom,
+			mode=self.controller.interaction_mode,
+			preview=preview,
+			branch=branch,
+		)
 
 	def _workspace_snapshot(self, revision: int) -> WorkspaceSnapshot:
 		source_fen, source_cursor = self._mode_source_position()
@@ -1038,9 +1054,16 @@ class ChessDialog(wx.Dialog):
 
 	@property
 	def _display_board(self):
-		if getattr(self, "_variation_navigator", None) is not None:
+		display_kind = display_kind_for(
+			engine_preview=self._variation_navigator is not None,
+			analysis_branch=(
+				getattr(self, "_analysis_branch", None) is not None
+				and self.controller.interaction_mode is InteractionMode.ANALYZE
+			),
+		)
+		if display_kind is DisplayKind.ENGINE_PREVIEW:
 			return type(self.controller.board)(self._variation_navigator.board)
-		if self._analysis_branch is not None and self.controller.interaction_mode is InteractionMode.ANALYZE:
+		if display_kind is DisplayKind.ANALYSIS_BRANCH:
 			return type(self.controller.board)(self._analysis_branch.board)
 		return self.controller.board
 

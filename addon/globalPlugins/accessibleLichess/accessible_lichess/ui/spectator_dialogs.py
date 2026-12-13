@@ -20,6 +20,12 @@ from ..application.analysis_orchestrator import AnalysisOrchestrator, AnalysisRe
 from ..application.board_workspace import BoardWorkspaceSession
 from ..application.clock_models import ClockFreshness, ClockReading, ClockSource, ClockState
 from ..application.commands import BoardCommand, CommandCategory, CommandKind, CommandResult
+from ..application.displayed_position import (
+	DisplayBranch,
+	DisplayOverride,
+	DisplayPreview,
+	resolve_display_position,
+)
 from ..application.engine_line_viewer import EngineLineViewer, PreviewCursor
 from ..application.exploration_dsl import ExplorationRequest
 from ..application.exploration_origin import resolve_exploration_origin
@@ -35,6 +41,7 @@ from ..application.sound_events import (
 )
 from ..application.square_inspection import SquareInspectionRepeat, square_inspection_command
 from ..application.workspace import (
+	DisplayKind,
 	DisplayPosition,
 	PositionReadiness,
 	PositionRef,
@@ -42,7 +49,6 @@ from ..application.workspace import (
 	WorkspaceOperation,
 	WorkspaceSnapshot,
 	WorkspaceSourceBinding,
-	display_kind_for,
 )
 from ..chess_core.board import BoardState, MoveRecord
 from ..chess_core.time_control import parse_pgn_time_control
@@ -1601,43 +1607,52 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 			if self.position_source is not None
 			else self._speech_session_id
 		)
-		engine_preview = self._variation_navigator is not None
-		analysis_branch = (
-			self._analysis_branch is not None
-			and self._analysis_mode_state.mode is InteractionMode.ANALYZE
-		)
-		display_kind = display_kind_for(engine_preview=engine_preview, analysis_branch=analysis_branch)
-		if engine_preview:
+		preview = None
+		if self._variation_navigator is not None:
 			variation = self._variation_navigator.selected_variation
-			display_cursor = f"{self._variation_root_position_id}:pv:{variation.rank}:{self._variation_navigator.current_ply}"
-			fen = BoardState(self._variation_navigator.board).fen
-		elif analysis_branch:
-			display_cursor = self._analysis_branch.current_node.position_id
-			fen = BoardState(self._analysis_branch.board).fen
-		elif self._view_snapshot_override is not None:
-			display_cursor = self._view_snapshot_override.position_id
-			fen = self._view_snapshot_override.fen
+			preview = DisplayPreview(
+				self._variation_root_position_id or self._variation_navigator.source_position_id,
+				variation.rank,
+				self._variation_navigator.current_ply,
+				BoardState(self._variation_navigator.board).fen,
+			)
+		branch = (
+			DisplayBranch(
+				self._analysis_branch.current_node.position_id,
+				BoardState(self._analysis_branch.board).fen,
+			)
+			if self._analysis_branch is not None
+			else None
+		)
+		override = None
+		if self._view_snapshot_override is not None:
+			override = DisplayOverride(
+				self._view_snapshot_override.position_id,
+				self._view_snapshot_override.fen,
+			)
 		elif self.analysis_source.position_id != self.cursor.position_id:
-			display_cursor = self.analysis_source.position_id
-			fen = self.analysis_source.fen
-		else:
-			view = self.cursor.view
-			display_cursor = view.position_id
-			fen = view.fen
-		return DisplayPosition(
-			PositionRef(source_id, display_cursor, fen),
-			self._focused_square,
-			self._white_at_bottom,
-			display_kind,
+			override = DisplayOverride(self.analysis_source.position_id, self.analysis_source.fen)
+		view = self.cursor.view
+		return resolve_display_position(
+			source_id=source_id,
+			source_cursor_id=view.position_id,
+			source_fen=view.fen,
+			focused_square=self._focused_square,
+			white_at_bottom=self._white_at_bottom,
+			mode=self._analysis_mode_state.mode,
+			preview=preview,
+			branch=branch,
+			override=override,
 		)
 
 	def _derive_display_board(self) -> BoardState:
 		"""Keep the move stack when the displayed subject has one, so last-move speech matches."""
-		if getattr(self, "_variation_navigator", None) is not None:
+		display = self._derive_display_position()
+		if display.kind is DisplayKind.ENGINE_PREVIEW:
 			return BoardState(self._variation_navigator.board)
-		if self._analysis_branch is not None and self._analysis_mode_state.mode is InteractionMode.ANALYZE:
+		if display.kind is DisplayKind.ANALYSIS_BRANCH:
 			return BoardState(self._analysis_branch.board)
-		return BoardState(self._derive_display_position().position.fen)
+		return BoardState(display.position.fen)
 
 	def _display_last_move(self):
 		"""The move before the displayed position, from that position's own subject."""
