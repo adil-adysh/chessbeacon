@@ -49,6 +49,28 @@ offline ChessBeacon board focused. Through the NVDA bridge:
 - The original focus was restored to `D6, black pawn` afterwards.
 - `health_snapshot` reported `error_count: 0`; no visible add-on error occurred.
 
+### Live Arena spectator
+
+From the main menu, **Watch an Arena game** discovered real tournaments and
+loaded 59 in-progress games from the `≤2000 SuperBlitz Arena`. Selecting
+`dev_5005 versus BeginnerChess1200` and activating **Watch selected game** opened
+`Watch Lichess Game` with:
+
+- `Spectator connection: connected and synchronized`
+- `10. White queen from d3 to e2.`
+- `Validated stream move history is available through the latest confirmed position.`
+
+Escape closed the viewer and then Watch Live. This exercises the real Lichess
+spectator stream and source binding, not a mock.
+
+One recovery gap surfaced in the installed build: after Watch Live closed, using
+the menu's **Return to previous activity** could leave the add-on with no visible
+window (the menu was hidden and the transient activity had no workspace page).
+Pressing `NVDA+Alt+C` recovered and **Continue a game** restored the offline board
+with the unchanged position and focus on `D6, black pawn`. HEAD now makes the
+coordinator recover to the menu when a restored activity has no workspace page,
+with a regression test in `test_ui_navigation.py`.
+
 ### Important limitation
 
 The installed add-on was built at 17:20:59 and contains `workspace_lifecycle.py`
@@ -61,13 +83,17 @@ this pass. The packaged HEAD artifact was instead import-checked as above.
 
 ## Still unverified
 
-- HEAD installed in NVDA and exercised after a restart.
-- Live Arena spectator and official-broadcast loading before the first position
-  against real Lichess streams.
+- HEAD installed in NVDA and exercised after a restart (including the navigation
+  fallback above and the registry-driven workspace selection).
+- Official-broadcast loading before the first position against the real round
+  stream (Arena spectator was verified live; the broadcast browser was not).
 - Authenticated online gameplay, fair-play gating and account activity changes.
-- Engine analysis started from the UI (the service-level real engine path passed).
+- Engine analysis started from the UI (the service-level real engine path passed;
+  a spectator `V` request produced no visible result within the observation
+  window, so it is not claimed as verified).
 - Add-on unload/reload and NVDA shutdown with the HEAD build.
 - Rapid activity transitions with real network work in flight.
 
-These require an installed HEAD build and live Lichess account/network; none can
-be proven by the unit suite or package import check.
+These require an installed HEAD build and, for the remaining live paths, a live
+Lichess account/network; none can be proven by the unit suite or package import
+check.

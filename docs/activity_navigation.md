@@ -57,6 +57,13 @@ same cached workspace.
    destruction and drops all slots so late callbacks cannot present a workspace
    whose window is being removed.
 
+`ApplicationCoordinator.return_to_previous_activity()` and `back()` can restore a
+transient activity (Watch Live, broadcasts, help, engines) that remains on the
+history after its modal closed. Presenting it must not hide the menu and then
+fail: if the activity has no workspace page, the coordinator hides the workspace,
+clears the navigation history and re-shows the menu. This prevents the window-less
+state that otherwise forces the user to press `NVDA+Alt+C` to recover.
+
 Help-window parent selection and the modal-dialog search read the registry
 instead of choosing among three pointers, so context help always belongs to the
 workspace the navigation model actually restored.
@@ -68,3 +75,5 @@ workspace the navigation model actually restored.
 - `tests/unit/test_workspace_navigation_recovery.py` covers failed-workspace
   retirement, unrelated-refresh preservation, closed-workspace replacement and
   the Offline/Settings/Online/Review slot mapping.
+- `tests/unit/test_ui_navigation.py` covers transient-activity restoration
+  recovering to the menu instead of leaving no visible window.

@@ -455,3 +455,37 @@ def test_context_help_report_builds_line_navigable_document_for_every_activity()
 	assert "Retry broadcast" in watcher_with_id.contents
 	watcher_no_id = broadcast_watcher_help_report()
 	assert watcher_no_id.title == "ChessBeacon Help — Official broadcast game"
+
+class FailingWorkspace(FakeWorkspace):
+	def __init__(self, failing: Activity) -> None:
+		super().__init__()
+		self.failing = failing
+
+	def show_activity(self, activity: Activity) -> None:
+		if activity is self.failing:
+			raise ValueError(f"activity {activity.value} has no workspace page")
+		super().show_activity(activity)
+
+
+@pytest.mark.parametrize("restore", ["menu", "back"])
+def test_restoring_an_activity_without_a_workspace_recovers_to_the_menu(restore: str) -> None:
+	navigation = NavigationModel()
+	menu = FakeMenu()
+	workspace = FailingWorkspace(Activity.WATCH_LIVE)
+	coordinator = ApplicationCoordinator(navigation, menu, workspace)
+	navigation.open(Activity.WATCH_LIVE)
+	coordinator.show_menu()
+	menu_focus_before = menu.focus_count
+
+	activity = (
+		coordinator.return_to_previous_activity()
+		if restore == "menu"
+		else coordinator.back()
+	)
+
+	assert activity is Activity.MAIN_MENU
+	assert navigation.current_activity is Activity.MAIN_MENU
+	assert menu.visible
+	assert menu.focus_count > menu_focus_before
+	assert workspace.visible is False
+	assert workspace.activity is None

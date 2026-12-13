@@ -3,12 +3,15 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from enum import Enum
+from logging import getLogger
 from typing import Protocol
 
 from ..application.lichess_platform import AccountStateSnapshot
 from ..application.text_document import ReadOnlyTextDocument
 from ..presentation.account_status import format_account_summary_label
 from ..presentation.command_help import build_context_help_report
+
+log = getLogger(__name__)
 
 
 class Activity(str, Enum):
@@ -548,27 +551,45 @@ class ApplicationCoordinator:
 			return self.return_to_previous_activity()
 		activity = self.navigation.back()
 		if activity is Activity.MAIN_MENU or self.workspace is None:
-			if self.workspace is not None:
-				self.workspace.hide()
-			self.menu.show()
-			self.menu.focus()
-		else:
-			self.menu.hide()
-			self.workspace.show_activity(activity)
-			self.workspace.show()
-			self.workspace.focus()
+			self._return_to_menu()
+		elif not self._present_workspace(activity):
+			activity = self.navigation.current_activity
 		return activity
 
 	def return_to_previous_activity(self) -> Activity:
 		activity = self.navigation.return_to_previous_activity()
 		if activity is Activity.MAIN_MENU or self.workspace is None:
-			if self.workspace is not None:
-				self.workspace.hide()
-			self.menu.show()
-			self.menu.focus()
-		else:
+			self._return_to_menu()
+		elif not self._present_workspace(activity):
+			activity = self.navigation.current_activity
+		return activity
+
+	def _present_workspace(self, activity: Activity) -> bool:
+		"""Present a restored activity, falling back to the menu if it has no workspace surface.
+
+		A transient activity (Watch Live, broadcasts, help, engines) can remain on
+		the navigation history after its modal has closed. Presenting it must not
+		hide the menu without showing anything, which left the add-on with no
+		visible window; recover to the menu instead.
+		"""
+		try:
 			self.menu.hide()
 			self.workspace.show_activity(activity)
 			self.workspace.show()
 			self.workspace.focus()
-		return activity
+		except (ValueError, RuntimeError):
+			log.exception("Could not restore activity %s; returning to the menu", activity.value)
+			try:
+				self.workspace.hide()
+			finally:
+				self.navigation.close_current_dialog()
+				self.menu.show()
+				self.menu.focus()
+			return False
+		return True
+
+	def _return_to_menu(self) -> None:
+		if self.workspace is not None:
+			self.workspace.hide()
+		self.menu.show()
+		self.menu.focus()
