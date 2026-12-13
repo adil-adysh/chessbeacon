@@ -326,6 +326,10 @@ class FriendsDialog(wx.Dialog):
 		pending = state.pending_relationship is not None
 		self.profile_challenge_button.Enable(not pending)
 		self.profile_follow_button.Enable(not pending)
+		# The action row changes visibility from the loading render to the
+		# loaded render without changing the panel's own visibility, so always
+		# re-lay out the panel while the profile is shown.
+		self._panel.Layout()
 
 	def _render_search(self, state: FriendsState) -> None:
 		profile_open = (
