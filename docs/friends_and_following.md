@@ -88,3 +88,12 @@ the game is no longer available instead of showing a loading board forever.
 - Lichess has no documented API for private messages or the notification inbox.
 
 See [lichess_feature_parity.md](lichess_feature_parity.md) for the full matrix.
+
+## Profile actions
+
+A loaded profile shows its own action row: **Challenge…** closes Friends and
+opens Play Online with the direct challenge editor prefilled, **Follow** or
+**Unfollow** changes the relationship through the social repository, and
+**Close profile** returns to the list with the same selection. These actions
+stay disabled while a relationship change is pending, so a double press cannot
+send two mutations.
