@@ -155,11 +155,23 @@ class FriendsDialog(wx.Dialog):
 		self.profile_text.SetName("Player profile details")
 		self.profile_text.Hide()
 		layout.Add(self.profile_text, 1, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 10)
+		profile_actions = wx.BoxSizer(wx.HORIZONTAL)
+		self.profile_challenge_button = wx.Button(panel, label="Challenge…")
+		self.profile_challenge_button.SetName("Challenge this player")
+		self.profile_challenge_button.Bind(wx.EVT_BUTTON, lambda _event: self._challenge_profile())
+		self.profile_challenge_button.Hide()
+		profile_actions.Add(self.profile_challenge_button, 0, wx.RIGHT, 6)
+		self.profile_follow_button = wx.Button(panel, label="Follow")
+		self.profile_follow_button.SetName("Follow or unfollow this player")
+		self.profile_follow_button.Bind(wx.EVT_BUTTON, lambda _event: self._toggle_profile_follow())
+		self.profile_follow_button.Hide()
+		profile_actions.Add(self.profile_follow_button, 0, wx.RIGHT, 6)
 		self.close_profile_button = wx.Button(panel, label="Close profile")
 		self.close_profile_button.SetName("Close the player profile and return to the friends list")
 		self.close_profile_button.Bind(wx.EVT_BUTTON, lambda _event: self._close_profile())
 		self.close_profile_button.Hide()
-		layout.Add(self.close_profile_button, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.ALIGN_RIGHT, 10)
+		profile_actions.Add(self.close_profile_button)
+		layout.Add(profile_actions, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.ALIGN_RIGHT, 10)
 
 		# Player search
 		search_heading = wx.StaticText(panel, label="Find a player")
@@ -283,6 +295,9 @@ class FriendsDialog(wx.Dialog):
 		self.profile_text.Show(visible)
 		self.close_profile_button.Show(visible)
 		self.profile_label.Show(visible)
+		loaded = state.profile is not None
+		self.profile_challenge_button.Show(visible and loaded)
+		self.profile_follow_button.Show(visible and loaded)
 		if visible != was_visible:
 			self.Layout()
 			if visible:
@@ -302,6 +317,14 @@ class FriendsDialog(wx.Dialog):
 		following = state.profile.id in {player.id for player in state.data.players}
 		self.profile_label.SetLabel(format_profile_summary(state.profile, following=following))
 		self.profile_text.SetValue(format_profile_details(state.profile, following=following))
+		self.profile_follow_button.SetLabel("Unfollow" if following else "Follow")
+		self.profile_follow_button.SetName(
+			f"Unfollow {state.profile.username}" if following else f"Follow {state.profile.username}"
+		)
+		self.profile_challenge_button.SetName(f"Challenge {state.profile.username}")
+		pending = state.pending_relationship is not None
+		self.profile_challenge_button.Enable(not pending)
+		self.profile_follow_button.Enable(not pending)
 
 	def _render_search(self, state: FriendsState) -> None:
 		profile_open = (
@@ -416,6 +439,23 @@ class FriendsDialog(wx.Dialog):
 			return
 		self.chosen_action = ("challenge", player.username)
 		self.EndModal(wx.ID_OK)
+
+	def _challenge_profile(self) -> None:
+		profile = self._controller.state().profile
+		if profile is None:
+			return
+		self.chosen_action = ("challenge", profile.username)
+		self.EndModal(wx.ID_OK)
+
+	def _toggle_profile_follow(self) -> None:
+		state = self._controller.state()
+		profile = state.profile
+		if profile is None:
+			return
+		if profile.id in {player.id for player in state.data.players}:
+			self._controller.unfollow(profile.username)
+		else:
+			self._controller.follow(profile.username)
 
 	def _watch_selected(self) -> None:
 		player = self._controller.state().selected
