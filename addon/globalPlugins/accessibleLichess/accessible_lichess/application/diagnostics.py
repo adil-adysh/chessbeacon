@@ -13,6 +13,7 @@ class DiagnosticKind(str, Enum):
 	COMMAND_COMPLETED = "command_completed"
 	SOURCE_CHANGED = "source_changed"
 	WORKSPACE_CLOSED = "workspace_closed"
+	WORKSPACE_LIFECYCLE = "workspace_lifecycle"
 	POLICY_DENIED = "policy_denied"
 	ANALYSIS_JOB_STARTED = "analysis_job_started"
 	ANALYSIS_JOB_COMPLETED = "analysis_job_completed"

@@ -22,7 +22,7 @@ from ..application.analysis_modes import AnalysisModeCoordinator, ViewSnapshot
 from ..application.analysis_orchestrator import AnalysisOrchestrator, AnalysisResultDisposition
 from ..application.board_workspace import BoardWorkspaceSession
 from ..application.commands import BoardCommand, CommandKind, CommandResult
-from ..application.diagnostics import DiagnosticSink
+from ..application.diagnostics import DiagnosticEvent, DiagnosticKind, DiagnosticSink, record_diagnostic
 from ..application.engine_line_viewer import EngineLineViewer, PreviewCursor
 from ..application.exploration_dsl import ExplorationRequest
 from ..application.exploration_origin import resolve_exploration_origin
@@ -68,6 +68,12 @@ from ..application.workspace import (
 	WorkspaceSnapshot,
 	WorkspaceSourceBinding,
 	display_kind_for,
+)
+from ..application.workspace_lifecycle import (
+	WorkspaceLifecycle,
+	WorkspaceLifecycleSnapshot,
+	WorkspacePhase,
+	WorkspaceTransitionError,
 )
 from ..chess_core.board import BoardState, resolve_move_notation
 from ..chess_core.move_line import describe_uci_line
@@ -441,6 +447,11 @@ class ChessDialog(wx.Dialog):
 		self._focus_policy = FocusPolicy()
 		self._speech = speech or SpeechCoordinator()
 		self._speech_session_id = f"workspace-{uuid4().hex}"
+		self._workspace_lifecycle = WorkspaceLifecycle(
+			self._speech_session_id,
+			on_phase_changed=self._on_workspace_phase_changed,
+		)
+		self._auto_analysis_requested = False
 		self._operations = OperationCoordinator(self._speech_session_id)
 		self._position_source: OfflineGamePositionSource | OnlineGamePositionSource | PGNReviewPositionSource | None = (
 			OfflineGamePositionSource(
@@ -1065,18 +1076,105 @@ class ChessDialog(wx.Dialog):
 	def focus_selected_square(self) -> None:
 		self.view.focus_square(self._display_square)
 
+	@property
+	def workspace_phase(self) -> WorkspacePhase:
+		"""Expose the lifecycle phase for navigation and regression tests."""
+		return self._workspace_lifecycle.phase
+
+	@property
+	def workspace_is_reusable(self) -> bool:
+		return self._workspace_lifecycle.reusable
+
+	def _on_workspace_phase_changed(self, snapshot: WorkspaceLifecycleSnapshot) -> None:
+		record_diagnostic(
+			self._diagnostic_sink,
+			DiagnosticEvent(
+				DiagnosticKind.WORKSPACE_LIFECYCLE,
+				operation="workspace_phase",
+				outcome=snapshot.phase.value,
+				reason_code=snapshot.failure_reason,
+			),
+		)
+
+	def _prepare_workspace_activation(self) -> bool:
+		"""Advance CREATED/FAILED to STARTING, then STARTING/SUSPENDED to ACTIVE."""
+		lifecycle = self._workspace_lifecycle
+		if not lifecycle.reusable:
+			return False
+		try:
+			if lifecycle.phase in {WorkspacePhase.CREATED, WorkspacePhase.FAILED}:
+				lifecycle.start()
+			lifecycle.activate()
+		except WorkspaceTransitionError:
+			log.exception("Could not prepare ChessBeacon workspace activation")
+			return False
+		return True
+
 	def show(self, *, focus_after_show: bool = True) -> None:
-		self.Show()
-		self.Raise()
-		self._speech.set_foreground_session(self._speech_session_id)
+		if not self._prepare_workspace_activation():
+			return
+		try:
+			self.Show()
+			self.Raise()
+			self._speech.set_foreground_session(self._speech_session_id)
+			self._reconcile_activation()
+		except Exception:
+			self._workspace_lifecycle.fail("activationFailed")
+			raise
 		# wx may restore notebook focus after Show; reapply the activity's intended focus afterward.
 		if focus_after_show:
 			wx.CallAfter(self.focus)
+
+	def _reconcile_activation(self) -> None:
+		"""Revalidate and re-render the workspace whenever it becomes foreground.
+
+		Each step is independently guarded: a stale control refresh cannot prevent
+		the board from rendering or the user from receiving focus.
+		"""
+		if self._engine_shutdown:
+			return
+
+		def attempt(description: str, step) -> None:
+			try:
+				step()
+			except Exception:
+				log.exception("Workspace could not %s during activation", description)
+
+		attempt("refresh engine preferences", self._refresh_engine_controls_from_store)
+		attempt("reconcile engine configuration", self._apply_engine_configuration_change)
+		attempt("revalidate permissions", self._cancel_policy_bound_searches)
+		attempt("reconcile analysis requests", self._resume_activation_analysis)
+		attempt("render the current position", self._render_all)
+
+	def _resume_activation_analysis(self) -> None:
+		"""Restart eligible analysis that expired while another activity owned it."""
+		if self._engine_shutdown:
+			return
+		if (
+			self._auto_analysis_requested
+			and not self.engine_controller.auto_analysis_enabled
+			and self.controller.interaction_mode is not InteractionMode.PLAY
+		):
+			self._start_engine_analysis()
+			return
+		if (
+			self.analysis_orchestrator.branch_analysis_auto_enabled
+			and self.controller.interaction_mode is InteractionMode.ANALYZE
+			and self.analysis_orchestrator.active_ticket is None
+			and self._can_analyze_mode()
+		):
+			accepted = self._analyze_branch_position(
+				"evaluation", request_origin=AnalysisRequestOrigin.AUTOMATIC
+			)
+			if not accepted:
+				self.analysis_orchestrator.set_branch_analysis_auto_enabled(False)
+				self._update_engine_analysis_controls()
 
 	def hide(self) -> None:
 		self._cancel_public_seek(announce=False)
 		self._remember_current_focus()
 		self.Hide()
+		self._workspace_lifecycle.suspend()
 		if self._speech.foreground_session == self._speech_session_id:
 			self._speech.set_foreground_session(None)
 
@@ -2278,6 +2376,7 @@ class ChessDialog(wx.Dialog):
 		return self.workspace_session.submit_real_move(uci)
 
 	def _stop_workspace_analysis(self) -> bool:
+		self._auto_analysis_requested = False
 		was_auto_running = self.analysis_orchestrator.branch_analysis_auto_enabled
 		self.analysis_orchestrator.set_branch_analysis_auto_enabled(False)
 		exploration_stopped = self.engine_exploration.cancel()
@@ -2573,6 +2672,7 @@ class ChessDialog(wx.Dialog):
 			self.engine_exploration.cancel(reason=AnalysisCancellationReason.AUTHORIZATION_REVOKED)
 			self._stop_branch_analysis(AnalysisCancellationReason.AUTHORIZATION_REVOKED)
 		if not engine_allowed:
+			self._auto_analysis_requested = False
 			self._analysis_result = None
 			self.engine_results.Clear()
 			if self._variation_navigator is not None:
@@ -7036,6 +7136,7 @@ class ChessDialog(wx.Dialog):
 				progressive=True,
 				callback=lambda result: wx.CallAfter(self._on_engine_result, result),
 			)
+			self._auto_analysis_requested = True
 			self.engine_status.SetLabel("Automatic analysis enabled")
 			self._update_engine_analysis_controls()
 		except PolicyError as error:
@@ -7048,6 +7149,7 @@ class ChessDialog(wx.Dialog):
 		self, _event: wx.CommandEvent | None, *, exploration_stopped: bool = False,
 	) -> None:
 		self._clear_explicit_query()
+		self._auto_analysis_requested = False
 		stopped = self.engine_controller.stop_analysis() or exploration_stopped
 		self.analysis_orchestrator.set_pending_engine_action(None)
 		self.engine_status.SetLabel("Stopping analysis" if stopped else "No analysis is running")
@@ -7886,6 +7988,13 @@ class ChessDialog(wx.Dialog):
 		if self._engine_shutdown:
 			return
 		self._engine_shutdown = True
+		self._auto_analysis_requested = False
+		lifecycle_state = getattr(self, "_workspace_lifecycle", None)
+		try:
+			if lifecycle_state is not None:
+				lifecycle_state.begin_close()
+		except WorkspaceTransitionError:
+			log.exception("Could not begin workspace retirement")
 
 		def attempt(description: str, step) -> None:
 			# Closing must attempt every owned release: one failing cleanup step
@@ -7947,6 +8056,10 @@ class ChessDialog(wx.Dialog):
 		attempt("close its displayed analysis source", self._displayed_analysis_source.close)
 		attempt("shut down its engine process", shutdown_engine_process)
 		attempt("close its online connections", self._shutdown_online)
+		attempt(
+			"finish its lifecycle",
+			lambda: lifecycle_state.close() if lifecycle_state is not None else None,
+		)
 
 	def _unsubscribe_engine_settings_subscription(self) -> None:
 		if getattr(self, "_unsubscribe_engine_settings", None) is not None:

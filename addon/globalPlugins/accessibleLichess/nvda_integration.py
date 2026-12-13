@@ -26,6 +26,7 @@ from .accessible_lichess.application.my_games import MyGamesController
 from .accessible_lichess.application.operations import OperationCoordinator
 from .accessible_lichess.application.position_sources import PGNReviewPositionSource
 from .accessible_lichess.application.sound_coordinator import SoundCoordinator
+from .accessible_lichess.application.workspace_lifecycle import WorkspacePhase
 from .accessible_lichess.chess_core.pgn import PGNReview
 from .accessible_lichess.controller.controller import ChessController
 from .accessible_lichess.engine.catalogue import EngineCatalogue
@@ -961,6 +962,11 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			review_only = activity is Activity.REVIEW_ANALYZE
 			offline_only = activity in {Activity.OFFLINE, Activity.SETTINGS}
 			workspace = self._offline_dialog if offline_only else self._review_dialog if review_only else self._dialog
+			if workspace is not None and not getattr(workspace, "workspace_is_reusable", True):
+				# A cached workspace that already retired cannot be presented again;
+				# destroy it and let the cache clear so this attempt builds a fresh one.
+				self._discard_failed_workspace(workspace)
+				workspace = None
 			if workspace is None:
 				workspace = ChessDialog(
 					gui.mainFrame,
@@ -999,7 +1005,11 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			self._coordinator.open_activity(activity, setup_new_game=setup_new_game)
 		except Exception:
 			log.exception(f"Could not open ChessBeacon activity {activity.value}")
-			if created_workspace:
+			# A workspace whose activation failed part-way cannot be reused, and a
+			# newly created one must not be cached half-initialized. A cached
+			# workspace that merely failed a non-lifecycle refresh (for example an
+			# online list reload) keeps its live session for the next attempt.
+			if created_workspace or getattr(workspace, "workspace_phase", None) is WorkspacePhase.FAILED:
 				self._discard_failed_workspace(workspace)
 			self._navigation.close_current_dialog()
 			self._show_main_menu()
