@@ -54,6 +54,9 @@ class OnlineGameSnapshot:
 	white_seconds: float | None = None
 	black_seconds: float | None = None
 	increment_seconds: float = 0.0
+	takeback_offered_by: str | None = None
+	opponent_gone: bool = False
+	opponent_gone_claim_seconds: int | None = None
 
 
 def new_move_request_id() -> str:

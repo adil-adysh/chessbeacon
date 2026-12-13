@@ -4112,16 +4112,23 @@ class ChessDialog(wx.Dialog):
 		self.play_another_game_button = wx.Button(games_box, label="Return to Play Online")
 		self.play_another_game_button.SetName("Return to the online lobby after a completed game")
 		self.play_another_game_button.Bind(wx.EVT_BUTTON, lambda _event: self._return_to_online_lobby_after_game())
+		self.open_game_page_button = wx.Button(games_box, label="Open on Lichess")
+		self.open_game_page_button.SetName(
+			"Open the finished game on Lichess for a rematch or the official page"
+		)
+		self.open_game_page_button.Bind(wx.EVT_BUTTON, lambda _event: self._open_finished_game_page())
 		self.retry_final_sync_button = wx.Button(games_box, label="Retry game connection or sync")
 		self.retry_final_sync_button.SetName("Reconnect to synchronize the finished online game")
 		self.retry_final_sync_button.Bind(wx.EVT_BUTTON, lambda _event: self._retry_final_game_sync())
 		result_actions.Add(self.review_finished_game_button, 0, wx.RIGHT, 5)
 		result_actions.Add(self.save_finished_game_button, 0, wx.RIGHT, 5)
+		result_actions.Add(self.open_game_page_button, 0, wx.RIGHT, 5)
 		result_actions.Add(self.play_another_game_button, 0)
 		games_section.Add(result_actions, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 5)
 		games_section.Add(self.retry_final_sync_button, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 5)
 		self.review_finished_game_button.Hide()
 		self.save_finished_game_button.Hide()
+		self.open_game_page_button.Hide()
 		self.play_another_game_button.Hide()
 		self.retry_final_sync_button.Hide()
 		self.online_clock = wx.StaticText(games_box, label="Clock: unavailable")
@@ -4169,6 +4176,29 @@ class ChessDialog(wx.Dialog):
 			elif label == "Resign…":
 				self.resign_online_button = button
 		games_section.Add(action_row, 0, wx.ALL, 5)
+		extra_action_row = wx.BoxSizer(wx.HORIZONTAL)
+		self.request_takeback_button = wx.Button(games_box, label="Request takeback")
+		self.request_takeback_button.SetName("Propose a takeback in the online game")
+		self.request_takeback_button.Bind(wx.EVT_BUTTON, lambda _event: self._request_takeback())
+		self.accept_takeback_button = wx.Button(games_box, label="Accept takeback")
+		self.accept_takeback_button.SetName("Accept the opponent takeback offer")
+		self.accept_takeback_button.Bind(wx.EVT_BUTTON, lambda _event: self._accept_takeback())
+		self.decline_takeback_button = wx.Button(games_box, label="Decline takeback")
+		self.decline_takeback_button.SetName("Decline the opponent takeback offer")
+		self.decline_takeback_button.Bind(wx.EVT_BUTTON, lambda _event: self._decline_takeback())
+		self.claim_victory_button = wx.Button(games_box, label="Claim victory")
+		self.claim_victory_button.SetName("Claim victory because the opponent left")
+		self.claim_victory_button.Bind(wx.EVT_BUTTON, lambda _event: self._claim_victory())
+		self.claim_draw_button = wx.Button(games_box, label="Claim draw")
+		self.claim_draw_button.SetName("Claim a draw because the opponent left")
+		self.claim_draw_button.Bind(wx.EVT_BUTTON, lambda _event: self._claim_draw())
+		for button in (
+			self.request_takeback_button, self.accept_takeback_button, self.decline_takeback_button,
+			self.claim_victory_button, self.claim_draw_button,
+		):
+			button.Hide()
+			extra_action_row.Add(button, 0, wx.RIGHT, 5)
+		games_section.Add(extra_action_row, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 5)
 		preset_row = wx.FlexGridSizer(rows=0, cols=2, vgap=4, hgap=8)
 		preset_label = wx.StaticText(games_box, label="Quick pairing")
 		self.seek_preset = wx.Choice(
@@ -5823,14 +5853,15 @@ class ChessDialog(wx.Dialog):
 
 	def _update_online_game_controls(self) -> None:
 		snapshot = self._game_session.snapshot if self._game_session is not None else None
+		actions_allowed = (
+			self._game_session is not None
+			and self._game_session.state is OnlineSessionState.PLAYING
+		)
 		controls = project_online_game_controls(
 			snapshot,
 			connected=self._online_account is not None,
 			busy=self._online_action_lock.locked(),
-			actions_allowed=(
-				self._game_session is not None
-				and self._game_session.state is OnlineSessionState.PLAYING
-			),
+			actions_allowed=actions_allowed,
 		)
 		changed = False
 		reading = self._game_session.clock.current_reading() if self._game_session is not None else None
@@ -5846,6 +5877,27 @@ class ChessDialog(wx.Dialog):
 			(self.accept_draw_button, controls.accept_draw_visible, controls.accept_draw_enabled),
 			(self.decline_draw_button, controls.decline_draw_visible, controls.decline_draw_enabled),
 			(self.resign_online_button, controls.resign_visible, controls.resign_enabled),
+		):
+			changed = self._set_control_visibility(button, visible, self.ongoing_games) or changed
+			button.Enable(enabled)
+		opponent_color = (
+			("black" if snapshot.player_color == "white" else "white")
+			if snapshot is not None else None
+		)
+		opponent_takeback = snapshot is not None and snapshot.takeback_offered_by == opponent_color
+		takeback_visible = (
+			actions_allowed
+			and snapshot is not None
+			and bool(snapshot.moves)
+			and snapshot.takeback_offered_by is None
+		)
+		claim_visible = actions_allowed and snapshot is not None and snapshot.opponent_gone
+		for button, visible, enabled in (
+			(self.request_takeback_button, takeback_visible, not self._online_action_lock.locked()),
+			(self.accept_takeback_button, opponent_takeback, True),
+			(self.decline_takeback_button, opponent_takeback, True),
+			(self.claim_victory_button, claim_visible, True),
+			(self.claim_draw_button, claim_visible, True),
 		):
 			changed = self._set_control_visibility(button, visible, self.ongoing_games) or changed
 			button.Enable(enabled)
@@ -6288,6 +6340,19 @@ class ChessDialog(wx.Dialog):
 			self._operations.complete(ticket)
 			self._announce_online_action(f"PGN saved to {path}.")
 		self._update_online_activity_surfaces()
+
+	def _open_finished_game_page(self) -> None:
+		"""The Board API has no rematch; open the official game page instead."""
+		game_id = self._current_game_id
+		if game_id is None and self._game_session is not None and self._game_session.snapshot is not None:
+			game_id = self._game_session.snapshot.game_id
+		if game_id is None:
+			self._announce("There is no finished online game to open.")
+			return
+		webbrowser.open(f"https://lichess.org/{game_id}")
+		self._announce(
+			"Opening the finished game on Lichess. Use the website to request a rematch."
+		)
 
 	def _return_to_online_lobby_after_game(self) -> None:
 		if not isinstance(self._position_source, OnlineGamePositionSource):
@@ -6780,6 +6845,36 @@ class ChessDialog(wx.Dialog):
 			self._announce("There is no active online game.")
 			return
 		self._run_online_action(self._game_session.decline_draw, "Draw offer declined.")
+
+	def _request_takeback(self) -> None:
+		if self._game_session is None:
+			self._announce("There is no active online game.")
+			return
+		self._run_online_action(self._game_session.request_takeback, "Takeback proposed.")
+
+	def _accept_takeback(self) -> None:
+		if self._game_session is None:
+			self._announce("There is no active online game.")
+			return
+		self._run_online_action(self._game_session.accept_takeback, "Takeback accepted.")
+
+	def _decline_takeback(self) -> None:
+		if self._game_session is None:
+			self._announce("There is no active online game.")
+			return
+		self._run_online_action(self._game_session.decline_takeback, "Takeback declined.")
+
+	def _claim_victory(self) -> None:
+		if self._game_session is None:
+			self._announce("There is no active online game.")
+			return
+		self._run_online_action(self._game_session.claim_victory, "Victory claimed.")
+
+	def _claim_draw(self) -> None:
+		if self._game_session is None:
+			self._announce("There is no active online game.")
+			return
+		self._run_online_action(self._game_session.claim_draw, "Draw claimed.")
 
 	def _resign_online_game(self) -> None:
 		session = self._game_session

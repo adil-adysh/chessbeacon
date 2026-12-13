@@ -738,3 +738,50 @@ def test_online_real_move_is_allowed_while_account_has_competitive_activity():
 
 	assert pending.uci == "e2e4"
 	assert api.calls == ["/api/board/game/game-1/move/e2e4"]
+
+def test_takeback_offers_accept_decline_and_claims_use_documented_paths() -> None:
+	api = FakeAPI()
+	session = OnlineGameSession(api, "me")
+	session.apply_event(game_full())
+	session.apply_event({
+		"type": "gameState", "moves": "", "status": "started",
+		"wtime": 300000, "btime": 300000, "btakeback": True,
+	})
+	assert session.snapshot.takeback_offered_by == "black"
+	with pytest.raises(ValueError, match="accept or decline"):
+		session.request_takeback()
+	session.accept_takeback()
+	assert api.calls[-1] == "/api/board/game/game-1/takeback/yes"
+
+	declining_api = FakeAPI()
+	declining = OnlineGameSession(declining_api, "me")
+	declining.apply_event(game_full())
+	declining.apply_event({
+		"type": "gameState", "moves": "", "status": "started",
+		"wtime": 300000, "btime": 300000, "btakeback": True,
+	})
+	declining.decline_takeback()
+	assert declining_api.calls[-1] == "/api/board/game/game-1/takeback/no"
+
+	requesting_api = FakeAPI()
+	requesting = OnlineGameSession(requesting_api, "me")
+	requesting.apply_event(game_full())
+	requesting.request_takeback()
+	assert requesting_api.calls[-1] == "/api/board/game/game-1/takeback/yes"
+
+
+def test_opponent_gone_enables_claim_actions_only_after_the_event() -> None:
+	api = FakeAPI()
+	session = OnlineGameSession(api, "me")
+	session.apply_event(game_full())
+	with pytest.raises(ValueError, match="opponent gone"):
+		session.claim_victory()
+	session.apply_event({"type": "opponentGone", "gone": True, "claimWinInSeconds": 10})
+	assert session.snapshot.opponent_gone is True
+	assert session.snapshot.opponent_gone_claim_seconds == 10
+	session.claim_victory()
+	session.claim_draw()
+	assert api.calls[-2:] == [
+		"/api/board/game/game-1/claim-victory",
+		"/api/board/game/game-1/claim-draw",
+	]
