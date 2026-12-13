@@ -185,6 +185,8 @@ An open online game session remains protected by account-wide fair-play policy u
 
 `presentation.online_activity` joins immutable account, game, source, and matchmaking facts into the Play Online surface projection. It keeps account connection separate from game lifecycle, carries selected/current game identity and pending actions, and derives board inspection, move-selection, result, and retry visibility. `presentation.online_controls` projects challenge, matchmaking, draw, and resignation affordances; wx handlers revalidate eligibility at execution time. `ui.workspace_dialog` consumes those projections on the UI thread and preserves focus when sections leave the active activity.
 
+The validation record for the workspace-lifecycle refactoring — automated suites, package import checks, real Stockfish exercise and the live NVDA observation (including the installed-build limitation) — is [refactoring validation](refactoring_validation.md).
+
 ## Activity registry and workspace identity
 
 `application.activity_registry.ActivityRegistry` is the one authority for which workspace instance belongs to each activity. Activities map to three slots (`main`, `offline`, `review`); several activities may share a slot, creation is lazy, and `resolve` never substitutes a workspace from a different slot. The registry is generic over the workspace type and activity key, so the application layer does not import wxPython, NVDA or the UI `Activity` enum; the composition root supplies one factory per slot and a disposer. `retire` disposes and forgets a workspace even when its disposer fails, `drop` forgets one whose owner already destroyed it, and `slot_of` identifies the exact instance.
