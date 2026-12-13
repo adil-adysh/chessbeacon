@@ -125,6 +125,87 @@ def _with_fake_ui(monkeypatch):
 	return workspace_dialog, spectator_dialogs
 
 
+def _review_view_dialog(monkeypatch):
+	monkeypatch.setitem(sys.modules, "config", SimpleNamespace(conf={}))
+	from tests.unit.test_board_workspace import _workspace
+
+	workspace, source, mode, *_ = _workspace()
+	from globalPlugins.accessibleLichess.accessible_lichess.application.interaction_mode import (
+		InteractionMode,
+	)
+	from globalPlugins.accessibleLichess.accessible_lichess.controller.controller import AppMode
+	from globalPlugins.accessibleLichess.accessible_lichess.ui import workspace_dialog
+
+	dialog = workspace_dialog.ChessDialog.__new__(workspace_dialog.ChessDialog)
+	dialog.controller = ChessController()
+	dialog.controller._mode = AppMode.PGN_REVIEW
+	dialog.controller._interaction_mode = InteractionModeState(InteractionMode.VIEW)
+	dialog.controller.select_square("e2")
+	dialog.workspace_session = workspace
+	dialog.analysis_modes = workspace.analysis_modes
+	dialog._activity = workspace_dialog.Activity.REVIEW_ANALYZE
+	dialog._variation_navigator = None
+	dialog._analysis_branch = None
+	dialog._analysis_move_origin = None
+	dialog._view_move_origin = None
+	dialog.view = SimpleNamespace(update_squares=lambda _squares: None)
+	dialog._speech_session_id = "review-view-test"
+	dialog._sound_feedback = object()
+	dialog._announce = lambda message, **_kwargs: spoken.append(message)
+	dialog._present_command_result = lambda result: spoken.append(result.message or f"move:{result.move.san}")
+	dialog._render_all = lambda: None
+	dialog._reset_ray_cycle = lambda: None
+	dialog._square_accessible_name = lambda square: square
+	spoken = []
+	return dialog, source, mode, spoken
+
+
+def test_review_view_square_move_enters_analyze_only_after_a_legal_destination(monkeypatch) -> None:
+	workspace_dialog, _spectator_dialogs = _with_fake_ui(monkeypatch)
+	dialog, source, mode, spoken = _review_view_dialog(monkeypatch)
+	initial_fen = source.fen
+	sounds = []
+	monkeypatch.setattr(
+		workspace_dialog,
+		"present_hypothetical_move_sound",
+		lambda *args, **kwargs: sounds.append((args, kwargs)),
+	)
+
+	workspace_dialog.ChessDialog._activate_square(dialog)
+	assert dialog._view_move_origin == "e2"
+	assert mode.mode is InteractionMode.VIEW
+	assert source.fen == initial_fen
+	assert "Selected" in spoken[-1]
+
+	dialog.controller.select_square("e4")
+	workspace_dialog.ChessDialog._activate_square(dialog)
+
+	branch = dialog.analysis_modes.active_branch
+	assert mode.mode is InteractionMode.ANALYZE
+	assert branch is not None and branch.current_node.san == "e4"
+	assert branch.current_fen != initial_fen
+	assert source.fen == initial_fen
+	assert dialog._view_move_origin is None
+	assert spoken[-1] == "move:e4"
+	assert sounds
+
+
+def test_invalid_review_view_square_move_keeps_view_and_selection(monkeypatch) -> None:
+	workspace_dialog, _spectator_dialogs = _with_fake_ui(monkeypatch)
+	dialog, source, mode, spoken = _review_view_dialog(monkeypatch)
+	initial_fen = source.fen
+
+	workspace_dialog.ChessDialog._activate_square(dialog)
+	dialog.controller.select_square("e5")
+	workspace_dialog.ChessDialog._activate_square(dialog)
+
+	assert mode.mode is InteractionMode.VIEW
+	assert dialog.analysis_modes.active_branch is None
+	assert dialog._view_move_origin == "e2"
+	assert source.fen == initial_fen
+	assert "Illegal move from e2 to e5." in spoken
+
+
 def test_shared_navigation_feedback_suppresses_speech_when_audio_plays_and_falls_back_otherwise() -> None:
 	from globalPlugins.accessibleLichess.accessible_lichess.presentation.workspace_feedback import (
 		NavigationFeedbackRequest,

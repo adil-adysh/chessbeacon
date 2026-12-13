@@ -340,7 +340,12 @@ def context_help_report(activity: Activity) -> ReadOnlyTextDocument:
 	entry = next((item for item in MAIN_MENU_ENTRIES if item.activity is activity), None)
 	default_title = f"ChessBeacon Help — {entry.label}" if entry is not None else "ChessBeacon Help"
 	title, keys, commands = _CONTEXT_HELP_DETAILS.get(activity, (default_title, ("Escape or Back: return",), ()))
-	return build_context_help_report(title, summary, keys=keys, commands=commands)
+	return build_context_help_report(
+		title,
+		summary,
+		keys=keys,
+		commands=(*commands, "context (or where): read the displayed analysis position and mode"),
+	)
 
 
 def broadcast_watcher_help_report(game_id: str | None = None) -> ReadOnlyTextDocument:

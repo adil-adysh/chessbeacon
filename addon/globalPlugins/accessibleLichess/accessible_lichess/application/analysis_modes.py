@@ -349,6 +349,27 @@ class AnalysisModeCoordinator:
 		self._show_engine_line_callback(viewer)
 		return viewer.selected_line
 
+	def continue_preview(self, viewer: EngineLineViewer) -> AnalysisBranch:
+		"""Create an editable branch containing only the preview moves the user reached."""
+		self.require_analyze()
+		if viewer is not self._engine_line_viewer:
+			raise ValueError("The engine preview is no longer active")
+		branch = self._active_branch
+		if branch is None or not self.analysis_workspace.owns_branch(branch):
+			raise ValueError("The hypothetical analysis branch is unavailable")
+		if self._engine_line_origin_branch is branch:
+			base_node_id = self._engine_line_base_node_id
+		elif branch.root_fen == viewer.root_fen:
+			base_node_id = branch.root_node.node_id
+		elif branch.current_fen == viewer.root_fen:
+			base_node_id = branch.current_node_id
+		else:
+			raise ValueError("The engine preview belongs to a different analysis position")
+		self.analysis_workspace.continue_preview(branch, viewer, base_node_id=base_node_id)
+		self.clear_exploration_lines()
+		self._show_branch_callback(branch)
+		return branch
+
 	def next_line_move(self) -> MoveRecord | None:
 		self.require_engine_access()
 		viewer = self._engine_line_viewer

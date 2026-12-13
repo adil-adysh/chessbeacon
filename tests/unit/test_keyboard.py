@@ -17,6 +17,7 @@ from globalPlugins.accessibleLichess.accessible_lichess.controller.keyboard impo
 		(KeyGesture("ESCAPE"), "escape", None),
 		(KeyGesture("F"), "flip", None),
 		(KeyGesture("O"), "announce_square", None),
+		(KeyGesture("O", shift=True), "inspect_square", None),
 		(KeyGesture("C"), "announce_capture", None),
 		(KeyGesture("L"), "announce_last_move", None),
 		(KeyGesture("T"), "announce_clock", None),
@@ -159,6 +160,10 @@ def test_line_shortcuts_only_intercept_the_board_and_escape_exits_preview_first(
 		assert map_board_gesture(
 			KeyGesture("ESCAPE"), **options, line_preview_open=True, analysis_branch_active=True,
 		).name == "analysis_return_line"
+		assert map_board_gesture(
+			KeyGesture("ESCAPE"), **options, line_preview_open=True,
+			analysis_branch_active=True, selected_piece_active=True,
+		).name == "cancel_selection"
 
 
 def test_played_moves_and_engine_moves_have_distinct_shortcuts_in_review_and_spectating():

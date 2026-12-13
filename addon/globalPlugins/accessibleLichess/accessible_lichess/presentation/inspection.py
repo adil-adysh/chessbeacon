@@ -317,6 +317,8 @@ def _format_threats(facts: PositionFacts, query: InspectionQuery) -> InspectionR
 	square = query.squares[0]
 	square_name = chess.square_name(square)
 	piece = facts.piece_activity(square, include_exchanges=True, include_legal_moves=False)
+	if piece.piece.piece_type == chess.KING:
+		return _format_king_threats(facts, query, piece)
 	attackers = facts.controllers_for_squares(piece.attackers)
 	defenders = facts.controllers_for_squares(piece.defenders)
 
@@ -367,6 +369,55 @@ def _format_threats(facts: PositionFacts, query: InspectionQuery) -> InspectionR
 		summary=summary,
 		details="\n".join(detail_lines),
 		title=f"Threats on {square_name}",
+		open_viewer=query.details,
+	)
+
+
+def _format_king_threats(facts: PositionFacts, query: InspectionQuery, piece: PieceActivity) -> InspectionResult:
+	square = query.squares[0]
+	king_color = piece.piece.color
+	king_is_moving = king_color == facts.turn
+	checkers = facts.checkers if king_is_moving and facts.in_check else ()
+	controllers = checkers if checkers else facts.controllers(not king_color, square)
+	destinations = facts.legal_king_destinations(square) if king_is_moving else None
+	if facts.is_checkmate:
+		status = "Checkmate."
+	elif facts.is_stalemate:
+		status = "Stalemate."
+	elif checkers:
+		status = (
+			f"Double check by {format_controllers(checkers, include_color=True)}."
+			if len(checkers) > 1
+			else f"In check by {format_controllers(checkers, include_color=True)}."
+		)
+	elif king_is_moving:
+		status = "Not in check."
+	else:
+		status = (
+			f"Geometrically attacked by {format_controllers(controllers, include_color=True)}."
+			if controllers
+			else "Not geometrically attacked."
+		)
+	mobility = (
+			f"{format_count(len(destinations), 'legal king move')}."
+			if destinations is not None
+			else "King is not on move; legal mobility is not reported."
+		)
+	coordinate = chess.square_name(square).upper()
+	color = "white" if king_color else "black"
+	summary = f"{coordinate}, {color} king. {status} {mobility}"
+	detail_lines = [
+		f"{coordinate}, {color} king",
+		f"Side to move: {'white' if facts.turn else 'black'}",
+		f"Check status: {'checkmate' if facts.is_checkmate else 'stalemate' if facts.is_stalemate else 'in check' if checkers else 'not in check' if king_is_moving else 'not the side to move'}",
+		f"Checking pieces ({len(checkers)}): {format_controllers(checkers, include_color=True)}",
+		(f"Legal king destinations ({len(destinations)}): {', '.join(destinations) or 'none'}"
+		 if destinations is not None else "Legal king destinations: not reported because this king is not on move"),
+	]
+	return InspectionResult(
+		summary=summary,
+		details="\n".join(detail_lines),
+		title=f"King square {coordinate}",
 		open_viewer=query.details,
 	)
 

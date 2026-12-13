@@ -53,6 +53,8 @@ Review & Analyze uses its own modeless window. Offline, Online, and Settings sha
 
 Board keys are scoped to a board square. Command text controls and other native controls retain normal typing and navigation. Escape leaves an engine-line preview, then leaves Analyze for the original source position, and opens the menu from the source board. Escape in the command field clears/leaves the field according to its existing command-input behavior. F1 opens contextual help. Tab/Shift+Tab use native wx control traversal.
 
+On an eligible source board, a legal SAN/UCI move typed into the command field is validated before ChessBeacon enters Analyze and edits the copied branch. The same action from a candidate preview continues from its displayed cursor. Board-square activation in spectator View continues to inspect the received game position without creating a branch. `context` reports the current activity, mode, displayed move/side, and preview/branch/live-follow details without changing focus or starting engine work.
+
 The shared Settings page exposes chess sound enable, theme, volume, custom-pack folder, preview, history, hypothetical, variation, result and low-time choices. Settings apply immediately across all open activities. Custom WAV packs use a local `soundpack.json` manifest and remain outside the add-on. See [board sound architecture](board_sound_architecture.md).
 
 ## Window lifecycle and speech

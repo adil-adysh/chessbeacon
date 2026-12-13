@@ -47,7 +47,11 @@ from globalPlugins.accessibleLichess.accessible_lichess.controller.keyboard impo
 	map_board_gesture,
 )
 from globalPlugins.accessibleLichess.accessible_lichess.engine.exploration import EngineExplorationService
-from globalPlugins.accessibleLichess.accessible_lichess.engine.models import EngineOptions, OpponentMoveResult
+from globalPlugins.accessibleLichess.accessible_lichess.engine.models import (
+	EngineOptions,
+	OpponentMoveResult,
+	Variation,
+)
 from globalPlugins.accessibleLichess.accessible_lichess.engine.opponent import EngineOpponentController
 from globalPlugins.accessibleLichess.accessible_lichess.engine.service import EngineService
 from globalPlugins.accessibleLichess.accessible_lichess.lichess.spectator import SpectatorPlayer
@@ -65,6 +69,7 @@ from globalPlugins.accessibleLichess.accessible_lichess.policies.capabilities im
 )
 from globalPlugins.accessibleLichess.accessible_lichess.presentation.command_feedback import (
 	describe_branch_choices,
+	format_command_result,
 )
 from globalPlugins.accessibleLichess.accessible_lichess.presentation.inspection import inspect_position
 from globalPlugins.accessibleLichess.accessible_lichess.presentation.speech import format_line_details
@@ -91,6 +96,7 @@ def _workspace(
 	on_source_position_changed=None, move_submitter=None, can_use_engine=None,
 	engine_denial=None, analyze_denial=None, policy_revision=None, leave_line_preview=None,
 	line_history=None,
+	engine_position_id_provider=None,
 ):
 	source = FakeSource(fen=source_fen)
 	mode = InteractionModeState()
@@ -135,13 +141,21 @@ def _workspace(
 
 	def get_snapshot(revision: int) -> WorkspaceSnapshot:
 		branch = coordinator.active_branch
+		viewer = coordinator.engine_line_viewer
 		reader_position = current_source_position()
 		source_position = (
 			PositionRef(SourceIdentity(source.session_id), source.cursor_id, source.fen, source.revision)
 			if reader_position is None
 			else reader_position
 		)
-		if mode.mode is InteractionMode.ANALYZE and branch is not None:
+		if viewer is not None:
+			position = PositionRef(
+				source_position.source_id,
+				f"{viewer.source_position_id}:pv:{viewer.selected_rank}:{viewer.current_ply}",
+				BoardState(viewer.board).fen,
+			)
+			kind = DisplayKind.ENGINE_PREVIEW
+		elif mode.mode is InteractionMode.ANALYZE and branch is not None:
 			position = PositionRef(source_position.source_id, branch.current_node.position_id, branch.current_fen)
 			kind = DisplayKind.ANALYSIS_BRANCH
 		else:
@@ -180,6 +194,7 @@ def _workspace(
 		diagnostic_sink=diagnostic_sink,
 		leave_line_preview=leave_line_preview,
 		line_history=line_history,
+		engine_position_id_provider=engine_position_id_provider,
 	)
 	workspace_holder.append(workspace)
 	return workspace, source, mode, views, shown, branch_updates, stop_calls, exploration_calls, analysis_calls
@@ -214,6 +229,81 @@ def test_command_and_source_change_diagnostics_share_a_correlation_id_without_po
 	assert sink.events[-1].kind is DiagnosticKind.WORKSPACE_CLOSED
 
 
+@pytest.mark.parametrize("notation", ["Nf3", "g1f3"])
+def test_explicit_san_or_uci_move_in_view_enters_hypothetical_analysis(notation):
+	workspace, source, mode, _views, _shown, branch_updates, _stops, *_ = _workspace()
+	result = execute_board_command(notation, workspace.dispatch)
+	assert result.accepted
+	assert mode.mode is InteractionMode.ANALYZE
+	branch = workspace.analysis_modes.active_branch
+	assert branch is not None
+	assert branch.current_node.san == "Nf3"
+	assert branch_updates[-1] is branch.current_node
+	assert source.fen == _START_FEN
+	assert workspace.snapshot().display_position.position.fen == branch.current_fen
+	workspace.close()
+
+
+def test_invalid_view_move_preserves_mode_source_and_branch_state():
+	workspace, source, mode, _views, _shown, _branches, _stops, *_ = _workspace()
+	result = execute_board_command("e5", workspace.dispatch)
+	assert not result.accepted
+	assert mode.mode is InteractionMode.VIEW
+	assert workspace.analysis_modes.active_branch is None
+	assert source.fen == _START_FEN
+	assert workspace.snapshot().display_position.position.fen == _START_FEN
+	workspace.close()
+
+
+def test_typed_move_from_preview_materializes_only_the_inspected_prefix():
+	workspace, source, mode, _views, _shown, _branches, _stops, *_ = _workspace()
+	workspace.analysis_modes.set_exploration_lines(
+		(Variation(1, 0, None, ("e2e4", "e7e5", "b1c3", "b8c6"), ("e4", "e5", "Nc3", "Nc6"), 12),),
+		root_fen=source.fen,
+		position_id=source.cursor_id,
+	)
+	viewer = workspace.analysis_modes.engine_line_viewer
+	assert viewer is not None
+	viewer.move_forward()
+	viewer.move_forward()
+	assert workspace.snapshot().display_position.kind is DisplayKind.ENGINE_PREVIEW
+
+	result = execute_board_command("Nf3", workspace.dispatch)
+	assert result.accepted
+	assert mode.mode is InteractionMode.ANALYZE
+	branch = workspace.analysis_modes.active_branch
+	assert branch is not None
+	assert tuple(node.san for node in branch.history) == (None, "e4", "e5", "Nf3")
+	assert source.fen == _START_FEN
+	workspace.close()
+
+
+@pytest.mark.parametrize("command", ["analysis_eval", "analysis_best", "analysis_play_best"])
+def test_engine_requests_from_preview_use_the_displayed_position_fallback(command):
+	fallback_calls = []
+	workspace, source, *_ = _workspace(
+		fallback=lambda cmd: fallback_calls.append(cmd) or CommandResult(True, False),
+	)
+	workspace.analysis_modes.set_exploration_lines(
+		(Variation(1, 0, None, ("e2e4", "e7e5"), ("e4", "e5"), 12),),
+		root_fen=source.fen,
+		position_id=source.cursor_id,
+	)
+	viewer = workspace.analysis_modes.engine_line_viewer
+	assert viewer is not None
+	viewer.move_forward()
+	assert workspace.snapshot().display_position.kind is DisplayKind.ENGINE_PREVIEW
+
+	result = workspace.dispatch(BoardCommand(command))
+
+	assert result.accepted
+	assert len(fallback_calls) == 1
+	assert fallback_calls[0].name == command
+	assert workspace.snapshot().display_position.position.fen == viewer.board.fen()
+	assert source.fen == _START_FEN
+	workspace.close()
+
+
 def test_selecting_a_line_without_any_engine_line_explains_the_next_step() -> None:
 	workspace, *_ = _workspace()
 
@@ -222,6 +312,28 @@ def test_selecting_a_line_without_any_engine_line_explains_the_next_step() -> No
 	assert result.accepted is False
 	assert "Explore a line first" in (result.message or "")
 	assert "lines 4(4)" in (result.message or "")
+
+
+def test_engine_line_uses_engine_position_identity_not_source_history_cursor() -> None:
+	engine_position_id = ["engine:position:0"]
+	workspace, source, *_ = _workspace(
+		engine_position_id_provider=lambda: engine_position_id[0],
+	)
+	workspace.analysis_modes.set_exploration_lines(
+		(type("Line", (), {"rank_path": (1,), "san_moves": ("e4",), "uci_moves": ("e2e4",)})(),),
+		root_fen=source.fen,
+		position_id=engine_position_id[0],
+	)
+
+	selected = workspace.dispatch(BoardCommand("analysis_select_line", "1"))
+	assert selected.accepted
+	assert selected.message == "line 1: e4"
+
+	engine_position_id[0] = "engine:position:1"
+	stale = workspace.dispatch(BoardCommand("analysis_read_line"))
+	assert not stale.accepted
+	assert "engine line" in (stale.message or "").lower()
+	workspace.close()
 
 
 def test_analysis_move_without_notation_is_rejected_without_changing_branch() -> None:
@@ -382,6 +494,7 @@ def test_engine_applied_branch_move_uses_shared_dispatch_and_keeps_its_origin() 
 	assert result.accepted is True
 	assert result.message is None
 	assert result.move is not None and result.move.san == "e4"
+	assert format_command_result(result) == "White pawn e4."
 	assert branch.current_node.source == "engine"
 	assert updates[-1] is branch.current_node
 
@@ -530,6 +643,24 @@ def test_line_preview_runs_in_view_and_requires_explicit_analyze_insertion() -> 
 	assert branch.current_node.san == "e4"
 
 
+def test_preview_move_validates_controller_position_identity_not_source_cursor() -> None:
+	workspace, source, mode, *_ = _workspace(engine_position_id_provider=lambda: "engine-position-1")
+	line = _line(1, san=("e4",), uci=("e2e4",))
+	workspace.analysis_modes.set_exploration_lines(
+		(line,), root_fen=source.fen, position_id="engine-position-1"
+	)
+	assert workspace.dispatch(BoardCommand("analysis_select_line", "1")).accepted
+	assert mode.mode is InteractionMode.VIEW
+
+	result = workspace.dispatch(BoardCommand("move", "e2e4"))
+
+	assert result.accepted
+	assert result.move is not None and result.move.uci == "e2e4"
+	assert mode.mode is InteractionMode.ANALYZE
+	assert workspace.analysis_modes.active_branch.current_node.san == "e4"
+	assert source.cursor_id == "pgn:0"
+
+
 def _line(rank: int = 1, san=("e4",), uci=("e2e4",)):
 	return type(
 		"Line",
@@ -640,7 +771,11 @@ def test_async_exploration_result_and_source_specific_fallback_keep_clear_policy
 	assert analysis == [("evaluation", 1)]
 
 	workspace.dispatch(BoardCommand("mode_view"))
-	assert workspace.dispatch(BoardCommand("move", "e2e4")).clear_input is False
+	move_result = workspace.dispatch(BoardCommand("move", "e2e4"))
+	assert move_result.accepted is True
+	assert move_result.clear_input is True
+	assert _mode.mode is InteractionMode.ANALYZE
+	assert workspace.analysis_modes.active_branch.current_node.san == "e4"
 
 
 def test_unadapted_source_command_does_not_switch_analyze_mode() -> None:
@@ -1503,7 +1638,7 @@ def test_availability_refreshes_account_policy_and_revision_without_mutating_wor
 	assert workspace.snapshot().revision == initial_revision
 
 
-def test_positional_dsl_describes_displayed_board_and_obeys_policy():
+def test_positional_dsl_describes_displayed_board_without_engine_access():
 	workspace, *_ = _workspace()
 	result = workspace.dispatch(parse_board_command("VALUE E2"))
 	assert result.accepted
@@ -1525,9 +1660,9 @@ def test_positional_dsl_describes_displayed_board_and_obeys_policy():
 		"files details",
 	):
 		result = denied.dispatch(parse_board_command(cmd))
-		assert not result.accepted, cmd
-		assert "e2" not in (result.message or "")
-		assert "White pawn" not in (result.message or "")
+		assert result.accepted, cmd
+	with pytest.raises(PermissionError):
+		denied.analysis_modes.require_engine_access()
 
 
 def test_workspace_inspection_viewer_requires_explicit_details():
@@ -1601,7 +1736,7 @@ def test_inspection_registry_allows_extension_without_new_command_kind():
 		assert result.message == "Turn: white."
 
 		denied, *_ = _workspace(can_use_engine=lambda: False)
-		assert not denied.dispatch(command).accepted
+		assert denied.dispatch(command).accepted
 	finally:
 		INSPECTION_SPECS.pop("centercheck", None)
 		INSPECTION_FORMATTERS.pop("centercheck", None)

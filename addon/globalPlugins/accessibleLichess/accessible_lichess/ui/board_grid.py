@@ -21,6 +21,7 @@ class BoardGrid:
 		*,
 		name_for_square: Callable[[str], str],
 		on_square: Callable[[str], None],
+		on_key: Callable[[wx.KeyEvent], None] | None = None,
 		min_size: tuple[int, int] = (64, 38),
 	):
 		self.panel = wx.Panel(parent)
@@ -40,6 +41,8 @@ class BoardGrid:
 				self.accessibility[coordinate] = accessible
 			button.SetMinSize(min_size)
 			button.Bind(wx.EVT_BUTTON, lambda _event, square=coordinate: on_square(square))
+			if on_key is not None:
+				button.Bind(wx.EVT_CHAR_HOOK, on_key)
 			self.buttons[coordinate] = button
 			self.grid.Add(button, 1, wx.EXPAND)
 		self.panel.SetSizer(self.grid)

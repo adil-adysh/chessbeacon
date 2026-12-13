@@ -58,6 +58,7 @@ from ..application.sound_events import (
 	online_result_cue,
 )
 from ..application.sound_preferences import SoundPreferencesStore
+from ..application.square_inspection import SquareInspectionRepeat, square_inspection_command
 from ..application.workspace import (
 	DisplayKind,
 	DisplayPosition,
@@ -148,6 +149,7 @@ from ..policies.service import (
 	encode_protected_account_marker,
 	protected_marker_revision_is_current,
 )
+from ..presentation.analysis_context import format_analysis_context
 from ..presentation.announcements import (
 	ClockWarningTracker,
 	format_game_status,
@@ -247,6 +249,7 @@ from .command_result_presenter import announce_user_query, present_command_resul
 from .control_visibility import set_control_visibility
 from .engine_line_control_view import EngineLineControlView
 from .focus import focus_if_available, focus_is_within
+from .key_event_policy import should_process_board_key_action
 from .keyboard_adapter import is_unmodified_f1, key_gesture_from_event, wx_special_key_map
 from .line_document_view import present_move_document, present_text_document
 from .nvda_speech import current_speech_verbosity
@@ -422,6 +425,7 @@ class ChessDialog(wx.Dialog):
 		self._analysis_branch: AnalysisBranch | None = None
 		self._analysis_square = self.controller.focused_square
 		self._analysis_move_origin: str | None = None
+		self._view_move_origin: str | None = None
 		self.analysis_orchestrator.set_branch_analysis_auto_enabled(False)
 		self._branch_analysis_request: tuple | None = None
 		self._selection_before_variation = self.controller.focused_square
@@ -516,9 +520,12 @@ class ChessDialog(wx.Dialog):
 		instructions = wx.StaticText(
 			board_container,
 			label=(
-				"Arrows: move square. Space or Enter: select/move. O: square and piece. M: legal moves. F: flip. "
+				"Arrows: move square. Space or Enter: select/move. In Review & Analyze View, select a side-to-move "
+				"piece and then a legal destination to start an analysis branch. O: square and piece. "
+				"Shift+O: tactical square facts; repeat for details. M: legal moves. F: flip. "
 				"Shift+A/D and Page Up/Down: previous/next source history move. Ctrl+F: FEN. Ctrl+O: open PGN. "
-				"V/G: evaluation/best move. Shift+G applies the best move only in Analyze or eligible Play. "
+				"V/G: evaluation/best move. Shift+G applies one best move to a hypothetical branch in eligible "
+				"View, Analyze, or preview; Play keeps its session permission checks. "
 				"Z toggles analysis. Alt+Shift+A/D cycles candidates or steps a selected staged line. I: commands. "
 				"Commands view, analyze, and play switch modes. Analyze moves are hypothetical branches. "
 				"Use line <ranks>(<plies>), lines <count>(<plies>), selectline <rank>, readline, or insertline. "
@@ -541,6 +548,7 @@ class ChessDialog(wx.Dialog):
 			self.controller.ordered_squares(),
 			name_for_square=self._square_accessible_name,
 			on_square=self._on_square_button,
+			on_key=self._on_key,
 		)
 		self.board_panel = board_grid.panel
 		self.board_grid = board_grid.grid
@@ -657,6 +665,7 @@ class ChessDialog(wx.Dialog):
 			policy_revision=lambda: self.controller.policy_service.revision,
 			diagnostic_sink=self._diagnostic_sink,
 			line_history=self._line_history,
+			engine_position_id_provider=lambda: self.controller.engine_position_snapshot()[1],
 		)
 		if self.controller.interaction_mode is InteractionMode.ANALYZE:
 			self.workspace_session.dispatch(BoardCommand("mode_analyze"))
@@ -722,15 +731,16 @@ class ChessDialog(wx.Dialog):
 		return square_accessible_name(
 			self._display_board,
 			coordinate,
-			is_move_origin=(
-				self._variation_navigator is None
-				and coordinate == (
-					self._analysis_move_origin
-					if self._analysis_branch is not None and self.controller.interaction_mode is InteractionMode.ANALYZE
-					else self.controller.move_origin
-				)
-			),
+			is_move_origin=self._variation_navigator is None and coordinate == self._display_move_origin,
 		)
+
+	@property
+	def _display_move_origin(self) -> str | None:
+		if self._analysis_branch is not None and self.controller.interaction_mode is InteractionMode.ANALYZE:
+			return self._analysis_move_origin
+		if self.controller.interaction_mode is InteractionMode.VIEW and self._view_move_origin is not None:
+			return self._view_move_origin
+		return self.controller.move_origin
 
 	def _mode_source_position(self) -> tuple[str, str]:
 		if self._variation_navigator is not None and self._variation_root_fen and self._variation_root_position_id:
@@ -828,6 +838,7 @@ class ChessDialog(wx.Dialog):
 	def _on_workspace_source_position_changed(
 		self, command: BoardCommand, position: PositionRef, _was_following_live: bool
 	) -> None:
+		self._view_move_origin = None
 		self._clear_explicit_query()
 		if isinstance(self._position_source, PGNReviewPositionSource):
 			index = self._position_source.history_state.current_index
@@ -898,6 +909,8 @@ class ChessDialog(wx.Dialog):
 			self._render_all()
 
 	def _before_workspace_mode_change(self, mode: InteractionMode) -> None:
+		if mode is not InteractionMode.VIEW:
+			self._view_move_origin = None
 		if mode is not InteractionMode.ANALYZE:
 			self.analysis_orchestrator.set_branch_analysis_auto_enabled(False)
 			self.engine_exploration.cancel(reason=AnalysisCancellationReason.SOURCE_REPLACED)
@@ -910,6 +923,7 @@ class ChessDialog(wx.Dialog):
 
 	def _on_workspace_branch_position_changed(self, node: AnalysisNode) -> None:
 		self._analysis_move_origin = None
+		self._view_move_origin = None
 		self._analysis_square = node.destination_square or self._analysis_square
 		self._render_all()
 		self._branch_position_changed()
@@ -917,6 +931,7 @@ class ChessDialog(wx.Dialog):
 	def _restore_view_snapshot(self, snapshot: ViewSnapshot) -> None:
 		self._analysis_branch = None
 		self._analysis_move_origin = None
+		self._view_move_origin = None
 		self._variation_navigator = None
 		self.controller.select_square(snapshot.selected_square)
 		self.controller.set_orientation(snapshot.white_at_bottom)
@@ -925,6 +940,7 @@ class ChessDialog(wx.Dialog):
 	def _show_analysis_branch(self, branch: AnalysisBranch) -> None:
 		self._analysis_branch = branch
 		self._analysis_move_origin = None
+		self._view_move_origin = None
 		self._analysis_square = self.controller.focused_square
 		self._variation_navigator = None
 		self._render_all()
@@ -1023,6 +1039,10 @@ class ChessDialog(wx.Dialog):
 	def _focused_button_coordinate(self) -> str | None:
 		focused = wx.Window.FindFocus()
 		return next((square for square, button in self.square_buttons.items() if button is focused), None)
+
+	def _focused_display_square(self) -> str:
+		"""Use the native focused square when available, falling back to the display cursor."""
+		return self._focused_button_coordinate() or self._display_square
 
 	def _focus_square_button(self, coordinate: str) -> None:
 		self.square_buttons[coordinate].SetFocus()
@@ -1231,6 +1251,16 @@ class ChessDialog(wx.Dialog):
 		if isinstance(self.FindFocus(), wx.TextCtrl):
 			event.Skip()
 			return
+		if (
+			self.FindFocus() in getattr(self, "square_buttons", {}).values()
+			and event.GetKeyCode() in {
+				getattr(wx, "WXK_SHIFT", 306),
+				getattr(wx, "WXK_CONTROL", 308),
+				getattr(wx, "WXK_ALT", 307),
+			}
+		):
+			# Let the following key event carry the modifier; native button handling may steal focus.
+			return
 		if event.GetKeyCode() == wx.WXK_ESCAPE and self.FindFocus() not in self.square_buttons.values():
 			if self._activity is Activity.SETTINGS:
 				self._on_menu()
@@ -1263,12 +1293,34 @@ class ChessDialog(wx.Dialog):
 				is InteractionMode.ANALYZE
 				and self._analysis_branch is not None
 			),
+			selected_piece_active=(
+				getattr(getattr(self, "controller", None), "move_origin", None) is not None
+				or getattr(self, "_analysis_move_origin", None) is not None
+				or getattr(self, "_view_move_origin", None) is not None
+			),
 		)
 		if action is None:
 			event.Skip()
 			return
+		if not should_process_board_key_action(action, event):
+			return
+		if action.name != "inspect_square" and hasattr(self, "_square_inspection_repeat"):
+			self._square_inspection_repeat.reset()
 		try:
-			if action.name == "escape":
+			if action.name == "cancel_selection":
+				if getattr(self.controller, "move_origin", None) is not None:
+					origin = self.controller.move_origin
+					self.controller.cancel_move_selection()
+					self.view.update_squares({origin: self._square_accessible_name(origin)})
+				elif self._analysis_move_origin is not None:
+					self._analysis_move_origin = None
+					self._render_all()
+				elif self._view_move_origin is not None:
+					origin = self._view_move_origin
+					self._view_move_origin = None
+					self.view.update_squares({origin: self._square_accessible_name(origin)})
+				self._announce("Selection cancelled.", kind=FeedbackKind.USER_QUERY)
+			elif action.name == "escape":
 				self._on_menu()
 			elif action.name == "move_focus" and action.argument == "up":
 				self._move_square(0, 1)
@@ -1289,6 +1341,8 @@ class ChessDialog(wx.Dialog):
 				self.command_input.SetSelection(-1, -1)
 			elif action.name == "announce_square":
 				self._announce_square()
+			elif action.name == "inspect_square":
+				self._inspect_focused_square()
 			elif action.name == "announce_capture":
 				self._announce_capture()
 			elif action.name == "announce_last_move":
@@ -1368,6 +1422,9 @@ class ChessDialog(wx.Dialog):
 			self._announce("Historical online positions are read only. Return to the live position to move.")
 			return
 		if self.controller.interaction_mode is InteractionMode.VIEW:
+			if self._activity is Activity.REVIEW_ANALYZE:
+				self._activate_view_hypothetical_square()
+				return
 			self._announce("Switch to Analyze or Play mode before making a move.")
 			return
 		if (
@@ -1435,6 +1492,96 @@ class ChessDialog(wx.Dialog):
 		if not result.accepted:
 			return
 		self._reset_ray_cycle()
+
+	def _activate_view_hypothetical_square(self) -> None:
+		"""Select a move origin in View, then enter Analyze only for a legal destination."""
+		coordinate = self._display_square
+		try:
+			self.analysis_modes.validate_mode(InteractionMode.ANALYZE)
+		except PolicyError as error:
+			self._announce(describe_feedback_error(error))
+			return
+		board = self._display_board.board
+		target = chess.parse_square(coordinate)
+		if self._view_move_origin is None:
+			piece = board.piece_at(target)
+			if piece is None or piece.color != board.turn or not any(
+				move.from_square == target for move in board.legal_moves
+			):
+				self._announce(f"No legal moves from {coordinate}.")
+				return
+			self._view_move_origin = coordinate
+			self.view.update_squares({coordinate: self._square_accessible_name(coordinate)})
+			self._announce(
+				f"Selected {self.controller.board.describe_square(coordinate).piece} on {coordinate}. Choose a destination."
+			)
+			return
+
+		origin = self._view_move_origin
+		origin_square = chess.parse_square(origin)
+		if coordinate == origin:
+			self._view_move_origin = None
+			self.view.update_squares({coordinate: self._square_accessible_name(coordinate)})
+			self._announce("Move selection cancelled.")
+			return
+		piece = board.piece_at(target)
+		if piece is not None and piece.color == board.turn and any(
+			move.from_square == target for move in board.legal_moves
+		):
+			self._view_move_origin = coordinate
+			self.view.update_squares({
+				origin: self._square_accessible_name(origin),
+				coordinate: self._square_accessible_name(coordinate),
+			})
+			self._announce(
+				f"Selected {self.controller.board.describe_square(coordinate).piece} on {coordinate}. Choose a destination."
+			)
+			return
+		candidates = [
+			move for move in board.legal_moves
+			if move.from_square == origin_square and move.to_square == target
+		]
+		if not candidates:
+			self._announce(f"Illegal move from {origin} to {coordinate}.")
+			return
+		move = candidates[0]
+		if len(candidates) > 1:
+			choices = [("Queen", "q"), ("Rook", "r"), ("Bishop", "b"), ("Knight", "n")]
+			dialog = wx.SingleChoiceDialog(self, "Promote pawn to:", "Pawn promotion", [label for label, _ in choices])
+			try:
+				if dialog.ShowModal() != wx.ID_OK:
+					return
+				promotion_symbol = choices[dialog.GetSelection()][1]
+				move = next(
+					candidate for candidate in candidates
+					if candidate.promotion == chess.Piece.from_symbol(promotion_symbol).piece_type
+				)
+			finally:
+				dialog.Destroy()
+		command = BoardCommand("move", move.uci())
+		try:
+			result = self.workspace_session.dispatch(command)
+		except (PolicyError, RuntimeError, ValueError) as error:
+			self._announce(describe_feedback_error(error))
+			return
+		if not result.accepted:
+			self._announce(result.message or "The move could not be added to the analysis branch.")
+			return
+		self._view_move_origin = None
+		self._reset_ray_cycle()
+		self._render_all()
+		branch = self.analysis_modes.active_branch
+		present_hypothetical_move_sound(
+			command,
+			result,
+			workspace_id=self._speech_session_id,
+			sound_feedback=self._sound_feedback,
+			event_id=(
+				f"branch:{branch.source_position_id}:{branch.current_node_id}"
+				if branch is not None else "view-analysis-move"
+			),
+		)
+		self._present_command_result(result)
 
 	def _activate_analysis_square(self) -> None:
 		if not self._guard_hypothetical_mode():
@@ -1507,11 +1654,7 @@ class ChessDialog(wx.Dialog):
 		board = self._display_board
 		move_origin = None
 		if self._variation_navigator is None:
-			move_origin = (
-				self._analysis_move_origin
-				if self._analysis_branch is not None and self.controller.interaction_mode is InteractionMode.ANALYZE
-				else self.controller.move_origin
-			)
+			move_origin = self._display_move_origin
 		apply_display_projection(
 			self.view,
 			display,
@@ -1579,8 +1722,10 @@ class ChessDialog(wx.Dialog):
 			if not self._guard_analysis_mode():
 				return
 			self.analysis_orchestrator.set_branch_analysis_auto_enabled(True)
-			self._analyze_branch_position("evaluation", request_origin=AnalysisRequestOrigin.AUTOMATIC)
-			if self._branch_analysis_search_id is None:
+			accepted = self._analyze_branch_position(
+				"evaluation", request_origin=AnalysisRequestOrigin.AUTOMATIC,
+			)
+			if not accepted:
 				self.analysis_orchestrator.set_branch_analysis_auto_enabled(False)
 			else:
 				self._announce("Automatic analysis enabled for the current analysis branch.")
@@ -1665,15 +1810,76 @@ class ChessDialog(wx.Dialog):
 
 	def _announce_square(self) -> None:
 		self._announce(
-			format_square(self._display_board, self._display_square),
+			format_square(self._display_board, self._focused_display_square()),
 			kind=FeedbackKind.USER_QUERY,
 		)
+
+	def _inspect_focused_square(self) -> None:
+		"""Read deterministic tactical facts for the currently displayed square."""
+		board = self._display_board
+		square = self._focused_display_square()
+		if self._variation_navigator is not None:
+			self._variation_square = square
+		elif self.controller.interaction_mode is InteractionMode.ANALYZE and self._analysis_branch is not None:
+			self._analysis_square = square
+		if self._variation_navigator is not None:
+			origin = None
+		elif self.controller.interaction_mode is InteractionMode.ANALYZE and self._analysis_branch is not None:
+			origin = self._analysis_move_origin
+		else:
+			origin = getattr(self.controller, "move_origin", None)
+		repeat = getattr(self, "_square_inspection_repeat", None)
+		if repeat is None:
+			repeat = self._square_inspection_repeat = SquareInspectionRepeat()
+		detailed = repeat.next_is_detailed(board.fen, square, origin)
+		try:
+			command = square_inspection_command(
+				board.fen, square, selected_origin=origin, detailed=detailed,
+			)
+		except ValueError as error:
+			self._announce(str(error), kind=FeedbackKind.USER_QUERY)
+			return
+		self._run_workspace_command(command, _report_inline=True)
+		button = self.square_buttons.get(square)
+		if button is not None and self._focused_button_coordinate() != square:
+			button.SetFocus()
 
 	def _announce_fen(self) -> None:
 		self._announce(
 			self._display_board.fen,
 			kind=FeedbackKind.USER_QUERY,
 		)
+
+	def _announce_analysis_context(self) -> None:
+		board = self._display_board.board
+		activity = {
+			"offlineBoard": "Analysis board",
+			"pgnReview": "PGN review",
+			"liveBroadcast": "Live broadcast",
+			"onlineGame": "Online game",
+			"analysis": "Analysis board",
+		}.get(self.controller.mode.value, "Chess workspace")
+		kwargs = {}
+		branch = self._analysis_branch if self.controller.interaction_mode is InteractionMode.ANALYZE else None
+		if self._variation_navigator is not None:
+			viewer = self._variation_navigator
+			kwargs = {
+				"candidate_rank": viewer.selected_rank,
+				"preview_ply": viewer.current_ply,
+				"preview_length": len(viewer.selected_line.uci_moves),
+				"candidate_origin_move": BoardState(viewer.root_fen).board.fullmove_number,
+			}
+		auto_enabled = self.analysis_orchestrator.branch_analysis_auto_enabled or self.engine_controller.auto_analysis_enabled
+		text = format_analysis_context(
+			activity=activity,
+			mode=self.controller.interaction_mode,
+			board=board,
+			automatic_analysis=auto_enabled,
+			branch_ply=branch.current_node.ply_depth if branch is not None else None,
+			branch_origin_move=branch.root_board.fullmove_number if branch is not None else None,
+			**kwargs,
+		)
+		self._announce(text, kind=FeedbackKind.USER_QUERY)
 
 	def _display_last_move(self):
 		"""The move before the displayed position, from that position's own subject."""
@@ -1705,7 +1911,7 @@ class ChessDialog(wx.Dialog):
 	def _announce_legal_moves(self, *, captures_only: bool = False) -> None:
 		self._announce(
 			format_legal_move_list(
-				self._display_board, self._display_square,
+				self._display_board, self._focused_display_square(),
 				captures_only=captures_only, verbosity=current_speech_verbosity(self),
 			),
 			kind=FeedbackKind.USER_QUERY,
@@ -1828,6 +2034,9 @@ class ChessDialog(wx.Dialog):
 			if report is not None:
 				return CommandResult(True, True, report=report)
 			return CommandResult(False, False, hint)
+		if kind is CommandKind.ANNOUNCE_CONTEXT:
+			self._announce_analysis_context()
+			return True
 		if kind is None:
 			return False
 		if present_here:
@@ -1846,7 +2055,6 @@ class ChessDialog(wx.Dialog):
 		if (
 			not _line_ready
 			and command.name == "analysis_select_line"
-			and self.analysis_modes.engine_line_viewer is None
 		):
 			return self._open_engine_line_rank(command.argument)
 		result = self.workspace_session.dispatch(command)
@@ -1866,14 +2074,22 @@ class ChessDialog(wx.Dialog):
 		)
 		return CommandResult(result.accepted, result.clear_input) if presented else result
 
-	def _run_workspace_command(self, command: BoardCommand, *, _line_ready: bool = False) -> bool:
+	def _run_workspace_command(
+		self,
+		command: BoardCommand,
+		*,
+		_line_ready: bool = False,
+		_report_inline: bool = False,
+	) -> bool:
 		if (
 			not _line_ready
 			and command.name == "analysis_select_line"
-			and self.analysis_modes.engine_line_viewer is None
 		):
 			return self._open_engine_line_rank(command.argument)
 		result = self.workspace_session.dispatch(command)
+		if _report_inline and result.report is not None:
+			self._announce(result.report.contents, kind=FeedbackKind.USER_QUERY)
+			return result.accepted
 		present_hypothetical_move_sound(
 			command,
 			result,
@@ -2269,7 +2485,17 @@ class ChessDialog(wx.Dialog):
 				move = cached.variations[0].uci_moves[0]
 				result = self.workspace_session.dispatch(BoardCommand("analysis_engine_move", move))
 				if result.accepted:
-					self._announce(result.message or "Applied the best move to the analysis branch.")
+					if result.move is not None:
+						present_hypothetical_move_sound(
+							BoardCommand("analysis_engine_move", move),
+							result,
+							workspace_id=self._speech_session_id,
+						sound_feedback=self._sound_feedback,
+						event_id=f"branch:{branch.source_position_id}:{branch.current_node_id}",
+						)
+						self._present_command_result(result)
+					else:
+						self._announce(result.message or "Applied the best move to the analysis branch.")
 					return True
 				self._announce(result.message or "Could not apply the best move to the analysis branch.")
 				return False
@@ -6997,6 +7223,14 @@ class ChessDialog(wx.Dialog):
 			widen_rank=rank,
 		)
 		if result is None:
+			if self._variation_navigator is not None:
+				request = self.analysis_orchestrator.active_position_request
+				if request is not None and request.target.fen == self._display_board.fen:
+					return True
+				return self._request_candidate_search(
+					rank,
+					action="best_move_only" if move_only else "best_move",
+				)
 			return self.analysis_orchestrator.pending_engine_action == pending_action
 		if result.status is AnalysisStatus.PROVISIONAL:
 			self.analysis_orchestrator.set_pending_engine_action(pending_action)
@@ -7153,6 +7387,15 @@ class ChessDialog(wx.Dialog):
 		"""
 		text = (argument or "").strip()
 		rank = int(text) if text.isdecimal() else 1
+		# While a preview is open, compare ranks from that viewer's pinned candidate
+		# set. Rebuilding it from the displayed preview position changes the anchor.
+		viewer = self.analysis_modes.engine_line_viewer
+		if (
+			self._variation_navigator is not None
+			and viewer is not None
+			and any(line.rank == rank for line in viewer.lines)
+		):
+			return self._activate_engine_line_rank(rank)
 		if self._ensure_engine_line_viewer():
 			viewer = self.analysis_modes.engine_line_viewer
 			if viewer is not None and not any(line.rank == rank for line in viewer.lines):
@@ -7187,10 +7430,26 @@ class ChessDialog(wx.Dialog):
 							self._line_preview_previous_mode[1],
 							None,
 						)
-			return self._run_workspace_command(BoardCommand("analysis_select_line", str(rank)), _line_ready=True)
+			return self._activate_engine_line_rank(rank)
 		if self.controller.interaction_mode is InteractionMode.ANALYZE and self._analysis_branch is not None:
 			return self._analyze_branch_position("select_line", rank, request_origin=AnalysisRequestOrigin.USER_ACTION)
 		return self._request_candidate_search(rank, action="select_line")
+
+	def _activate_engine_line_rank(self, rank: int) -> bool:
+		"""Select a candidate and open its first move as the immediately useful preview."""
+		selected = self._run_workspace_command(
+			BoardCommand("analysis_select_line", str(rank)), _line_ready=True,
+		)
+		if not selected:
+			return False
+		move = self.analysis_modes.next_line_move()
+		viewer = self.analysis_modes.engine_line_viewer
+		if viewer is not None and move is not None:
+			self._announce(
+				f"{'White' if viewer.board.turn else 'Black'} to move.",
+				kind=FeedbackKind.USER_QUERY,
+			)
+		return True
 
 	def _open_branch_engine_line(self, result: AnalysisResult, rank: int) -> bool:
 		if not result.variations or variation_by_rank(result.variations, rank) is None:
@@ -7203,13 +7462,15 @@ class ChessDialog(wx.Dialog):
 		self.analysis_modes.set_engine_line_viewer(
 			viewer, origin_branch=branch, base_node_id=branch.current_node_id,
 		)
-		return self._run_workspace_command(BoardCommand("analysis_select_line", str(rank)), _line_ready=True)
+		return self._activate_engine_line_rank(rank)
 
 	def _ensure_engine_line_viewer(self) -> bool:
 		"""Make the current analysis result selectable without a staged exploration."""
 		preview_active = self._variation_navigator is not None
 		if self.analysis_modes.engine_line_viewer is not None and not preview_active:
-			return True
+			if self.workspace_session.engine_line_context_is_current():
+				return True
+			self.analysis_modes.clear_exploration_lines()
 		result = self._preview_analysis_result if preview_active else self._analysis_result
 		branch_result = (
 			not preview_active
@@ -7238,6 +7499,10 @@ class ChessDialog(wx.Dialog):
 			or (not branch_result and not self.engine_controller.is_result_current(result))
 		):
 			return False
+		if not preview_active and self.controller.interaction_mode is InteractionMode.VIEW:
+			current_fen, current_position_id = self.controller.engine_position_snapshot()
+			if result.fen != current_fen or result.position_id != current_position_id:
+				return False
 		viewer = EngineLineViewer(result.fen, result.variations, result.position_id)
 		if preview_active:
 			self._push_current_preview(result.fen)
@@ -7250,10 +7515,47 @@ class ChessDialog(wx.Dialog):
 
 	def _play_best_move(self) -> None:
 		if self.controller.interaction_mode is InteractionMode.ANALYZE:
+			if self._variation_navigator is not None:
+				if not self._guard_hypothetical_mode():
+					return
+				result = self._current_engine_result(pending_action="play_best_move")
+				if result is None:
+					if self.analysis_orchestrator.pending_engine_action == "play_best_move":
+						self._request_play_best_search()
+					return
+				self._continue_preview_with_best_move(result, self._variation_navigator)
+				return
 			self._analyze_branch_position("play_best")
 			return
 		if self.controller.interaction_mode is InteractionMode.VIEW:
-			self._announce("Switch to Analyze or Play mode before applying an engine move.")
+			try:
+				self.analysis_modes.validate_mode(InteractionMode.ANALYZE)
+				self.analysis_modes.require_engine_access()
+			except PolicyError as error:
+				self._announce(describe_feedback_error(error))
+				return
+			result = self._current_engine_result(pending_action="play_best_move")
+			if result is None:
+				if self.analysis_orchestrator.pending_engine_action == "play_best_move":
+					self._request_play_best_search()
+				return
+			if result.fen != self._display_board.fen:
+				self._announce("The displayed position changed. Ask again for its best move.")
+				return
+			if not result.variations or not result.variations[0].uci_moves:
+				self._announce("No best move is available from the current analysis.")
+				return
+			if self._variation_navigator is not None:
+				self._continue_preview_with_best_move(result, self._variation_navigator)
+				return
+			# Create the hypothetical branch only after a complete, current engine result exists.
+			mode_result = self.workspace_session.dispatch(BoardCommand("mode_analyze"))
+			if not mode_result.accepted:
+				self._announce(mode_result.message or "Analyze mode is unavailable for this position.")
+				return
+			if not self._guard_hypothetical_mode() or self._display_board.fen != result.fen:
+				return
+			self._run_workspace_command(BoardCommand("move", result.variations[0].uci_moves[0]))
 			return
 		if self.controller.mode is AppMode.PGN_REVIEW:
 			self._announce("Playing the best move is unavailable in an archived game. Start an analysis branch first.")
@@ -7294,6 +7596,26 @@ class ChessDialog(wx.Dialog):
 			)
 		except (PolicyError, ValueError):
 			self._announce("Playing the best move is unavailable in this position.")
+
+	def _continue_preview_with_best_move(
+		self,
+		result: AnalysisResult,
+		viewer: EngineLineViewer,
+	) -> bool:
+		"""Forward one fresh preview best move to the shared workspace transition."""
+		if result.status is not AnalysisStatus.COMPLETE or result.fen != viewer.board.fen():
+			self._announce("The engine result does not match the displayed variation position.")
+			return False
+		if not result.variations or not result.variations[0].uci_moves:
+			self._announce("No best move is available from the current analysis.")
+			return False
+		uci = result.variations[0].uci_moves[0]
+		try:
+			self.analysis_modes.require_engine_access()
+		except PolicyError as error:
+			self._announce(describe_feedback_error(error))
+			return False
+		return bool(self._run_workspace_command(BoardCommand("move", uci)))
 
 	def _request_play_best_search(self) -> bool:
 		"""Search for a completed, authorized move after an explicit Shift+G."""

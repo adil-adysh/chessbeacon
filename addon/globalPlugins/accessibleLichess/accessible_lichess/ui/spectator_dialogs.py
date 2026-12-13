@@ -33,6 +33,7 @@ from ..application.position_sources import (
 from ..application.sound_events import (
 	spectator_result_cue,
 )
+from ..application.square_inspection import SquareInspectionRepeat, square_inspection_command
 from ..application.workspace import (
 	DisplayPosition,
 	PositionRef,
@@ -86,6 +87,7 @@ from ..lichess.tournament_watch import (
 from ..offline.persistence import write_pgn_atomically
 from ..policies.capabilities import Capability, GameContext, PolicyAction, PolicyError, PolicyReasonCode
 from ..policies.service import PolicyRequest
+from ..presentation.analysis_context import format_analysis_context
 from ..presentation.announcements import (
 	format_coordinate_move,
 	format_legal_move_list,
@@ -160,6 +162,7 @@ from .command_result_presenter import announce_user_query, present_command_resul
 from .control_visibility import set_control_visibility
 from .engine_line_control_view import EngineLineControlView
 from .focus import focus_if_available, focus_is_within
+from .key_event_policy import should_process_board_key_action
 from .keyboard_adapter import is_unmodified_f1, key_gesture_from_event, wx_special_key_map
 from .line_document_view import present_move_document, present_text_document
 from .navigation import Activity, broadcast_watcher_help_report, context_help_report
@@ -817,11 +820,13 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 		board_instructions = wx.StaticText(
 			board_panel,
 			label=(
-				"Arrows: navigate. O: square. L: last move. C: last capture. M: legal moves. F: flip. "
+			"Arrows: navigate. O: square. Shift+O: tactical square facts; repeat for details. "
+			"L: last move. C: last capture. M: legal moves. F: flip. "
 			"Shift+A/D and Page Up/Down: previous/next move. Home: return to the latest available live position. "
 			"End: return to the latest confirmed PGN position. "
 			"T: clocks. Ctrl+F: FEN. Ctrl+O passes through. Z: toggle analysis. V/G: evaluation/best move. "
-			"Alt+Shift+A/D: candidates or selected line. In Analyze, Shift+G applies only to the branch. "
+			"Alt+Shift+A/D: candidates or selected line. Shift+G applies one best move to an eligible "
+			"hypothetical branch from View, Analyze, or preview. "
 			"I: commands. Escape: return from a line or Analyze branch, or close the viewer. "
 				+ feed_instruction
 			),
@@ -1813,8 +1818,10 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 			if not self._guard_analysis_mode():
 				return
 			self.analysis_orchestrator.set_branch_analysis_auto_enabled(True)
-			self._analyze_branch_position("evaluation", request_origin=AnalysisRequestOrigin.AUTOMATIC)
-			if self._branch_analysis_search_id is None:
+			accepted = self._analyze_branch_position(
+				"evaluation", request_origin=AnalysisRequestOrigin.AUTOMATIC,
+			)
+			if not accepted:
 				self.analysis_orchestrator.set_branch_analysis_auto_enabled(False)
 			else:
 				self._announce("Automatic analysis enabled for the current analysis branch.")
@@ -2211,11 +2218,20 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 				is InteractionMode.ANALYZE
 				and self._analysis_branch is not None
 			),
+		selected_piece_active=getattr(self, "_analysis_move_origin", None) is not None,
 		)
 		if action is None:
 			event.Skip()
 			return
-		if action.name == "escape":
+		if not should_process_board_key_action(action, event):
+			return
+		if action.name != "inspect_square" and hasattr(self, "_square_inspection_repeat"):
+			self._square_inspection_repeat.reset()
+		if action.name == "cancel_selection":
+			self._analysis_move_origin = None
+			self._render_position()
+			self._announce("Selection cancelled.", kind=FeedbackKind.USER_QUERY)
+		elif action.name == "escape":
 			self.Close()
 		elif action.name == "move_focus":
 			deltas = {"up": (0, 1), "down": (0, -1), "left": (-1, 0), "right": (1, 0)}
@@ -2245,6 +2261,8 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 				format_square(self._display_board, self._focused_square),
 				kind=FeedbackKind.USER_QUERY,
 			)
+		elif action.name == "inspect_square":
+			self._inspect_focused_square()
 		elif action.name == "announce_last_move":
 			self._announce_last_move()
 		elif action.name == "announce_capture":
@@ -2274,6 +2292,24 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 
 	def _execute_command_field(self, command: BoardCommand) -> bool | CommandResult:
 		return WatchGameDialog._dispatch_command(self, command, present_here=False)
+
+	def _inspect_focused_square(self) -> None:
+		"""Read deterministic tactical facts for the currently displayed square."""
+		board = self._display_board
+		square = self._focused_square
+		origin = self._analysis_move_origin if self._analysis_mode_state.mode is InteractionMode.ANALYZE else None
+		repeat = getattr(self, "_square_inspection_repeat", None)
+		if repeat is None:
+			repeat = self._square_inspection_repeat = SquareInspectionRepeat()
+		detailed = repeat.next_is_detailed(board.fen, square, origin)
+		try:
+			command = square_inspection_command(
+				board.fen, square, selected_origin=origin, detailed=detailed,
+			)
+		except ValueError as error:
+			self._announce(str(error), kind=FeedbackKind.USER_QUERY)
+			return
+		self._run_workspace_command(command)
 
 	def _execute_command(self, command: BoardCommand) -> bool | CommandResult:
 		return WatchGameDialog._dispatch_command(self, command, present_here=True)
@@ -2311,6 +2347,9 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 		if command.kind is CommandKind.ANNOUNCE_POSITION_STATUS:
 			self._announce_live_position_status()
 			return True
+		if command.kind is CommandKind.ANNOUNCE_CONTEXT:
+			self._announce_analysis_context()
+			return True
 		if command.kind is CommandKind.ANNOUNCE_LAST_MOVE:
 			self._announce_last_move()
 			return True
@@ -2343,7 +2382,6 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 		if (
 			not _line_ready
 			and command.name == "analysis_select_line"
-			and self.analysis_modes.engine_line_viewer is None
 		):
 			return self._open_engine_line_rank(command.argument)
 		result = self.workspace_session.dispatch(command)
@@ -2367,7 +2405,6 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 		if (
 			not _line_ready
 			and command.name == "analysis_select_line"
-			and self.analysis_modes.engine_line_viewer is None
 		):
 			return self._open_engine_line_rank(command.argument)
 		result = self.workspace_session.dispatch(command)
@@ -2479,7 +2516,7 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 				move_only=argument is None,
 			)
 		if name == "analysis_play_best":
-			self._announce("Watched game positions are read only. Switch to Analyze to apply a hypothetical engine move.")
+			self._play_best_move()
 			return False
 		if name == "analysis_start":
 			if self.engine_controller.auto_analysis_enabled or self.analysis_orchestrator.branch_analysis_auto_enabled:
@@ -2491,6 +2528,96 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 			self._toggle_analysis()
 			return True
 		return False
+
+	def _play_best_move(self) -> bool:
+		"""Apply one completed engine move to an editable spectator variation."""
+		if self._analysis_mode_state.mode is InteractionMode.ANALYZE and self._variation_navigator is None:
+			return self._analyze_branch_position("play_best", request_origin=AnalysisRequestOrigin.USER_ACTION)
+		try:
+			self.analysis_modes.validate_mode(InteractionMode.ANALYZE)
+			self.analysis_modes.require_engine_access()
+		except PolicyError as error:
+			self._announce(describe_feedback_error(error))
+			return False
+		result = self._current_result(pending_action="play_best_move")
+		if result is None:
+			if self.analysis_orchestrator.pending_engine_action == "play_best_move":
+				self._request_play_best_search()
+			return False
+		if result.status is not AnalysisStatus.COMPLETE or result.fen != self._display_board.fen:
+			self._announce("The engine result does not match the displayed position.")
+			return False
+		if not result.variations or not result.variations[0].uci_moves:
+			self._announce("No best move is available from the current analysis.")
+			return False
+		uci = result.variations[0].uci_moves[0]
+		viewer = self._variation_navigator
+		if viewer is not None:
+			return self._continue_preview_with_best_move(result, viewer)
+
+		was_view = self._analysis_mode_state.mode is InteractionMode.VIEW
+		if was_view:
+			mode_result = self.workspace_session.dispatch(BoardCommand("mode_analyze"))
+			if not mode_result.accepted:
+				self._announce(mode_result.message or "Analyze mode is unavailable for this position.")
+				return False
+		try:
+			self.analysis_modes.require_analyze()
+			self.analysis_modes.require_engine_access()
+		except PolicyError as error:
+			if was_view:
+				self.workspace_session.dispatch(BoardCommand("mode_view"))
+			self._announce(describe_feedback_error(error))
+			return False
+		if self._analysis_branch is None or self._analysis_branch.current_fen != result.fen:
+			if was_view:
+				self.workspace_session.dispatch(BoardCommand("mode_view"))
+			self._announce("The displayed position changed. Ask again for its best move.")
+			return False
+		return bool(self._run_workspace_command(BoardCommand("move", uci)))
+
+	def _continue_preview_with_best_move(
+		self,
+		result: AnalysisResult,
+		viewer: EngineLineViewer,
+	) -> bool:
+		"""Forward one fresh preview best move to the shared workspace transition."""
+		if result.status is not AnalysisStatus.COMPLETE or result.fen != viewer.board.fen():
+			self._announce("The engine result does not match the displayed variation position.")
+			return False
+		if not result.variations or not result.variations[0].uci_moves:
+			self._announce("No best move is available from the current analysis.")
+			return False
+		uci = result.variations[0].uci_moves[0]
+		try:
+			self.analysis_modes.require_engine_access()
+		except PolicyError as error:
+			self._announce(describe_feedback_error(error))
+			return False
+		return bool(self._run_workspace_command(BoardCommand("move", uci)))
+
+	def _request_play_best_search(self) -> bool:
+		try:
+			options = self._current_engine_options()
+			if options.path is None:
+				self.analysis_orchestrator.set_pending_engine_action(None)
+				self._announce("Choose a default analysis engine in Chess engines first.")
+				return False
+			self.analysis_orchestrator.set_pending_engine_action("play_best_move")
+			search_id, started = self._request_analysis_job(
+				options,
+				request_type=AnalysisRequestType.APPLY_BEST_MOVE,
+				request_origin=AnalysisRequestOrigin.USER_ACTION,
+			)
+		except (OSError, PolicyError, RuntimeError, ValueError) as error:
+			self.analysis_orchestrator.set_pending_engine_action(None)
+			self._announce(describe_feedback_error(error))
+			return False
+		self._announce(
+			"Analyzing this position before applying the best move."
+			if started else "Engine analysis is running. The move will be applied when ready."
+		)
+		return bool(search_id)
 
 	def _on_workspace_source_position_changed(
 		self, command: BoardCommand, _position: PositionRef, was_following_live: bool
@@ -2720,7 +2847,17 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 				move = cached.variations[0].uci_moves[0]
 				result = self.workspace_session.dispatch(BoardCommand("analysis_engine_move", move))
 				if result.accepted:
-					self._announce(result.message or "Applied the best move to the analysis branch.")
+					if result.move is not None:
+						present_hypothetical_move_sound(
+							BoardCommand("analysis_engine_move", move),
+							result,
+							workspace_id=self._speech_session_id,
+							sound_feedback=self._sound_feedback,
+							event_id=f"branch:{branch.source_position_id}:{branch.current_node_id}",
+						)
+						self._present_command_result(result)
+					else:
+						self._announce(result.message or "Applied the best move to the analysis branch.")
 					return True
 				self._announce(result.message or "Could not apply the best move to the analysis branch.")
 				return False
@@ -3349,6 +3486,49 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 			)
 		self._announce(f"{position_text} {connection_text}", kind=FeedbackKind.USER_QUERY)
 
+	def _announce_analysis_context(self) -> None:
+		if not self.cursor.position_available:
+			self._announce("No displayed game position is available yet.", kind=FeedbackKind.USER_QUERY)
+			return
+		board = self._display_board().board
+		activity = "Official broadcast" if self._broadcast_mode else "Watch Live"
+		kwargs = {}
+		branch = self._analysis_branch if self._analysis_mode_state.mode is InteractionMode.ANALYZE else None
+		if self._variation_navigator is not None:
+			viewer = self._variation_navigator
+			kwargs = {
+				"candidate_rank": viewer.selected_rank,
+				"preview_ply": viewer.current_ply,
+				"preview_length": len(viewer.selected_line.uci_moves),
+				"candidate_origin_move": BoardState(viewer.root_fen).board.fullmove_number,
+			}
+		elif branch is not None:
+			pass
+		else:
+			view = self.cursor.view
+			live_move_number = (
+				BoardState(self._last_snapshot.fen).board.fullmove_number
+				if self._last_snapshot is not None else None
+			)
+			kwargs = {
+				"spectator_plies_behind": view.plies_behind_live,
+				"following_live": view.following_live,
+				"live_move_number": live_move_number,
+			}
+		text = format_analysis_context(
+			activity=activity,
+			mode=self._analysis_mode_state.mode,
+			board=board,
+			automatic_analysis=(
+				self.analysis_orchestrator.branch_analysis_auto_enabled
+				or self.engine_controller.auto_analysis_enabled
+			),
+			branch_ply=branch.current_node.ply_depth if branch is not None else None,
+			branch_origin_move=branch.root_board.fullmove_number if branch is not None else None,
+			**kwargs,
+		)
+		self._announce(text, kind=FeedbackKind.USER_QUERY)
+
 	def _cycle_piece(self, symbol: str, *, reverse: bool) -> None:
 		board = self._display_board.board
 		files = "abcdefgh" if self._white_at_bottom else "hgfedcba"
@@ -3730,10 +3910,26 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 						"select_line", rank, request_origin=AnalysisRequestOrigin.USER_ACTION,
 					)
 				return self._request_candidate_search(rank, action="select_line")
-			return self._run_workspace_command(BoardCommand("analysis_select_line", str(rank)), _line_ready=True)
+			return self._activate_engine_line_rank(rank)
 		if self._analysis_mode_state.mode is InteractionMode.ANALYZE and self._analysis_branch is not None:
 			return self._analyze_branch_position("select_line", rank, request_origin=AnalysisRequestOrigin.USER_ACTION)
 		return self._request_candidate_search(rank, action="select_line")
+
+	def _activate_engine_line_rank(self, rank: int) -> bool:
+		"""Select a candidate and open its first move as the immediately useful preview."""
+		selected = self._run_workspace_command(
+			BoardCommand("analysis_select_line", str(rank)), _line_ready=True,
+		)
+		if not selected:
+			return False
+		move = self.analysis_modes.next_line_move()
+		viewer = self.analysis_modes.engine_line_viewer
+		if viewer is not None and move is not None:
+			self._announce(
+				f"{'White' if viewer.board.turn else 'Black'} to move.",
+				kind=FeedbackKind.USER_QUERY,
+			)
+		return True
 
 	def _open_branch_engine_line(self, result: AnalysisResult, rank: int) -> bool:
 		if not result.variations or variation_by_rank(result.variations, rank) is None:
@@ -3746,12 +3942,15 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 		self.analysis_modes.set_engine_line_viewer(
 			viewer, origin_branch=branch, base_node_id=branch.current_node_id,
 		)
-		return self._run_workspace_command(BoardCommand("analysis_select_line", str(rank)), _line_ready=True)
+		return self._activate_engine_line_rank(rank)
 
 	def _ensure_engine_line_viewer(self) -> bool:
 		"""Make the current analysis result selectable without a staged exploration."""
-		if self.analysis_modes.engine_line_viewer is not None:
-			return True
+		preview_active = self._variation_navigator is not None
+		if self.analysis_modes.engine_line_viewer is not None and not preview_active:
+			if self.workspace_session.engine_line_context_is_current():
+				return True
+			self.analysis_modes.clear_exploration_lines()
 		result = self._analysis_result
 		branch_result = (
 			self._analysis_mode_state.mode is InteractionMode.ANALYZE
@@ -3779,6 +3978,10 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 			or (not branch_result and not self.engine_controller.is_result_current(result))
 		):
 			return False
+		if not preview_active and self._analysis_mode_state.mode is InteractionMode.VIEW:
+			current_fen, current_position_id = self._mode_source_position()
+			if result.fen != current_fen or result.position_id != current_position_id:
+				return False
 		viewer = EngineLineViewer(result.fen, result.variations, result.position_id)
 		self.analysis_modes.set_engine_line_viewer(
 			viewer,
@@ -3843,6 +4046,9 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 			if pending_action == "evaluation":
 				self._announce_explicit_query_update(pending_action, result)
 				return
+			if pending_action == "play_best_move":
+				self._play_best_move()
+				return
 			if pending_action and pending_action.startswith(("best_move:", "best_move_only:")):
 				self._announce_best_move(
 					int(pending_action.split(":", 1)[1]),
@@ -3864,6 +4070,9 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 			if pending_action and pending_action.startswith("select_line:"):
 				rank = int(pending_action.split(":", 1)[1])
 				self._announce(f"Line {rank} is unavailable for this position.")
+				return
+			if pending_action == "play_best_move":
+				self._announce("No best move is available from the current analysis.")
 				return
 			if pending_action == "evaluation" or (
 				pending_action and pending_action.startswith(("best_move:", "best_move_only:"))
@@ -3970,7 +4179,7 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 		return True
 
 	def _sync_variation_analysis_position(self, *, clear_results: bool = False) -> None:
-		navigator = self._variation_navigator
+		navigator = getattr(self, "_variation_navigator", None)
 		if (
 			navigator is None or self._variation_root_fen is None
 			or self._variation_root_position_id is None

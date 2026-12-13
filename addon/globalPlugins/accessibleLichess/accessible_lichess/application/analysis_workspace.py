@@ -58,6 +58,37 @@ class AnalysisWorkspace:
 		self._require_owned(branch)
 		return branch.push_notation(notation, source="engine")
 
+	def continue_preview(
+		self,
+		branch: AnalysisBranch,
+		viewer: EngineLineViewer,
+		*,
+		base_node_id: str | None = None,
+	) -> AnalysisNode:
+		"""Materialize only the inspected preview prefix into its owning branch."""
+		self._require_owned(branch)
+		base = branch.root_node if base_node_id is None else branch.node(base_node_id)
+		if base.fen != viewer.root_fen:
+			raise ValueError("The engine preview no longer matches its analysis branch position")
+		prefix = viewer.selected_line.uci_moves[:viewer.current_ply]
+		board = chess.Board(base.fen)
+		for uci in prefix:
+			try:
+				board.push(resolve_uci_move(board, uci))
+			except (ValueError, chess.InvalidMoveError, chess.IllegalMoveError) as error:
+				raise ValueError(f"The inspected engine preview contains an illegal move: {uci}") from error
+		if board.fen() != viewer.board.fen():
+			raise ValueError("The inspected engine preview does not match its move history")
+
+		branch.select_node(base.node_id)
+		for uci in prefix:
+			child = next((node for node in branch.current_children if node.uci == uci), None)
+			if child is None:
+				branch.push_notation(uci, source="engine")
+			else:
+				branch.select_node(child.node_id)
+		return branch.current_node
+
 	def undo(self, branch: AnalysisBranch) -> AnalysisNode | None:
 		self._require_owned(branch)
 		return branch.undo()

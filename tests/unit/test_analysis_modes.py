@@ -5,6 +5,7 @@ from globalPlugins.accessibleLichess.accessible_lichess.application.analysis_mod
 	AnalysisModeCoordinator,
 	ViewSnapshot,
 )
+from globalPlugins.accessibleLichess.accessible_lichess.application.engine_line_viewer import EngineLineViewer
 from globalPlugins.accessibleLichess.accessible_lichess.application.interaction_mode import (
 	InteractionMode,
 	InteractionModeState,
@@ -90,6 +91,29 @@ def test_pgn_view_analyze_view_restores_source_and_resumes_branch_cursor():
 	coordinator.set_mode(InteractionMode.ANALYZE)
 	assert coordinator.branch_for("session-1", "pgn:0", source.fen) is branch
 	assert branch.current_node.san == "e4"
+
+
+def test_continuing_preview_materializes_moves_into_the_owning_analysis_branch():
+	source = FakeSource(_START_FEN, "pgn:preview")
+	coordinator, mode, _views, displayed = _coordinator(source)
+	coordinator.set_mode(InteractionMode.ANALYZE)
+	branch = coordinator.active_branch
+	assert branch is not None
+	base_id = branch.current_node_id
+	line = Variation(1, 25, None, ("e2e4", "e7e5"), ("e4", "e5"), 10)
+	viewer = EngineLineViewer(_START_FEN, (line,), source.position_id)
+	coordinator.set_engine_line_viewer(viewer, origin_branch=branch, base_node_id=base_id)
+	coordinator.select_line(1)
+	coordinator.next_line_move()
+
+	continued = coordinator.continue_preview(viewer)
+
+	assert mode.mode is InteractionMode.ANALYZE
+	assert continued is branch
+	assert branch.current_node.san == "e4"
+	assert branch.current_fen == _AFTER_E4_FEN
+	assert coordinator.engine_line_viewer is None
+	assert displayed[-1] is branch
 
 
 @pytest.mark.parametrize("position_id", ["pgn:12", "spectator:ply-12"])

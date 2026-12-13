@@ -4,6 +4,7 @@ import pytest
 from globalPlugins.accessibleLichess.accessible_lichess.application.analysis_workspace import (
 	AnalysisWorkspace,
 )
+from globalPlugins.accessibleLichess.accessible_lichess.application.engine_line_viewer import EngineLineViewer
 from globalPlugins.accessibleLichess.accessible_lichess.chess_core.board import BoardState
 from globalPlugins.accessibleLichess.accessible_lichess.engine.models import (
 	AnalysisResult,
@@ -68,6 +69,37 @@ def test_explicit_line_insertion_reuses_moves_and_preserves_siblings() -> None:
 	assert len(branch.node(root_id).child_ids) == 2
 	assert {node.san for node in (branch.node(node_id) for node_id in branch.node(root_id).child_ids)} == {"e4", "d4"}
 	assert branch.node(first_final.parent_node_id).child_ids == (first_final.node_id,)
+
+
+def test_preview_continuation_materializes_only_the_followed_prefix_and_reuses_siblings() -> None:
+	workspace = AnalysisWorkspace("session-1")
+	branch = workspace.branch_for("position-1", START)
+	root_id = branch.current_node_id
+	workspace.apply_move(branch, "d4")
+	branch.select_node(root_id)
+
+	line = _line("e4", "e5", "Nf3")
+	viewer = EngineLineViewer(START, (line,), "position-1")
+	viewer.select_line(1)
+	viewer.move_forward()
+	viewer.move_forward()
+
+	continued = workspace.continue_preview(branch, viewer, base_node_id=root_id)
+	assert tuple(node.san for node in branch.history) == (None, "e4", "e5")
+	assert continued.fen == viewer.board.fen()
+	assert len(branch.node(root_id).child_ids) == 2
+	assert {branch.node(node_id).san for node_id in branch.node(root_id).child_ids} == {"d4", "e4"}
+
+
+def test_preview_continuation_rejects_an_unmatched_display_before_branch_mutation() -> None:
+	workspace = AnalysisWorkspace("session-1")
+	branch = workspace.branch_for("position-1", START)
+	viewer = EngineLineViewer(_line("e4").final_fen, (Variation(1, 0, None, (), (), 1),), "position-1")
+
+	with pytest.raises(ValueError, match="no longer matches its analysis branch"):
+		workspace.continue_preview(branch, viewer)
+	assert branch.current_node_id == branch.root_node.node_id
+	assert branch.current_node.child_ids == ()
 
 
 def test_invalid_engine_line_is_rejected_before_branch_mutation() -> None:

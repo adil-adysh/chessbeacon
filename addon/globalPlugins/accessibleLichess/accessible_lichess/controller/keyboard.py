@@ -32,7 +32,11 @@ class BoardKeyAction:
 	def workspace_command(self) -> BoardCommand | None:
 		"""Combine shared move navigation and analysis gestures with typed workspace dispatch."""
 		command = BoardCommand(self.name, self.argument)
-		if command.category in {CommandCategory.NAVIGATION, CommandCategory.ANALYSIS}:
+		if command.category in {
+			CommandCategory.NAVIGATION,
+			CommandCategory.ANALYSIS,
+			CommandCategory.INSPECTION,
+		}:
 			return command
 		if command.kind in {
 			CommandKind.ANNOUNCE_CLOCK,
@@ -53,6 +57,7 @@ def map_board_gesture(
 	engine_controls_focused: bool = False,
 	line_preview_open: bool = False,
 	analysis_branch_active: bool = False,
+	selected_piece_active: bool = False,
 ) -> BoardKeyAction | None:
 	if command_focused:
 		return None
@@ -100,6 +105,8 @@ def map_board_gesture(
 	if key in ("SPACE", "ENTER") and not gesture.shift:
 		return BoardKeyAction("activate")
 	if key == "ESCAPE" and not gesture.shift:
+		if selected_piece_active:
+			return BoardKeyAction("cancel_selection")
 		if line_preview_open:
 			return BoardKeyAction("analysis_return_line")
 		if analysis_branch_active:
@@ -111,6 +118,8 @@ def map_board_gesture(
 		return BoardKeyAction("flip")
 	if key == "O" and not gesture.shift:
 		return BoardKeyAction("announce_square")
+	if key == "O" and gesture.shift:
+		return BoardKeyAction("inspect_square")
 	if key in ("I", "C", "L", "T", "V", "G"):
 		if gesture.shift and key == "G":
 			return BoardKeyAction("analysis_play_best")

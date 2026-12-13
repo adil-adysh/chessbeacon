@@ -391,10 +391,17 @@ def _line_dialog(kind: str):
 	class Modes:
 		engine_line_viewer = None
 
-		@staticmethod
-		def set_engine_line_viewer(viewer, **_kwargs):
-			Modes.engine_line_viewer = viewer
+		def set_engine_line_viewer(self, viewer, **_kwargs):
+			self.engine_line_viewer = viewer
 			coordination["viewer"] = viewer
+
+		def clear_exploration_lines(self):
+			self.engine_line_viewer = None
+
+		def next_line_move(self):
+			if self.engine_line_viewer is None:
+				return None
+			return self.engine_line_viewer.move_forward()
 
 	if kind == "workspace":
 		dialog = workspace_dialog.ChessDialog.__new__(workspace_dialog.ChessDialog)
@@ -405,17 +412,21 @@ def _line_dialog(kind: str):
 			interaction_mode=InteractionMode.VIEW,
 			require_capability=lambda _capability: None,
 			context="offlineAnalysis",
+			engine_position_snapshot=lambda: (chess.STARTING_FEN, "p1"),
 			policy_service=SimpleNamespace(require=lambda _request: None),
 		)
 		dialog._engine_options_from_controls = lambda: EngineOptions(path="engine.exe", multipv=3)
 	else:
 		dialog = spectator_dialogs.WatchGameDialog.__new__(spectator_dialogs.WatchGameDialog)
 		dialog._analysis_branch = None
+		dialog._variation_navigator = None
+		dialog._mode_source_position = lambda: (chess.STARTING_FEN, "p1")
 		dialog._analysis_mode_state = InteractionModeState(InteractionMode.VIEW)
 		dialog._current_engine_options = lambda: EngineOptions(path="engine.exe", multipv=3)
 	dialog._analysis_result = _result(3)
 	dialog.analysis_modes = Modes()
 	dialog.workspace_session = SimpleNamespace(dispatch=dispatch)
+	dialog.workspace_session.engine_line_context_is_current = lambda: True
 	dialog.engine_controller = SimpleNamespace(
 		is_result_current=lambda _result: True,
 		auto_analysis_enabled=False,
@@ -423,12 +434,36 @@ def _line_dialog(kind: str):
 	)
 	_attach_analysis_orchestrator(dialog, started=coordination["started"])
 	dialog._engine_presenter = EngineFeedbackPresenter()
+	dialog._show_engine_line = lambda _viewer: None
 	dialog._speech_session_id = f"test-{kind}"
 	dialog._sound_feedback = None
 	dialog.spoken = []
 	dialog._announce = lambda message, **_kwargs: dialog.spoken.append(message)
 	dialog.coordination = coordination
 	return dialog
+
+
+@pytest.mark.parametrize("kind", ["workspace", "watch"])
+def test_stale_preview_from_an_old_context_is_discarded_before_opening_candidate(monkeypatch, kind) -> None:
+	monkeypatch.setitem(sys.modules, "config", SimpleNamespace(conf={}))
+	from globalPlugins.accessibleLichess.accessible_lichess.application.engine_line_viewer import (
+		EngineLineViewer,
+	)
+
+	dialog = _line_dialog(kind)
+	stale = EngineLineViewer(chess.STARTING_FEN, _result(3).variations, "old-branch-position")
+	dialog.analysis_modes.engine_line_viewer = stale
+	dialog.workspace_session.engine_line_context_is_current = lambda: False
+	dialog._analysis_result = replace(_result(3), position_id="current-source-position")
+	dialog.engine_controller.is_result_current = lambda result: True
+	if kind == "workspace":
+		dialog.controller.engine_position_snapshot = lambda: (chess.STARTING_FEN, "current-source-position")
+	else:
+		dialog._mode_source_position = lambda: (chess.STARTING_FEN, "current-source-position")
+
+	assert dialog._ensure_engine_line_viewer()
+	assert dialog.analysis_modes.engine_line_viewer is not stale
+	assert dialog.analysis_modes.engine_line_viewer.source_position_id == "current-source-position"
 
 
 @pytest.mark.parametrize("kind", ["workspace", "watch"])
@@ -567,7 +602,79 @@ def test_alt_number_opens_a_line_from_the_current_result(monkeypatch, kind) -> N
 	assert viewer is not None, "the current result became a selectable line list"
 	assert len(viewer.lines) == 3
 	assert dialog.coordination["dispatched"] == [("analysis_select_line", "2")]
+	assert viewer.current_ply == 1
 	assert dialog.coordination["started"] == [], "no search was needed"
+
+
+@pytest.mark.parametrize("kind", ["workspace", "watch"])
+def test_shift_g_forwards_the_fresh_preview_move_to_shared_workspace(monkeypatch, kind) -> None:
+	monkeypatch.setitem(sys.modules, "config", SimpleNamespace(conf={}))
+	from globalPlugins.accessibleLichess.accessible_lichess.application.commands import CommandResult
+	from globalPlugins.accessibleLichess.accessible_lichess.application.engine_line_viewer import (
+		EngineLineViewer,
+	)
+	from globalPlugins.accessibleLichess.accessible_lichess.chess_core.board import BoardState
+
+	dialog = _line_dialog(kind)
+	viewer = EngineLineViewer(chess.STARTING_FEN, _result(3).variations, "p1")
+	viewer.select_line(1)
+	viewer.move_forward()
+	result = replace(_result(3), fen=viewer.board.fen())
+	dialog.analysis_modes.require_engine_access = lambda: None
+	commands = []
+	dialog.workspace_session.dispatch = lambda command: (
+		commands.append((command.name, command.argument))
+		or CommandResult(True, True, move=BoardState().push_uci("g1f3"))
+	)
+
+	assert dialog._continue_preview_with_best_move(result, viewer)
+	assert commands == [("move", "g1f3")]
+	assert any("White knight f3" in message for message in dialog.spoken)
+
+
+@pytest.mark.parametrize("kind", ["workspace", "watch"])
+@pytest.mark.parametrize("dispatch_name", ["_run_workspace_command", "_dispatch_workspace_command"])
+def test_candidate_comparison_routes_through_preview_activation_even_with_viewer(
+	monkeypatch, kind, dispatch_name
+) -> None:
+	monkeypatch.setitem(sys.modules, "config", SimpleNamespace(conf={}))
+	from globalPlugins.accessibleLichess.accessible_lichess.application.commands import BoardCommand
+
+	dialog = _line_dialog(kind)
+	dialog.analysis_modes.engine_line_viewer = object()
+	calls = []
+	dialog._open_engine_line_rank = lambda rank: calls.append(rank) or True
+
+	assert getattr(dialog, dispatch_name)(BoardCommand("analysis_select_line", "2")) is True
+	assert calls == ["2"]
+	assert dialog.coordination["dispatched"] == []
+
+
+@pytest.mark.parametrize("kind", ["workspace", "watch"])
+def test_z_keeps_branch_analysis_enabled_when_the_current_result_is_already_cached(monkeypatch, kind) -> None:
+	monkeypatch.setitem(sys.modules, "config", SimpleNamespace(conf={}))
+	from globalPlugins.accessibleLichess.accessible_lichess.application.interaction_mode import (
+		InteractionMode,
+	)
+
+	dialog = _line_dialog(kind)
+	dialog._analysis_branch = object()
+	dialog.analysis_orchestrator.active_search_id = None
+	dialog._guard_analysis_mode = lambda: True
+	dialog._analyze_branch_position = lambda *_args, **_kwargs: True
+	dialog.engine_exploration = SimpleNamespace(has_active_job=False)
+	dialog._update_engine_analysis_controls = lambda: None
+	if kind == "workspace":
+		dialog.controller.interaction_mode = InteractionMode.ANALYZE
+		dialog.engine_service = SimpleNamespace(get_analysis_status=lambda: AnalysisStatus.COMPLETE)
+		dialog._toggle_engine_analysis()
+	else:
+		dialog._analysis_mode_state = SimpleNamespace(mode=InteractionMode.ANALYZE)
+		dialog._engine_service = SimpleNamespace(get_analysis_status=lambda: AnalysisStatus.COMPLETE)
+		dialog._toggle_analysis()
+
+	assert dialog.analysis_orchestrator.branch_analysis_auto_enabled is True
+	assert "Automatic analysis enabled for the current analysis branch." in dialog.spoken
 
 
 @pytest.mark.parametrize("kind", ["workspace", "watch"])
@@ -728,6 +835,66 @@ def test_the_watch_window_opens_the_line_when_the_searched_result_arrives(monkey
 
 	assert dialog.coordination["viewer"] is not None
 	assert dialog.coordination["dispatched"] == [("analysis_select_line", "2")]
+	assert dialog.coordination["viewer"].current_ply == 1
+
+
+def test_shift_g_in_view_enters_analysis_only_after_a_complete_result(monkeypatch) -> None:
+	monkeypatch.setitem(sys.modules, "config", SimpleNamespace(conf={}))
+	from globalPlugins.accessibleLichess.accessible_lichess.application.commands import (
+		BoardCommand,
+		CommandResult,
+	)
+	from globalPlugins.accessibleLichess.accessible_lichess.application.interaction_mode import (
+		InteractionMode,
+	)
+	from globalPlugins.accessibleLichess.accessible_lichess.chess_core.board import BoardState
+	from globalPlugins.accessibleLichess.accessible_lichess.engine.branch import AnalysisBranch
+
+	dialog = _line_dialog("workspace")
+	dialog.controller.board = BoardState(chess.STARTING_FEN)
+	dialog.controller.mode = SimpleNamespace(value="pgn_review")
+	dialog.controller.require_capability = lambda _capability: None
+	dialog.analysis_modes.validate_mode = lambda mode: None
+	dialog.analysis_modes.require_engine_access = lambda: None
+	dialog._variation_navigator = None
+	dialog._analysis_branch = None
+	dialog._guard_hypothetical_mode = lambda: True
+	result = _result(3)
+	dialog._current_engine_result = lambda **_kwargs: result
+	commands = []
+
+	def dispatch(command):
+		commands.append(command)
+		if command.name == "mode_analyze":
+			dialog.controller.interaction_mode = InteractionMode.ANALYZE
+			dialog._analysis_branch = AnalysisBranch("test-workspace", "source-position", result.fen)
+		return CommandResult(True, True)
+
+	dialog.workspace_session.dispatch = dispatch
+	dialog._run_workspace_command = lambda command: commands.append(command) or True
+
+	dialog._play_best_move()
+
+	assert commands[0].name == "mode_analyze"
+	assert commands[1] == BoardCommand("move", result.variations[0].uci_moves[0])
+	assert dialog.controller.interaction_mode is InteractionMode.ANALYZE
+
+
+def test_shift_g_in_view_does_not_create_a_branch_without_a_completed_result(monkeypatch) -> None:
+	monkeypatch.setitem(sys.modules, "config", SimpleNamespace(conf={}))
+	from globalPlugins.accessibleLichess.accessible_lichess.chess_core.board import BoardState
+
+	dialog = _line_dialog("workspace")
+	dialog.controller.board = BoardState(chess.STARTING_FEN)
+	dialog.controller.mode = SimpleNamespace(value="pgn_review")
+	dialog.controller.require_capability = lambda _capability: None
+	dialog.analysis_modes.validate_mode = lambda _mode: None
+	dialog.analysis_modes.require_engine_access = lambda: None
+	dialog._variation_navigator = None
+	dialog._current_engine_result = lambda **_kwargs: None
+	dialog.workspace_session.dispatch = lambda _command: pytest.fail("must not create an empty branch")
+
+	dialog._play_best_move()
 
 
 def test_the_watch_window_stops_after_one_widened_search(monkeypatch) -> None:
@@ -800,9 +967,11 @@ def _branch_analysis_dialog(kind: str, result: AnalysisResult, policy: EngineAnn
 
 	branch = SimpleNamespace(
 		position_id="p1",
+		source_position_id="source-position",
 		current_fen=chess.STARTING_FEN,
 		source_session_id="source",
 		revision=1,
+		current_node_id="root",
 		current_node=SimpleNamespace(evaluation=result),
 	)
 	dialog._analysis_branch = branch
@@ -822,6 +991,42 @@ def _branch_analysis_dialog(kind: str, result: AnalysisResult, policy: EngineAnn
 	)
 	dialog._analysis_method = analysis_method
 	return dialog
+
+
+@pytest.mark.parametrize("kind", ["workspace", "spectator"])
+def test_shift_g_with_cached_branch_result_announces_the_applied_move(kind, monkeypatch) -> None:
+	monkeypatch.setitem(sys.modules, "config", SimpleNamespace(conf={}))
+	from globalPlugins.accessibleLichess.accessible_lichess.application.commands import CommandResult
+	from globalPlugins.accessibleLichess.accessible_lichess.chess_core.board import BoardState
+	from globalPlugins.accessibleLichess.accessible_lichess.presentation.command_feedback import (
+		format_command_result,
+	)
+	from globalPlugins.accessibleLichess.accessible_lichess.presentation.move_speech import Verbosity
+
+	policy = EngineAnnouncementPolicy(EngineAnnouncementMode.OFF)
+	dialog = _branch_analysis_dialog(kind, _result(3), policy)
+	move = BoardState().push_uci("g1f3")
+	dialog.workspace_session = SimpleNamespace(
+		dispatch=lambda _command: CommandResult(True, True, move=move)
+	)
+	dialog._begin_explicit_query = lambda *_args: None
+	dialog._present_command_result = lambda result: dialog._announce(
+		format_command_result(result, Verbosity.BEGINNER) or ""
+	)
+	dialog._speech_session_id = "analysis-test"
+	dialog._sound_feedback = object()
+	sound_events = []
+	module_name = "workspace_dialog" if kind == "workspace" else "spectator_dialogs"
+	module = sys.modules[f"globalPlugins.accessibleLichess.accessible_lichess.ui.{module_name}"]
+	monkeypatch.setattr(
+		module,
+		"present_hypothetical_move_sound",
+		lambda *_args, **kwargs: sound_events.append(kwargs),
+	)
+
+	assert dialog._analysis_method(dialog, "play_best") is True
+	assert dialog.spoken == ["White knight from g1 to f3."]
+	assert sound_events[0]["event_id"] == f"branch:{dialog._analysis_branch.source_position_id}:{dialog._analysis_branch.current_node_id}"
 
 
 @pytest.mark.parametrize("kind", ["workspace", "spectator"])

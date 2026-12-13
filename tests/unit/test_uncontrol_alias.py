@@ -92,7 +92,7 @@ def test_build_and_inspect_position_accept_uncontrol_alias() -> None:
 	)
 
 
-def test_uncontrol_workspace_dispatch_matches_uncontrolled_and_viewer_behavior() -> None:
+def test_uncontrol_workspace_dispatch_is_engine_independent_and_matches_uncontrolled() -> None:
 	harness = _harness()
 	try:
 		for alias_text, canonical_text in (
@@ -134,8 +134,10 @@ def test_uncontrol_workspace_dispatch_matches_uncontrolled_and_viewer_behavior()
 	try:
 		for text in ("uncontrol", "uncontrol white", "uncontrol black details"):
 			denied_result = denied_harness.dispatch_text(text)
-			assert denied_result.accepted is False
-			assert denied_result.report is None
+			assert denied_result.accepted is True
+			assert (denied_result.report is not None) == text.endswith("details")
+		with pytest.raises(PermissionError):
+			denied_harness.analysis_modes.require_engine_access()
 	finally:
 		denied_harness.close()
 

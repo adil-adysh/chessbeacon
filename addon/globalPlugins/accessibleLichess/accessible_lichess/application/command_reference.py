@@ -38,11 +38,12 @@ def _inspection_entry() -> CommandHelpEntry:
 		label="Position inspection",
 		summary=(
 			"Describe piece activity, square control, legal access, predefined regions, "
-			"connected control zones, or hypothetical whatif changes. Add details for a read-only report."
+			"connected control zones, or hypothetical whatif changes. Shift+O inspects the focused "
+			"square, with a quick repeat for details. Add details for a read-only report."
 		),
 		examples=(*inspection_help_examples(), *spatial_help_examples()),
 		aliases=(*inspection_help_aliases(), *spatial_help_aliases()),
-		shortcuts=("I (from board to focus Command input)",),
+		shortcuts=("I (from board to focus Command input)", "Shift+O (focused-square tactical inspection)"),
 	)
 
 
@@ -111,8 +112,8 @@ COMMAND_HELP: tuple[CommandHelpEntry, ...] = (
 		topic="game",
 		label="Game information",
 		summary="Read current or live clocks, the last move, opponent information, or live position status.",
-		examples=("c", "clock", "clock live", "clock history", "clock status", "l", "last", "o", "status", "sync"),
-		aliases=("c", "clock", "l", "last", "o", "status", "sync"),
+		examples=("c", "clock", "clock live", "clock history", "clock status", "l", "last", "o", "context", "status", "sync"),
+		aliases=("c", "clock", "l", "last", "o", "context", "where", "status", "sync"),
 	),
 	CommandHelpEntry(
 		topic="help",
@@ -224,6 +225,7 @@ COMMAND_HELP_TOPIC: dict[CommandKind, str] = {
 	CommandKind.ANNOUNCE_LAST_MOVE: "game",
 	CommandKind.ANNOUNCE_OPPONENT: "game",
 	CommandKind.ANNOUNCE_POSITION_STATUS: "game",
+	CommandKind.ANNOUNCE_CONTEXT: "game",
 	CommandKind.HELP: "help",
 }
 

@@ -193,6 +193,22 @@ class PositionFacts:
 		return self._board.turn
 
 	@property
+	def in_check(self) -> bool:
+		return self._board.is_check()
+
+	@property
+	def is_checkmate(self) -> bool:
+		return self._board.is_checkmate()
+
+	@property
+	def is_stalemate(self) -> bool:
+		return self._board.is_stalemate()
+
+	@property
+	def checkers(self) -> tuple[ControllerInfo, ...]:
+		return self.controllers_for_squares(tuple(self._board.checkers()))
+
+	@property
 	def fen(self) -> str:
 		return self._board.fen()
 
@@ -247,6 +263,19 @@ class PositionFacts:
 
 	def controllers(self, color: chess.Color, square: chess.Square) -> tuple[ControllerInfo, ...]:
 		return self.controllers_for_squares(self.attackers(color, square))
+
+	def legal_king_destinations(self, square: chess.Square) -> tuple[str, ...] | None:
+		"""Return legal destination squares only when this king belongs to the side to move."""
+		piece = self._board.piece_at(square)
+		if piece is None or piece.piece_type != chess.KING:
+			raise ValueError(f"No king on {chess.square_name(square)}.")
+		if piece.color != self._board.turn:
+			return None
+		return tuple(
+			chess.square_name(move.to_square)
+			for move in self.legal_moves
+			if move.from_square == square
+		)
 
 	def piece_activity(
 		self,

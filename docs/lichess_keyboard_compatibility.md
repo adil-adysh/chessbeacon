@@ -70,6 +70,6 @@ The tutorial documents puzzle-only `V` to view the solution and interactive “L
 
 - Board shortcuts are ignored when focus is outside a square button or is in the command field. Ctrl+O and Ctrl+F are likewise board-only gestures.
 - The command field supports existing ChessBeacon board commands plus the listed game-information and engine-analysis commands. Parsing does not grant permissions; the controller and engine service perform context checks.
-- `Shift+G` cannot play in View or alter an archived PGN. Analyze moves stay in the separate hypothetical branch; Play moves route through their owning game session.
+- `Shift+G` applies one best move to an eligible hypothetical branch from View or Analyze. It does not alter archived source history; Play moves route through their owning game session under policy checks.
 - Participant-game history is reconstructed from its authoritative UCI sequence. Watch Game history comes from validated PGN clipped to a FEN confirmed by the public stream; if it cannot be reconciled, no earlier positions are inferred. Reviewing history leaves the latest confirmed state intact, and Watch Game never submits moves.
 - This is keyboard-command compatibility, not a claim of feature parity with Lichess. Challenge setup, tournaments, puzzles, broadcasts, server analysis, takebacks, and computer-opponent play are not all implemented in ChessBeacon.

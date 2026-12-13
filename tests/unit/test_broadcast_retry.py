@@ -3180,6 +3180,146 @@ def test_analysis_button_dispatches_from_current_engine_work_state(monkeypatch):
 	assert performed == ["start", "stop"]
 
 
+def test_square_inspection_uses_actual_focused_button_when_branch_cursor_is_stale(monkeypatch):
+	_ensure_fake_wx_and_nvda()
+	monkeypatch.setitem(sys.modules, "config", SimpleNamespace(conf={}))
+	import chess
+	from accessible_lichess.application.interaction_mode import InteractionMode
+	from accessible_lichess.chess_core.board import BoardState
+	from accessible_lichess.ui.workspace_dialog import ChessDialog
+
+	dialog = ChessDialog.__new__(ChessDialog)
+	dialog.controller = SimpleNamespace(
+		interaction_mode=InteractionMode.ANALYZE,
+		board=BoardState(chess.STARTING_FEN),
+		focused_square="e4",
+		move_origin=None,
+	)
+	dialog._analysis_branch = SimpleNamespace(board=chess.Board(chess.STARTING_FEN))
+	dialog._analysis_square = "a2"
+	dialog._analysis_move_origin = None
+	dialog._variation_navigator = None
+	dialog._focused_button_coordinate = lambda: "e4"
+	dialog.square_buttons = {"e4": SimpleNamespace(SetFocus=lambda: None)}
+	dialog._square_inspection_repeat = None
+	commands = []
+	dialog._run_workspace_command = lambda command, **_kwargs: commands.append(command) or True
+	dialog._announce = lambda *_args, **_kwargs: None
+
+	ChessDialog._inspect_focused_square(dialog)
+
+	assert dialog._analysis_square == "e4"
+	assert len(commands) == 1
+	assert commands[0].spatial_query is not None
+	assert chess.square_name(commands[0].spatial_query.square) == "e4"
+	assert dialog.controller.board.fen == chess.STARTING_FEN
+	assert dialog.controller.focused_square == "e4"
+
+
+def test_square_inspection_preserves_focused_preview_square(monkeypatch):
+	_ensure_fake_wx_and_nvda()
+	monkeypatch.setitem(sys.modules, "config", SimpleNamespace(conf={}))
+	import chess
+	from accessible_lichess.application.interaction_mode import InteractionMode
+	from accessible_lichess.chess_core.board import BoardState
+	from accessible_lichess.ui.workspace_dialog import ChessDialog
+
+	focus = ["e4"]
+	commands = []
+
+	class Button:
+		def SetFocus(self):
+			focus[0] = "e4"
+
+	dialog = ChessDialog.__new__(ChessDialog)
+	dialog.controller = SimpleNamespace(
+		interaction_mode=InteractionMode.ANALYZE,
+		board=BoardState(chess.STARTING_FEN),
+		move_origin=None,
+		focused_square="e4",
+	)
+	dialog._analysis_branch = SimpleNamespace(board=chess.Board(chess.STARTING_FEN))
+	dialog._variation_navigator = SimpleNamespace(board=chess.Board(chess.STARTING_FEN))
+	dialog._variation_square = "a3"
+	dialog._analysis_square = "a2"
+	dialog._analysis_move_origin = None
+	dialog._square_inspection_repeat = None
+	dialog.square_buttons = {"e4": Button()}
+	dialog._focused_button_coordinate = lambda: focus[0]
+
+	def dispatch(command, **_kwargs):
+		commands.append(command)
+		focus[0] = "a3"
+		return True
+	dialog._run_workspace_command = dispatch
+	dialog._announce = lambda *_args, **_kwargs: None
+
+	ChessDialog._inspect_focused_square(dialog)
+
+	assert dialog._variation_square == "e4"
+	assert focus[0] == "e4"
+	assert commands[0].spatial_query is not None
+	assert chess.square_name(commands[0].spatial_query.square) == "e4"
+
+
+def test_square_inspection_details_are_announced_without_opening_a_report_viewer(monkeypatch):
+	_ensure_fake_wx_and_nvda()
+	monkeypatch.setitem(sys.modules, "config", SimpleNamespace(conf={}))
+	from accessible_lichess.application.commands import BoardCommand, CommandResult
+	from accessible_lichess.ui.workspace_dialog import ChessDialog
+
+	announcements = []
+	dialog = ChessDialog.__new__(ChessDialog)
+	dialog.workspace_session = SimpleNamespace(
+		dispatch=lambda _command: CommandResult(
+			True,
+			True,
+			"Concise facts.",
+			report=SimpleNamespace(contents="Expanded tactical facts."),
+		)
+	)
+	dialog._announce = lambda text, **_kwargs: announcements.append(text)
+
+	accepted = ChessDialog._run_workspace_command(
+		dialog,
+		BoardCommand("inspect_threats"),
+		_report_inline=True,
+	)
+
+	assert accepted is True
+	assert announcements == ["Expanded tactical facts."]
+
+
+def test_best_move_query_in_preview_starts_search_for_preview_position(monkeypatch):
+	_ensure_fake_wx_and_nvda()
+	monkeypatch.setitem(sys.modules, "config", SimpleNamespace(conf={}))
+	import chess
+	from accessible_lichess.chess_core.board import BoardState
+	from accessible_lichess.ui.workspace_dialog import ChessDialog
+
+	searches = []
+	dialog = ChessDialog.__new__(ChessDialog)
+	displayed_fen = chess.Board().fen()
+	dialog.controller = SimpleNamespace(board=BoardState(chess.STARTING_FEN))
+	dialog._variation_navigator = SimpleNamespace(board=chess.Board(chess.STARTING_FEN))
+	dialog.analysis_orchestrator = SimpleNamespace(
+		pending_engine_action=None,
+		active_position_request=None,
+	)
+	dialog._current_engine_result = lambda **_kwargs: None
+	dialog._request_candidate_search = lambda rank, action="best_move": searches.append((rank, action)) or True
+
+	assert ChessDialog._announce_best_move(dialog, move_only=True)
+	assert searches == [(1, "best_move_only")]
+
+	dialog.analysis_orchestrator.active_position_request = SimpleNamespace(
+		target=SimpleNamespace(fen=displayed_fen),
+	)
+	searches.clear()
+	assert ChessDialog._announce_best_move(dialog, move_only=True)
+	assert searches == []
+
+
 def test_workspace_and_spectator_dialogs_share_read_only_viewer_for_inspection_reports(monkeypatch):
 	from accessible_lichess.application.commands import CommandResult, parse_board_command
 	from accessible_lichess.application.inspection_spec import InspectionReport
@@ -3817,6 +3957,34 @@ def test_settings_escape_returns_to_menu_without_acting_on_a_retained_preview(mo
 	assert calls == ["menu"]
 
 
+def test_modifier_key_events_on_board_buttons_do_not_fall_through_to_native_focus_handling(monkeypatch):
+	_ensure_fake_wx_and_nvda()
+	monkeypatch.setitem(sys.modules, "config", SimpleNamespace(conf={}))
+	from accessible_lichess.ui import workspace_dialog
+
+	button = object()
+	calls = []
+	dlg = SimpleNamespace(
+		command_input=object(),
+		square_buttons={"e4": button},
+		FindFocus=lambda: button,
+	)
+	for key_code in (
+		getattr(workspace_dialog.wx, "WXK_SHIFT", 306),
+		getattr(workspace_dialog.wx, "WXK_CONTROL", 308),
+		getattr(workspace_dialog.wx, "WXK_ALT", 307),
+	):
+		event = SimpleNamespace(
+			GetKeyCode=lambda key_code=key_code: key_code,
+			ShiftDown=lambda: False,
+			ControlDown=lambda: False,
+			AltDown=lambda: False,
+			Skip=lambda key_code=key_code: calls.append(key_code),
+		)
+		workspace_dialog.ChessDialog._on_key(dlg, event)
+	assert calls == []
+
+
 def test_unmodified_f1_opens_help_from_command_input_without_clobbering_text(monkeypatch):
 	from accessible_lichess.ui import spectator_dialogs, workspace_dialog
 	from accessible_lichess.ui.navigation import Activity
@@ -3899,11 +4067,11 @@ def test_normal_command_field_submission_i_shortcut_inspection_whatif_and_viewer
 	from accessible_lichess.chess_core.board import BoardState
 	from accessible_lichess.presentation.inspection import inspect_position
 	from accessible_lichess.presentation.speech import AnnouncementPriority, SpeechCoordinator
+	_ensure_fake_wx_and_nvda()
+	monkeypatch.setitem(sys.modules, "config", SimpleNamespace(conf={}))
 	from accessible_lichess.ui import command_field as cf_mod
 	from accessible_lichess.ui import line_document_view, spectator_dialogs, workspace_dialog
 
-	_ensure_fake_wx_and_nvda()
-	monkeypatch.setitem(sys.modules, "config", SimpleNamespace(conf={}))
 	for wx_mod in (spectator_dialogs.wx, workspace_dialog.wx):
 		for code, attr in enumerate(
 			(

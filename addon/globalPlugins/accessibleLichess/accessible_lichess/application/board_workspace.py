@@ -63,6 +63,7 @@ class BoardWorkspaceSession:
 		diagnostic_sink: DiagnosticSink | None = None,
 		leave_line_preview: Callable[[], bool] | None = None,
 		line_history: Callable[[], LineHistory] | None = None,
+		engine_position_id_provider: Callable[[], str] | None = None,
 	):
 		if not workspace_id.strip():
 			raise ValueError("Workspace identity must not be empty")
@@ -91,6 +92,7 @@ class BoardWorkspaceSession:
 		self._diagnostic_sink = diagnostic_sink
 		self._leave_line_preview = leave_line_preview
 		self._line_history = line_history
+		self._engine_position_id_provider = engine_position_id_provider
 		self._revision = 0
 		self._listeners: list[_WorkspaceListener] = []
 		self._closed = False
@@ -443,13 +445,16 @@ class BoardWorkspaceSession:
 
 	def _dispatch_common(self, command: BoardCommand) -> CommandResult | None:
 		name = command.name
+		if name == "move":
+			hypothetical_move = self._dispatch_hypothetical_move(command)
+			if hypothetical_move is not None:
+				return hypothetical_move
 		if name == CommandKind.INSPECT.value or name.startswith("inspect_"):
 			query = command.spatial_query or command.inspection
 			if query is None:
 				action = name.removeprefix("inspect_") if name.startswith("inspect_") else (command.argument or "")
 				args = command.inspection_squares or ((command.argument,) if command.argument is not None and not name.startswith("inspect_") else ())
 				query = build_inspection_query(action, args, details=command.details)
-			self.analysis_modes.require_engine_access()
 			fen = self.snapshot().display_position.position.fen
 			raw = self._format_inspection(fen, query)
 			inspection = raw if isinstance(raw, InspectionResult) else InspectionResult(summary=str(raw))
@@ -623,6 +628,10 @@ class BoardWorkspaceSession:
 			self._change_mode(InteractionMode.VIEW)
 			return CommandResult(True, True)
 		if name in ("analysis_eval", "analysis_best", "analysis_play_best"):
+			if self.snapshot().display_position.kind is DisplayKind.ENGINE_PREVIEW:
+				# Preview queries belong to the displayed-position engine source, not the
+				# persistent branch rooted at the original candidate position.
+				return self._as_result(self._fallback(command))
 			if self.analysis_modes.mode_state.mode is not InteractionMode.ANALYZE:
 				return None
 			if self.analysis_modes.active_branch is None:
@@ -671,6 +680,77 @@ class BoardWorkspaceSession:
 		if name == "analysis_stop":
 			return self._as_result(self._stop_analysis())
 		return None
+
+	def _dispatch_hypothetical_move(self, command: BoardCommand) -> CommandResult | None:
+		"""Auto-enter Analyze for a typed legal move from View or an active preview."""
+		snapshot = self.snapshot()
+		mode = self.analysis_modes.mode_state.mode
+		viewer = (
+			self.analysis_modes.engine_line_viewer
+			if snapshot.display_position.kind is DisplayKind.ENGINE_PREVIEW
+			else None
+		)
+		if mode is not InteractionMode.VIEW and viewer is None:
+			return None
+		if mode not in {InteractionMode.VIEW, InteractionMode.ANALYZE}:
+			return None
+		if command.argument is None:
+			return CommandResult(False, False, "Move notation is required.")
+		displayed_position = snapshot.display_position.position
+		board = viewer.board if viewer is not None else BoardState(displayed_position.fen).board
+		try:
+			move = resolve_move_notation(board, command.argument)
+			self.analysis_modes.validate_mode(InteractionMode.ANALYZE)
+			self.analysis_modes.require_analyze()
+		except (PolicyError, ValueError) as error:
+			return CommandResult(False, False, str(error))
+		if viewer is None and snapshot.display_position.kind is not DisplayKind.SOURCE:
+			return CommandResult(False, False, "This displayed position cannot start a hypothetical variation.")
+		if viewer is not None and (
+			viewer is not self.analysis_modes.engine_line_viewer
+			or viewer.board.fen() != displayed_position.fen
+		):
+			return CommandResult(False, False, "The engine preview changed before the move was applied.")
+		if viewer is not None and mode is InteractionMode.VIEW:
+			preview_source_position_id = (
+				self._engine_position_id_provider()
+				if self._engine_position_id_provider is not None
+				else snapshot.source_position.cursor_id
+			)
+			if (
+				snapshot.source_position.fen != viewer.root_fen
+				or preview_source_position_id != viewer.source_position_id
+			):
+				return CommandResult(
+					False,
+					False,
+					"The engine preview no longer belongs to the displayed source position.",
+				)
+		if mode is InteractionMode.VIEW:
+			try:
+				self._change_mode(InteractionMode.ANALYZE)
+			except PolicyError as error:
+				return CommandResult(False, False, str(error))
+		branch = self.analysis_modes.active_branch
+		if branch is None:
+			return CommandResult(False, False, "Analysis branch is unavailable for this position.")
+		if viewer is None:
+			if branch.current_fen != displayed_position.fen:
+				return CommandResult(False, False, "The displayed position changed before the move was applied.")
+		else:
+			self._before_branch_change()
+			try:
+				branch = self.analysis_modes.continue_preview(viewer)
+			except (PolicyError, ValueError) as error:
+				return CommandResult(False, False, str(error))
+			if branch.current_fen != displayed_position.fen:
+				return CommandResult(False, False, "The inspected preview position changed before the move was applied.")
+		if viewer is None:
+			self._before_branch_change()
+		self.analysis_modes.require_analyze()
+		node = self.analysis_modes.analysis_workspace.apply_move(branch, move.uci())
+		self._on_branch_position_changed(node)
+		return CommandResult(True, True, move=self._node_move(branch, node))
 
 	def _change_mode(self, mode: InteractionMode) -> None:
 		self.analysis_modes.validate_mode(mode)
@@ -730,7 +810,20 @@ class BoardWorkspaceSession:
 				raise ValueError("The engine line no longer matches this analysis branch")
 		else:
 			source = self.snapshot().source_position
-			viewer.assert_current(source.cursor_id)
+			position_id = (
+				self._engine_position_id_provider()
+				if self._engine_position_id_provider is not None
+				else source.cursor_id
+			)
+			viewer.assert_current(position_id)
+
+	def engine_line_context_is_current(self) -> bool:
+		"""Return whether the saved engine line still belongs to the displayed source or branch."""
+		try:
+			self._require_valid_engine_line_context()
+		except ValueError:
+			return False
+		return True
 
 	def _navigate_branch(self, action: str, argument: str | None) -> CommandResult:
 		self.analysis_modes.require_analyze()
