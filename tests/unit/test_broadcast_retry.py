@@ -3864,7 +3864,7 @@ def test_public_match_is_selected_only_if_no_ongoing_game_is_selected(
 		selection[0] = -1
 
 	dlg = SimpleNamespace(
-		_matched_seek_game_id="match", _ongoing_games=[game],
+		_matched_seek_game_id="match", _ongoing_games=[game], _all_ongoing_games=(),
 		_update_online_activity_surfaces=lambda: None,
 		ongoing_games=SimpleNamespace(
 			GetSelection=lambda: selection[0], GetStrings=lambda: labels, Set=set_labels,
@@ -3872,6 +3872,7 @@ def test_public_match_is_selected_only_if_no_ongoing_game_is_selected(
 		),
 		_on_ongoing_game_selected=lambda _event: None,
 	)
+	dlg._filtered_ongoing_games = lambda games: module.ChessDialog._filtered_ongoing_games(dlg, games)
 	module.ChessDialog._render_ongoing_games(dlg, (game,))
 	assert dlg._matched_seek_game_id == "match"
 	module.ChessDialog._render_ongoing_games(dlg, (game, match_game))

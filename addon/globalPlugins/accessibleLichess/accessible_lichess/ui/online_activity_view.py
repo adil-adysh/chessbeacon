@@ -30,7 +30,7 @@ class OnlineActivityView:
 		visibility_controls = (
 			workspace._online_account_box, workspace._online_games_box, workspace._challenge_box,
 			workspace.refresh_lichess_button, workspace.online_lists_status, workspace.ongoing_games,
-			workspace.ongoing_games_label, workspace.resume_game_button,
+			workspace.ongoing_games_label, workspace.ongoing_filter, workspace.resume_game_button,
 			workspace.challenge_status,
 			workspace.challenge_list, workspace.create_challenge_button, workspace.find_public_game_button,
 			workspace.seek_button, workspace.cancel_seek_configuration_button,
@@ -141,7 +141,7 @@ class OnlineActivityView:
 		if not lobby_visible:
 			for control in (
 				workspace.refresh_lichess_button, workspace.online_lists_status, workspace.ongoing_games,
-				workspace.ongoing_games_label, workspace.resume_game_button,
+				workspace.ongoing_games_label, workspace.ongoing_filter, workspace.resume_game_button,
 				workspace.find_public_game_button, workspace.seek_button, workspace.cancel_seek_button,
 				workspace.cancel_seek_configuration_button,
 				workspace.seek_status, *workspace._seek_configuration_controls,

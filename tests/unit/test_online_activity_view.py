@@ -58,7 +58,7 @@ class _Workspace:
 		controls = (
 			"_online_account_box", "_online_games_box", "_challenge_box",
 			"refresh_lichess_button", "online_lists_status", "ongoing_games",
-			"ongoing_games_label", "resume_game_button", "challenge_status",
+			"ongoing_games_label", "ongoing_filter", "resume_game_button", "challenge_status",
 			"challenge_list", "create_challenge_button", "find_public_game_button",
 			"seek_button", "cancel_seek_configuration_button", "cancel_seek_button", "seek_status",
 			"review_finished_game_button", "save_finished_game_button",

@@ -539,6 +539,8 @@ class ChessDialog(wx.Dialog):
 		self._incoming_challenge_ids: set[str] = set()
 		self._outgoing_challenge_ids: set[str] = set()
 		self._ongoing_games: list[OngoingGame] = []
+		self._all_ongoing_games: tuple[OngoingGame, ...] = ()
+		self._all_ongoing_games: tuple[OngoingGame, ...] = ()
 		self._online_timer = wx.Timer(self)
 		self._online_cancel = threading.Event()
 		self._logout_pending = False
@@ -4175,6 +4177,13 @@ class ChessDialog(wx.Dialog):
 		games_section.Add(self.online_lists_status, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 5)
 		self.ongoing_games_label = wx.StaticText(games_box, label="Ongoing games")
 		games_section.Add(self.ongoing_games_label, 0, wx.LEFT | wx.RIGHT | wx.TOP, 5)
+		self.ongoing_filter = wx.Choice(games_box, choices=[
+			"All ongoing games", "My turn", "Correspondence", "Correspondence, my turn",
+		])
+		self.ongoing_filter.SetName("Filter ongoing games by turn or correspondence")
+		self.ongoing_filter.SetSelection(0)
+		self.ongoing_filter.Bind(wx.EVT_CHOICE, self._on_ongoing_filter_changed)
+		games_section.Add(self.ongoing_filter, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 5)
 		self.ongoing_games = wx.ListBox(games_box, name="Ongoing Lichess games", size=(-1, 70))
 		self.ongoing_games.SetName("Ongoing Lichess games")
 		self.ongoing_games.Bind(wx.EVT_LISTBOX, self._on_ongoing_game_selected)
@@ -4519,6 +4528,8 @@ class ChessDialog(wx.Dialog):
 		self._update_challenge_controls()
 
 	def _render_ongoing_games(self, games: tuple[OngoingGame, ...]) -> None:
+		self._all_ongoing_games = tuple(games)
+		visible = self._filtered_ongoing_games(self._all_ongoing_games)
 		selection = self.ongoing_games.GetSelection()
 		selected_id = self._ongoing_games[selection].game_id if 0 <= selection < len(self._ongoing_games) else None
 		labels = [
@@ -4527,18 +4538,38 @@ class ChessDialog(wx.Dialog):
 				game.opponent_rating, game.speed, game.board_compatible,
 				game.move_number, game.seconds_left, game.days_per_turn,
 			))
-			for game in games
+			for game in visible
 		]
-		ids = [game.game_id for game in games]
+		ids = [game.game_id for game in visible]
 		if labels != list(self.ongoing_games.GetStrings()) or ids != [game.game_id for game in self._ongoing_games]:
 			self.ongoing_games.Set(labels)
 		if self._matched_seek_game_id in ids and selected_id not in ids:
 			selected_id = self._matched_seek_game_id
 		if selected_id in ids and self.ongoing_games.GetSelection() != ids.index(selected_id):
 			self.ongoing_games.SetSelection(ids.index(selected_id))
-		self._ongoing_games = list(games)
+		self._ongoing_games = list(visible)
 		self._on_ongoing_game_selected(None)
 		self._update_online_activity_surfaces()
+
+	def _filtered_ongoing_games(self, games: tuple[OngoingGame, ...]) -> tuple[OngoingGame, ...]:
+		choice = getattr(self, "ongoing_filter", None)
+		index = choice.GetSelection() if choice is not None else 0
+		if index == 1:
+			return tuple(game for game in games if game.is_my_turn)
+		if index == 2:
+			return tuple(game for game in games if game.days_per_turn is not None or game.speed == "correspondence")
+		if index == 3:
+			return tuple(
+				game for game in games
+				if game.is_my_turn and (game.days_per_turn is not None or game.speed == "correspondence")
+			)
+		return games
+
+	def _on_ongoing_filter_changed(self, _event: wx.CommandEvent) -> None:
+		self._render_ongoing_games(self._all_ongoing_games)
+		count = len(self._ongoing_games)
+		label = self.ongoing_filter.GetStringSelection()
+		self._announce(f"{label}: {count} game{'s' if count != 1 else ''}.")
 
 	def _apply_active_games_snapshot(self, snapshot) -> None:
 		if self._online_closed or self._platform is None:
@@ -4645,7 +4676,7 @@ class ChessDialog(wx.Dialog):
 				self._seek_match_pending = False
 				self._stop_seek_match_timer()
 				self._cancel_public_seek(announce=False)
-				self._render_ongoing_games(tuple(self._ongoing_games))
+				self._render_ongoing_games(getattr(self, "_all_ongoing_games", tuple(self._ongoing_games)))
 				game_data = event.payload.get("game", {})
 				opponent_data = game_data.get("opponent", {}) if isinstance(game_data, dict) else {}
 				opponent = opponent_data.get("username", "opponent") if isinstance(opponent_data, dict) else "opponent"
@@ -5272,7 +5303,7 @@ class ChessDialog(wx.Dialog):
 		self._seek_cancel = cancel
 		self._seek_configuration_open = False
 		self._matched_seek_game_id = None
-		self._seek_known_games = frozenset(game.game_id for game in self._ongoing_games)
+		self._seek_known_games = frozenset(game.game_id for game in getattr(self, "_all_ongoing_games", tuple(self._ongoing_games)))
 		self._seek_summary = format_config_summary(config)
 
 		def run_seek() -> None:
