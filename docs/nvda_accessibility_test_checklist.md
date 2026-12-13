@@ -1,5 +1,18 @@
 # NVDA accessibility acceptance checklist
 
+## Engine analysis refactor acceptance — 2026-12-12
+
+The current worktree builds and validates `accessibleLichess-0.1.0.nvda-addon`, but that changed package has not been installed into NVDA. The live bridge reports NVDA 2026.3.1 with `accessibleLichess` 0.1.0 running from the installed add-on directory and PowerShell in the foreground; these observations are from the previously installed package and do not verify this refactor. The NVDA MCP catalog exposes a Developer · Execute Python tool, but its callable binding is unavailable in this session, so it could not be used to load or test the changed package. The manual scenarios below remain pending for the current package.
+
+| Scenario | Action | Expected result | Observed result | Pass |
+| --- | --- | --- | --- | --- |
+| Progressive query speech | With Z enabled and automatic announcements Off, press V, G, and `best 2` as provisional and final results arrive; repeat while each same search is pending | Speak at most the first interim answer; suppress duplicate interim/final wording; announce a changed final answer once even with automatic announcements Off | Pending current package installation | |
+| Repeated queries and candidate preview | On a completed PGN, enable Z, repeat V/G, open Alt+1, step four plies, query V/G, then Escape | Reuse compatible work; analyze the displayed preview position; restore source cursor and focus | Pending current package installation | |
+| Live branch and announcements | In an official broadcast, disable automatic announcements, query G, create a hypothetical move, inspect a candidate while updates arrive, return to the branch and then live | Explicit query is spoken; background results stay quiet; branch and preview survive live updates; source is unchanged | Pending current package installation and authenticated broadcast access | |
+| Cancellation and reopen | Start a long calculation, navigate rapidly, close and reopen the activity | No UI freeze, stale speech or orphaned process; current position is analyzed | Pending current package installation | |
+
+The Stockfish 19 executable selected in this profile is `%LOCALAPPDATA%\ChessBeacon\engines\stockfish-19\stockfish\stockfish-windows-x86-64-universal.exe` (SHA-256 `45BC8E4969147DB9C2EB533810637994619BFF0EACC81CCFD9854394901BCBD0`). NVDA's active `nvda.ini` confirms this path; a duplicate engine copy also exists under `%APPDATA%\nvda\chessbeacon\engines`. The real-engine benchmark evidence is recorded in [engine integration](engine_integration.md); it does not measure keyboard dispatch or audible speech.
+
 The installed-build observations dated 2026-11-29 below document an earlier package. They do not verify the account-control, cache, refresh-coalescing, or tournament-selection changes in the current implementation branch.
 
 ## Phase 8 extraction note
@@ -193,6 +206,8 @@ The board-only observations above predate the offline-gameplay workflow. The dia
 
 Unit tests cover the branch/mode model, command grammar, deadlines, authorization rechecks and semantic speech. Live NVDA checks must be recorded against the rebuilt package below; do not mark runtime scenarios as passed from pytest alone.
 
+Current branch build on 2026-12-12: `scons` generated `accessibleLichess-0.1.0.nvda-addon`, and `scripts/validate_addon_package.py` accepted it. The running NVDA instance reports `accessibleLichess` loaded from `%APPDATA%\\nvda\\addons\\accessibleLichess`; it is not this rebuilt package. Installing/replacing the add-on was rejected by automatic approval review, so the following refactor scenarios remain unverified against this branch in NVDA.
+
 | Scenario | Action | Expected focus/speech | Observed text and focus name/role | Pass |
 | --- | --- | --- | --- | --- |
 | PGN View to Analyze | Load a PGN, type `analyze` | One Analyze mode message; board stays on source square and branch FEN matches the selected PGN position | | Not run |
@@ -217,6 +232,11 @@ Unit tests cover the branch/mode model, command grammar, deadlines, authorizatio
 | Pinned spectator during live updates | Pin a historical spectator position, open a temporary engine line, and wait for multiple stream updates | Historical source and hypothetical branch remain unchanged; background updates do not move focus or repeat speech | | Not run |
 | Follow Live and preview invalidation | Follow live while a new confirmed position arrives, then explicitly return to live after pinning | Follow mode shows the newest confirmed position; explicit source navigation clears an origin-bound preview once | | Not run |
 | Shared analysis lifecycle | Start a branch search, replace it with a second request, cancel the second request, then close the workspace | Only current authorized results render; cancellation and close stop owned work without orphan callbacks | | Not run |
+| Reuse and rapid queries | With real Stockfish, start Z then press V five times and G five times; repeat requests for a completed result | One compatible search serves queries; no obsolete speech backlog; candidate availability is preserved | | Not run on current branch package |
+| Automatic speech policy | Set automatic announcements Off, enable Z in a branch, and allow the result to complete; then press V and G | No unsolicited evaluation; explicit questions answer; provisional data is labeled only when explicitly requested | | Not run on current branch package |
+| Preview target and restoration | Open Alt+1, advance four moves, request V and G, then Escape | Answers describe the inspected position; Escape restores the source/branch cursor and square focus | | Not run on current branch package |
+| Live variation retention | Open a candidate in a followed broadcast, receive multiple live updates, then return to live | Preview and branch remain stable; live return reaches newest confirmed position; clock updates do not restart analysis | | Not run on current branch package |
+| Close during calculation | Start a long search, navigate rapidly, close, then reopen the activity | No UI freeze, stale speech, invalid callback, or orphan engine process | | Not run on current branch package |
 
 ## Speech feedback audit — current implementation
 

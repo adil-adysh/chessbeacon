@@ -37,6 +37,8 @@ from .validation import capabilities_from_uci_options
 log = logging.getLogger(__name__)
 _CACHE_CAPACITY = 128
 _MAX_SUBSCRIBERS = 32
+_PROVISIONAL_UPDATE_INTERVAL_SECONDS = 0.4
+_MAX_PROVISIONAL_UPDATES = 6
 _ENGINE_OPTIONS = {"Threads": "threads", "Hash": "hash_mb"}
 _STRENGTH_OPTIONS = ("UCI_LimitStrength", "UCI_Elo", "Skill Level")
 
@@ -152,7 +154,7 @@ class EngineService:
 				selected_options = options or self._options
 				share_key = (
 					self._cache_key(board, selected_options)
-					if use_cache and not progressive and not only_if_idle
+					if use_cache and not only_if_idle
 					and request_current is None and selected_options is not None
 					else None
 				)
@@ -211,6 +213,7 @@ class EngineService:
 	def try_prefetch(
 		self, board: chess.Board, options: EngineOptions, *,
 		position_id: str, request_current: Callable[[], bool],
+		callback: Callable[[AnalysisResult], None] | None = None,
 	) -> str | None:
 		"""Warm one eligible cache entry only when the existing engine is idle."""
 		if not request_current() or prefetch_block_reason(options) is not None:
@@ -219,8 +222,105 @@ class EngineService:
 		if self._cache_key(board, options) is None:
 			return None
 		return self.start_analysis(
-			board, options, position_id=position_id, use_cache=True,
+			board, options, position_id=position_id, callback=callback, use_cache=True,
 			request_current=request_current, only_if_idle=True,
+		)
+
+	def try_prefetch_positions(
+		self,
+		positions: tuple[tuple[chess.Board, str], ...],
+		options: EngineOptions,
+		*,
+		request_current: Callable[[], bool],
+	) -> str | None:
+		"""Warm eligible positions one at a time while the owning target remains current.
+
+		Each follow-up is scheduled only after the previous prefetch completes and
+		the engine is idle. A foreground request naturally ends the sequence.
+		"""
+		if not options.prefetch or prefetch_block_reason(options) is not None or not positions:
+			return None
+		validated = validate_engine_options(options)
+		prefetch_options = replace(validated, multipv=1, prefetch=False)
+		unique: list[tuple[chess.Board, str]] = []
+		seen: set[tuple] = set()
+		for board, position_id in positions:
+			if not isinstance(board, chess.Board) or not position_id:
+				continue
+			key = self._cache_key(board, prefetch_options)
+			if key is None or key in seen:
+				continue
+			seen.add(key)
+			unique.append((board.copy(stack=True), position_id))
+		if not unique:
+			return None
+
+		def schedule(index: int) -> str | None:
+			if index >= len(unique):
+				return None
+			try:
+				if not request_current() or self.active_search_id is not None:
+					return None
+			except (PolicyError, RuntimeError, ValueError):
+				return None
+			board, position_id = unique[index]
+
+			def next_after(result: AnalysisResult) -> None:
+				if result.status is AnalysisStatus.COMPLETE:
+					schedule(index + 1)
+
+			search_id = self.try_prefetch(
+				board,
+				prefetch_options,
+				position_id=position_id,
+				request_current=request_current,
+				callback=next_after,
+			)
+			# Already-cached entries can be skipped, but a foreground search must
+			# stop the chain instead of making a queue of background work.
+			if search_id is None and self.active_search_id is None:
+				return schedule(index + 1)
+			return search_id
+
+		return schedule(0)
+
+	def prefetch_completed_analysis(
+		self,
+		result: AnalysisResult,
+		options: EngineOptions,
+		*,
+		request_current: Callable[[], bool],
+		history_positions: tuple[tuple[chess.Board, str], ...] = (),
+	) -> str | None:
+		"""Warm adjacent history and the next two positions on the top engine line."""
+		if result.status is not AnalysisStatus.COMPLETE or not result.variations:
+			return None
+		positions = list(history_positions)
+		board = chess.Board(result.fen)
+		for ply, uci in enumerate(result.variations[0].uci_moves[:2], start=1):
+			try:
+				board.push_uci(uci)
+			except (ValueError, chess.IllegalMoveError):
+				break
+			if board.is_game_over(claim_draw=False):
+				break
+			# Ordinary requests are keyed by the displayed FEN. Drop the PV prefix
+			# here so the prefetched key matches the later preview-position query.
+			positions.append((chess.Board(board.fen()), f"{result.position_id}:pv:{ply}"))
+		for rank, variation in enumerate(result.variations[1:], start=2):
+			if not variation.uci_moves:
+				continue
+			candidate = chess.Board(result.fen)
+			try:
+				candidate.push_uci(variation.uci_moves[0])
+			except (ValueError, chess.IllegalMoveError):
+				continue
+			if not candidate.is_game_over(claim_draw=False):
+				positions.append((
+					chess.Board(candidate.fen()), f"{result.position_id}:candidate:{rank}",
+				))
+		return self.try_prefetch_positions(
+			tuple(positions), options, request_current=request_current,
 		)
 
 	def stop_analysis(self, search_id: str | None = None) -> bool:
@@ -266,9 +366,10 @@ class EngineService:
 	def _deliver_subscribers(self, group: _AnalysisSubscribers, result: AnalysisResult) -> None:
 		with self._lock:
 			callbacks = tuple(group.callbacks.items())
-			group.callbacks.clear()
-			if self._subscribers is group:
-				self._subscribers = None
+			if result.status is not AnalysisStatus.PROVISIONAL:
+				group.callbacks.clear()
+				if self._subscribers is group:
+					self._subscribers = None
 		for search_id, (position_id, callback) in callbacks:
 			if result.status == AnalysisStatus.COMPLETE:
 				try:
@@ -664,10 +765,22 @@ class EngineService:
 				).start()
 			try:
 				if progressive and callback is not None and hasattr(analysis, "__iter__"):
+					last_provisional_at = float("-inf")
+					last_provisional_depth = 0
+					provisional_count = 0
 					for info in analysis:
 						if info.get("multipv", 1) != 1 or not isinstance(info.get("depth"), int):
 							continue
 						if info["depth"] < 4 or "score" not in info or not info.get("pv"):
+							continue
+						if provisional_count >= _MAX_PROVISIONAL_UPDATES:
+							continue
+						now = time.monotonic()
+						if (
+							provisional_count
+							and now - last_provisional_at < _PROVISIONAL_UPDATE_INTERVAL_SECONDS
+							and info["depth"] - last_provisional_depth < 2
+						):
 							continue
 						variation = self._make_variation(board, info, 1, limits.pv_length)
 						if variation is None or not variation.uci_moves:
@@ -686,7 +799,9 @@ class EngineService:
 								round((time.monotonic() - started) * 1000), info.get("nodes"),
 								(variation,), AnalysisStatus.PROVISIONAL,
 							))
-						break
+							last_provisional_at = now
+							last_provisional_depth = info["depth"]
+							provisional_count += 1
 				analysis.wait()
 			finally:
 				wait_finished.set()

@@ -16,6 +16,8 @@ _ensure_fake_wx_and_nvda()
 from accessible_lichess.engine.models import EngineOptions, EngineRole
 from accessible_lichess.ui import spectator_dialogs
 
+from tests.support.analysis_intent import AnalysisIntentStub
+
 
 def _dialog_with_engines(dialog_type, *, selection=None):
 	dialog = dialog_type.__new__(dialog_type)
@@ -65,7 +67,7 @@ def test_start_analysis_passes_a_lazy_options_provider_to_the_controller() -> No
 	options = EngineOptions(path="C:/engines/stockfish.exe", multipv=2)
 	dialog._engine_selection = _Selection(options)
 	dialog._analysis_result = None
-	dialog._pending_engine_action = None
+	dialog.analysis_orchestrator = AnalysisIntentStub()
 	dialog.engine_results = SimpleNamespace(Clear=lambda: None)
 	dialog._leave_variation = lambda: None
 	dialog.analysis_source = SimpleNamespace(fen="8/8/8/8/8/8/8/K6k w - - 0 1")

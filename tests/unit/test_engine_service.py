@@ -1,3 +1,4 @@
+import queue
 import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -10,9 +11,11 @@ from globalPlugins.accessibleLichess.accessible_lichess.controller.controller im
 from globalPlugins.accessibleLichess.accessible_lichess.engine import service as engine_service
 from globalPlugins.accessibleLichess.accessible_lichess.engine.exploration import EngineExplorationService
 from globalPlugins.accessibleLichess.accessible_lichess.engine.models import (
+	AnalysisResult,
 	AnalysisStatus,
 	EngineDifficulty,
 	EngineOptions,
+	Variation,
 )
 from globalPlugins.accessibleLichess.accessible_lichess.engine.service import EngineService
 from globalPlugins.accessibleLichess.accessible_lichess.policies.capabilities import (
@@ -617,6 +620,64 @@ def test_rapid_new_search_stops_the_old_search_and_only_new_search_finishes_last
 	service.shutdown()
 
 
+def test_rapid_navigation_supersedes_twenty_targets_with_only_latest_search_running(tmp_path) -> None:
+	release_search = threading.Event()
+
+	class HeldAnalysis(FakeAnalysis):
+		def wait(self) -> None:
+			release_search.wait(3)
+
+		def stop(self) -> None:
+			self.stopped.set()
+
+	class CountingEngine(FakeEngine):
+		def __init__(self):
+			super().__init__()
+			self.analysis_calls = 0
+			self.first_started = threading.Event()
+
+		def analysis(self, board, limit, *, multipv=None):
+			self.analysis_calls += 1
+			if self.analysis_calls == 1:
+				self.first_started.set()
+			initial = super().analysis(board, limit, multipv=multipv)
+			self.analysis_handle = HeldAnalysis(initial.multipv)
+			return self.analysis_handle
+
+	engine = CountingEngine()
+	service = _service(engine_factory=lambda *_args, **_kwargs: engine)
+	results = []
+	latest_finished = threading.Event()
+	options = _options(tmp_path, multipv=1)
+
+	def collect(result):
+		results.append(result)
+		if result.position_id == "position-19" and result.status is AnalysisStatus.COMPLETE:
+			latest_finished.set()
+
+	try:
+		service.start_analysis(
+			chess.STARTING_FEN, options, position_id="position-0", callback=collect,
+		)
+		assert engine.first_started.wait(2)
+		assert engine.analysis_handle is not None
+		for index in range(1, 20):
+			service.start_analysis(
+				chess.STARTING_FEN, options, position_id=f"position-{index}", callback=collect,
+			)
+		release_search.set()
+		assert latest_finished.wait(3), "latest target did not finish"
+		assert engine.analysis_calls == 2
+		assert any(
+			result.position_id == "position-19" and result.status is AnalysisStatus.COMPLETE
+			for result in results
+		)
+		assert all(result.position_id in {"position-0", "position-19"} for result in results)
+	finally:
+		release_search.set()
+		service.shutdown()
+
+
 def test_shutdown_timeout_force_closes_the_engine_transport(tmp_path) -> None:
 	class SlowQuitEngine(FakeEngine):
 		def __init__(self):
@@ -799,6 +860,147 @@ def test_prefetch_stops_when_its_position_or_policy_is_no_longer_current(tmp_pat
 		service.shutdown()
 
 
+def test_prefetch_positions_runs_sequentially_and_warms_distinct_positions(tmp_path):
+	class CountingEngine(FakeEngine):
+		def __init__(self):
+			super().__init__()
+			self.searches = 0
+
+		def analysis(self, board, limit, *, multipv=None):
+			self.searches += 1
+			move = next(iter(board.legal_moves))
+			info = {
+				"score": chess.engine.PovScore(chess.engine.Cp(20), chess.WHITE),
+				"pv": [move],
+				"depth": 18,
+				"time": 0.1,
+				"nodes": 500,
+			}
+			self.analysis_handle = FakeAnalysis([info])
+			return self.analysis_handle
+
+	engine = CountingEngine()
+	service = _service(engine_factory=lambda *_args, **_kwargs: engine)
+	options = _options(tmp_path, multipv=3, prefetch=True)
+	positions = []
+	for san in ("e4", "e5"):
+		board = chess.Board() if not positions else positions[-1][0].copy(stack=True)
+		board.push_san(san)
+		positions.append((board, san))
+	try:
+		service.configure_engine(options).result(timeout=2)
+		service.try_prefetch_positions(tuple(positions), options, request_current=lambda: True)
+		deadline = time.monotonic() + 3
+		while service.cache_counts()[2] < 2 and time.monotonic() < deadline:
+			time.sleep(0.005)
+		assert service.cache_counts()[2] == 2
+		assert engine.searches == 2
+		assert service.get_analysis_status().value == "complete"
+	finally:
+		service.shutdown()
+
+
+def test_position_prefetch_remains_disabled_by_default(tmp_path):
+	service = _service()
+	options = _options(tmp_path)
+	try:
+		assert options.prefetch is False
+		assert service.try_prefetch_positions(
+			((chess.Board(), "position"),), options, request_current=lambda: True,
+		) is None
+		assert service.capabilities() is None
+	finally:
+		service.shutdown()
+
+
+def test_prefetch_positions_stops_before_followup_when_owner_is_stale(tmp_path):
+	class LegalMoveEngine(FakeEngine):
+		def __init__(self, **kwargs):
+			super().__init__(**kwargs)
+			self.searches = 0
+
+		def analysis(self, board, limit, *, multipv=None):
+			move = next(iter(board.legal_moves))
+			info = {
+				"score": chess.engine.PovScore(chess.engine.Cp(20), chess.WHITE),
+				"pv": [move],
+				"depth": 18,
+				"time": 0.1,
+				"nodes": 500,
+			}
+			self.searches += 1
+			self.analysis_handle = FakeAnalysis([info], block=self.block)
+			self.block = False
+			return self.analysis_handle
+
+	engine = LegalMoveEngine(block=True)
+	service = _service(engine_factory=lambda *_args, **_kwargs: engine)
+	options = _options(tmp_path, multipv=1, prefetch=True)
+	current = threading.Event()
+	current.set()
+	first, second = chess.Board(), chess.Board()
+	first.push_san("e4")
+	second.push_san("d4")
+	try:
+		service.configure_engine(options).result(timeout=2)
+		service.try_prefetch_positions(
+			((first, "first"), (second, "second")), options, request_current=current.is_set,
+		)
+		deadline = time.monotonic() + 2
+		while engine.analysis_handle is None and time.monotonic() < deadline:
+			time.sleep(0.005)
+		assert engine.analysis_handle is not None
+		current.clear()
+		engine.analysis_handle.release.set()
+		deadline = time.monotonic() + 2
+		while service.get_analysis_status().value != "idle" and time.monotonic() < deadline:
+			time.sleep(0.005)
+		assert engine.searches == 1
+		assert service.cache_counts()[2] == 0
+	finally:
+		service.shutdown()
+
+
+def test_completed_analysis_prefetches_candidate_preview_positions(tmp_path, monkeypatch):
+	service = _service()
+	options = _options(tmp_path, prefetch=True)
+	result = AnalysisResult(
+		fen=chess.STARTING_FEN,
+		search_id="search",
+		position_id="position",
+		depth=20,
+		elapsed_ms=50,
+		nodes=1000,
+		variations=(
+			Variation(1, 20, None, ("e2e4", "e7e5"), (), 20),
+			Variation(2, 10, None, ("d2d4",), (), 19),
+			Variation(3, 0, None, ("g1f3",), (), 18),
+		),
+		status=AnalysisStatus.COMPLETE,
+	)
+	captured = []
+	monkeypatch.setattr(
+		service, "try_prefetch_positions",
+		lambda positions, *_args, **_kwargs: captured.extend(positions) or "scheduled",
+	)
+	try:
+		assert service.prefetch_completed_analysis(
+			result, options, request_current=lambda: True,
+		) == "scheduled"
+		expected_boards = []
+		for line in (("e2e4",), ("e2e4", "e7e5"), ("d2d4",), ("g1f3",)):
+			board = chess.Board()
+			for move in line:
+				board.push_uci(move)
+			expected_boards.append(board.fen())
+		assert [board.fen() for board, _position_id in captured] == expected_boards
+		assert [position_id for _board, position_id in captured] == [
+			"position:pv:1", "position:pv:2", "position:candidate:2", "position:candidate:3",
+		]
+	finally:
+		service.shutdown()
+
+
 def test_compatible_in_flight_requests_have_independent_cancellation(tmp_path):
 	engine = FakeEngine(block=True)
 	service = _service(engine_factory=lambda *_args, **_kwargs: engine)
@@ -847,7 +1049,7 @@ def test_node_budget_is_sent_to_uci_without_a_time_limit(tmp_path) -> None:
 		service.shutdown()
 
 
-def test_progressive_analysis_reports_one_preview_then_the_final_ranking(tmp_path):
+def test_progressive_analysis_reports_throttled_previews_then_the_final_ranking(tmp_path):
 	class StreamingAnalysis(FakeAnalysis):
 		def __iter__(self):
 			yield {**self.multipv[0], "depth": 2}
@@ -875,12 +1077,64 @@ def test_progressive_analysis_reports_one_preview_then_the_final_ranking(tmp_pat
 			position_id="root", callback=collect, progressive=True,
 		)
 		assert finished.wait(2)
-		assert [result.status for result in results] == [AnalysisStatus.PROVISIONAL, AnalysisStatus.COMPLETE]
+		assert [result.status for result in results] == [
+			AnalysisStatus.PROVISIONAL, AnalysisStatus.PROVISIONAL, AnalysisStatus.COMPLETE,
+		]
 		assert results[0].depth == 4
+		assert results[1].depth == 6
 		assert len(results[0].variations) == 1
-		assert len(results[1].variations) == 2
+		assert len(results[1].variations) == 1
+		assert len(results[2].variations) == 2
 		assert all(result.search_id == search_id for result in results)
 	finally:
+		service.shutdown()
+
+
+def test_progressive_single_flight_keeps_each_subscriber_until_final_result(tmp_path):
+	entered = threading.Event()
+	release_updates = threading.Event()
+
+	class StreamingAnalysis(FakeAnalysis):
+		def __iter__(self):
+			entered.set()
+			assert release_updates.wait(2)
+			yield {**self.multipv[0], "depth": 4}
+			yield {**self.multipv[0], "depth": 6}
+
+	class StreamingEngine(FakeEngine):
+		def analysis(self, board, limit, *, multipv=None):
+			initial = super().analysis(board, limit, multipv=multipv)
+			self.analysis_handle = StreamingAnalysis(initial.multipv)
+			return self.analysis_handle
+
+	engine = StreamingEngine()
+	service = _service(engine_factory=lambda *_args, **_kwargs: engine)
+	first_results, second_results = queue.Queue(), queue.Queue()
+	options = _options(tmp_path, multipv=2)
+	try:
+		first_id = service.start_analysis(
+			chess.STARTING_FEN, options, position_id="first",
+			callback=first_results.put, use_cache=True, progressive=True,
+		)
+		assert entered.wait(2)
+		second_id = service.start_analysis(
+			chess.STARTING_FEN, options, position_id="second",
+			callback=second_results.put, use_cache=True, progressive=True,
+		)
+		assert second_id != first_id
+		release_updates.set()
+		first = [first_results.get(timeout=2) for _ in range(3)]
+		second = [second_results.get(timeout=2) for _ in range(3)]
+		assert [result.status for result in first] == [
+			AnalysisStatus.PROVISIONAL, AnalysisStatus.PROVISIONAL, AnalysisStatus.COMPLETE,
+		]
+		assert [result.status for result in second] == [
+			AnalysisStatus.PROVISIONAL, AnalysisStatus.PROVISIONAL, AnalysisStatus.COMPLETE,
+		]
+		assert all(result.search_id == first_id and result.position_id == "first" for result in first)
+		assert all(result.search_id == second_id and result.position_id == "second" for result in second)
+	finally:
+		release_updates.set()
 		service.shutdown()
 
 

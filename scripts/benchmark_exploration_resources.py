@@ -49,7 +49,8 @@ def run(engine_path: Path, positions: int) -> dict:
 
 	engine = EngineService(authorize=authorize)
 	exploration = EngineExplorationService(engine)
-	options = EngineOptions(path=str(engine_path), threads=1, hash_mb=32, time_limit=0.04, multipv=2)
+	# EngineConfiguration requires at least one second per UCI search.
+	options = EngineOptions(path=str(engine_path), threads=1, hash_mb=32, time_limit=1.0, multipv=2)
 	host = psutil.Process(os.getpid())
 	board_set = list(opening_positions(positions))
 	samples = {"new": [], "recent": [], "oldest": []}

@@ -61,6 +61,54 @@ def test_viewer_preserves_selection_for_same_source_and_rejects_stale_source() -
 		viewer.assert_current("position-3")
 
 
+def test_viewer_tracks_selected_move_sequence_when_candidate_rank_changes() -> None:
+	selected_moves = ("e2e4", "e7e5")
+	viewer = EngineLineViewer(
+		START, (_variation(1, ("d2d4", "d7d5")), _variation(2, selected_moves)), "position-1",
+	)
+	viewer.select_line(2)
+	assert viewer.move_forward() == "e4"
+	fen_after_first_move = viewer.board.fen()
+
+	viewer.replace_lines(
+		START,
+		(_variation(1, selected_moves), _variation(2, ("d2d4", "d7d5"))),
+		"position-1",
+	)
+
+	assert viewer.selected_rank == 1
+	assert viewer.selected_line.uci_moves == selected_moves
+	assert viewer.current_ply == 1
+	assert viewer.board.fen() == fen_after_first_move
+	assert viewer.move_forward() == "e5"
+
+
+def test_viewer_pins_open_line_when_new_ranking_drops_that_sequence() -> None:
+	selected_moves = ("e2e4", "e7e5")
+	viewer = EngineLineViewer(
+		START, (_variation(1, selected_moves), _variation(2, ("d2d4",))), "position-1",
+	)
+	viewer.select_line(1)
+	assert viewer.move_forward() == "e4"
+	fen_after_first_move = viewer.board.fen()
+
+	viewer.replace_lines(
+		START,
+		(_variation(1, ("d2d4", "d7d5")), _variation(2, ("g1f3", "d7d5"))),
+		"position-1",
+	)
+
+	assert tuple(line.uci_moves for line in viewer.lines) == (
+		("d2d4", "d7d5"), ("g1f3", "d7d5"),
+	)
+	assert viewer.selected_line.uci_moves == selected_moves
+	assert viewer.current_ply == 1
+	assert viewer.board.fen() == fen_after_first_move
+	assert viewer.move_forward() == "e5"
+	assert viewer.select_line(2).uci_moves == ("g1f3", "d7d5")
+	assert viewer.current_ply == 0
+
+
 def test_viewer_replays_only_legal_moves_on_its_private_board() -> None:
 	viewer = EngineLineViewer(START, (_variation(1, ("e2e5",)),), "position-1")
 	with pytest.raises(ValueError, match="illegal"):

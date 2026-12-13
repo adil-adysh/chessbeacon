@@ -25,7 +25,7 @@ class FakeService:
 		self.starts = []
 		self.stop_calls = 0
 
-	def start_analysis(self, fen, options, *, position_id, callback):
+	def start_analysis(self, fen, options, *, position_id, callback, use_cache=False, progressive=False):
 		self.starts.append((fen, options, position_id, callback))
 		return f"search-{len(self.starts)}"
 

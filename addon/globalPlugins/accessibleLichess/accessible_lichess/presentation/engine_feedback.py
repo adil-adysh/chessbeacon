@@ -9,7 +9,7 @@ color and move number are always correct.
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 from ..chess_core.board import BoardState
 from ..chess_core.move_line import describe_uci_line
@@ -317,7 +317,9 @@ def describe_engine_settings(
 	"""Read back the effective settings and explain operation-specific limits."""
 	parts = []
 	if options.path:
-		parts.append(f"Engine: {Path(options.path).name}.")
+		engine_path = options.path
+		engine_name = PureWindowsPath(engine_path).name if "\\" in engine_path else Path(engine_path).name
+		parts.append(f"Engine: {engine_name}.")
 	else:
 		parts.append("No engine executable is configured.")
 	unsupported = capabilities.unsupported_requested if capabilities is not None else frozenset()
@@ -398,6 +400,15 @@ class EngineFeedbackPresenter:
 		if not descriptions:
 			return "No best move is available for this position."
 		return f"Best move: {_sentence(descriptions[0])}"
+
+	def candidate_summary(self, variation: Variation, root_fen: str | None = None) -> str:
+		"""Name a requested candidate's rank, move and evaluation without its line."""
+		verbosity = self._current()
+		descriptions = _line_descriptions(variation, root_fen, verbosity)
+		evaluation = format_evaluation(variation, explicit=True, verbosity=verbosity)
+		if not descriptions:
+			return f"{_choice(variation.rank)}: no move is available. {evaluation}"
+		return f"{_choice(variation.rank)}: {_sentence(descriptions[0])} {evaluation}"
 
 	def evaluation_summary(self, variation: Variation, root_fen: str | None = None) -> str:
 		"""First choice plus its evaluation, without the suggested continuation."""

@@ -1,3 +1,5 @@
+from pathlib import PurePosixPath
+
 import pytest
 from globalPlugins.accessibleLichess.accessible_lichess.engine.models import (
 	EngineCapabilities,
@@ -8,6 +10,7 @@ from globalPlugins.accessibleLichess.accessible_lichess.engine.models import (
 	ExplorationResult,
 	Variation,
 )
+from globalPlugins.accessibleLichess.accessible_lichess.presentation import engine_feedback
 from globalPlugins.accessibleLichess.accessible_lichess.presentation.engine_feedback import (
 	EngineFeedbackPresenter,
 	describe_best_move,
@@ -83,6 +86,25 @@ def test_detailed_speech_names_the_suggested_line_and_depth() -> None:
 def test_best_move_uses_the_same_choice_language() -> None:
 	variation = _variation(1, ("g1f3",), ("Nf3",))
 	assert describe_best_move(variation, START) == format_variation(variation, START)
+
+
+def test_candidate_summary_names_rank_move_and_evaluation_without_a_line() -> None:
+	presenter = EngineFeedbackPresenter()
+	variation = _variation(2, ("e2e4", "e7e5"), ("e4", "e5"), score=30)
+	text = presenter.candidate_summary(variation, START)
+
+	assert text == "Second choice: White pawn e4. White is slightly better, about 0.3 pawns."
+	assert "Suggested line" not in text
+
+
+def test_best_move_only_omits_evaluation_and_continuation_even_in_beginner_mode() -> None:
+	presenter = EngineFeedbackPresenter(lambda: "beginner")
+	variation = _variation(1, ("e2e4", "e7e5"), ("e4", "e5"), score=30)
+
+	text = presenter.best_move_only(variation, START)
+	assert text == "Best move: White pawn from e2 to e4."
+	assert "better" not in text
+	assert "Suggested line" not in text
 
 
 def test_candidate_lookup_returns_requested_rank_without_reordering_engine_lines() -> None:
@@ -237,6 +259,14 @@ def test_settings_summary_states_limits_unsupported_options_and_prefetch_state()
 	assert "Line exploration: 5 seconds per calculation and 60 seconds in total" in text
 	assert "Prefetch is enabled but inactive because a depth limit" in text
 	assert "Speech verbosity: detailed" in text
+
+
+def test_windows_engine_filename_is_readable_on_posix_path_semantics(monkeypatch) -> None:
+	monkeypatch.setattr(engine_feedback, "Path", PurePosixPath)
+	text = engine_feedback.describe_engine_settings(EngineOptions(path=r"C:\engines\stockfish.exe"))
+
+	assert "Engine: stockfish.exe." in text
+	assert r"C:\engines" not in text
 
 
 def test_settings_summary_explains_unavailable_capabilities() -> None:

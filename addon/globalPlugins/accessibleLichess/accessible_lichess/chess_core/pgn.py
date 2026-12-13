@@ -148,6 +148,15 @@ class PGNReview:
 	def board(self) -> BoardState:
 		return BoardState(self._board)
 
+	def board_at(self, ply: int) -> chess.Board:
+		"""Return an independent mainline board at ``ply`` with its move stack intact."""
+		if not isinstance(ply, int) or isinstance(ply, bool) or not 0 <= ply <= len(self._moves):
+			raise ValueError(f"Ply must be between 0 and {len(self._moves)}")
+		board = self._initial_board.copy(stack=False)
+		for move in self._moves[:ply]:
+			board.push(move)
+		return board
+
 	def fork(self) -> PGNReview:
 		"""Return an independent navigation cursor over the same imported mainline."""
 		review = PGNReview(self._initial_board, list(self._moves), dict(self._headers))

@@ -31,7 +31,7 @@ class FakeService:
 		self.requests.append((fen, session_id, position_revision, callback, request_id))
 		return request_id
 
-	def start_analysis(self, fen, options, *, position_id, callback):
+	def start_analysis(self, fen, options, *, position_id, callback, use_cache=False, progressive=False):
 		self.analysis_starts.append((fen, position_id, callback))
 		return f"analysis-{len(self.analysis_starts)}"
 

@@ -52,6 +52,7 @@ def map_board_gesture(
 	spectator_mode: bool = False,
 	engine_controls_focused: bool = False,
 	line_preview_open: bool = False,
+	analysis_branch_active: bool = False,
 ) -> BoardKeyAction | None:
 	if command_focused:
 		return None
@@ -99,7 +100,11 @@ def map_board_gesture(
 	if key in ("SPACE", "ENTER") and not gesture.shift:
 		return BoardKeyAction("activate")
 	if key == "ESCAPE" and not gesture.shift:
-		return BoardKeyAction("analysis_return_line" if line_preview_open else "escape")
+		if line_preview_open:
+			return BoardKeyAction("analysis_return_line")
+		if analysis_branch_active:
+			return BoardKeyAction("analysis_back")
+		return BoardKeyAction("escape")
 	if key in ("UP", "DOWN", "LEFT", "RIGHT") and not gesture.shift:
 		return BoardKeyAction("move_focus", key.lower())
 	if key == "F" and not gesture.shift:

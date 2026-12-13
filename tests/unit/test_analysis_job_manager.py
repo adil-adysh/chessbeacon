@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import pytest
 from globalPlugins.accessibleLichess.accessible_lichess.application.analysis_jobs import (
+	AnalysisCancellationReason,
 	AnalysisCompletionState,
 	AnalysisJobManager,
 )
@@ -93,6 +94,22 @@ def test_cancel_invalidates_result_without_claiming_engine_cleanup() -> None:
 	assert manager.status(ticket.job_id).cancelled is True
 	assert not manager.is_current(ticket)
 	assert not manager.accept_result(ticket, authorized=True, source_current=True)
+
+
+def test_cancellation_records_the_explicit_reason() -> None:
+	events = []
+
+	class Sink:
+		def record(self, event):
+			events.append(event)
+
+	manager = AnalysisJobManager(diagnostic_sink=Sink())
+	ticket = begin(manager)
+
+	assert manager.cancel(ticket, reason=AnalysisCancellationReason.POSITION_CHANGED)
+
+	cancel_event = next(event for event in events if event.reason_code == "position_changed")
+	assert cancel_event.kind.value == "analysis_job_cancelled"
 
 
 def test_completed_job_is_not_reclassified_as_cancelled() -> None:

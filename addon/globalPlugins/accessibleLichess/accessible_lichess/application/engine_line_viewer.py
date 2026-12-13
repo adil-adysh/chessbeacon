@@ -29,6 +29,7 @@ class EngineLineViewer:
 		self._source_position_id = source_position_id
 		self._lines: tuple[EngineLine, ...] = ()
 		self._selected_index = 0
+		self._pinned_line: EngineLine | None = None
 		self._current_ply = 0
 		self._revision = 0
 		self.replace_lines(self._root_fen, lines, source_position_id)
@@ -52,7 +53,7 @@ class EngineLineViewer:
 
 	@property
 	def selected_line(self) -> EngineLine:
-		return self._lines[self._selected_index]
+		return self._pinned_line or self._lines[self._selected_index]
 
 	@property
 	def selected_rank(self) -> int:
@@ -116,18 +117,35 @@ class EngineLineViewer:
 		root_board = BoardState(root_fen).board
 		root_fen = root_board.fen()
 		preserve = source_position_id == self._source_position_id and root_fen == self._root_fen
-		previous_rank = self._line_rank(self.selected_line) if self._lines else None
+		previous_line = self.selected_line if self._lines else None
 		previous_ply = self._current_ply
 		self._root_board = root_board
 		self._root_fen = root_fen
 		self._source_position_id = source_position_id
 		self._lines = new_lines
 		self._selected_index = 0
-		if preserve and previous_rank is not None:
-			self._selected_index = next(
-				(index for index, line in enumerate(new_lines) if self._line_rank(line) == previous_rank),
-				0,
+		self._pinned_line = None
+		if preserve and previous_line is not None:
+			previous_moves = previous_line.uci_moves
+			matching_index = next(
+				(index for index, line in enumerate(new_lines) if line.uci_moves == previous_moves),
+				None,
 			)
+			if matching_index is None:
+				matching_index = next(
+					(
+						index for index, line in enumerate(new_lines)
+						if len(line.uci_moves) >= len(previous_moves)
+						and line.uci_moves[:len(previous_moves)] == previous_moves
+					),
+					None,
+				)
+			if matching_index is not None:
+				self._selected_index = matching_index
+			elif previous_ply <= len(previous_moves):
+				# Keep following the exact line the user opened even if it no longer
+				# appears in the engine's latest ranked candidate set.
+				self._pinned_line = previous_line
 		self._current_ply = min(previous_ply, len(self.selected_line.uci_moves)) if preserve else 0
 		self._revision += 1
 
@@ -136,6 +154,7 @@ class EngineLineViewer:
 			raise ValueError("Select a line that is available in the latest engine result")
 		for index, line in enumerate(self._lines):
 			if self._line_rank(line) == rank:
+				self._pinned_line = None
 				self._selected_index = index
 				self._current_ply = 0
 				self._revision += 1

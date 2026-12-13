@@ -5,10 +5,15 @@ import threading
 import time
 import uuid
 from collections.abc import Callable
+from dataclasses import replace
 
 import chess
 
-from ..application.analysis_jobs import AnalysisJobManager, AnalysisJobTicket
+from ..application.analysis_jobs import (
+	AnalysisCancellationReason,
+	AnalysisJobManager,
+	AnalysisJobTicket,
+)
 from ..chess_core.board import resolve_uci_move
 from ..policies.capabilities import GameContext, PolicyError
 from .models import (
@@ -506,18 +511,40 @@ class EngineExplorationService:
 		with self._lock:
 			return self._job is not None or self._starting
 
-	def cancel(self, job_id: str | None = None) -> bool:
+	def cancel(
+		self,
+		job_id: str | None = None,
+		*,
+		reason: AnalysisCancellationReason = AnalysisCancellationReason.USER_STOPPED,
+	) -> bool:
 		prefetch_cancelled = self._cancel_prefetch() if job_id is None else False
 		with self._lock:
 			job = self._job
 			if job is None or (job_id is not None and job["id"] != job_id):
 				return prefetch_cancelled
 			ticket = job["analysis_ticket"]
-		return self._job_manager.cancel(ticket)
+		return self._job_manager.cancel(ticket, reason=reason)
+
+	def configuration_changed(self, options: EngineOptions) -> bool:
+		with self._lock:
+			job = self._job
+			if job is None:
+				return False
+			active = job["options"]
+			compatible = active.multipv >= options.multipv and replace(
+				active,
+				multipv=options.multipv,
+				verbosity=options.verbosity,
+				prefetch=options.prefetch,
+			) == options
+			job_id = job["id"]
+		if compatible:
+			return False
+		return self.cancel(job_id, reason=AnalysisCancellationReason.ENGINE_CONFIGURATION_CHANGED)
 
 	def close(self) -> None:
 		"""Cancel owned exploration work and detach from a shared job manager."""
-		self.cancel()
+		self.cancel(reason=AnalysisCancellationReason.WORKSPACE_CLOSED)
 		self._unsubscribe_job()
 
 	def _on_job_invalidated(self, ticket: AnalysisJobTicket) -> None:

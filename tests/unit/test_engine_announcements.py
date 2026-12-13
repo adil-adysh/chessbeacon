@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import chess
 import pytest
 from globalPlugins.accessibleLichess.accessible_lichess.engine.configuration import (
 	serialize_engine_options,
 )
 from globalPlugins.accessibleLichess.accessible_lichess.engine.models import (
+	AnalysisRequestOrigin,
 	AnalysisResult,
 	AnalysisStatus,
 	EngineAnnouncementMode,
@@ -22,6 +25,7 @@ from globalPlugins.accessibleLichess.accessible_lichess.presentation.engine_anno
 	ANNOUNCEMENT_MODE_LABELS,
 	ANNOUNCEMENT_TRIGGER_LABELS,
 	EngineAnnouncementPlanner,
+	ExplicitQueryAnnouncementTracker,
 	announcement_mode_from_label,
 	announcement_trigger_from_label,
 	describe_announcement_policy,
@@ -84,6 +88,35 @@ def test_off_mode_is_silent_until_the_user_asks() -> None:
 
 	assert planner.announcement(_result(), presenter) is None
 	assert planner.announcement(_result(position_id="p2", variations=0), presenter) is None
+
+
+def test_request_origin_separates_automatic_speech_from_explicit_branch_queries() -> None:
+	presenter = EngineFeedbackPresenter()
+	off = _planner(EngineAnnouncementMode.OFF)
+	result = _result()
+
+	assert off.announcement_for_origin(AnalysisRequestOrigin.AUTOMATIC, result, presenter) is None
+	assert off.announcement_for_origin(AnalysisRequestOrigin.USER_QUERY, result, presenter) is None
+	assert _planner(EngineAnnouncementMode.LINE).announcement_for_origin(
+		AnalysisRequestOrigin.AUTOMATIC,
+		_result(status=AnalysisStatus.PROVISIONAL),
+		presenter,
+	) is None
+
+	line = _planner(EngineAnnouncementMode.LINE)
+	assert line.announcement_for_origin(AnalysisRequestOrigin.AUTOMATIC, result, presenter)
+	assert line.announcement_for_origin(AnalysisRequestOrigin.USER_QUERY, result, presenter) is None
+
+
+def test_history_navigation_suppresses_automatic_speech_until_explicitly_resumed() -> None:
+	presenter = EngineFeedbackPresenter()
+	planner = _planner(EngineAnnouncementMode.LINE)
+	planner.suppress_automatic_speech(True)
+
+	assert planner.announcement_for_origin(AnalysisRequestOrigin.AUTOMATIC, _result(), presenter) is None
+
+	planner.suppress_automatic_speech(False)
+	assert planner.announcement_for_origin(AnalysisRequestOrigin.AUTOMATIC, _result(), presenter) is not None
 
 
 def test_best_move_only_names_the_move_without_evaluation_or_line() -> None:
@@ -209,3 +242,79 @@ def test_the_policy_reads_back_in_one_sentence() -> None:
 	assert describe_announcement_policy(
 		EngineAnnouncementPolicy(EngineAnnouncementMode.BEST_MOVE, EngineAnnouncementTrigger.POSITION_CHANGE)
 	) == "Engine announcements: best move only, once per position."
+
+
+def test_explicit_evaluation_speaks_first_interim_and_changed_final_once() -> None:
+	tracker = ExplicitQueryAnnouncementTracker()
+	presenter = EngineFeedbackPresenter()
+	interim = _result(status=AnalysisStatus.PROVISIONAL)
+	final_same = replace(interim, status=AnalysisStatus.COMPLETE)
+	final_changed = replace(
+		final_same,
+		variations=(replace(final_same.variations[0], score_cp=80),),
+	)
+
+	assert tracker.announcement("evaluation", interim, presenter) == (
+		"Preliminary. White is slightly better, about 0.3 pawns."
+	)
+	assert tracker.announcement("evaluation", interim, presenter) is None
+	# A subscriber can receive updates from a restarted/shared search with a new
+	# search id while the explicit request still targets the same position.
+	board = chess.Board()
+	board.push_san("e4")
+	changed_interim = replace(
+		interim,
+		fen=board.fen(),
+		search_id="s2",
+		position_id="p2",
+		variations=(replace(interim.variations[0], score_cp=40),),
+	)
+	assert tracker.announcement("evaluation", changed_interim, presenter) is None
+	assert tracker.announcement("evaluation", final_same, presenter) is None
+	assert tracker.announcement("evaluation", final_changed, presenter) == (
+		"White has a small advantage, about 0.8 pawns."
+	)
+	assert tracker.announcement("evaluation", final_changed, presenter) is None
+	tracker.reset()
+	assert tracker.announcement("evaluation", interim, presenter) is not None
+
+
+def test_explicit_best_move_speaks_a_changed_final_move_but_not_the_same_move_twice() -> None:
+	tracker = ExplicitQueryAnnouncementTracker()
+	presenter = EngineFeedbackPresenter()
+	interim = _result(status=AnalysisStatus.PROVISIONAL)
+	final_same = replace(interim, status=AnalysisStatus.COMPLETE)
+	final_changed = replace(
+		final_same,
+		variations=(
+			replace(
+				final_same.variations[0],
+				uci_moves=("d2d4", "d7d5"),
+				san_moves=("d4", "d5"),
+			),
+		),
+	)
+
+	first = tracker.announcement("best_move_only:1", interim, presenter)
+	assert first is not None and first.startswith("Preliminary. Best move:")
+	assert tracker.announcement("best_move_only:1", final_same, presenter) is None
+	changed = tracker.announcement("best_move_only:1", final_changed, presenter)
+	assert changed == "Best move: White pawn d4."
+
+
+def test_explicit_branch_best_move_suppresses_interims_and_identical_final() -> None:
+	tracker = ExplicitQueryAnnouncementTracker()
+	presenter = EngineFeedbackPresenter()
+	interim = _result(status=AnalysisStatus.PROVISIONAL)
+	changed_interim = replace(
+		interim,
+		search_id="s2",
+		position_id="p2",
+		variations=(replace(interim.variations[0], score_cp=80),),
+	)
+	final_same = replace(interim, status=AnalysisStatus.COMPLETE)
+
+	first = tracker.announcement("best:1", interim, presenter)
+	assert first is not None and first.startswith("Preliminary. First choice:")
+	assert tracker.announcement("best:1", changed_interim, presenter) is None
+	assert tracker.announcement("best:1", final_same, presenter) is None

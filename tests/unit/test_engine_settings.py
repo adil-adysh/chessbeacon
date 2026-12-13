@@ -144,6 +144,24 @@ def test_store_current_returns_a_fresh_snapshot_after_external_change() -> None:
 	assert second.options.threads == 3
 
 
+def test_settings_store_notifies_other_stores_backed_by_the_same_section() -> None:
+	section = _section()
+	writer = EngineSettingsStore(section)
+	observer = EngineSettingsStore(section)
+	changes = []
+	unsubscribe = observer.subscribe(lambda: changes.append(observer.current()))
+
+	updated = replace(writer.current(), options=replace(writer.current().options, time_limit=7))
+	writer.save(updated)
+	assert len(changes) == 1
+	assert changes[0].options.time_limit == 7
+
+	writer.set_verbosity("advanced")
+	assert len(changes) == 2
+	assert changes[1].options.verbosity == "advanced"
+	unsubscribe()
+
+
 def test_load_settings_defaults_missing_exploration_keys_without_losing_options() -> None:
 	section = serialize_engine_options(EngineOptions(threads=4))
 

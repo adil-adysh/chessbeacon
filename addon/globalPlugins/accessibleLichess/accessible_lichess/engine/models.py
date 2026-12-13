@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
+from uuid import uuid4
 
 
 class AnalysisStatus(str, Enum):
@@ -15,6 +16,81 @@ class AnalysisStatus(str, Enum):
 	CANCELLED = "cancelled"
 	ERROR = "error"
 	SHUTDOWN = "shutdown"
+
+
+class AnalysisRequestType(str, Enum):
+	"""Information or action requested from an engine calculation."""
+
+	EVALUATION = "evaluation"
+	BEST_MOVE = "best_move"
+	CANDIDATE = "candidate"
+	OPEN_LINE = "open_line"
+	APPLY_BEST_MOVE = "apply_best_move"
+	AUTOMATIC_ANALYSIS = "automatic_analysis"
+	REFINEMENT = "refinement"
+	PREFETCH = "prefetch"
+
+
+class AnalysisRequestOrigin(str, Enum):
+	USER_QUERY = "user_query"
+	USER_ACTION = "user_action"
+	AUTOMATIC = "automatic"
+	EXPLORATION = "exploration"
+	PREFETCH = "prefetch"
+
+
+class AnalysisCompleteness(str, Enum):
+	PRELIMINARY = "preliminary"
+	COMPLETE = "complete"
+
+
+@dataclass(frozen=True)
+class AnalysisTarget:
+	"""Stable identity for the exact position and authorization being analyzed."""
+
+	workspace_id: str
+	source_identity: str
+	position_id: str
+	fen: str
+	authorization_context: str
+	policy_revision: int | None
+	workspace_revision: int | None = None
+
+	def __post_init__(self) -> None:
+		if not all((self.workspace_id, self.source_identity, self.position_id, self.fen)):
+			raise ValueError("Analysis target identity fields must not be empty")
+		if self.policy_revision is not None and self.policy_revision < 0:
+			raise ValueError("Policy revision must be nonnegative")
+		if self.workspace_revision is not None and self.workspace_revision < 0:
+			raise ValueError("Workspace revision must be nonnegative")
+
+
+@dataclass(frozen=True)
+class AnalysisRequest:
+	"""A presentation request kept distinct from the calculation that can satisfy it."""
+
+	target: AnalysisTarget
+	request_type: AnalysisRequestType
+	origin: AnalysisRequestOrigin
+	options: EngineOptions
+	requested_rank: int | None = None
+	completeness: AnalysisCompleteness = AnalysisCompleteness.COMPLETE
+	request_id: str = ""
+
+	def __post_init__(self) -> None:
+		object.__setattr__(self, "request_type", AnalysisRequestType(self.request_type))
+		object.__setattr__(self, "origin", AnalysisRequestOrigin(self.origin))
+		object.__setattr__(self, "completeness", AnalysisCompleteness(self.completeness))
+		if self.requested_rank is not None and (
+			isinstance(self.requested_rank, bool)
+			or not isinstance(self.requested_rank, int)
+			or self.requested_rank < 1
+		):
+			raise ValueError("Candidate rank must be a positive integer")
+		if not isinstance(self.options, EngineOptions):
+			raise TypeError("Analysis requests require an EngineOptions snapshot")
+		if not self.request_id:
+			object.__setattr__(self, "request_id", uuid4().hex)
 
 
 class EngineDifficulty(str, Enum):

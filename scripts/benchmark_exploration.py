@@ -33,7 +33,8 @@ def measure(engine_path: Path, selectors: tuple[int, ...] | int) -> list[dict[st
 		return True
 
 	options = EngineOptions(
-		path=str(engine_path), threads=1, hash_mb=32, time_limit=0.1, multipv=4,
+		# Match the public minimum accepted by EngineConfiguration.
+		path=str(engine_path), threads=1, hash_mb=32, time_limit=1.0, multipv=4,
 	)
 	engine = EngineService(authorize=authorize)
 	exploration = EngineExplorationService(engine)

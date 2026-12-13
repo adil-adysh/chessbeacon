@@ -153,6 +153,12 @@ def test_line_shortcuts_only_intercept_the_board_and_escape_exits_preview_first(
 		assert map_board_gesture(
 			KeyGesture("ESCAPE"), **options, line_preview_open=True,
 		).name == "analysis_return_line"
+		assert map_board_gesture(
+			KeyGesture("ESCAPE"), **options, analysis_branch_active=True,
+		).name == "analysis_back"
+		assert map_board_gesture(
+			KeyGesture("ESCAPE"), **options, line_preview_open=True, analysis_branch_active=True,
+		).name == "analysis_return_line"
 
 
 def test_played_moves_and_engine_moves_have_distinct_shortcuts_in_review_and_spectating():

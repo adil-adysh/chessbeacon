@@ -36,7 +36,7 @@ At ply zero, or with no preview open, the same commands start from the branch or
 
 ## Explore from the board
 
-1. Enter a command such as `lines 4(4)` and wait for the completion announcement. **Alt+1** through **Alt+8** also work without this step: they open a line from the current analysis result, and search the position for that many lines when no result exists yet.
+1. Enter a command such as `lines 4(4)` and wait for the completion announcement. **Alt+1** through **Alt+8** also work without this step. They reuse a current result when it contains the requested rank, widen a too-small candidate search, or start the required search. In Analyze, the search is for the current branch node. If the engine returns fewer lines than requested, ChessBeacon announces that rank as unavailable.
 2. On the board, press **Alt+1** through **Alt+8** to choose a returned rank, use `selectline N` for higher ranks, or press **Alt+Shift+D** to advance into the selected line.
 3. Press **Alt+Shift+D** for the next move or **Alt+Shift+A** for the previous move. ChessBeacon announces the move and its color, for example "White knight from c3 to b1, check", plus your place in the line. It does not narrate the action itself: no "undo", "applied" or "back one move" wording. Arrow keys still browse squares.
 4. Press **Escape** with a square focused to return to the position and square where you opened the preview. **Return to starting position** and `returnline` do the same. Reopen a rank to compare it from the beginning.

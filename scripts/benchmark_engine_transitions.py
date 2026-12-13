@@ -15,9 +15,17 @@ from benchmark_exploration import (
 	chess,
 	summarize,
 )
+from globalPlugins.accessibleLichess.accessible_lichess.application.analysis_jobs import AnalysisJobManager
+from globalPlugins.accessibleLichess.accessible_lichess.application.analysis_orchestrator import (
+	AnalysisOrchestrator,
+	AnalysisResultDisposition,
+)
 from globalPlugins.accessibleLichess.accessible_lichess.engine.controller import EngineAnalysisController
 from globalPlugins.accessibleLichess.accessible_lichess.engine.models import AnalysisStatus
-from globalPlugins.accessibleLichess.accessible_lichess.policies.capabilities import GameContext, PolicyError
+from globalPlugins.accessibleLichess.accessible_lichess.policies.capabilities import (
+	GameContext,
+	PolicyError,
+)
 
 
 def wait_for_status(engine: EngineService, status: AnalysisStatus) -> None:
@@ -33,9 +41,18 @@ def measure(engine_path: Path, trials: int) -> dict:
 	engine = EngineService(authorize=lambda: position.require_capability(Capability.ENGINE_RECOMMENDATIONS))
 	workspace = EngineAnalysisController(position, engine)
 	exploration = EngineExplorationService(engine)
-	long = EngineOptions(path=str(engine_path), time_limit=1.0, threads=1, hash_mb=32, multipv=2)
-	quick = EngineOptions(path=str(engine_path), time_limit=0.15, threads=1, hash_mb=32, multipv=2)
-	samples = {name: [] for name in ("coalesced_cancel", "stop", "position_change", "authorization_change", "preview_change")}
+	branch_jobs = AnalysisJobManager()
+	branch_orchestrator = AnalysisOrchestrator(branch_jobs, "branch-benchmark", engine, exploration)
+	long = EngineOptions(path=str(engine_path), time_limit=10.0, threads=1, hash_mb=32, multipv=2)
+	# Engine configuration enforces a one-second minimum. Use that supported
+	# minimum for the overlap scenario; cancellation is measured before it ends.
+	quick = EngineOptions(path=str(engine_path), time_limit=1.0, threads=1, hash_mb=32, multipv=2)
+	samples = {
+		name: [] for name in (
+			"coalesced_cancel", "branch_query_join", "stop", "position_change",
+			"authorization_change", "preview_change",
+		)
+	}
 
 	def elapsed(started: float) -> float:
 		return round(1000 * (time.perf_counter() - started), 3)
@@ -65,6 +82,61 @@ def measure(engine_path: Path, trials: int) -> dict:
 			if engine.cache_counts()[1] - before[1] != 1:
 				raise RuntimeError("Compatible requests did not share one uncached search")
 			samples["coalesced_cancel"].append({"ms": ack_ms})
+
+			branch_board = chess.Board()
+			branch_moves = sorted(branch_board.legal_moves, key=lambda candidate: candidate.uci())
+			branch_board.push(branch_moves[_ % len(branch_moves)])
+			branch_fen = branch_board.fen()
+			branch_id = f"branch-position-{_}"
+			branch_options = EngineOptions(
+				path=str(engine_path), time_limit=2.0, threads=1, hash_mb=32, multipv=2,
+			)
+			first_query, latest_query = queue.Queue(), queue.Queue()
+			branch_kwargs = {
+				"source_identity": "analysis-branch",
+				"authorization_context": GameContext.OFFLINE_ANALYSIS,
+				"policy_revision": 0,
+			}
+			branch_ticket = branch_orchestrator.start_branch_analysis(
+				branch_fen,
+				branch_id,
+				branch_options,
+				deliver=lambda _ticket, result, target=first_query: target.put(result),
+				**branch_kwargs,
+			)
+			wait_for_status(engine, AnalysisStatus.ANALYZING)
+			before_join = engine.cache_counts()
+			started = time.perf_counter()
+			joined_ticket = branch_orchestrator.start_branch_analysis(
+				branch_fen,
+				branch_id,
+				branch_options,
+				deliver=lambda _ticket, result, target=latest_query: target.put(result),
+				**branch_kwargs,
+			)
+			join_ms = elapsed(started)
+			if joined_ticket != branch_ticket or engine.cache_counts() != before_join:
+				raise RuntimeError("Repeated branch query restarted compatible engine work")
+			branch_result = latest_query.get(timeout=12)
+			provisional_results = 0
+			while branch_result.status is AnalysisStatus.PROVISIONAL:
+				provisional_results += 1
+				branch_result = latest_query.get(timeout=12)
+			if not first_query.empty() or branch_result.status is not AnalysisStatus.COMPLETE:
+				raise RuntimeError("Branch search did not deliver only to the latest query")
+			if branch_orchestrator.accepts_result(
+				branch_ticket,
+				branch_result,
+				expected_fen=branch_fen,
+				expected_position_id=branch_id,
+				current_source_identity="analysis-branch",
+				authorization_context=GameContext.OFFLINE_ANALYSIS,
+				policy_revision=0,
+				authorized=True,
+				source_current=True,
+			) is not AnalysisResultDisposition.ACCEPTED:
+				raise RuntimeError("Completed branch query was not accepted")
+			samples["branch_query_join"].append({"ms": join_ms, "provisional_results": provisional_results})
 
 			results = queue.Queue()
 			ticket = engine.start_analysis(root, long, position_id="stop", callback=results.put)
@@ -120,6 +192,8 @@ def measure(engine_path: Path, trials: int) -> dict:
 				raise RuntimeError("An abandoned preview delivered a continuation")
 			samples["preview_change"].append({"ms": elapsed(started)})
 	finally:
+		branch_orchestrator.close()
+		branch_jobs.close()
 		exploration.close()
 		workspace.release()
 		engine.shutdown()

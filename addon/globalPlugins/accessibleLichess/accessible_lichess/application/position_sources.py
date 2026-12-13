@@ -404,6 +404,15 @@ class PGNReviewPositionSource:
 	def history_state(self) -> HistoryState:
 		return HistoryState(self._review.index, self._review.move_count)
 
+	def analysis_prefetch_positions(self) -> tuple[tuple[chess.Board, str], ...]:
+		"""Return the immediately adjacent validated positions for quiet cache warming."""
+		current = self._review.index
+		return tuple(
+			(self._review.board_at(ply), f"{self._identity.source_id}:prefetch:{ply}")
+			for ply in (current + 1, current - 1)
+			if 0 <= ply <= self._review.move_count
+		)
+
 	def subscribe_position_changes(self, listener: PositionListener) -> Unsubscribe:
 		return self._listeners.subscribe(listener)
 
@@ -584,6 +593,24 @@ class OnlineGamePositionSource:
 				live_index=latest,
 				displayed_detached=self._viewed_ply is not None,
 			)
+
+	def analysis_prefetch_positions(self) -> tuple[tuple[chess.Board, str], ...]:
+		"""Return adjacent confirmed history positions with their full legal move stack."""
+		with self._lock:
+			latest = len(self._fens) - 1
+			current = latest if self._viewed_ply is None else self._viewed_ply
+			initial_fen = self._snapshot.initial_fen
+			moves = self._snapshot.moves
+			identity = self._identity.source_id
+		positions = []
+		for ply in (current + 1, current - 1):
+			if not 0 <= ply <= latest:
+				continue
+			board = chess.Board(initial_fen) if initial_fen else chess.Board()
+			for uci in moves[:ply]:
+				board.push_uci(uci)
+			positions.append((board, f"{identity}:prefetch:{ply}"))
+		return tuple(positions)
 
 	def move_at(self, ply: int):
 		"""Return the validated move that produced a confirmed online ply."""
@@ -804,6 +831,23 @@ class SpectatorPositionSource:
 			reconciliation_required=view.history_reconciliation_required,
 			displayed_detached=not view.following_live,
 		)
+
+	def analysis_prefetch_positions(self) -> tuple[tuple[chess.Board, str], ...]:
+		"""Return adjacent validated spectator-history positions, if history is available."""
+		history = self._cursor.validated_history()
+		if history is None:
+			return ()
+		view = self._cursor.view
+		current = view.ply
+		positions = []
+		for ply in (current + 1, current - 1):
+			if not 0 <= ply < len(history.fens):
+				continue
+			board = chess.Board(history.fens[0])
+			for uci in history.moves[:ply]:
+				board.push_uci(uci)
+			positions.append((board, f"{self._identity.source_id}:prefetch:{ply}"))
+		return tuple(positions)
 
 	def subscribe_position_changes(self, listener: PositionListener) -> Unsubscribe:
 		return self._listeners.subscribe(listener)

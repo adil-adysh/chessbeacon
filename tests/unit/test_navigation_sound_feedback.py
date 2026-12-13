@@ -231,7 +231,6 @@ def test_pgn_workspace_shift_a_d_uses_crossed_move_retains_focus_and_falls_back(
 	dlg._variation_navigator = None
 	dlg._analysis_branch = None
 	dlg._last_command_presentation = None
-	dlg._suppress_auto_engine_speech = False
 	dlg._reset_ray_cycle = lambda: None
 	dlg._announce = lambda text, **_kw: spoken.append(text)
 	dlg._present_command_result = lambda result: spoken.append(result.message or "")
@@ -476,7 +475,6 @@ def test_spectator_and_broadcast_history_stepping_uses_crossed_move_and_boundary
 	dlg._variation_navigator = None
 	dlg._view_snapshot_override = None
 	dlg._analysis_branch = None
-	dlg._suppress_auto_engine_speech = False
 	dlg._focused_square = "e4"
 	dlg._white_at_bottom = True
 	dlg._last_snapshot = broadcast_game_snapshot(game)
@@ -768,9 +766,9 @@ def test_offline_move_undo_restart_and_special_cues(monkeypatch) -> None:
 	dlg._render_all = lambda **_kw: None
 	dlg._update_game_controls = lambda: None
 	dlg.engine_results = SimpleNamespace(Clear=lambda: None)
-	dlg.engine_controller = SimpleNamespace(stop_analysis=lambda: None)
-	dlg.engine_exploration = SimpleNamespace(cancel=lambda: None)
-	dlg._stop_branch_analysis = lambda: None
+	dlg.engine_controller = SimpleNamespace(stop_analysis=lambda *_args: None)
+	dlg.engine_exploration = SimpleNamespace(cancel=lambda *_args, **_kwargs: None)
+	dlg._stop_branch_analysis = lambda *_args: None
 	dlg.analysis_modes = SimpleNamespace(
 		reconcile_authorizations=lambda: SimpleNamespace(
 			engine_recommendations_allowed=False,

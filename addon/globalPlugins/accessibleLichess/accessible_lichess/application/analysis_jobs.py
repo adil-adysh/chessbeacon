@@ -20,6 +20,18 @@ class AnalysisCompletionState(str, Enum):
 	CANCELLED = "cancelled"
 
 
+class AnalysisCancellationReason(str, Enum):
+	POSITION_CHANGED = "position_changed"
+	SOURCE_REPLACED = "source_replaced"
+	ENGINE_CONFIGURATION_CHANGED = "engine_configuration_changed"
+	AUTHORIZATION_REVOKED = "authorization_revoked"
+	USER_STOPPED = "user_stopped"
+	WORKSPACE_CLOSED = "workspace_closed"
+	SUPERSEDED_INCOMPATIBLE_REQUEST = "superseded_incompatible_request"
+	PREVIEW_CHANGED = "preview_changed"
+	ENGINE_FAILED = "engine_failed"
+
+
 @dataclass(frozen=True)
 class AnalysisJobTicket:
 	job_id: str
@@ -75,6 +87,7 @@ class AnalysisJobManager:
 		*,
 		policy_revision: int | None = None,
 		job_id: str | None = None,
+		supersede_reason: AnalysisCancellationReason = AnalysisCancellationReason.SUPERSEDED_INCOMPATIBLE_REQUEST,
 	) -> AnalysisJobTicket:
 		workspace_id = self._required_identity(workspace_id, "workspace_id")
 		source_identity = self._required_identity(source_identity, "source_identity")
@@ -83,6 +96,7 @@ class AnalysisJobManager:
 		context = self._required_identity(context_value, "authorization_context")
 		if policy_revision is not None and policy_revision < 0:
 			raise ValueError("policy_revision must be nonnegative")
+		supersede_reason = AnalysisCancellationReason(supersede_reason)
 		selected_job_id = uuid.uuid4().hex if job_id is None else self._required_identity(job_id, "job_id")
 		with self._lock:
 			if self._closed:
@@ -116,7 +130,7 @@ class AnalysisJobManager:
 				invalidated,
 				operation="superseded",
 				outcome="cancelled",
-				reason_code="superseded",
+				reason_code=supersede_reason.value,
 			)
 		self._report(
 			DiagnosticKind.ANALYSIS_JOB_STARTED,
@@ -163,6 +177,7 @@ class AnalysisJobManager:
 		source_current: bool,
 		successful: bool = True,
 		engine_cancelled: bool = False,
+		provisional: bool = False,
 	) -> bool:
 		"""Record worker completion, separately from coordinator-triggered invalidation."""
 		if not self.is_current(ticket):
@@ -182,8 +197,19 @@ class AnalysisJobManager:
 				outcome="rejected",
 				reason_code="authorization_denied" if not authorized else "source_changed",
 			)
-			self.cancel(ticket)
+			self.cancel(
+				ticket,
+				reason=(
+					AnalysisCancellationReason.AUTHORIZATION_REVOKED
+					if not authorized
+					else AnalysisCancellationReason.POSITION_CHANGED
+				),
+			)
 			return False
+		if provisional:
+			# Interim engine information is valid for presentation but does not finish
+			# the job; a later complete callback must still be accepted.
+			return self.is_current(ticket)
 		if engine_cancelled:
 			completion = AnalysisCompletionState.CANCELLED
 			kind = DiagnosticKind.ANALYSIS_JOB_CANCELLED
@@ -228,9 +254,16 @@ class AnalysisJobManager:
 		)
 		return True
 
-	def cancel(self, ticket: AnalysisJobTicket, *, reason_code: str = "cancelled") -> bool:
+	def cancel(
+		self,
+		ticket: AnalysisJobTicket,
+		*,
+		reason: AnalysisCancellationReason = AnalysisCancellationReason.USER_STOPPED,
+		reason_code: str | None = None,
+	) -> bool:
 		if not isinstance(ticket, AnalysisJobTicket):
 			return False
+		reason_value = reason_code or AnalysisCancellationReason(reason).value
 		with self._lock:
 			state = self._jobs.get(ticket.job_id)
 			if (
@@ -250,7 +283,7 @@ class AnalysisJobManager:
 			ticket,
 			operation="engine_analysis",
 			outcome="cancelled",
-			reason_code=reason_code,
+			reason_code=reason_value,
 		)
 		return True
 
@@ -285,7 +318,7 @@ class AnalysisJobManager:
 			ticket,
 			operation="engine_analysis",
 			outcome="cancelled",
-			reason_code="workspace_closed",
+			reason_code=AnalysisCancellationReason.WORKSPACE_CLOSED.value,
 		)
 		return ticket
 
@@ -308,7 +341,7 @@ class AnalysisJobManager:
 				invalidated,
 				operation="engine_analysis",
 				outcome="cancelled",
-				reason_code="manager_closed",
+				reason_code=AnalysisCancellationReason.WORKSPACE_CLOSED.value,
 			)
 		record_diagnostic(
 			self._diagnostic_sink,

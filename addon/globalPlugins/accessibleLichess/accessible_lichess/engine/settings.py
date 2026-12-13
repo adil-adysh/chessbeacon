@@ -10,7 +10,10 @@ silently apply a different rule.
 from __future__ import annotations
 
 import math
+import threading
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
+from logging import getLogger
 
 from ..speech_levels import Verbosity, verbosity_from_setting
 from .configuration import (
@@ -28,6 +31,8 @@ from .models import (
 	ExplorationBudgets,
 )
 
+log = getLogger(__name__)
+
 PREFETCH_MAX_SECONDS = 2.0
 EXPLORATION_STAGE_MIN_SECONDS = 1.0
 EXPLORATION_STAGE_MAX_SECONDS = 600.0
@@ -38,6 +43,8 @@ MAX_CANDIDATE_RANK = 128
 
 _DEFAULT_STAGE_SECONDS = ExplorationBudgets().per_stage_seconds
 _DEFAULT_OVERALL_SECONDS = ExplorationBudgets().overall_seconds
+_SETTINGS_SUBSCRIBER_LOCK = threading.RLock()
+_SETTINGS_SUBSCRIBERS: dict[int, tuple[object, list[Callable[[], None]]]] = {}
 
 
 @dataclass(frozen=True)
@@ -211,11 +218,38 @@ class EngineSettingsStore:
 	def __init__(self, section: ConfigSection):
 		self._section = section
 
+	def subscribe(self, listener: Callable[[], None]) -> Callable[[], None]:
+		"""Observe saved setting changes across stores backed by the same section."""
+		if not callable(listener):
+			raise TypeError("listener must be callable")
+		key = id(self._section)
+		with _SETTINGS_SUBSCRIBER_LOCK:
+			entry = _SETTINGS_SUBSCRIBERS.get(key)
+			if entry is None or entry[0] is not self._section:
+				entry = (self._section, [])
+				_SETTINGS_SUBSCRIBERS[key] = entry
+			entry[1].append(listener)
+
+		def unsubscribe() -> None:
+			with _SETTINGS_SUBSCRIBER_LOCK:
+				entry = _SETTINGS_SUBSCRIBERS.get(key)
+				if entry is None or entry[0] is not self._section:
+					return
+				try:
+					entry[1].remove(listener)
+				except ValueError:
+					return
+				if not entry[1]:
+					_SETTINGS_SUBSCRIBERS.pop(key, None)
+
+		return unsubscribe
+
 	def current(self) -> EngineSettingsSnapshot:
 		return load_engine_settings(self._section)
 
 	def save(self, snapshot: EngineSettingsSnapshot) -> None:
 		validate_exploration_budgets(snapshot.exploration_budgets)
+		previous = self.current()
 		# Speech verbosity is app-wide and is edited only through set_verbosity.
 		# Preserve its latest stored value when an older workspace saves other
 		# engine controls from a snapshot it opened earlier.
@@ -224,10 +258,23 @@ class EngineSettingsStore:
 		save_engine_announcement_policy(self._section, snapshot.announcements)
 		self._section["explorationStageSeconds"] = round(snapshot.exploration_budgets.per_stage_seconds)
 		self._section["explorationOverallSeconds"] = round(snapshot.exploration_budgets.overall_seconds)
+		if self.current() != previous:
+			self._notify_subscribers()
 
 	def set_verbosity(self, verbosity: str) -> None:
 		"""Persist the shared speech level without writing a stale settings snapshot."""
 		self._section["verbosity"] = verbosity_from_setting(verbosity).value
+		self._notify_subscribers()
+
+	def _notify_subscribers(self) -> None:
+		with _SETTINGS_SUBSCRIBER_LOCK:
+			entry = _SETTINGS_SUBSCRIBERS.get(id(self._section))
+			listeners = tuple(entry[1]) if entry is not None and entry[0] is self._section else ()
+		for listener in listeners:
+			try:
+				listener()
+			except Exception:
+				log.exception("Engine-settings listener failed")
 
 	@property
 	def verbosity(self) -> Verbosity:

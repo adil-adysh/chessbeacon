@@ -9,6 +9,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.support.analysis_intent import AnalysisIntentStub
+
 _PKG_ROOT = Path(__file__).resolve().parents[2] / "addon" / "globalPlugins" / "accessibleLichess"
 _VENDOR_ROOT = _PKG_ROOT / "vendor"
 for _p in (str(_VENDOR_ROOT), str(_PKG_ROOT)):
@@ -506,8 +508,8 @@ def test_watch_game_initial_render_uses_initialized_engine_service():
 	dlg = spectator_dialogs.WatchGameDialog.__new__(spectator_dialogs.WatchGameDialog)
 	dlg.engine_analysis_toggle_button = sys.modules["wx"].Button()
 	dlg.engine_controller = SimpleNamespace(auto_analysis_enabled=False)
-	dlg._branch_analysis_auto = False
-	dlg.analysis_orchestrator = SimpleNamespace(active_search_id=None)
+	dlg.analysis_orchestrator = AnalysisIntentStub(active_search_id=None)
+	dlg.analysis_orchestrator.set_branch_analysis_auto_enabled(False)
 	dlg.engine_exploration = SimpleNamespace(has_active_job=False)
 	dlg._engine_service = SimpleNamespace(get_analysis_status=lambda: AnalysisStatus.IDLE)
 	dlg.workspace_session = SimpleNamespace(
@@ -523,6 +525,7 @@ def test_watch_game_initial_render_uses_initialized_engine_service():
 
 def test_watch_game_position_listener_handles_early_initial_snapshot():
 	dlg = spectator_dialogs.WatchGameDialog.__new__(spectator_dialogs.WatchGameDialog)
+	dlg.analysis_orchestrator = AnalysisIntentStub()
 	dlg._closing = False
 	dlg.engine_results = sys.modules["wx"].ListBox()
 	dlg._analysis_result = None
@@ -805,6 +808,7 @@ def test_broadcast_viewer_preserves_other_game_analysis_anchor_across_correction
 	dlg._view_snapshot_override = None
 	dlg._before_workspace_branch_change = lambda: None
 	dlg._analysis_move_origin = None
+	dlg.analysis_orchestrator = AnalysisIntentStub()
 	dlg._pending_engine_action = None
 	dlg._variation_from_branch = False
 	dlg._variation_root_fen = None
@@ -914,8 +918,9 @@ def test_live_spectator_arrival_advances_analysis_branch_and_preserves_previous_
 	dlg._view_snapshot_override = None
 	dlg._analysis_branch = old_branch
 	dlg._focused_square = "e2"
+	dlg.analysis_orchestrator = AnalysisIntentStub()
 	dlg._focus_square = lambda _square: None
-	dlg._branch_analysis_auto = False
+	dlg.analysis_orchestrator.set_branch_analysis_auto_enabled(False)
 	dlg._analysis_mode_state = mode
 	dlg.analysis_modes = coordinator
 	coordinator._show_branch_callback = lambda branch: spectator_dialogs.WatchGameDialog._show_analysis_branch(
@@ -1098,6 +1103,7 @@ def test_public_spectator_announces_and_sounds_latest_move_during_analysis(monke
 	dlg._analysis_branch = old_branch
 	dlg.analysis_modes = coordinator
 	dlg.analysis_source = SimpleNamespace(set_analysis_position=lambda *_args: None)
+	dlg.analysis_orchestrator = AnalysisIntentStub()
 	dlg._before_workspace_branch_change = lambda: None
 	dlg.engine_results = sys.modules["wx"].ListBox()
 	dlg._analysis_result = None
@@ -1424,7 +1430,7 @@ def test_closing_spectator_cancels_history_fetch_or_scheduled_retry(monkeypatch,
 	dlg._unsubscribe_cursor = lambda: None
 	dlg.position_source = None
 	dlg.engine_exploration = SimpleNamespace(close=lambda: None)
-	dlg._stop_branch_analysis = lambda: None
+	dlg._stop_branch_analysis = lambda *_args: None
 	dlg.engine_controller = SimpleNamespace(release=lambda: None)
 	dlg._engine_service = SimpleNamespace(shutdown=lambda: None)
 	dlg.analysis_source = SimpleNamespace(close=lambda: None)
@@ -3157,8 +3163,8 @@ def test_analysis_button_dispatches_from_current_engine_work_state(monkeypatch):
 
 	dlg = ChessDialog.__new__(ChessDialog)
 	dlg.engine_controller = SimpleNamespace(auto_analysis_enabled=False)
-	dlg._branch_analysis_auto = False
-	dlg.analysis_orchestrator = SimpleNamespace(active_search_id=None)
+	dlg.analysis_orchestrator = AnalysisIntentStub(active_search_id=None)
+	dlg.analysis_orchestrator.set_branch_analysis_auto_enabled(False)
 	dlg.engine_exploration = SimpleNamespace(has_active_job=False)
 	dlg.engine_service = SimpleNamespace(get_analysis_status=lambda: status[0])
 	dlg.controller = SimpleNamespace(interaction_mode=InteractionMode.VIEW)

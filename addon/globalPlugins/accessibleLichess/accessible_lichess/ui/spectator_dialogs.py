@@ -12,6 +12,7 @@ import logHandler
 import wx
 
 from ..application.analysis_jobs import (
+	AnalysisCancellationReason,
 	AnalysisJobManager,
 )
 from ..application.analysis_modes import AnalysisModeCoordinator, ViewSnapshot
@@ -49,6 +50,8 @@ from ..engine.branch import AnalysisBranch, AnalysisNode
 from ..engine.controller import EngineAnalysisController
 from ..engine.exploration import EngineExplorationService
 from ..engine.models import (
+	AnalysisRequestOrigin,
+	AnalysisRequestType,
 	AnalysisResult,
 	AnalysisStatus,
 	EngineOptions,
@@ -104,6 +107,7 @@ from ..presentation.engine_analysis_controls import (
 )
 from ..presentation.engine_announcements import (
 	EngineAnnouncementPlanner,
+	ExplicitQuerySpeechSession,
 	describe_announcement_policy,
 )
 from ..presentation.engine_feedback import (
@@ -696,8 +700,8 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 			lambda: current_speech_verbosity(self),
 		)
 		self._engine_announcements = EngineAnnouncementPlanner()
+		self._explicit_query_session: ExplicitQuerySpeechSession | None = None
 		# Set while a search asks for more candidate lines than the saved MultiPV.
-		self._widened_candidate_rank: int | None = None
 		self._speech = speech or SpeechCoordinator()
 		self._broadcast_mode = broadcast_game is not None
 		self._sound_feedback = sound_feedback
@@ -714,7 +718,6 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 		self.cursor = SpectatorCursor(game_id)
 		self.position_source: SpectatorPositionSource | None = None
 		self._analysis_denial_announced = False
-		self._suppress_auto_engine_speech = False
 		self.stream = (
 			None
 			if self._broadcast_mode
@@ -741,6 +744,15 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 			self._analysis_job_workspace_id,
 			self._engine_service,
 			self.engine_exploration,
+			position_controller=self.engine_controller,
+		)
+		self._unsubscribe_engine_settings = self._engine_settings.subscribe(
+			lambda: wx.CallAfter(self._on_engine_settings_changed)
+		)
+		self._unsubscribe_engine_selection = (
+			self._engine_selection.subscribe(lambda: wx.CallAfter(self._on_engine_settings_changed))
+			if self._engine_selection is not None
+			else None
 		)
 		initial_view = SpectatorBoardViewState()
 		self._focused_square = initial_view.focused_square
@@ -749,7 +761,9 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 		self._analysis_square = initial_view.analysis_square
 		self._analysis_move_origin: str | None = None
 		self._view_snapshot_override: ViewSnapshot | None = None
-		self._branch_analysis_auto = False
+		self.analysis_orchestrator.set_branch_analysis_auto_enabled(False)
+		self._branch_analysis_request: tuple | None = None
+		self._branch_result_options: dict[tuple[int, str], EngineOptions] = {}
 		self._defer_live_render = False
 		self._analysis_mode_state = InteractionModeState(InteractionMode.VIEW)
 		self._unsubscribe_policy_revision = self._account_guard.policy_service.subscribe_revision_changes(
@@ -757,9 +771,11 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 		)
 		self._unsubscribe_cursor = self.cursor.subscribe_position_changes(self._on_view_position_changed)
 		self._analysis_result: AnalysisResult | None = None
-		self._pending_engine_action: str | None = None
+		self._preview_analysis_result: AnalysisResult | None = None
+		self._preliminary_analysis_result: AnalysisResult | None = None
 		self._variation_navigator: VariationNavigator | None = None
 		self._variation_from_branch = False
+		self._preview_stack: list[tuple] = []
 		self._pgn_text: str | None = None
 		self._spectator_history: SpectatorHistory | None = None
 		self._time_control: str | None = None
@@ -806,7 +822,7 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 			"End: return to the latest confirmed PGN position. "
 			"T: clocks. Ctrl+F: FEN. Ctrl+O passes through. Z: toggle analysis. V/G: evaluation/best move. "
 			"Alt+Shift+A/D: candidates or selected line. In Analyze, Shift+G applies only to the branch. "
-			"I: commands. Escape: close. "
+			"I: commands. Escape: return from a line or Analyze branch, or close the viewer. "
 				+ feed_instruction
 			),
 		)
@@ -1599,7 +1615,7 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 
 	def _derive_display_board(self) -> BoardState:
 		"""Keep the move stack when the displayed subject has one, so last-move speech matches."""
-		if self._variation_navigator is not None:
+		if getattr(self, "_variation_navigator", None) is not None:
 			return BoardState(self._variation_navigator.board)
 		if self._analysis_branch is not None and self._analysis_mode_state.mode is InteractionMode.ANALYZE:
 			return BoardState(self._analysis_branch.board)
@@ -1673,7 +1689,7 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 			return False
 		if not self.cursor.view.following_live:
 			return False
-		if self._variation_navigator is not None:
+		if getattr(self, "_variation_navigator", None) is not None:
 			return False
 		if self._view_snapshot_override is not None:
 			return False
@@ -1686,7 +1702,7 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 			return
 		display = self._derive_display_position()
 		self._display_board = self._derive_display_board()
-		if self._variation_navigator is not None:
+		if getattr(self, "_variation_navigator", None) is not None:
 			view_text = f"Temporary engine variation, ply {self._variation_navigator.current_ply}. "
 		elif self._analysis_branch is not None and self._analysis_mode_state.mode is InteractionMode.ANALYZE:
 			board = self._display_board.board
@@ -1755,7 +1771,7 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 			return
 		controls = project_engine_analysis_controls(
 			automatic_enabled=self.engine_controller.auto_analysis_enabled,
-			branch_auto_enabled=self._branch_analysis_auto,
+			branch_auto_enabled=self.analysis_orchestrator.branch_analysis_auto_enabled,
 			branch_search_active=self._branch_analysis_search_id is not None,
 			exploration_active=self.engine_exploration.has_active_job,
 			search_status=self._engine_service.get_analysis_status(),
@@ -1782,7 +1798,7 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 	def _toggle_analysis(self) -> None:
 		controls = project_engine_analysis_controls(
 			automatic_enabled=self.engine_controller.auto_analysis_enabled,
-			branch_auto_enabled=self._branch_analysis_auto,
+			branch_auto_enabled=self.analysis_orchestrator.branch_analysis_auto_enabled,
 			branch_search_active=self._branch_analysis_search_id is not None,
 			exploration_active=self.engine_exploration.has_active_job,
 			search_status=self._engine_service.get_analysis_status(),
@@ -1796,10 +1812,10 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 		elif target == "branch":
 			if not self._guard_analysis_mode():
 				return
-			self._branch_analysis_auto = True
-			self._analyze_branch_position("evaluation")
+			self.analysis_orchestrator.set_branch_analysis_auto_enabled(True)
+			self._analyze_branch_position("evaluation", request_origin=AnalysisRequestOrigin.AUTOMATIC)
 			if self._branch_analysis_search_id is None:
-				self._branch_analysis_auto = False
+				self.analysis_orchestrator.set_branch_analysis_auto_enabled(False)
 			else:
 				self._announce("Automatic analysis enabled for the current analysis branch.")
 			self._update_engine_analysis_controls()
@@ -1899,15 +1915,14 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 		)
 
 	def _before_workspace_mode_change(self, mode: InteractionMode) -> None:
-		self.engine_controller.stop_analysis()
 		if mode is not InteractionMode.ANALYZE:
-			self._branch_analysis_auto = False
-			self.engine_exploration.cancel()
-			self._stop_branch_analysis()
+			self.analysis_orchestrator.set_branch_analysis_auto_enabled(False)
+			self.engine_exploration.cancel(reason=AnalysisCancellationReason.SOURCE_REPLACED)
+			self._stop_branch_analysis(AnalysisCancellationReason.SOURCE_REPLACED)
 
 	def _before_workspace_branch_change(self) -> None:
-		self.engine_exploration.cancel()
-		self._stop_branch_analysis()
+		self.engine_exploration.cancel(reason=AnalysisCancellationReason.POSITION_CHANGED)
+		self._stop_branch_analysis(AnalysisCancellationReason.POSITION_CHANGED)
 		self._leave_variation()
 
 	def _on_workspace_branch_position_changed(self, node: AnalysisNode) -> None:
@@ -1950,8 +1965,15 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 		self._variation_root_fen = viewer.root_fen
 		self._variation_root_position_id = viewer.source_position_id
 		self._variation_from_branch = self.analysis_modes.engine_line_origin_branch is not None
-		if not self._variation_from_branch:
-			self._sync_variation_analysis_position(clear_results=viewer.current_ply > 0)
+		analysis_result = getattr(self, "_analysis_result", None)
+		self._preview_analysis_result = (
+			analysis_result
+			if isinstance(analysis_result, AnalysisResult)
+			and analysis_result.fen == viewer.root_fen
+			and analysis_result.position_id == viewer.source_position_id
+			else None
+		)
+		self._sync_variation_analysis_position(clear_results=viewer.current_ply > 0)
 		self._render_position()
 
 	def _can_analyze_mode(self) -> bool:
@@ -2042,6 +2064,7 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 			# the user is inspecting a pinned variation or a restored historical position.
 			# Those explicit previews remain independent of automatic live following.
 			return
+		self._clear_explicit_query()
 		analyzing_live = self._analysis_mode_state.mode is InteractionMode.ANALYZE
 		if analyzing_live:
 			if not self.cursor.view.following_live:
@@ -2053,7 +2076,7 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 		self._analysis_result = None
 		if self._analysis_mode_state.mode is not InteractionMode.ANALYZE:
 			self._view_snapshot_override = None
-		self._pending_engine_action = None
+		self.analysis_orchestrator.set_pending_engine_action(None)
 		self._variation_navigator = None
 		self._variation_from_branch = False
 		self._variation_root_fen = None
@@ -2081,7 +2104,7 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 	def _on_square_button(self, coordinate: str) -> None:
 		self._focus_square(coordinate)
 		if self._analysis_mode_state.mode is InteractionMode.ANALYZE:
-			if self._variation_navigator is not None:
+			if getattr(self, "_variation_navigator", None) is not None:
 				self._announce("Engine variations are read only. Return to the branch position before making a move.")
 				return
 			if not self._guard_hypothetical_mode():
@@ -2094,7 +2117,7 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 		)
 
 	def _activate_analysis_square(self) -> None:
-		if self._variation_navigator is not None:
+		if getattr(self, "_variation_navigator", None) is not None:
 			self._announce("Engine variations are read only. Return to the branch position before making a move.")
 			return
 		if not self._guard_hypothetical_mode():
@@ -2159,8 +2182,14 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 			event.Skip()
 			return
 		if event.GetKeyCode() == wx.WXK_ESCAPE and self.FindFocus() not in self.square_buttons.values():
-			if self._variation_navigator is not None:
+			if getattr(self, "_variation_navigator", None) is not None:
 				self._execute_semantic_action("analysis_return_line")
+			elif (
+				getattr(getattr(self, "_analysis_mode_state", None), "mode", None)
+				is InteractionMode.ANALYZE
+				and self._analysis_branch is not None
+			):
+				self._execute_semantic_action("analysis_back")
 			else:
 				self.Close()
 			return
@@ -2177,6 +2206,11 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 			spectator_mode=True,
 			engine_controls_focused=engine_controls_focused,
 			line_preview_open=self._variation_navigator is not None,
+			analysis_branch_active=(
+				getattr(getattr(self, "_analysis_mode_state", None), "mode", None)
+				is InteractionMode.ANALYZE
+				and self._analysis_branch is not None
+			),
 		)
 		if action is None:
 			event.Skip()
@@ -2337,6 +2371,10 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 		):
 			return self._open_engine_line_rank(command.argument)
 		result = self.workspace_session.dispatch(command)
+		if command.name in {"analysis_next_line", "analysis_prev_line"}:
+			sync_preview = getattr(self, "_sync_variation_analysis_position", None)
+			if callable(sync_preview):
+				sync_preview(clear_results=True)
 		present_hypothetical_move_sound(
 			command,
 			result,
@@ -2431,14 +2469,20 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 			self._announce_clock(detailed=True)
 			return True
 		if name == "analysis_eval":
+			self._begin_explicit_query("evaluation")
 			return self._announce_evaluation()
 		if name == "analysis_best":
-			return self._announce_best_move(int(argument) if argument else 1)
+			query_action = f"{'best_move_only' if argument is None else 'best_move'}:{argument or 1}"
+			self._begin_explicit_query(query_action)
+			return self._announce_best_move(
+				int(argument) if argument else 1,
+				move_only=argument is None,
+			)
 		if name == "analysis_play_best":
 			self._announce("Watched game positions are read only. Switch to Analyze to apply a hypothetical engine move.")
 			return False
 		if name == "analysis_start":
-			if self.engine_controller.auto_analysis_enabled or self._branch_analysis_auto:
+			if self.engine_controller.auto_analysis_enabled or self.analysis_orchestrator.branch_analysis_auto_enabled:
 				self._announce("Automatic analysis is already enabled.")
 			else:
 				self._start_analysis()
@@ -2451,11 +2495,17 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 	def _on_workspace_source_position_changed(
 		self, command: BoardCommand, _position: PositionRef, was_following_live: bool
 	) -> None:
-		self._suppress_auto_engine_speech = command.name in {"previous_move", "next_move"}
+		announcements = getattr(self, "_engine_announcements", None)
+		if announcements is not None:
+			announcements.suppress_automatic_speech(
+				command.name in {"previous_move", "next_move"},
+			)
 		self._view_snapshot_override = None
 		self._leave_variation()
 		if command.name == "return_live":
-			self.analysis_source.set_analysis_position(None, None)
+			analysis_source = getattr(self, "analysis_source", None)
+			if analysis_source is not None:
+				analysis_source.set_analysis_position(None, None)
 		focus_board = command.name == "return_live" and self._focused_button_coordinate() is not None
 		self._render_position(focus_board=focus_board)
 		if command.name == "return_live":
@@ -2595,7 +2645,10 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 			self._announce(describe_feedback_error(error))
 			return False
 
-	def _analyze_branch_position(self, action: str, rank: int = 1) -> bool:
+	def _analyze_branch_position(
+		self, action: str, rank: int = 1, *,
+		request_origin: AnalysisRequestOrigin = AnalysisRequestOrigin.USER_QUERY,
+	) -> bool:
 		if self._closing:
 			return False
 		branch = self._analysis_branch
@@ -2607,11 +2660,74 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 		if not self._can_edit_hypothetical():
 			self._announce(str(self._source_capability_denial(Capability.HYPOTHETICAL_BRANCH_EDITING)))
 			return False
-		self.engine_exploration.cancel()
-		self.engine_controller.stop_analysis()
-		self._stop_branch_analysis()
+		query_action = "evaluation" if action == "evaluation" else f"best:{rank}"
+		query_session = (
+			self._begin_explicit_query(query_action)
+			if request_origin is AnalysisRequestOrigin.USER_QUERY else None
+		)
+		if action != "select_line":
+			self.engine_exploration.cancel()
+			self.engine_controller.stop_analysis()
 		position_id = branch.position_id
 		root_fen = branch.current_fen
+		options = self._current_engine_options()
+		if action in {"best", "select_line"}:
+			try:
+				options = resolve_candidate_search(options, rank)
+			except ValueError:
+				self._announce(f"Choice {rank} is out of range.")
+				return False
+		cached = branch.current_node.evaluation
+		cached_options = self._branch_result_options.get((id(branch), position_id))
+		if (
+			cached is not None
+			and cached.status in {AnalysisStatus.COMPLETE, AnalysisStatus.PROVISIONAL}
+			and (request_origin is not AnalysisRequestOrigin.AUTOMATIC or cached.status is AnalysisStatus.COMPLETE)
+			and cached.position_id == position_id
+			and cached.fen == root_fen
+			and cached_options is not None
+			and EngineAnalysisController._options_satisfy(cached_options, options)
+			and self.analysis_orchestrator.is_branch_result_current(
+				cached,
+				source_identity=branch.source_session_id,
+				position_id=position_id,
+				fen=root_fen,
+				authorization_context=self.analysis_source.context,
+				policy_revision=self._account_guard.policy_service.engine_authorization_revision(
+					self.analysis_source.context
+				),
+				options=options,
+			)
+		):
+			if request_origin is AnalysisRequestOrigin.AUTOMATIC:
+				if cached.status is AnalysisStatus.COMPLETE:
+					self._announce_engine_result(cached)
+				return True
+			if action == "evaluation" and cached.variations:
+				self._announce_explicit_query_update("evaluation", cached, session=query_session)
+				return True
+			if action in {"best", "select_line"}:
+				variation = variation_by_rank(cached.variations, rank)
+				if variation is not None:
+					self._announce_explicit_query_update(f"best:{rank}", cached, session=query_session)
+					return True
+			if (
+				action == "play_best"
+				and cached.status is AnalysisStatus.COMPLETE
+				and cached.variations
+				and cached.variations[0].uci_moves
+			):
+				move = cached.variations[0].uci_moves[0]
+				result = self.workspace_session.dispatch(BoardCommand("analysis_engine_move", move))
+				if result.accepted:
+					self._announce(result.message or "Applied the best move to the analysis branch.")
+					return True
+				self._announce(result.message or "Could not apply the best move to the analysis branch.")
+				return False
+		self._branch_result_options[(id(branch), position_id)] = options
+		if action == "play_best":
+			request_origin = AnalysisRequestOrigin.USER_ACTION
+		self._branch_analysis_request = (branch, position_id, root_fen, action, rank, request_origin)
 		authorization_context = self.analysis_source.context
 		policy_revision = self._account_guard.policy_service.engine_authorization_revision(authorization_context)
 		source_identity = branch.source_session_id
@@ -2619,10 +2735,19 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 			self.analysis_orchestrator.start_branch_analysis(
 				root_fen,
 				position_id,
-				self._current_engine_options(),
+				options,
 				source_identity=source_identity,
 				authorization_context=authorization_context,
 				policy_revision=policy_revision,
+				request_type={
+					"evaluation": AnalysisRequestType.EVALUATION,
+				"best": AnalysisRequestType.CANDIDATE if rank > 1 else AnalysisRequestType.BEST_MOVE,
+				"select_line": AnalysisRequestType.OPEN_LINE,
+					"play_best": AnalysisRequestType.APPLY_BEST_MOVE,
+				}[action],
+				request_origin=request_origin,
+				requested_rank=rank if action in {"best", "select_line"} else None,
+				workspace_revision=branch.revision,
 				deliver=lambda ticket, result: wx.CallAfter(
 					self._apply_branch_analysis,
 					ticket,
@@ -2635,13 +2760,23 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 					result,
 				),
 			)
+			if query_session is not None and self.analysis_orchestrator.active_request is not None:
+				query_session.bind_request(self.analysis_orchestrator.active_request)
 			return True
 		except (PolicyError, ValueError, RuntimeError) as error:
+			self._branch_analysis_request = None
 			self._announce(describe_feedback_error(error))
 			return False
 
-	def _stop_branch_analysis(self) -> None:
-		self.analysis_orchestrator.cancel()
+	def _stop_branch_analysis(
+		self,
+		reason: AnalysisCancellationReason = AnalysisCancellationReason.USER_STOPPED,
+	) -> None:
+		self._clear_explicit_query()
+		self._branch_analysis_request = None
+		orchestrator = getattr(self, "analysis_orchestrator", None)
+		if orchestrator is not None:
+			orchestrator.cancel(reason)
 
 	def _on_policy_revision_changed(self, _revision: int) -> None:
 		if not self._closing:
@@ -2655,8 +2790,9 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 		engine_allowed = authorization.engine_recommendations_allowed
 		analyze_allowed = authorization.hypothetical_editing_allowed
 		if not engine_allowed or (was_analyzing and not analyze_allowed):
-			self.engine_exploration.cancel()
-			self._stop_branch_analysis()
+			self.engine_controller.stop_analysis(AnalysisCancellationReason.AUTHORIZATION_REVOKED)
+			self.engine_exploration.cancel(reason=AnalysisCancellationReason.AUTHORIZATION_REVOKED)
+			self._stop_branch_analysis(AnalysisCancellationReason.AUTHORIZATION_REVOKED)
 		if not engine_allowed:
 			self._analysis_result = None
 			self.engine_results.Clear()
@@ -2677,6 +2813,14 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 	def _apply_branch_analysis(
 		self, ticket, branch, position_id, root_fen, action, rank, policy_revision, result: AnalysisResult
 	) -> None:
+		active_request = getattr(self, "_branch_analysis_request", None)
+		request_origin = AnalysisRequestOrigin.AUTOMATIC
+		if (
+			active_request is not None
+			and ticket == self.analysis_orchestrator.active_ticket
+			and active_request[:3] == (branch, position_id, root_fen)
+		):
+			action, rank, request_origin = active_request[3:]
 		source_current = (
 			self._analysis_branch is branch
 			and branch.position_id == position_id
@@ -2726,15 +2870,75 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 		if not self._guard_analysis_mode():
 			return
 		if disposition is AnalysisResultDisposition.CANCELLED:
+			self._branch_analysis_request = None
 			return
+		if result.status is AnalysisStatus.PROVISIONAL:
+			previous = branch.current_node.evaluation
+			if previous is None or previous.status is not AnalysisStatus.COMPLETE:
+				self.analysis_modes.analysis_workspace.attach_evaluation(branch, result)
+			self._analysis_result = result
+			self.engine_results.Set([
+				self._engine_presenter.variation(variation, result.fen) for variation in result.variations
+			])
+			if result.variations:
+				self.engine_results.SetSelection(0)
+			if request_origin is AnalysisRequestOrigin.USER_QUERY and action == "evaluation" and result.variations:
+				self._announce_explicit_query_update(
+					"evaluation", result,
+					request_id=self.analysis_orchestrator.active_request.request_id
+					if self.analysis_orchestrator.active_request else None,
+				)
+			elif request_origin is AnalysisRequestOrigin.USER_QUERY and action == "best" and result.variations:
+				variation = variation_by_rank(result.variations, rank)
+				if variation is not None:
+					self._announce_explicit_query_update(
+						f"best:{rank}", result,
+						request_id=self.analysis_orchestrator.active_request.request_id
+						if self.analysis_orchestrator.active_request else None,
+					)
+			return
+		self._branch_analysis_request = None
 		if result.status is not AnalysisStatus.COMPLETE:
 			self._announce(describe_engine_error(result.error.code) if result.error else "Engine analysis failed.")
 			return
 		self.analysis_modes.analysis_workspace.attach_evaluation(branch, result)
+		if action != "play_best":
+			options = self._current_engine_options()
+			context = self.analysis_source.context
+			policy_service = self._account_guard.policy_service
+
+			def prefetch_is_current() -> bool:
+				try:
+					decision = policy_service.evaluate(PolicyRequest(
+						action=PolicyAction.ENGINE_ANALYSIS,
+						context=context,
+						source_capabilities=frozenset({Capability.ENGINE_RECOMMENDATIONS}),
+					))
+					return (
+						not self._closing
+						and self._analysis_branch is branch
+						and branch.position_id == position_id
+						and branch.current_fen == root_fen
+						and branch.source_session_id == ticket.source_identity
+						and self._analysis_mode_state.mode is InteractionMode.ANALYZE
+						and self.analysis_source.context is context
+						and policy_service.is_engine_decision_current(decision, context)
+						and policy_service.engine_authorization_revision(context) == policy_revision
+						and decision.allowed
+					)
+				except (OSError, RuntimeError, ValueError, PolicyError):
+					return False
+
+			self.analysis_orchestrator.prefetch_completed_result(
+				result, options, request_current=prefetch_is_current,
+			)
 		self._analysis_result = result
 		self.engine_results.Set([self._engine_presenter.variation(variation, result.fen) for variation in result.variations])
 		if result.variations:
 			self.engine_results.SetSelection(0)
+		if action == "select_line":
+			self._open_branch_engine_line(result, rank)
+			return
 		if action == "play_best":
 			if not result.variations or not result.variations[0].uci_moves:
 				self._announce("No best move is available from the current analysis.")
@@ -2756,18 +2960,21 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 				if move_result.move is not None else "The engine move was added to the analysis branch."
 			)
 			return
+		if request_origin is AnalysisRequestOrigin.AUTOMATIC:
+			self._announce_engine_result(result, request_origin)
+			return
 		if action == "evaluation":
-			self._announce(
-				self._engine_presenter.evaluation(result.variations[0], explicit=True)
-				if result.variations
-				else "Evaluation unavailable."
+			self._announce_explicit_query_update(
+				"evaluation", result,
+				request_id=self.analysis_orchestrator.active_request.request_id
+				if self.analysis_orchestrator.active_request else None,
 			)
 		else:
 			variation = variation_by_rank(result.variations, rank)
-			self._announce(
-				self._engine_presenter.variation(variation, result.fen)
-				if variation
-				else f"Choice {rank} is unavailable for this position."
+			self._announce_explicit_query_update(
+				f"best:{rank}", result,
+				request_id=self.analysis_orchestrator.active_request.request_id
+				if self.analysis_orchestrator.active_request else None,
 			)
 
 	def _apply_exploration_result(
@@ -2848,15 +3055,17 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 		try:
 			self.analysis_modes.require_engine_access()
 		except PolicyError as error:
-			self._branch_analysis_auto = False
-			self.engine_controller.stop_analysis()
-			self.engine_exploration.cancel()
-			self._stop_branch_analysis()
+			self.analysis_orchestrator.set_branch_analysis_auto_enabled(False)
+			self.engine_controller.stop_analysis(AnalysisCancellationReason.AUTHORIZATION_REVOKED)
+			self.engine_exploration.cancel(reason=AnalysisCancellationReason.AUTHORIZATION_REVOKED)
+			self._stop_branch_analysis(AnalysisCancellationReason.AUTHORIZATION_REVOKED)
 			self._variation_navigator = None
 			self._variation_from_branch = False
 			self._variation_root_fen = None
 			self._variation_root_position_id = None
-			self.analysis_source.set_analysis_position(None, None)
+			analysis_source = getattr(self, "analysis_source", None)
+			if analysis_source is not None:
+				analysis_source.set_analysis_position(None, None)
 			self._render_position()
 			self._announce(describe_feedback_error(error))
 			return False
@@ -2866,10 +3075,10 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 		try:
 			self.analysis_modes.require_analyze()
 		except PolicyError as error:
-			self._branch_analysis_auto = False
-			self.engine_controller.stop_analysis()
-			self.engine_exploration.cancel()
-			self._stop_branch_analysis()
+			self.analysis_orchestrator.set_branch_analysis_auto_enabled(False)
+			self.engine_controller.stop_analysis(AnalysisCancellationReason.AUTHORIZATION_REVOKED)
+			self.engine_exploration.cancel(reason=AnalysisCancellationReason.AUTHORIZATION_REVOKED)
+			self._stop_branch_analysis(AnalysisCancellationReason.AUTHORIZATION_REVOKED)
 			self._variation_navigator = None
 			self._variation_from_branch = False
 			self._variation_root_fen = None
@@ -2881,9 +3090,12 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 		return True
 
 	def _branch_position_changed(self) -> None:
+		self._clear_explicit_query()
+		self._stop_branch_analysis(AnalysisCancellationReason.POSITION_CHANGED)
 		branch = self.analysis_modes.active_branch
 		result = branch.current_node.evaluation if branch is not None and self._can_analyze_mode() else None
 		self._analysis_result = result
+		self._preview_analysis_result = None
 		if result is None:
 			self.engine_results.Clear()
 		else:
@@ -2891,11 +3103,11 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 			if result.variations:
 				self.engine_results.SetSelection(0)
 		if (
-			self._branch_analysis_auto
+			self.analysis_orchestrator.branch_analysis_auto_enabled
 			and self._analysis_mode_state.mode is InteractionMode.ANALYZE
 			and self._can_analyze_mode()
 		):
-			self._analyze_branch_position("evaluation")
+			self._analyze_branch_position("evaluation", request_origin=AnalysisRequestOrigin.AUTOMATIC)
 
 	def _announce(
 		self,
@@ -2943,7 +3155,7 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 				sound_feedback=self._sound_feedback,
 			)
 			return False
-		self._suppress_auto_engine_speech = True
+		self._engine_announcements.suppress_automatic_speech(True)
 		self._leave_variation()
 		self._render_position()
 		ply = self.cursor.view.ply
@@ -3104,7 +3316,7 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 			connection_text = f"The stream is {connection}; the last position is confirmed."
 		else:
 			connection_text = f"The stream is {connection}; synchronization is not confirmed."
-		if self._variation_navigator is not None:
+		if getattr(self, "_variation_navigator", None) is not None:
 			position_text = (
 				f"Viewing an engine variation at ply {self._variation_navigator.current_ply}; "
 				f"the latest confirmed game position is move {latest_move}. Use live to return."
@@ -3179,15 +3391,28 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 			+ describe_announcement_policy(snapshot.announcements)
 		)
 
+	def _on_engine_settings_changed(self) -> None:
+		if self._closing:
+			return
+		options = self._current_engine_options()
+		self.engine_controller.configuration_changed(options)
+		self.engine_exploration.configuration_changed(options)
+		self.analysis_orchestrator.configuration_changed(options)
+		if not options.prefetch:
+			self.engine_exploration.cancel_prefetch()
+
 	def _start_analysis(self, _event: wx.CommandEvent | None = None) -> None:
 		try:
+			announcements = getattr(self, "_engine_announcements", None)
+			if announcements is not None:
+				announcements.suppress_automatic_speech(False)
 			options = self._current_engine_options()
 			if options.path is None:
 				self._update_engine_analysis_controls()
 				self._announce("Choose an installed UCI engine executable first.")
 				return
 			self._analysis_result = None
-			self._pending_engine_action = None
+			self.analysis_orchestrator.set_pending_engine_action(None)
 			self.engine_results.Clear()
 			self._leave_variation()
 			position_board = chess.Board(self.analysis_source.fen)
@@ -3209,10 +3434,14 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 			self._announce("Unable to start engine analysis. Check the engine path and settings.")
 
 	def _stop_workspace_analysis(self) -> bool:
-		was_auto_running = self._branch_analysis_auto
-		self._branch_analysis_auto = False
+		was_auto_running = self.analysis_orchestrator.branch_analysis_auto_enabled
+		self.analysis_orchestrator.set_branch_analysis_auto_enabled(False)
 		exploration_stopped = self.engine_exploration.cancel()
-		if self._analysis_mode_state.mode is InteractionMode.ANALYZE and self._analysis_branch is not None:
+		if (
+			getattr(self, "_variation_navigator", None) is None
+			and self._analysis_mode_state.mode is InteractionMode.ANALYZE
+			and self._analysis_branch is not None
+		):
 			was_running = was_auto_running or exploration_stopped or self._branch_analysis_search_id is not None
 			was_running = self.engine_controller.stop_analysis() or was_running
 			self._stop_branch_analysis()
@@ -3228,8 +3457,9 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 		return True
 
 	def _stop_analysis(self, _event: wx.CommandEvent | None = None, *, exploration_stopped: bool = False) -> None:
+		self._clear_explicit_query()
 		stopped = self.engine_controller.stop_analysis() or exploration_stopped
-		self._pending_engine_action = None
+		self.analysis_orchestrator.set_pending_engine_action(None)
 		self.analysis_status.SetLabel("Stopping analysis" if stopped else "No analysis is running")
 		self._announce("Stopping engine analysis." if stopped else "No engine analysis is running.")
 		self._update_engine_analysis_controls()
@@ -3240,7 +3470,12 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 		pending_action: str | None = None,
 		widen_rank: int | None = None,
 	) -> AnalysisResult | None:
-		if self._analysis_mode_state.mode is InteractionMode.ANALYZE and self._analysis_branch is not None:
+		preview_active = getattr(self, "_variation_navigator", None) is not None
+		if (
+			not preview_active
+			and self._analysis_mode_state.mode is InteractionMode.ANALYZE
+			and self._analysis_branch is not None
+		):
 			if not self._guard_analysis_mode():
 				return None
 			result = self._analysis_branch.current_node.evaluation
@@ -3248,98 +3483,234 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 				self._announce("No current engine analysis is available for this analysis branch.")
 				return None
 			return result
-		result = self._analysis_result
-		if result is None or result.status is not AnalysisStatus.COMPLETE or not self.engine_controller.is_result_current(result):
-			if pending_action and self.engine_controller.auto_analysis_enabled:
-				self._pending_engine_action = pending_action
-				self._announce(
-					"Engine analysis is running. Your request will be announced when it finishes.",
-					kind=FeedbackKind.BACKGROUND_PROGRESS,
+		result = self._preview_analysis_result if preview_active else self._analysis_result
+		preliminary = getattr(self, "_preliminary_analysis_result", None)
+		if (
+			preliminary is not None
+			and preliminary.status is AnalysisStatus.PROVISIONAL
+			and self.engine_controller.is_result_current(preliminary)
+			and pending_action != "play_best_move"
+		):
+			result = preliminary
+		elif (
+			result is None or result.status is not AnalysisStatus.COMPLETE
+			or not self.engine_controller.is_result_current(result)
+		):
+			result = None
+		if result is None:
+			if widen_rank is not None:
+				self._request_candidate_search(
+					widen_rank,
+					action=(
+						"best_move_only"
+						if pending_action is not None and pending_action.startswith("best_move_only:")
+						else "best_move"
+					),
 				)
-			elif widen_rank is not None:
-				# ``best N`` asks for a candidate; search for enough of them.
-				self._request_candidate_search(widen_rank)
-			else:
-				self._announce("No current engine analysis is available for this viewed position.")
+			elif pending_action:
+				self.analysis_orchestrator.set_pending_engine_action(pending_action)
+				if self.engine_controller.auto_analysis_enabled:
+					self._announce(
+						"Engine analysis is running. Your request will be announced when it finishes.",
+						kind=FeedbackKind.BACKGROUND_PROGRESS,
+					)
 			return None
 		return result
 
 	def _announce_evaluation(self) -> bool:
 		result = self._current_result(pending_action="evaluation")
-		if result and result.variations:
-			self._announce(
-				self._engine_presenter.evaluation(result.variations[0], explicit=True),
-				kind=FeedbackKind.USER_QUERY,
-			)
-			return True
-		return self._pending_engine_action == "evaluation"
-
-	def _announce_best_move(self, rank: int = 1) -> bool:
-		result = self._current_result(pending_action=f"best_move:{rank}", widen_rank=rank)
 		if result is None:
-			return self._pending_engine_action == f"best_move:{rank}"
+			if self.analysis_orchestrator.pending_engine_action == "evaluation" and self.engine_controller.auto_analysis_enabled:
+				return True
+			return self._request_evaluation_search()
+		if result.status is AnalysisStatus.PROVISIONAL:
+			self.analysis_orchestrator.set_pending_engine_action("evaluation")
+			self._bind_explicit_query_to_search("evaluation")
+			self._announce_explicit_query_update("evaluation", result)
+			return True
+		if result and result.variations:
+			self._announce_explicit_query_update("evaluation", result)
+			return True
+		return self.analysis_orchestrator.pending_engine_action == "evaluation"
+
+	def _begin_explicit_query(self, action: str) -> ExplicitQuerySpeechSession:
+		current = getattr(self, "_explicit_query_session", None)
+		if current is not None and current.action == action and not current.terminal:
+			return current
+		if current is not None:
+			current.cancel()
+		current = ExplicitQuerySpeechSession(action)
+		self._explicit_query_session = current
+		return current
+
+	def _clear_explicit_query(self) -> None:
+		current = getattr(self, "_explicit_query_session", None)
+		if current is not None:
+			current.cancel()
+		self._explicit_query_session = None
+
+	def _bind_explicit_query_to_search(self, action: str, rank: int = 1) -> None:
+		current = getattr(self, "_explicit_query_session", None)
+		request = self.analysis_orchestrator.active_position_request
+		if current is not None and request is not None and current.request_id != request.request_id:
+			current.bind_request(request)
+
+	def _announce_explicit_query_update(
+		self, action: str, result: AnalysisResult, *, request_id: str | None = None,
+		session: ExplicitQuerySpeechSession | None = None,
+	) -> None:
+		query = session or getattr(self, "_explicit_query_session", None)
+		if query is None or query.action != action:
+			query = self._begin_explicit_query(action)
+		text = query.update(result, self._engine_presenter, request_id=request_id)
+		if text:
+			self._announce(text, kind=FeedbackKind.USER_QUERY)
+
+	def _announce_best_move(
+		self, rank: int = 1, *, move_only: bool = False, progressive_update: bool = False,
+	) -> bool:
+		pending_action = f"{'best_move_only' if move_only else 'best_move'}:{rank}"
+		result = self._current_result(pending_action=pending_action, widen_rank=rank)
+		if result is None:
+			return self.analysis_orchestrator.pending_engine_action == pending_action
+		if result.status is AnalysisStatus.PROVISIONAL:
+			self.analysis_orchestrator.set_pending_engine_action(pending_action)
+			self._bind_explicit_query_to_search(pending_action, rank)
+			self._announce_explicit_query_update(pending_action, result)
+			return True
 		if not result.variations:
-			self._announce("No best move is available for this viewed position.")
+			self._announce_explicit_query_update(pending_action, result)
 			return False
 		variation = variation_by_rank(result.variations, rank)
+		if result.status is AnalysisStatus.PROVISIONAL and variation is None:
+			return False
 		if variation is None:
-			if self._widened_candidate_rank == rank:
+			if self.analysis_orchestrator.widened_candidate_rank == rank:
 				# The engine answered with fewer lines than asked for (the
 				# position itself may have that few moves); stop instead of
 				# searching forever.
-				self._widened_candidate_rank = None
+				self.analysis_orchestrator.set_widened_candidate_rank(None)
 			elif self._request_candidate_search(rank):
 				return True
-			self._announce(
-				f"Only {len(result.variations)} candidate moves are available for this position; choice {rank} is unavailable."
-			)
+			self._announce_explicit_query_update(pending_action, result)
 			return False
-		self._widened_candidate_rank = None
+		self.analysis_orchestrator.set_widened_candidate_rank(None)
 		if not variation.san_moves:
-			self._announce(f"Choice {rank} is unavailable.")
+			self._announce_explicit_query_update(pending_action, result)
 			return False
-		self._announce(
-			self._engine_presenter.best_move(variation, result.fen),
-			kind=FeedbackKind.USER_QUERY,
-		)
+		self._announce_explicit_query_update(pending_action, result)
 		return True
 
 	def _request_candidate_search(self, rank: int, *, action: str = "best_move") -> bool:
 		"""Search this viewed position again with at least ``rank`` lines."""
-		if self._analysis_mode_state.mode is InteractionMode.ANALYZE and self._analysis_branch is not None:
+		if (
+			getattr(self, "_variation_navigator", None) is None
+			and self._analysis_mode_state.mode is InteractionMode.ANALYZE
+			and self._analysis_branch is not None
+		):
 			# A widened source search would answer from a different position than
 			# the branch being analysed, so the branch keeps what it returned.
 			return False
-		self._pending_engine_action = f"{action}:{rank}"
+		self.analysis_orchestrator.set_pending_engine_action(f"{action}:{rank}")
 		try:
 			options = resolve_candidate_search(self._current_engine_options(), rank)
 		except ValueError:
-			self._pending_engine_action = None
-			self._announce(f"Choice {rank} is out of range.")
+			self.analysis_orchestrator.set_pending_engine_action(None)
+			self._announce(f"Line {rank} is out of range." if action == "select_line" else f"Choice {rank} is out of range.")
 			return False
-		self._widened_candidate_rank = rank
+		self.analysis_orchestrator.set_widened_candidate_rank(rank)
 		self._announce(
 			f"Searching this position for {rank} candidate lines."
 			if action == "select_line"
 			else f"Searching this position for choice {rank}."
 		)
 		try:
-			self.engine_controller.start_analysis(
+			self._request_analysis_job(
 				options,
-				callback=lambda result: wx.CallAfter(self._on_engine_result, result),
+				request_type=(
+					AnalysisRequestType.OPEN_LINE
+					if action == "select_line"
+					else AnalysisRequestType.CANDIDATE
+					if rank > 1
+					else AnalysisRequestType.BEST_MOVE
+				),
+				request_origin=(
+					AnalysisRequestOrigin.USER_ACTION
+					if action == "select_line"
+					else AnalysisRequestOrigin.USER_QUERY
+				),
+				requested_rank=rank,
 			)
 		except PolicyError as error:
-			self._pending_engine_action = None
-			self._widened_candidate_rank = None
+			self.analysis_orchestrator.set_pending_engine_action(None)
+			self.analysis_orchestrator.set_widened_candidate_rank(None)
 			self._announce(describe_feedback_error(error))
 			return False
 		except (OSError, RuntimeError, ValueError):
-			self._pending_engine_action = None
-			self._widened_candidate_rank = None
+			self.analysis_orchestrator.set_pending_engine_action(None)
+			self.analysis_orchestrator.set_widened_candidate_rank(None)
 			log.exception("Could not search for the requested candidate")
 			self._announce("Unable to search for that candidate. Check the engine path and settings.")
 			return False
 		return True
+
+	def _request_evaluation_search(self) -> bool:
+		"""Run or join an analysis when evaluation is explicitly requested."""
+		try:
+			options = self._current_engine_options()
+			if options.path is None:
+				self.analysis_orchestrator.set_pending_engine_action(None)
+				self._announce("Choose a default analysis engine in Chess engines first.")
+				return False
+			self.analysis_orchestrator.set_pending_engine_action("evaluation")
+			_search_id, started = self._request_analysis_job(
+				options, request_type=AnalysisRequestType.EVALUATION,
+			)
+		except PolicyError as error:
+			self.analysis_orchestrator.set_pending_engine_action(None)
+			self._announce(describe_feedback_error(error))
+			return False
+		except (OSError, RuntimeError, ValueError):
+			self.analysis_orchestrator.set_pending_engine_action(None)
+			log.exception("Could not request an engine evaluation")
+			self._announce("Unable to analyze this position. Check the engine path and settings.")
+			return False
+		self._announce(
+			"Analyzing this position for an evaluation."
+			if started else "Engine analysis is running. The evaluation will be read when ready."
+		)
+		return True
+
+	def _request_analysis_job(
+		self,
+		options: EngineOptions,
+		*,
+		request_type: AnalysisRequestType = AnalysisRequestType.EVALUATION,
+		request_origin: AnalysisRequestOrigin = AnalysisRequestOrigin.USER_QUERY,
+		requested_rank: int | None = None,
+	) -> tuple[str, bool]:
+		callback = lambda result: wx.CallAfter(self._on_engine_result, result)
+		search_id, started = self.analysis_orchestrator.request_position_analysis(
+			options,
+			callback=callback,
+			progressive=True,
+			request_type=request_type,
+			request_origin=request_origin,
+			requested_rank=requested_rank,
+		)
+		request = self.analysis_orchestrator.active_position_request
+		current = getattr(self, "_explicit_query_session", None)
+		if (
+			request is not None and request.origin is AnalysisRequestOrigin.USER_QUERY
+			and current is not None and not current.terminal
+			and (
+				request.request_type is AnalysisRequestType.EVALUATION and current.action == "evaluation"
+				or request.request_type in {AnalysisRequestType.BEST_MOVE, AnalysisRequestType.CANDIDATE}
+				and current.action.startswith(("best_move:", "best_move_only:"))
+			)
+		):
+			current.bind_request(request)
+		return search_id, started
 
 	def _open_engine_line_rank(self, argument: str | None) -> bool:
 		"""Open the engine line behind an Alt+number shortcut.
@@ -3352,26 +3723,62 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 		text = (argument or "").strip()
 		rank = int(text) if text.isdecimal() else 1
 		if self._ensure_engine_line_viewer():
+			viewer = self.analysis_modes.engine_line_viewer
+			if viewer is not None and not any(line.rank == rank for line in viewer.lines):
+				if self._analysis_mode_state.mode is InteractionMode.ANALYZE and self._analysis_branch is not None:
+					return self._analyze_branch_position(
+						"select_line", rank, request_origin=AnalysisRequestOrigin.USER_ACTION,
+					)
+				return self._request_candidate_search(rank, action="select_line")
 			return self._run_workspace_command(BoardCommand("analysis_select_line", str(rank)), _line_ready=True)
+		if self._analysis_mode_state.mode is InteractionMode.ANALYZE and self._analysis_branch is not None:
+			return self._analyze_branch_position("select_line", rank, request_origin=AnalysisRequestOrigin.USER_ACTION)
 		return self._request_candidate_search(rank, action="select_line")
+
+	def _open_branch_engine_line(self, result: AnalysisResult, rank: int) -> bool:
+		if not result.variations or variation_by_rank(result.variations, rank) is None:
+			self._announce(f"Line {rank} is unavailable for this position.")
+			return False
+		branch = self._analysis_branch
+		if branch is None or result.fen != branch.current_fen or result.position_id != branch.position_id:
+			return False
+		viewer = EngineLineViewer(result.fen, result.variations, result.position_id)
+		self.analysis_modes.set_engine_line_viewer(
+			viewer, origin_branch=branch, base_node_id=branch.current_node_id,
+		)
+		return self._run_workspace_command(BoardCommand("analysis_select_line", str(rank)), _line_ready=True)
 
 	def _ensure_engine_line_viewer(self) -> bool:
 		"""Make the current analysis result selectable without a staged exploration."""
 		if self.analysis_modes.engine_line_viewer is not None:
 			return True
 		result = self._analysis_result
-		if (
-			result is None
-			or result.status is not AnalysisStatus.COMPLETE
-			or not result.variations
-			or not self.engine_controller.is_result_current(result)
-		):
-			return False
 		branch_result = (
 			self._analysis_mode_state.mode is InteractionMode.ANALYZE
 			and self._analysis_branch is not None
 			and result is self._analysis_branch.current_node.evaluation
 		)
+		if (
+			result is None
+			or result.status is not AnalysisStatus.COMPLETE
+			or not result.variations
+			or (
+				branch_result
+				and not self.analysis_orchestrator.is_branch_result_current(
+					result,
+					source_identity=self._analysis_branch.source_session_id,
+					position_id=self._analysis_branch.position_id,
+					fen=self._analysis_branch.current_fen,
+					authorization_context=self.analysis_source.context,
+					policy_revision=self._account_guard.policy_service.engine_authorization_revision(
+						self.analysis_source.context
+					),
+					options=self._current_engine_options(),
+				)
+			)
+			or (not branch_result and not self.engine_controller.is_result_current(result))
+		):
+			return False
 		viewer = EngineLineViewer(result.fen, result.variations, result.position_id)
 		self.analysis_modes.set_engine_line_viewer(
 			viewer,
@@ -3381,39 +3788,100 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 		return True
 
 	def _on_engine_result(self, result: AnalysisResult) -> None:
-		if self._closing or not self.engine_controller.is_result_current(result):
+		if self._closing or not self.analysis_orchestrator.accepts_position_result(result):
 			return
 		self._update_engine_analysis_controls()
 		self.analysis_status.SetLabel(result.status.value.replace("_", " ").capitalize())
-		if result.status is AnalysisStatus.ERROR:
-			self._pending_engine_action = None
-			self._announce(describe_engine_error(result.error.code) if result.error else "Engine analysis failed.")
-		elif result.status is AnalysisStatus.CANCELLED:
-			self._pending_engine_action = None
-			self._announce("Analysis stopped.")
-		elif result.variations:
-			self._analysis_result = result
-			self.engine_results.Set([self._engine_presenter.variation(line, result.fen) for line in result.variations])
-			pending_action = self._pending_engine_action
-			self._pending_engine_action = None
+		if result.status is AnalysisStatus.PROVISIONAL:
+			self._preliminary_analysis_result = result
+			if getattr(self, "_variation_navigator", None) is not None:
+				self._preview_analysis_result = result
+			if result.variations:
+				selection = self.engine_results.GetSelection()
+				self.engine_results.Set([
+					self._engine_presenter.variation(variation, result.fen) for variation in result.variations
+				])
+				if 0 <= selection < len(result.variations):
+					self.engine_results.SetSelection(selection)
+				elif self.engine_results.GetCount():
+					self.engine_results.SetSelection(0)
+			self.analysis_status.SetLabel(
+				f"Preliminary result: {self._engine_presenter.variation(result.variations[0], result.fen)}"
+				if result.variations else "Preliminary analysis"
+			)
+			pending_action = self.analysis_orchestrator.pending_engine_action
 			if pending_action == "evaluation":
 				self._announce_evaluation()
+			elif pending_action and pending_action.startswith(("best_move:", "best_move_only:")):
+				self._announce_best_move(
+					int(pending_action.split(":", 1)[1]),
+					move_only=pending_action.startswith("best_move_only:"),
+					progressive_update=True,
+				)
+			return
+		if result.status is AnalysisStatus.ERROR:
+			self.analysis_orchestrator.set_pending_engine_action(None)
+			self._preliminary_analysis_result = None
+			if getattr(self, "_variation_navigator", None) is not None:
+				self._preview_analysis_result = None
+			self._announce(describe_engine_error(result.error.code) if result.error else "Engine analysis failed.")
+		elif result.status is AnalysisStatus.CANCELLED:
+			self.analysis_orchestrator.set_pending_engine_action(None)
+			self._preliminary_analysis_result = None
+			if getattr(self, "_variation_navigator", None) is not None:
+				self._preview_analysis_result = None
+			self._announce("Analysis stopped.")
+		elif result.variations:
+			self._preliminary_analysis_result = None
+			if getattr(self, "_variation_navigator", None) is not None:
+				self._preview_analysis_result = result
+			else:
+				self._analysis_result = result
+			self.engine_results.Set([self._engine_presenter.variation(line, result.fen) for line in result.variations])
+			pending_action = self.analysis_orchestrator.pending_engine_action
+			self.analysis_orchestrator.set_pending_engine_action(None)
+			if pending_action == "evaluation":
+				self._announce_explicit_query_update(pending_action, result)
 				return
-			if pending_action and pending_action.startswith("best_move:"):
-				self._announce_best_move(int(pending_action.split(":", 1)[1]))
+			if pending_action and pending_action.startswith(("best_move:", "best_move_only:")):
+				self._announce_best_move(
+					int(pending_action.split(":", 1)[1]),
+					move_only=pending_action.startswith("best_move_only:"),
+				progressive_update=True,
+				)
 				return
 			if pending_action and pending_action.startswith("select_line:"):
-				self._open_engine_line_rank(pending_action.split(":", 1)[1])
+				rank = int(pending_action.split(":", 1)[1])
+				if variation_by_rank(result.variations, rank) is None:
+					self._announce(f"Line {rank} is unavailable for this position.")
+					return
+				self._open_engine_line_rank(str(rank))
 				return
-			if not getattr(self, "_suppress_auto_engine_speech", False):
-				self._announce_engine_result(result)
-		elif not getattr(self, "_suppress_auto_engine_speech", False):
 			self._announce_engine_result(result)
+		else:
+			pending_action = self.analysis_orchestrator.pending_engine_action
+			self.analysis_orchestrator.set_pending_engine_action(None)
+			if pending_action and pending_action.startswith("select_line:"):
+				rank = int(pending_action.split(":", 1)[1])
+				self._announce(f"Line {rank} is unavailable for this position.")
+				return
+			if pending_action == "evaluation" or (
+				pending_action and pending_action.startswith(("best_move:", "best_move_only:"))
+			):
+				self._announce_explicit_query_update(pending_action, result)
+			else:
+				self._announce_engine_result(result)
 
-	def _announce_engine_result(self, result: AnalysisResult) -> None:
+	def _announce_engine_result(
+		self,
+		result: AnalysisResult,
+		request_origin: AnalysisRequestOrigin = AnalysisRequestOrigin.AUTOMATIC,
+	) -> None:
 		"""Speak this result only if the saved announcement policy allows it."""
 		self._engine_announcements.update_policy(self._engine_settings.current().announcements)
-		announcement = self._engine_announcements.announcement(result, self._engine_presenter)
+		announcement = self._engine_announcements.announcement_for_origin(
+			request_origin, result, self._engine_presenter
+		)
 		if announcement:
 			self._announce(announcement)
 
@@ -3432,6 +3900,7 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 		try:
 			viewer = EngineLineViewer(result.fen, result.variations, result.position_id)
 			variation = viewer.select_line(result.variations[selection].rank)
+			self._push_current_preview(viewer.root_fen)
 			self.analysis_modes.set_engine_line_viewer(
 				viewer,
 				origin_branch=self._analysis_branch if branch_result else None,
@@ -3443,15 +3912,75 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 			log.exception("Could not select the engine variation")
 			self._announce("Unable to open this engine variation.")
 
+	def _push_current_preview(self, next_root_fen: str) -> None:
+		"""Save the currently displayed preview before opening a nested line."""
+		viewer = getattr(self, "_variation_navigator", None)
+		if viewer is None or viewer.board.fen() != next_root_fen:
+			return
+		if not hasattr(self, "_preview_stack"):
+			self._preview_stack = []
+		self._preview_stack.append((
+			viewer,
+			self._variation_root_fen,
+			self._variation_root_position_id,
+			self._variation_from_branch,
+			self._focused_square,
+			self._selection_before_variation,
+			self._preview_analysis_result,
+			self.analysis_modes.engine_line_origin_branch,
+			self.analysis_modes.engine_line_base_node_id,
+		))
+
+	def _restore_parent_preview(self) -> bool:
+		if not getattr(self, "_preview_stack", None):
+			return False
+		(
+			viewer,
+			root_fen,
+			root_position_id,
+			from_branch,
+			focused_square,
+			selection_before,
+			analysis_result,
+			origin_branch,
+			base_node_id,
+		) = self._preview_stack.pop()
+		self._variation_navigator = viewer
+		self._variation_root_fen = root_fen
+		self._variation_root_position_id = root_position_id
+		self._variation_from_branch = from_branch
+		self._focused_square = focused_square
+		self._selection_before_variation = selection_before
+		self._preview_analysis_result = analysis_result
+		self._preliminary_analysis_result = None
+		self.analysis_modes.set_engine_line_viewer(
+			viewer,
+			origin_branch=origin_branch,
+			base_node_id=base_node_id,
+		)
+		self._sync_variation_analysis_position()
+		self._render_position()
+		if analysis_result is not None:
+			self.engine_results.Set([
+				self._engine_presenter.variation(line, analysis_result.fen)
+				for line in analysis_result.variations
+			])
+		self._focus_square(focused_square)
+		self._announce("Returned to the previous engine variation position.")
+		return True
+
 	def _sync_variation_analysis_position(self, *, clear_results: bool = False) -> None:
 		navigator = self._variation_navigator
 		if (
-			navigator is None or self._variation_from_branch
-			or self._variation_root_fen is None or self._variation_root_position_id is None
+			navigator is None or self._variation_root_fen is None
+			or self._variation_root_position_id is None
 		):
 			return
+		analysis_source = getattr(self, "analysis_source", None)
+		if analysis_source is None:
+			return
 		if navigator.current_ply == 0:
-			self.analysis_source.set_analysis_position(
+			analysis_source.set_analysis_position(
 				self._variation_root_fen, self._variation_root_position_id
 			)
 		else:
@@ -3460,9 +3989,10 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 				f"{self._variation_root_position_id}:pv:{navigator.selected_variation.rank}:"
 				f"{navigator.current_ply}:{fen}"
 			)
-			self.analysis_source.set_analysis_position(fen, position_id)
+			analysis_source.set_analysis_position(fen, position_id)
 		if clear_results:
-			self._analysis_result = None
+			self._preview_analysis_result = None
+			self._preliminary_analysis_result = None
 			self.engine_results.Clear()
 			self.analysis_status.SetLabel("Variation position changed. Analyze this position to inspect it.")
 
@@ -3470,6 +4000,8 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 		viewer = self._variation_navigator
 		if viewer is None:
 			return False
+		if self._restore_parent_preview():
+			return True
 		view = self.cursor.view
 		root_position_id = (
 			self._analysis_branch.source_position_id
@@ -3495,16 +4027,19 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 		return True
 
 	def _leave_variation(self, *, render: bool = True) -> None:
-		if self._variation_navigator is not None:
+		if getattr(self, "_variation_navigator", None) is not None:
 			self._variation_navigator = None
+			getattr(self, "_preview_stack", []).clear()
 			self._focused_square = self._selection_before_variation
 			if self._variation_from_branch:
 				self._analysis_square = self._focused_square
 				self._variation_from_branch = False
-			else:
-				# The preview borrows the analysis source. The game cursor owns the
-				# position after exit, including explicit history selections.
-				self.analysis_source.set_analysis_position(None, None)
+			# The preview borrows the analysis source. The game cursor or branch owns
+			# the position after exit, including explicit history selections.
+			analysis_source = getattr(self, "analysis_source", None)
+			if analysis_source is not None:
+				analysis_source.set_analysis_position(None, None)
+			self._preview_analysis_result = None
 			self._variation_root_fen = None
 			self._variation_root_position_id = None
 			if render:
@@ -3578,6 +4113,12 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 		if self._closing:
 			return
 		self._closing = True
+		if getattr(self, "_unsubscribe_engine_settings", None) is not None:
+			self._unsubscribe_engine_settings()
+			self._unsubscribe_engine_settings = None
+		if getattr(self, "_unsubscribe_engine_selection", None) is not None:
+			self._unsubscribe_engine_selection()
+			self._unsubscribe_engine_selection = None
 		self.cursor.history_reconciliation.cancel()
 		self.workspace_session.close()
 		self.analysis_job_manager.cancel_workspace(self._analysis_job_workspace_id)
@@ -3594,7 +4135,7 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 		if self.position_source is not None:
 			self.position_source.close()
 		self.engine_exploration.close()
-		self._stop_branch_analysis()
+		self._stop_branch_analysis(AnalysisCancellationReason.WORKSPACE_CLOSED)
 		self.engine_controller.release()
 		threading.Thread(
 			target=self._engine_service.shutdown, name="ChessBeaconSpectatorEngineShutdown", daemon=True,

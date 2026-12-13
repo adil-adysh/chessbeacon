@@ -158,10 +158,43 @@ class ChessController:
 	def position_id(self) -> str:
 		return f"{self._position_revision}:{self._board.fen}"
 
+	@property
+	@_controller_locked
+	def workspace_revision(self) -> int:
+		return self._position_revision
+
 	@_controller_locked
 	def engine_position_snapshot(self) -> tuple[str, str]:
 		self.require_capability(Capability.ENGINE_RECOMMENDATIONS)
 		return self._board.fen, f"{self._position_revision}:{self._board.fen}"
+
+	@_controller_locked
+	def analysis_prefetch_positions(self) -> tuple[tuple[chess.Board, str], ...]:
+		"""Return adjacent recorded positions, never guessed game continuations."""
+		if self._pgn is not None:
+			current = self._pgn.index
+			return tuple(
+				(self._pgn.board_at(ply), f"pgn:{self._position_revision}:prefetch:{ply}")
+				for ply in (current + 1, current - 1)
+				if 0 <= ply <= self._pgn.move_count
+			)
+		if not self._online_moves:
+			return ()
+		initial = chess.Board(self._online_initial_fen) if self._online_initial_fen else chess.Board()
+		boards = [initial]
+		for uci in self._online_moves:
+			board = boards[-1].copy(stack=True)
+			board.push_uci(uci)
+			boards.append(board)
+		matching = [ply for ply, board in enumerate(boards) if board.fen() == self._board.fen]
+		if not matching:
+			return ()
+		current = matching[-1]
+		return tuple(
+			(boards[ply].copy(stack=True), f"online:{self._online_game_id}:prefetch:{ply}")
+			for ply in (current + 1, current - 1)
+			if 0 <= ply < len(boards)
+		)
 
 	@_controller_locked
 	def engine_position_is_current(self, position_id: str) -> bool:

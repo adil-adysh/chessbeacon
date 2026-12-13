@@ -8,10 +8,13 @@ from types import SimpleNamespace
 import chess
 from globalPlugins.accessibleLichess.accessible_lichess.application.commands import BoardCommand
 from globalPlugins.accessibleLichess.accessible_lichess.engine.models import (
+	AnalysisRequestOrigin,
 	AnalysisResult,
 	AnalysisStatus,
 	Variation,
 )
+
+from tests.support.analysis_intent import AnalysisIntentStub
 
 
 def _sample_result() -> AnalysisResult:
@@ -53,13 +56,14 @@ def test_workspace_shift_a_d_suppresses_auto_engine_move_announcement(monkeypatc
 
 		dlg = workspace_dialog.ChessDialog.__new__(workspace_dialog.ChessDialog)
 		dlg._engine_shutdown = False
-		dlg._suppress_auto_engine_speech = True
 		dlg._pending_engine_action = None
 		dlg._engine_announcements = EngineAnnouncementPlanner()
+		dlg._engine_announcements.suppress_automatic_speech(True)
 		dlg.engine_settings = SimpleNamespace(
 			current=lambda: SimpleNamespace(announcements=EngineAnnouncementPolicy())
 		)
 		dlg.engine_controller = SimpleNamespace(is_result_current=lambda _r: True)
+		dlg.analysis_orchestrator = AnalysisIntentStub(accepts_position_result=lambda _r: True)
 		dlg._update_engine_analysis_controls = lambda: None
 		dlg.engine_status = SimpleNamespace(SetLabel=lambda _s: None)
 		set_items: list[list[str]] = []
@@ -76,7 +80,7 @@ def test_workspace_shift_a_d_suppresses_auto_engine_move_announcement(monkeypatc
 		assert spoken == []
 
 		# Explicit analysis start re-enables announcement.
-		dlg._suppress_auto_engine_speech = False
+		dlg._engine_announcements.suppress_automatic_speech(False)
 		dlg._on_engine_result(result)
 		assert len(spoken) == 1
 		assert "Analysis complete." in spoken[0]
@@ -99,17 +103,20 @@ def test_spectator_shift_a_d_suppresses_auto_engine_move_announcement(monkeypatc
 		from globalPlugins.accessibleLichess.accessible_lichess.presentation.engine_announcements import (
 			EngineAnnouncementPlanner,
 		)
+		from globalPlugins.accessibleLichess.accessible_lichess.presentation.engine_feedback import (
+			EngineFeedbackPresenter,
+		)
 		from globalPlugins.accessibleLichess.accessible_lichess.ui import spectator_dialogs
 
 		dlg = spectator_dialogs.WatchGameDialog.__new__(spectator_dialogs.WatchGameDialog)
 		dlg._closing = False
-		dlg._suppress_auto_engine_speech = False
 		dlg._pending_engine_action = None
 		dlg._engine_announcements = EngineAnnouncementPlanner()
 		dlg._engine_settings = SimpleNamespace(
 			current=lambda: SimpleNamespace(announcements=EngineAnnouncementPolicy())
 		)
 		dlg.engine_controller = SimpleNamespace(is_result_current=lambda _r: True)
+		dlg.analysis_orchestrator = AnalysisIntentStub(accepts_position_result=lambda _r: True)
 		dlg._update_engine_analysis_controls = lambda: None
 		dlg.analysis_status = SimpleNamespace(SetLabel=lambda _s: None)
 		set_items: list[list[str]] = []
@@ -126,7 +133,9 @@ def test_spectator_shift_a_d_suppresses_auto_engine_move_announcement(monkeypatc
 		dlg._sound_feedback = None
 		dlg._announce_view = lambda **_kw: None
 		dlg._on_workspace_source_position_changed(BoardCommand("next_move"), SimpleNamespace(), True)
-		assert dlg._suppress_auto_engine_speech is True
+		assert dlg._engine_announcements.announcement_for_origin(
+			AnalysisRequestOrigin.AUTOMATIC, _sample_result(), EngineFeedbackPresenter()
+		) is None
 
 		result = _sample_result()
 		dlg._on_engine_result(result)
@@ -157,10 +166,10 @@ def _workspace_dialog_for_policy(monkeypatch, policy):
 
 	dlg = workspace_dialog.ChessDialog.__new__(workspace_dialog.ChessDialog)
 	dlg._engine_shutdown = False
-	dlg._suppress_auto_engine_speech = False
 	dlg._pending_engine_action = None
 	dlg._engine_announcements = EngineAnnouncementPlanner()
 	dlg.engine_controller = SimpleNamespace(is_result_current=lambda _r: True)
+	dlg.analysis_orchestrator = AnalysisIntentStub(accepts_position_result=lambda _r: True)
 	dlg._update_engine_analysis_controls = lambda: None
 	dlg.engine_status = SimpleNamespace(SetLabel=lambda _s: None)
 	dlg.engine_results = SimpleNamespace(Set=lambda _items: None)
@@ -227,10 +236,10 @@ def test_the_spectator_uses_the_saved_announcement_policy(monkeypatch):
 
 	dlg = spectator_dialogs.WatchGameDialog.__new__(spectator_dialogs.WatchGameDialog)
 	dlg._closing = False
-	dlg._suppress_auto_engine_speech = False
 	dlg._pending_engine_action = None
 	dlg._engine_announcements = EngineAnnouncementPlanner()
 	dlg.engine_controller = SimpleNamespace(is_result_current=lambda _r: True)
+	dlg.analysis_orchestrator = AnalysisIntentStub(accepts_position_result=lambda _r: True)
 	dlg._update_engine_analysis_controls = lambda: None
 	dlg.analysis_status = SimpleNamespace(SetLabel=lambda _s: None)
 	dlg.engine_results = SimpleNamespace(Set=lambda _items: None)

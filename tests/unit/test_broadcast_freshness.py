@@ -47,6 +47,8 @@ def _dialog(round_session: BroadcastRoundSession):
 	)
 	from globalPlugins.accessibleLichess.accessible_lichess.ui import spectator_dialogs
 
+	from tests.support.analysis_intent import AnalysisIntentStub
+
 	dialog = spectator_dialogs.WatchGameDialog.__new__(spectator_dialogs.WatchGameDialog)
 	dialog._broadcast_mode = True
 	dialog._closing = False
@@ -57,6 +59,7 @@ def _dialog(round_session: BroadcastRoundSession):
 	dialog._speech_session_id = "broadcast-viewer"
 	dialog._analysis_mode_state = type("Modes", (), {"mode": InteractionMode.VIEW})()
 	dialog._analysis_branch = None
+	dialog.analysis_orchestrator = AnalysisIntentStub()
 	dialog._spectator_history = None
 	dialog._pgn_text = ""
 	dialog._time_control = None

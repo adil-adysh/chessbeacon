@@ -386,6 +386,22 @@ def test_engine_applied_branch_move_uses_shared_dispatch_and_keeps_its_origin() 
 	assert updates[-1] is branch.current_node
 
 
+def test_analysis_back_restores_the_captured_source_position_and_mode() -> None:
+	workspace, source, mode, views, _shown, _updates, _stops, _explore, _analyze = _workspace()
+	original_fen = source.fen
+	workspace.dispatch(BoardCommand("mode_analyze"))
+	workspace.dispatch(BoardCommand("move", "e2e4"))
+	assert mode.mode is InteractionMode.ANALYZE
+	assert workspace.analysis_modes.active_branch.current_fen != original_fen
+
+	result = workspace.dispatch(BoardCommand("analysis_back"))
+
+	assert result.accepted
+	assert mode.mode is InteractionMode.VIEW
+	assert source.fen == original_fen
+	assert views[-1].fen == original_fen
+
+
 @pytest.mark.parametrize(
 	("uci", "piece_symbol"),
 	[("a7a8q", "Q"), ("a7a8r", "R"), ("a7a8b", "B"), ("a7a8n", "N")],
@@ -1694,7 +1710,7 @@ def test_documented_rank_commands_through_workspace_with_real_uci():
 				assert len(line.uci_moves) == plies or board.is_game_over()
 				assert tuple(step.variation.rank for step in line.decisions[:len(line.rank_path)]) == line.rank_path
 			workspace.analysis_modes.set_exploration_lines(result, root_fen=source.fen)
-			assert execute_board_command("selectline", workspace.dispatch).accepted
+			assert execute_board_command(f"selectline {ranks[0][0]}", workspace.dispatch).accepted
 			assert execute_board_command("next line", workspace.dispatch).accepted
 			assert workspace.snapshot().source_position == original
 	finally:
@@ -1831,3 +1847,14 @@ def test_return_live_while_following_detects_pinned_source_vs_unchanged_noop() -
 		assert non_nav_result.navigation_effect is None
 	finally:
 		source.close()
+
+
+def test_completed_pgn_analysis_prefetch_orders_next_before_previous():
+	review = PGNReview.from_text('[Event "Prefetch"]\n\n1. e4 e5 2. Nf3 Nc6 *\n')
+	source = PGNReviewPositionSource(review, source_id="pgn-prefetch")
+	assert source.next_position()
+	positions = source.analysis_prefetch_positions()
+	assert [position_id for _board, position_id in positions] == [
+		"pgn-prefetch:prefetch:2", "pgn-prefetch:prefetch:0",
+	]
+	assert [len(board.move_stack) for board, _position_id in positions] == [2, 0]

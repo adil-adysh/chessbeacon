@@ -751,6 +751,13 @@ class SpectatorAnalysisPositionSource:
 		with self._lock:
 			return self._position_locked()[1]
 
+	@property
+	def workspace_revision(self) -> int | None:
+		with self._lock:
+			if self._analysis_fen is not None:
+				return None
+		return self._cursor.view.revision
+
 	def _position_locked(self) -> tuple[str, str]:
 		if self._analysis_fen is not None and self._analysis_position_id is not None:
 			return self._analysis_fen, self._analysis_position_id
@@ -839,6 +846,25 @@ class SpectatorAnalysisPositionSource:
 		self.require_capability(Capability.ENGINE_RECOMMENDATIONS)
 		with self._lock:
 			return self._position_locked()
+
+	def analysis_prefetch_positions(self) -> tuple[tuple[chess.Board, str], ...]:
+		"""Return adjacent positions from confirmed spectator history when available."""
+		with self._lock:
+			if self._analysis_fen is not None:
+				return ()
+		history = self._cursor.validated_history()
+		if history is None:
+			return ()
+		view = self._cursor.view
+		positions = []
+		for ply in (view.ply + 1, view.ply - 1):
+			if not 0 <= ply < len(history.fens):
+				continue
+			board = chess.Board(history.fens[0])
+			for uci in history.moves[:ply]:
+				board.push_uci(uci)
+			positions.append((board, f"{self.source_identity}:prefetch:{ply}"))
+		return tuple(positions)
 
 	def engine_position_is_current(self, position_id: str) -> bool:
 		try:
