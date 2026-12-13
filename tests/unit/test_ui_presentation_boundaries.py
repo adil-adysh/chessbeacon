@@ -86,7 +86,9 @@ def test_online_activity_rendering_is_delegated_to_its_view() -> None:
 
 def test_direct_challenge_form_is_built_by_its_focused_view() -> None:
 	source = (UI / "workspace_dialog.py").read_text(encoding="utf-8")
-	assert "ChallengeCreationForm(challenges_box, self._create_challenge)" in source
+	assert "ChallengeCreationForm(" in source
+	assert "self._create_challenge," in source
+	assert "on_create_link=self._create_challenge_link" in source
 	assert "self.challenge_username = wx.TextCtrl" not in source
 	assert 'name_field(self.seek_minutes, "Public seek clock minutes"' in source
 	assert source.index('wx.StaticText(games_box, label="Seek minutes")') < source.index(

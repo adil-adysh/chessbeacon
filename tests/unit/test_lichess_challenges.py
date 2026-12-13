@@ -229,3 +229,19 @@ def test_ai_challenge_uses_level_and_clock_and_returns_game_id() -> None:
 		LichessChallenges(api).create_ai(level=9, initial_seconds=300, increment_seconds=2)
 	with pytest.raises(ValueError, match="correspondence"):
 		LichessChallenges(api).create_ai(level=2, days=3, initial_seconds=300, increment_seconds=0)
+
+def test_correspondence_challenge_uses_days_without_a_clock_or_keepalive() -> None:
+	class Api(FakeAPI):
+		def post_form(self, path, values):
+			self.calls.append(("POST", path, values))
+			return b'{"id":"corr1234","status":"created"}'
+
+	api = Api()
+	assert LichessChallenges(api).create_correspondence(
+		"Friend", days=3, rated=False, color="white",
+	) == "corr1234"
+	assert api.calls == [("POST", "/api/challenge/Friend", {
+		"days": "3", "rated": "false", "color": "white", "variant": "standard",
+	})]
+	with pytest.raises(ValueError, match="days"):
+		LichessChallenges(api).create_correspondence("Friend", days=4, rated=False)

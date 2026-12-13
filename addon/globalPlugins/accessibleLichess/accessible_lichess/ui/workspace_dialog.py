@@ -1308,6 +1308,7 @@ class ChessDialog(wx.Dialog):
 		self._challenge_creation_open = True
 		self.challenge_username.SetValue(username)
 		self._update_challenge_controls()
+		self._challenge_form.apply_mode_visibility()
 		focus_if_available(self.challenge_username)
 
 	def _apply_board_visibility(self, visible: bool) -> None:
@@ -4370,14 +4371,24 @@ class ChessDialog(wx.Dialog):
 		self.create_challenge_button.SetName("Open direct challenge configuration")
 		self.create_challenge_button.Bind(wx.EVT_BUTTON, lambda _event: self._toggle_challenge_creation())
 		challenges_section.Add(self.create_challenge_button, 0, wx.ALL, 5)
-		self._challenge_form = ChallengeCreationForm(challenges_box, self._create_challenge)
+		self._challenge_form = ChallengeCreationForm(
+			challenges_box,
+			self._create_challenge,
+			on_create_link=self._create_challenge_link,
+			on_play_computer=self._play_lichess_computer,
+		)
 		self._challenge_form_controls = self._challenge_form.controls
 		self.challenge_username = self._challenge_form.username
 		self.challenge_minutes = self._challenge_form.minutes
 		self.challenge_increment = self._challenge_form.increment
 		self.challenge_rated = self._challenge_form.rated
 		self.challenge_color = self._challenge_form.color
+		self.challenge_mode = self._challenge_form.mode
+		self.challenge_days = self._challenge_form.days
+		self.challenge_ai_level = self._challenge_form.ai_level
 		self.send_challenge_button = self._challenge_form.send_button
+		self.create_challenge_link_button = self._challenge_form.create_link_button
+		self.play_computer_button = self._challenge_form.play_computer_button
 		challenges_section.Add(self._challenge_form.sizer, 0, wx.EXPAND)
 
 		layout.Add(challenges_section, 0, wx.ALL | wx.EXPAND, 8)
@@ -4943,6 +4954,25 @@ class ChessDialog(wx.Dialog):
 		self._challenge_creation_pending = True
 		self._update_challenge_controls()
 
+		if self._challenge_form.correspondence:
+			days = self.challenge_days.GetValue()
+
+			def send_correspondence() -> None:
+				try:
+					challenges.create_correspondence(username, days=days, rated=rated, color=color)
+				except (LichessAPIError, OSError, TimeoutError, ValueError) as error:
+					wx.CallAfter(
+						self._challenge_creation_failed, ticket, account, account_generation, str(error),
+					)
+					return
+				wx.CallAfter(
+					self._challenge_creation_succeeded, ticket, account, account_generation, username,
+				)
+
+			if not self._start_online_worker(send_correspondence, "ChessBeaconCorrespondenceChallenge"):
+				self._challenge_creation_failed(ticket, account, account_generation, "No worker was available.")
+			return
+
 		def keep_alive() -> None:
 			try:
 				blocked = self._challenge_mutation_block_reason()
@@ -5022,6 +5052,92 @@ class ChessDialog(wx.Dialog):
 		except RuntimeError as error:
 			self._challenge_creation_failed(ticket, account, account_generation, str(error))
 
+	def _create_challenge_link(self) -> None:
+		"""Create a shareable open challenge from the editor's current settings."""
+		challenges = self._challenges
+		account = self._online_account
+		if challenges is None or account is None:
+			self._announce("Connect to Lichess before creating a challenge link.")
+			return
+		blocked = self._challenge_mutation_block_reason()
+		if blocked is not None:
+			self._announce(blocked)
+			return
+		if self._online_action_lock.locked():
+			self._announce("Wait for the current online operation to finish.")
+			return
+		rated = self.challenge_rated.GetValue()
+		if self._challenge_form.correspondence:
+			clock: dict[str, int] = {}
+			days = self.challenge_days.GetValue()
+		else:
+			clock = {
+				"initial_seconds": self.challenge_minutes.GetValue() * 60,
+				"increment_seconds": self.challenge_increment.GetValue(),
+			}
+			days = 0
+
+		def run() -> None:
+			try:
+				if days:
+					challenge = challenges.create_open(rated=rated, days=days)
+				else:
+					challenge = challenges.create_open(rated=rated, **clock)
+			except (LichessAPIError, OSError, TimeoutError, ValueError) as error:
+				wx.CallAfter(self._announce_online_action, f"Could not create challenge link. {error}")
+				return
+			wx.CallAfter(self._open_challenge_created, challenge.url)
+
+		if not self._start_online_worker(run, "ChessBeaconOpenChallenge"):
+			self._announce("Could not start the challenge link request.")
+
+	def _open_challenge_created(self, url: str) -> None:
+		clipboard = wx.TheClipboard
+		if clipboard.Open():
+			try:
+				clipboard.SetData(wx.TextDataObject(url))
+			finally:
+				clipboard.Close()
+		self.challenge_status.SetLabel(f"Open challenge link: {url}")
+		self._announce_online_action(f"Challenge link created and copied. {url}")
+		self._refresh_challenges_after_action()
+
+	def _play_lichess_computer(self) -> None:
+		challenges = self._challenges
+		account = self._online_account
+		if challenges is None or account is None:
+			self._announce("Connect to Lichess before playing the computer.")
+			return
+		blocked = self._challenge_mutation_block_reason()
+		if blocked is not None:
+			self._announce(blocked)
+			return
+		if self._online_action_lock.locked():
+			self._announce("Wait for the current online operation to finish.")
+			return
+		level = self.challenge_ai_level.GetValue()
+		color = ["random", "white", "black"][self.challenge_color.GetSelection()]
+		if self._challenge_form.correspondence:
+			settings: dict[str, int] = {"days": self.challenge_days.GetValue()}
+		else:
+			settings = {
+				"initial_seconds": self.challenge_minutes.GetValue() * 60,
+				"increment_seconds": self.challenge_increment.GetValue(),
+			}
+
+		def run() -> None:
+			try:
+				game_id = challenges.create_ai(level=level, color=color, **settings)
+			except (LichessAPIError, OSError, TimeoutError, ValueError) as error:
+				wx.CallAfter(
+					self._announce_online_action, f"Could not start a Lichess computer game. {error}",
+				)
+				return
+			wx.CallAfter(self._start_online_game, game_id, announce="Playing the Lichess computer.")
+
+		if not self._start_online_worker(run, "ChessBeaconComputerGame"):
+			self._announce("Could not start the computer game request.")
+
 	def _challenge_creation_failed(
 		self, ticket: OperationTicket, account: LichessAccount, generation: int | None, message: str,
 	) -> None:
@@ -5076,6 +5192,7 @@ class ChessDialog(wx.Dialog):
 		self._challenge_creation_open = not self._challenge_creation_open
 		self._update_challenge_controls()
 		if self._challenge_creation_open:
+			self._challenge_form.apply_mode_visibility()
 			self.challenge_username.SetFocus()
 
 	def _start_public_seek(self) -> None:

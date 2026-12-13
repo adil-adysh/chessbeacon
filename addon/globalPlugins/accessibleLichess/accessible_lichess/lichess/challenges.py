@@ -244,6 +244,35 @@ class LichessChallenges:
 		finally:
 			self.invalidate_cache()
 
+	def create_correspondence(
+		self,
+		username: str,
+		*,
+		days: int,
+		rated: bool,
+		color: str = "random",
+	) -> str:
+		"""Send a correspondence challenge; the response is a single JSON object."""
+		if not isinstance(username, str) or not username.strip():
+			raise ValueError("username must not be empty")
+		if days not in _CORRESPONDENCE_DAYS:
+			raise ValueError("days must be one of 1, 2, 3, 5, 7, 10, or 14")
+		if not isinstance(rated, bool):
+			raise ValueError("rated must be a boolean")
+		if color not in {"white", "black", "random"}:
+			raise ValueError("color must be white, black, or random")
+		path = f"/api/challenge/{quote(username.strip(), safe='')}"
+		try:
+			data = json.loads(self._api.post_form(path, {
+				"days": str(days),
+				"rated": str(rated).lower(),
+				"color": color,
+				"variant": "standard",
+			}))
+			return _challenge_id(data)
+		finally:
+			self.invalidate_cache()
+
 	def seek(
 		self,
 		*,
