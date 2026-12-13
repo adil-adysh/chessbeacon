@@ -3,6 +3,7 @@ from globalPlugins.accessibleLichess.accessible_lichess.application.interaction_
 from globalPlugins.accessibleLichess.accessible_lichess.application.online_activity import (
 	AccountActivityState,
 	GameLifecycle,
+	GameOrigin,
 	MatchmakingState,
 	OnlineActivitySnapshot,
 	OnlineSurface,
@@ -198,6 +199,63 @@ def test_completed_game_projects_engine_authorization_from_source_policy():
 		policy_allows_analysis=True,
 	))
 	assert view.analysis_allowed
+
+
+def test_post_game_actions_follow_their_own_availability_facts():
+	view = project_online_activity(_state(
+		game=GameLifecycle.COMPLETED,
+		current_game_id="game-1",
+		has_position_source=True,
+		game_result="Game ended.",
+		game_origin=GameOrigin.MATCHMAKING,
+		review_available=True,
+		rematch_available=True,
+		find_another_available=True,
+		follow_opponent_available=True,
+		open_game_page_available=True,
+	))
+	assert view.game_origin is GameOrigin.MATCHMAKING
+	assert view.review_visible
+	assert view.rematch_visible
+	assert view.find_another_visible
+	assert view.follow_opponent_visible
+	assert view.open_game_page_visible
+
+	limited = project_online_activity(_state(
+		game=GameLifecycle.COMPLETED,
+		current_game_id="game-1",
+		has_position_source=True,
+		game_result="Game ended.",
+	))
+	assert limited.result_actions_visible
+	assert not any((
+		limited.review_visible,
+		limited.rematch_visible,
+		limited.find_another_visible,
+		limited.follow_opponent_visible,
+		limited.open_game_page_visible,
+	))
+
+
+def test_opponent_gone_status_waits_for_the_claim_countdown():
+	waiting = project_online_activity(_state(
+		game=GameLifecycle.ACTIVE,
+		current_game_id="game-1",
+		has_position_source=True,
+		game_connection=OnlineSessionState.PLAYING,
+		opponent_gone=True,
+		claim_eligible=False,
+	))
+	assert "countdown ends" in waiting.status
+	ready = project_online_activity(_state(
+		game=GameLifecycle.ACTIVE,
+		current_game_id="game-1",
+		has_position_source=True,
+		game_connection=OnlineSessionState.PLAYING,
+		opponent_gone=True,
+		claim_eligible=True,
+	))
+	assert "You can now claim victory or a draw." in ready.status
 
 
 @pytest.mark.parametrize(

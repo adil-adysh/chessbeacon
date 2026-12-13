@@ -62,7 +62,8 @@ class _Workspace:
 			"challenge_list", "create_challenge_button", "find_public_game_button",
 			"seek_button", "cancel_seek_configuration_button", "cancel_seek_button", "seek_status",
 			"review_finished_game_button", "save_finished_game_button",
-			"play_another_game_button", "open_game_page_button", "follow_opponent_button", "play_again_button", "retry_final_sync_button",
+			"play_another_game_button", "open_game_page_button", "follow_opponent_button",
+			"play_again_button", "challenge_again_button", "retry_final_sync_button",
 			"accept_challenge_button", "decline_challenge_button", "cancel_challenge_button",
 			"connect_account_button", "activity_notebook",
 		)
@@ -70,7 +71,7 @@ class _Workspace:
 			setattr(self, name, _Control())
 		self._seek_configuration_controls = []
 		self._challenge_form_controls = []
-		self._challenge_filter_controls = []
+		self._challenge_filter_controls = [_Control(), _Control()]
 		self.online_panel = _Control()
 		self._activity = Activity.ONLINE
 		self.board_visible = None
@@ -94,6 +95,11 @@ def _state(
 	analysis=False,
 	export_pending=False,
 	sync_pending=False,
+	review=False,
+	rematch=False,
+	find_another=False,
+	follow=False,
+	open_page=False,
 ):
 	game_present = game is not GameLifecycle.NONE
 	return OnlineActivitySnapshot(
@@ -126,6 +132,11 @@ def _state(
 		policy_allows_analysis=analysis,
 		completed_export_pending=export_pending,
 		final_sync_pending=sync_pending,
+		review_available=review,
+		rematch_available=rematch,
+		find_another_available=find_another,
+		follow_opponent_available=follow,
+		open_game_page_available=open_page,
 	)
 
 
@@ -149,7 +160,16 @@ def test_online_activity_view_renders_projected_lobby_and_completed_actions(monk
 		assert not hasattr(workspace, "open_found_game_button")
 
 		completed = project_online_activity(
-			_state(GameLifecycle.COMPLETED, export=True, analysis=True)
+			_state(
+				GameLifecycle.COMPLETED,
+				export=True,
+				analysis=True,
+				review=True,
+				rematch=True,
+				find_another=True,
+				follow=True,
+				open_page=True,
+			)
 		)
 		view.render(completed, has_games=False, has_challenges=False)
 		assert not workspace._online_account_box.IsShown()
@@ -163,8 +183,19 @@ def test_online_activity_view_renders_projected_lobby_and_completed_actions(monk
 		assert workspace.open_game_page_button.IsShown()
 		assert workspace.follow_opponent_button.IsShown()
 		assert workspace.play_again_button.IsShown()
+		assert workspace.challenge_again_button.IsShown()
 		assert not workspace.retry_final_sync_button.IsShown()
 		assert workspace.board_visible is True
+
+		bare = project_online_activity(_state(GameLifecycle.COMPLETED))
+		view.render(bare, has_games=False, has_challenges=False)
+		assert not workspace.review_finished_game_button.IsShown()
+		assert not workspace.save_finished_game_button.IsShown()
+		assert workspace.play_another_game_button.IsShown()
+		assert not workspace.open_game_page_button.IsShown()
+		assert not workspace.follow_opponent_button.IsShown()
+		assert not workspace.play_again_button.IsShown()
+		assert not workspace.challenge_again_button.IsShown()
 
 		finalizing = project_online_activity(_state(
 			GameLifecycle.FINALIZING, sync_pending=True,
@@ -172,5 +203,69 @@ def test_online_activity_view_renders_projected_lobby_and_completed_actions(monk
 		view.render(finalizing, has_games=False, has_challenges=False)
 		assert workspace.retry_final_sync_button.IsShown()
 		assert not workspace.retry_final_sync_button.IsEnabled()
+	finally:
+		modules.pop(module_name, None)
+
+
+def test_returning_to_the_lobby_restores_the_ongoing_filter(monkeypatch):
+	monkeypatch.setitem(modules, "wx", SimpleNamespace(NOT_FOUND=-1))
+	module_name = "globalPlugins.accessibleLichess.accessible_lichess.ui.online_activity_view"
+	modules.pop(module_name, None)
+	view_module = import_module(module_name)
+	try:
+		workspace = _Workspace()
+		view = view_module.OnlineActivityView(workspace)
+		lobby = project_online_activity(_state())
+		view.render(lobby, has_games=True, has_challenges=False)
+		assert workspace.ongoing_filter.IsShown()
+
+		completed = project_online_activity(_state(GameLifecycle.COMPLETED))
+		view.render(completed, has_games=True, has_challenges=False)
+		assert not workspace.ongoing_filter.IsShown()
+
+		view.render(lobby, has_games=True, has_challenges=False)
+		assert workspace.ongoing_filter.IsShown(), "the filter must be restored with the lobby"
+	finally:
+		modules.pop(module_name, None)
+
+
+def test_an_active_filter_remains_visible_when_no_game_matches(monkeypatch):
+	monkeypatch.setitem(modules, "wx", SimpleNamespace(NOT_FOUND=-1))
+	module_name = "globalPlugins.accessibleLichess.accessible_lichess.ui.online_activity_view"
+	modules.pop(module_name, None)
+	view_module = import_module(module_name)
+	try:
+		workspace = _Workspace()
+		view = view_module.OnlineActivityView(workspace)
+		lobby = project_online_activity(_state())
+		# has_games counts all games; a filter that hides them all must not hide
+		# the control that can clear it.
+		view.render(lobby, has_games=True, has_challenges=False)
+		assert workspace.ongoing_filter.IsShown()
+		assert workspace.ongoing_games.IsShown()
+	finally:
+		modules.pop(module_name, None)
+
+
+def test_challenge_filters_survive_a_zero_result_filter(monkeypatch):
+	monkeypatch.setitem(modules, "wx", SimpleNamespace(NOT_FOUND=-1))
+	module_name = "globalPlugins.accessibleLichess.accessible_lichess.ui.online_activity_view"
+	modules.pop(module_name, None)
+	view_module = import_module(module_name)
+	try:
+		workspace = _Workspace()
+		view = view_module.OnlineActivityView(workspace)
+		lobby = project_online_activity(_state())
+		view.render(
+			lobby,
+			has_games=False,
+			has_challenges=False,
+			challenge_filter_active=True,
+		)
+		assert all(control.IsShown() for control in workspace._challenge_filter_controls)
+		assert not workspace.challenge_list.IsShown()
+
+		view.render(lobby, has_games=False, has_challenges=False)
+		assert not any(control.IsShown() for control in workspace._challenge_filter_controls)
 	finally:
 		modules.pop(module_name, None)

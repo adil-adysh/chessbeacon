@@ -117,12 +117,17 @@ def correspondence_turns_started(
 	previous: dict[str, bool] | None,
 	current: dict[str, bool],
 ) -> tuple[str, ...]:
-	"""Return game ids that newly became the user's turn; the first snapshot is a baseline."""
+	"""Return game ids that newly became the user's turn.
+
+	A game absent from the previous snapshot is a discovery, not a turn change:
+	it may already have been waiting for the user before ChessBeacon saw it.
+	Only a game confirmed as *not* the user's turn before is announced.
+	"""
 	if previous is None:
 		return ()
 	return tuple(
 		game_id for game_id, is_my_turn in current.items()
-		if is_my_turn and not previous.get(game_id, False)
+		if is_my_turn and previous.get(game_id) is False
 	)
 
 

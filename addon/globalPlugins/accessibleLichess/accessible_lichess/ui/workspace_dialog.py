@@ -59,6 +59,7 @@ from ..application.notifications import (
 from ..application.online_activity import (
 	AccountActivityState,
 	GameLifecycle,
+	GameOrigin,
 	MatchmakingState,
 	OnlineActivitySnapshot,
 	OnlineSurface,
@@ -508,6 +509,13 @@ class ChessDialog(wx.Dialog):
 		self._game_stream: OnlineGameStreamService | AsyncOnlineGameStreamService | None = None
 		self._final_game_recovery_keys: set[tuple[str, int, int]] = set()
 		self._current_game_id: str | None = None
+		self._game_origin = GameOrigin.UNKNOWN
+		self._game_seek_config: MatchmakingConfig | None = None
+		self._game_seek_game_id: str | None = None
+		self._claim_deadline: float | None = None
+		self._claim_game_id: str | None = None
+		self._claim_ready_announced = False
+		self._last_opponent_gone = False
 		self._challenge_streams = []
 		self._challenge_creation_open = False
 		self._challenge_creation_pending = False
@@ -1222,6 +1230,9 @@ class ChessDialog(wx.Dialog):
 			self._speech.set_foreground_session(None)
 
 	def focus(self) -> None:
+		if self._activity is Activity.ONLINE and self._ongoing_games:
+			# Recompute action eligibility before restoring a remembered control.
+			self._on_ongoing_game_selected(None)
 		target = self._focus_policy.target(self._activity, self._focus_target_is_valid, None)
 		if target is not None and self._restore_focus_target(target):
 			return
@@ -1235,8 +1246,12 @@ class ChessDialog(wx.Dialog):
 			elif self._ongoing_games:
 				if self.ongoing_games.GetSelection() == wx.NOT_FOUND:
 					self.ongoing_games.SetSelection(0)
-				self.resume_game_button.Enable(not self._logout_pending)
-				self.resume_game_button.SetFocus()
+				# Focus never decides eligibility: the openability projection does.
+				self._on_ongoing_game_selected(None)
+				self._update_online_activity_surfaces()
+				focus_if_available(self.ongoing_games)
+			elif self._all_ongoing_games:
+				focus_if_available(self.ongoing_filter)
 			else:
 				self.refresh_lichess_button.SetFocus()
 		else:
@@ -4145,8 +4160,15 @@ class ChessDialog(wx.Dialog):
 		self.follow_opponent_button = wx.Button(games_box, label="Follow opponent")
 		self.follow_opponent_button.SetName("Follow the opponent from the completed Lichess game")
 		self.follow_opponent_button.Bind(wx.EVT_BUTTON, lambda _event: self._follow_completed_opponent())
-		self.play_again_button = wx.Button(games_box, label="Play again with same settings")
-		self.play_again_button.SetName("Start another search with the previous game settings")
+		self.challenge_again_button = wx.Button(games_box, label="Challenge opponent again")
+		self.challenge_again_button.SetName(
+			"Open the direct challenge form for the opponent from the completed game"
+		)
+		self.challenge_again_button.Bind(wx.EVT_BUTTON, lambda _event: self._challenge_completed_opponent())
+		self.play_again_button = wx.Button(games_box, label="Find another opponent with these settings")
+		self.play_again_button.SetName(
+			"Start another public game search with the settings this game was matched with"
+		)
 		self.play_again_button.Bind(wx.EVT_BUTTON, lambda _event: self._play_again_same_settings())
 		self.retry_final_sync_button = wx.Button(games_box, label="Retry game connection or sync")
 		self.retry_final_sync_button.SetName("Reconnect to synchronize the finished online game")
@@ -4154,6 +4176,7 @@ class ChessDialog(wx.Dialog):
 		result_actions.Add(self.review_finished_game_button, 0, wx.RIGHT, 5)
 		result_actions.Add(self.save_finished_game_button, 0, wx.RIGHT, 5)
 		result_actions.Add(self.play_again_button, 0, wx.RIGHT, 5)
+		result_actions.Add(self.challenge_again_button, 0, wx.RIGHT, 5)
 		result_actions.Add(self.follow_opponent_button, 0, wx.RIGHT, 5)
 		result_actions.Add(self.open_game_page_button, 0, wx.RIGHT, 5)
 		result_actions.Add(self.play_another_game_button, 0)
@@ -4163,6 +4186,7 @@ class ChessDialog(wx.Dialog):
 		self.save_finished_game_button.Hide()
 		self.open_game_page_button.Hide()
 		self.follow_opponent_button.Hide()
+		self.challenge_again_button.Hide()
 		self.play_again_button.Hide()
 		self.play_another_game_button.Hide()
 		self.retry_final_sync_button.Hide()
@@ -4493,9 +4517,17 @@ class ChessDialog(wx.Dialog):
 			self._matched_seek_game_id = None
 			self._seek_match_pending = False
 			self._stop_seek_match_timer()
+			# Matchmaking settings belong to the account that created them.
+			self._last_seek_config = None
+			self._game_seek_config = None
+			self._game_seek_game_id = None
+			self._reset_claim_state()
+			self._correspondence_turn_baseline = None
 		if prev_id is not None and prev_id != state.account_id:
 			self._render_ongoing_games(())
 			self._render_challenge_lists(ChallengeLists((), ()), fresh=False)
+			# Emptying the list must not become the next account's baseline.
+			self._correspondence_turn_baseline = None
 		client = self._platform.account_service.authenticated_client()
 		if state.is_verified and state.account_id and state.username and client is not None:
 			self._online_account = LichessAccount(state.account_id, state.username)
@@ -4551,10 +4583,15 @@ class ChessDialog(wx.Dialog):
 		ids = [game.game_id for game in visible]
 		if labels != list(self.ongoing_games.GetStrings()) or ids != [game.game_id for game in self._ongoing_games]:
 			self.ongoing_games.Set(labels)
-		if self._matched_seek_game_id in ids and selected_id not in ids:
+		if selected_id not in ids:
 			selected_id = self._matched_seek_game_id
-		if selected_id in ids and self.ongoing_games.GetSelection() != ids.index(selected_id):
-			self.ongoing_games.SetSelection(ids.index(selected_id))
+		if selected_id in ids:
+			target = ids.index(selected_id)
+			if self.ongoing_games.GetSelection() != target:
+				self.ongoing_games.SetSelection(target)
+		elif self.ongoing_games.GetSelection() != wx.NOT_FOUND:
+			# A filter or refresh removed the selection; never leave a stale index.
+			self.ongoing_games.SetSelection(wx.NOT_FOUND)
 		self._ongoing_games = list(visible)
 		self._on_ongoing_game_selected(None)
 		self._update_online_activity_surfaces()
@@ -4581,10 +4618,14 @@ class ChessDialog(wx.Dialog):
 		visible = self._filtered_ongoing_games(games)
 		self._render_ongoing_games(games)
 		label = self.ongoing_filter.GetStringSelection()
-		if visible:
+		if self.ongoing_filter.GetSelection() == 0:
+			self._announce(f"Showing all {len(games)} ongoing games.")
+		elif visible:
 			self._announce(f"Showing {len(visible)} of {len(games)} ongoing games. {label}.")
 		else:
-			self._announce(f"No ongoing games match the filter. {label}.")
+			self._announce(
+				f"No games match {label}. {len(games)} ongoing games in total."
+			)
 
 	def _announce_correspondence_turns(self, games: tuple[OngoingGame, ...]) -> None:
 		"""Announce a correspondence game that has newly become the user's turn."""
@@ -4685,7 +4726,25 @@ class ChessDialog(wx.Dialog):
 				self.challenge_list.SetSelection(ids.index(selected))
 		if hasattr(self, "challenge_status"):
 			suffix = " Refresh to act on these challenges." if not fresh else ""
-			self.challenge_status.SetLabel(f"{len(incoming)} incoming and {len(outgoing)} outgoing shown.{suffix}")
+			available = sum(
+				1 for group in (lists.incoming, lists.outgoing)
+				for challenge in group if challenge.status == "created"
+			)
+			shown = len(incoming) + len(outgoing)
+			if not criteria.is_empty and shown == 0 and available:
+				self.challenge_status.SetLabel(
+					f"No challenges match your filters. {available} challenges are available. "
+					f"Clear the filters to show all.{suffix}"
+				)
+			elif not criteria.is_empty and shown < available:
+				self.challenge_status.SetLabel(
+					f"{shown} of {available} challenges match your filters. "
+					f"{len(incoming)} incoming and {len(outgoing)} outgoing shown.{suffix}"
+				)
+			else:
+				self.challenge_status.SetLabel(
+					f"{len(incoming)} incoming and {len(outgoing)} outgoing shown.{suffix}"
+				)
 		self._update_challenge_controls()
 		self._update_online_activity_surfaces()
 
@@ -4717,6 +4776,8 @@ class ChessDialog(wx.Dialog):
 				self._start_online_game(
 					event.entity_id,
 					announce=f"Game found. Connecting to your game with {opponent}.",
+					origin=GameOrigin.MATCHMAKING,
+					seek_config=getattr(self, "_last_seek_config", None),
 				)
 				if not seek_worker_pending:
 					self._matched_seek_game_id = None
@@ -5231,7 +5292,12 @@ class ChessDialog(wx.Dialog):
 					self._announce_online_action, f"Could not start a Lichess computer game. {error}",
 				)
 				return
-			wx.CallAfter(self._start_online_game, game_id, announce="Playing the Lichess computer.")
+			wx.CallAfter(
+				self._start_online_game,
+				game_id,
+				announce="Playing the Lichess computer.",
+				origin=GameOrigin.COMPUTER,
+			)
 
 		if not self._start_online_worker(run, "ChessBeaconComputerGame"):
 			self._announce("Could not start the computer game request.")
@@ -5544,7 +5610,6 @@ class ChessDialog(wx.Dialog):
 				f"{format_preset_announcement(preset)} This clock needs the Lichess lobby. "
 				"Use Open Lichess lobby, or choose a rapid or classical preset."
 			)
-			wx.CallLater(120, focus_if_available, self.open_lobby_button)
 		else:
 			self._announce(format_preset_announcement(preset))
 		event.Skip()
@@ -5739,6 +5804,10 @@ class ChessDialog(wx.Dialog):
 			self.seek_status.Show()
 		elif self.seek_status.GetLabel():
 			self.seek_status.SetLabel("")
+		if controls.configuration_visible:
+			# Re-apply the clock/days choice after the bulk visibility pass;
+			# otherwise the hidden correspondence field stays in the tab order.
+			self._apply_seek_mode_visibility()
 		self.online_panel.Layout()
 
 	def _cancel_public_seek(self, *, announce: bool = True) -> None:
@@ -6067,6 +6136,65 @@ class ChessDialog(wx.Dialog):
 		):
 			self._set_control_visibility(button, visible, fallback)
 
+	def _reset_claim_state(self) -> None:
+		self._claim_deadline = None
+		self._claim_game_id = None
+		self._claim_ready_announced = False
+		self._last_opponent_gone = False
+
+	def _claim_is_eligible(self, snapshot: OnlineGameSnapshot | None) -> bool:
+		"""Whether the documented opponent-gone countdown has elapsed."""
+		if snapshot is None or not snapshot.opponent_gone:
+			return False
+		if snapshot.opponent_gone_claim_seconds in (None, 0):
+			return True
+		deadline = getattr(self, "_claim_deadline", None)
+		return deadline is not None and monotonic() >= deadline
+
+	def _sync_opponent_gone(self, snapshot: OnlineGameSnapshot | None) -> None:
+		"""Announce disconnect and claim readiness once per confirmed transition."""
+		if snapshot is not None and snapshot.status != "started":
+			snapshot = None
+		if snapshot is None or not snapshot.opponent_gone:
+			if getattr(self, "_last_opponent_gone", False):
+				self._last_opponent_gone = False
+				self._claim_deadline = None
+				self._claim_game_id = None
+				self._claim_ready_announced = False
+				if self._notification_allowed(NotificationKind.OPPONENT_DISCONNECT):
+					self._announce("Your opponent reconnected.")
+				self._refresh_claim_surfaces()
+			return
+		if getattr(self, "_last_opponent_gone", False) and getattr(self, "_claim_game_id", None) == snapshot.game_id:
+			if (
+				getattr(self, "_claim_deadline", None) is not None
+				and not getattr(self, "_claim_ready_announced", False)
+				and monotonic() >= self._claim_deadline
+			):
+				self._claim_ready_announced = True
+				if self._notification_allowed(NotificationKind.OPPONENT_DISCONNECT):
+					self._announce("You can now claim victory or a draw.")
+				self._refresh_claim_surfaces()
+			return
+		seconds = snapshot.opponent_gone_claim_seconds
+		self._last_opponent_gone = True
+		self._claim_game_id = snapshot.game_id
+		self._claim_ready_announced = False
+		self._claim_deadline = monotonic() + seconds if seconds else None
+		if self._notification_allowed(NotificationKind.OPPONENT_DISCONNECT):
+			if seconds:
+				self._announce(
+					f"Your opponent disconnected. You can claim victory in {seconds} seconds.",
+				)
+			else:
+				self._announce(
+					"Your opponent disconnected. You can claim victory or a draw now.",
+				)
+
+	def _refresh_claim_surfaces(self) -> None:
+		self._update_online_game_controls()
+		self._update_online_activity_surfaces()
+
 	def _update_online_game_controls(self) -> None:
 		snapshot = self._game_session.snapshot if self._game_session is not None else None
 		actions_allowed = (
@@ -6078,6 +6206,7 @@ class ChessDialog(wx.Dialog):
 			connected=self._online_account is not None,
 			busy=self._online_action_lock.locked(),
 			actions_allowed=actions_allowed,
+			claim_eligible=self._claim_is_eligible(snapshot),
 		)
 		changed = False
 		reading = self._game_session.clock.current_reading() if self._game_session is not None else None
@@ -6093,27 +6222,11 @@ class ChessDialog(wx.Dialog):
 			(self.accept_draw_button, controls.accept_draw_visible, controls.accept_draw_enabled),
 			(self.decline_draw_button, controls.decline_draw_visible, controls.decline_draw_enabled),
 			(self.resign_online_button, controls.resign_visible, controls.resign_enabled),
-		):
-			changed = self._set_control_visibility(button, visible, self.ongoing_games) or changed
-			button.Enable(enabled)
-		opponent_color = (
-			("black" if snapshot.player_color == "white" else "white")
-			if snapshot is not None else None
-		)
-		opponent_takeback = snapshot is not None and snapshot.takeback_offered_by == opponent_color
-		takeback_visible = (
-			actions_allowed
-			and snapshot is not None
-			and bool(snapshot.moves)
-			and snapshot.takeback_offered_by is None
-		)
-		claim_visible = actions_allowed and snapshot is not None and snapshot.opponent_gone
-		for button, visible, enabled in (
-			(self.request_takeback_button, takeback_visible, not self._online_action_lock.locked()),
-			(self.accept_takeback_button, opponent_takeback, True),
-			(self.decline_takeback_button, opponent_takeback, True),
-			(self.claim_victory_button, claim_visible, True),
-			(self.claim_draw_button, claim_visible, True),
+			(self.request_takeback_button, controls.takeback_request_visible, controls.takeback_request_enabled),
+			(self.accept_takeback_button, controls.takeback_accept_visible, controls.takeback_accept_enabled),
+			(self.decline_takeback_button, controls.takeback_decline_visible, controls.takeback_decline_enabled),
+			(self.claim_victory_button, controls.claim_victory_visible, controls.claim_victory_enabled),
+			(self.claim_draw_button, controls.claim_draw_visible, controls.claim_draw_enabled),
 		):
 			changed = self._set_control_visibility(button, visible, self.ongoing_games) or changed
 			button.Enable(enabled)
@@ -6193,6 +6306,25 @@ class ChessDialog(wx.Dialog):
 			self._ongoing_games[selected_index].game_id
 			if 0 <= selected_index < len(self._ongoing_games) else None
 		)
+		completed = snapshot if game_state is GameLifecycle.COMPLETED else None
+		review_available = completed is not None and bool(completed.moves)
+		opponent_is_human = (
+			completed is not None and not completed.opponent_is_ai and bool(completed.opponent)
+		)
+		follow_opponent_available = (
+			opponent_is_human and self._opponent_is_not_followed(completed)
+		)
+		find_another_available = (
+			completed is not None
+			and self._game_seek_config is not None
+			and self._game_seek_game_id == completed.game_id
+		)
+		created_challenges = sum(
+			1
+			for group in (self._displayed_challenges.incoming, self._displayed_challenges.outgoing)
+			for challenge in group
+			if challenge.status == "created"
+		)
 		activity = project_online_activity(OnlineActivitySnapshot(
 			account=account_state,
 			authenticated=self._online_account is not None and not self._logout_pending,
@@ -6241,11 +6373,20 @@ class ChessDialog(wx.Dialog):
 			can_export_completed_game=self._platform is not None,
 			final_sync_pending=self._operations.is_active(OperationKind.FINAL_GAME_SYNC),
 			completed_export_pending=self._operations.is_active(OperationKind.COMPLETED_GAME_EXPORT),
+			game_origin=self._game_origin,
+			review_available=review_available,
+			rematch_available=opponent_is_human,
+			find_another_available=find_another_available,
+			follow_opponent_available=follow_opponent_available,
+			open_game_page_available=completed is not None,
+			opponent_gone=bool(snapshot is not None and snapshot.status == "started" and snapshot.opponent_gone),
+			claim_eligible=self._claim_is_eligible(snapshot),
 		))
 		self._online_activity_view.render(
 			activity,
-			has_games=bool(self._ongoing_games),
-			has_challenges=bool(self._challenge_ids),
+			has_games=bool(self._all_ongoing_games),
+			has_challenges=created_challenges > 0,
+			challenge_filter_active=not self._current_challenge_filter().is_empty,
 		)
 		if (
 			game_state in {GameLifecycle.CONNECTING, GameLifecycle.FINALIZING, GameLifecycle.COMPLETED}
@@ -6567,15 +6708,24 @@ class ChessDialog(wx.Dialog):
 			return
 		webbrowser.open(f"https://lichess.org/{game_id}")
 		self._announce(
-			"Opening the finished game on Lichess. Use the website to request a rematch."
+			"Opening the finished game on Lichess. Use Challenge opponent again to start a new game here."
 		)
 
 	def _play_again_same_settings(self) -> None:
-		"""Restore the last seek configuration and start another search."""
-		config = self._last_seek_config
-		if config is None:
-			self._announce("No previous matchmaking settings are available. Use Find Public Game.")
+		"""Repeat matchmaking only when this game's own seek is confirmed."""
+		snapshot = self._completed_opponent_snapshot()
+		config = self._game_seek_config
+		if (
+			config is None
+			or snapshot is None
+			or self._game_seek_game_id != snapshot.game_id
+		):
+			self._announce(
+				"This game was not created by a public search, so there are no confirmed matchmaking "
+				"settings to repeat. Use Find Public Game or Challenge opponent again."
+			)
 			return
+		self._return_to_online_lobby_after_game(announce=False)
 		self.seek_mode.SetSelection(1 if config.mode is MatchmakingMode.CORRESPONDENCE else 0)
 		self.seek_days.SetValue(config.days)
 		self.seek_minutes.SetValue(config.minutes)
@@ -6588,22 +6738,67 @@ class ChessDialog(wx.Dialog):
 		self._seek_configuration_open = True
 		self._apply_seek_mode_visibility()
 		self._update_seek_controls()
+		self._announce("Starting another public game search with the settings this game was matched with.")
 		self._start_public_seek()
 
-	def _follow_completed_opponent(self) -> None:
+	def _completed_opponent_snapshot(self) -> OnlineGameSnapshot | None:
 		snapshot = self._game_session.snapshot if self._game_session is not None else None
+		if snapshot is None or snapshot.status == "started":
+			return None
+		return snapshot
+
+	@staticmethod
+	def _opponent_handle(snapshot: OnlineGameSnapshot) -> str:
+		"""The username Lichess APIs accept, preferring the stable account id."""
+		return snapshot.opponent_id or snapshot.opponent
+
+	def _opponent_is_not_followed(self, snapshot: OnlineGameSnapshot | None) -> bool:
+		"""Only offer Follow when relationship data confirms it is meaningful."""
 		platform = getattr(self, "_platform", None)
-		if snapshot is None or platform is None:
-			self._announce("There is no completed online game to follow an opponent from.")
+		social = getattr(platform, "social", None) if platform is not None else None
+		if snapshot is None or social is None:
+			return False
+		identity = snapshot.opponent_id or snapshot.opponent
+		if not identity or snapshot.opponent_is_ai:
+			return False
+		data = social.snapshot()
+		if not data.has_value:
+			return False
+		names = {player.id.casefold() for player in data.players}
+		names.update(player.username.casefold() for player in data.players)
+		return identity.casefold() not in names
+
+	def _challenge_completed_opponent(self) -> None:
+		"""Open a prefilled challenge form instead of pretending a rematch is native."""
+		snapshot = self._completed_opponent_snapshot()
+		if snapshot is None or snapshot.opponent_is_ai or not snapshot.opponent:
+			self._announce("There is no human opponent from the completed game to challenge.")
 			return
-		opponent = snapshot.opponent
+		self._return_to_online_lobby_after_game(announce=False)
+		self.challenge_username.SetValue(self._opponent_handle(snapshot))
+		self._challenge_creation_open = True
+		self._update_challenge_controls()
+		self._challenge_form.apply_mode_visibility()
+		self.challenge_username.SetFocus()
+		self._announce(
+			f"Challenge form opened for {snapshot.opponent}. Choose the time control and send."
+		)
+
+	def _follow_completed_opponent(self) -> None:
+		snapshot = self._completed_opponent_snapshot()
+		platform = getattr(self, "_platform", None)
+		if snapshot is None or platform is None or snapshot.opponent_is_ai:
+			self._announce("There is no human opponent from the completed game to follow.")
+			return
+		opponent = self._opponent_handle(snapshot)
+		display = snapshot.opponent
 
 		def completed(error: str | None) -> None:
-			self._announce_online_action(error or f"Following {opponent}.")
+			self._announce_online_action(error or f"Following {display}.")
 
 		platform.social.follow(opponent, on_complete=completed)
 
-	def _return_to_online_lobby_after_game(self) -> None:
+	def _return_to_online_lobby_after_game(self, *, announce: bool = True) -> None:
 		if not isinstance(self._position_source, OnlineGamePositionSource):
 			self._announce("The completed online game is no longer open.")
 			return
@@ -6612,13 +6807,18 @@ class ChessDialog(wx.Dialog):
 		if session is not None:
 			session.close()
 		self._current_game_id = None
+		self._game_origin = GameOrigin.UNKNOWN
+		self._game_seek_config = None
+		self._game_seek_game_id = None
+		self._reset_claim_state()
 		self._last_online_snapshot = None
 		self._last_online_update_state = None
 		self.online_game_status.SetLabel("No Lichess game is open.")
 		self._activity = Activity.ONLINE
 		self.show_activity(Activity.ONLINE)
 		self._update_online_action_controls()
-		self._announce("Returned to the Play Online lobby.")
+		if announce:
+			self._announce("Returned to the Play Online lobby.")
 
 	def _refresh_challenges_after_action(self) -> None:
 		if self._online_closed or self._online_account is None:
@@ -6657,7 +6857,8 @@ class ChessDialog(wx.Dialog):
 			event.Skip()
 
 	def continue_online_game(self, game_id: str) -> None:
-		game = next((item for item in self._ongoing_games if item.game_id == game_id), None)
+		authoritative = self._all_ongoing_games or tuple(self._ongoing_games)
+		game = next((item for item in authoritative if item.game_id == game_id), None)
 		openability = project_ongoing_game_openability(
 			game,
 			account_ready=self._online_account is not None and not self._logout_pending,
@@ -6679,8 +6880,15 @@ class ChessDialog(wx.Dialog):
 				return
 		assert game is not None
 		announce = f"Reconnecting to your game with {game.opponent}."
-		self._start_online_game(game_id, announce=announce)
-	def _start_online_game(self, game_id: str, *, announce: str | None = None) -> None:
+		self._start_online_game(game_id, announce=announce, origin=GameOrigin.RESUMED)
+	def _start_online_game(
+		self,
+		game_id: str,
+		*,
+		announce: str | None = None,
+		origin: GameOrigin = GameOrigin.UNKNOWN,
+		seek_config: MatchmakingConfig | None = None,
+	) -> None:
 		if self._online_api is None or self._online_account is None:
 			return
 		if self._current_game_id == game_id and self._game_stream is not None:
@@ -6696,6 +6904,10 @@ class ChessDialog(wx.Dialog):
 		except ValueError as error:
 			self._announce(describe_feedback_error(error))
 			return
+		self._game_origin = origin
+		self._game_seek_config = seek_config if origin is GameOrigin.MATCHMAKING else None
+		self._game_seek_game_id = game_id if self._game_seek_config is not None else None
+		self._reset_claim_state()
 		self._bind_position_source(None)
 		try:
 			self._persist_active_game_marker()
@@ -6746,6 +6958,9 @@ class ChessDialog(wx.Dialog):
 	def _poll_online(self, _event: wx.TimerEvent) -> None:
 		if self._online_closed:
 			return
+		last_snapshot = getattr(self, "_last_online_snapshot", None)
+		if last_snapshot is not None:
+			self._sync_opponent_gone(last_snapshot)
 		platform = getattr(self, "_platform", None)
 		account_events_service = (
 			platform.account_service.account_events
@@ -7022,9 +7237,9 @@ class ChessDialog(wx.Dialog):
 			self._refresh_lichess_lists(force_challenges=False)
 		elif event.kind is AccountEventKind.GAME_START:
 			game = event.payload.get("game", {})
+			source = game.get("source") if isinstance(game, dict) else None
 			if (
-				isinstance(game, dict)
-				and game.get("source") == "lobby"
+				source == "lobby"
 				and self._seek_cancel is not None
 				and event.entity_id not in self._seek_known_games
 			):
@@ -7033,7 +7248,20 @@ class ChessDialog(wx.Dialog):
 			self.controller.register_active_competitive_game(event.entity_id)
 			self._persist_active_game_marker()
 			opponent = game.get("opponent", {}).get("username", "opponent") if isinstance(game, dict) else "opponent"
-			self._start_online_game(event.entity_id, announce=f"Game started against {opponent}.")
+			if self._matched_seek_game_id == event.entity_id:
+				origin = GameOrigin.MATCHMAKING
+			elif source == "ai":
+				origin = GameOrigin.COMPUTER
+			elif source in {"friend", "api"}:
+				origin = GameOrigin.CHALLENGE
+			else:
+				origin = GameOrigin.UNKNOWN
+			self._start_online_game(
+				event.entity_id,
+				announce=f"Game started against {opponent}.",
+				origin=origin,
+				seek_config=self._last_seek_config if origin is GameOrigin.MATCHMAKING else None,
+			)
 			self._refresh_lichess_lists(force_challenges=False)
 		elif event.kind is AccountEventKind.GAME_FINISH:
 			if event.entity_id == self._current_game_id and self._game_session is not None:

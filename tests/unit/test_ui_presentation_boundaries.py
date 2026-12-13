@@ -140,6 +140,24 @@ def test_public_matchmaking_configuration_has_a_cancel_path() -> None:
 	)
 
 
+def test_public_seek_configuration_reapplies_clock_or_days_visibility() -> None:
+	tree = ast.parse((UI / "workspace_dialog.py").read_text(encoding="utf-8"))
+	dialog = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "ChessDialog")
+	methods = {node.name: node for node in dialog.body if isinstance(node, ast.FunctionDef)}
+	seek_update = methods["_update_seek_controls"]
+	assert any(
+		isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+		and node.func.attr == "_apply_seek_mode_visibility"
+		for node in ast.walk(seek_update)
+	), "the bulk seek visibility pass must re-apply the clock/days choice"
+	preset = methods["_on_seek_preset_changed"]
+	assert not any(
+		isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+		and node.func.attr == "CallLater"
+		for node in ast.walk(preset)
+	), "selecting a preset must keep focus on the preset selector"
+
+
 def test_account_connection_transitions_refresh_online_action_projection() -> None:
 	tree = ast.parse((UI / "workspace_dialog.py").read_text(encoding="utf-8"))
 	dialog = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "ChessDialog")

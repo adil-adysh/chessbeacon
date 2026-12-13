@@ -71,3 +71,10 @@ against NAME." once. The first refresh establishes a baseline, the currently
 open game is skipped, and the event obeys the Correspondence turn switch and the
 normal suppression rules. It depends on the periodic ongoing-game refresh, not
 a separate poller.
+
+A game that appears for the first time already on the user's turn is a
+discovery, not a turn change: it is added to the baseline without speech, just
+like the first refresh. Only a game already confirmed as the opponent's turn in
+the previous snapshot can produce the announcement. Clearing the ongoing list
+when the account changes establishes a fresh baseline for the new account, so
+that account's existing turns are not announced as newly due.

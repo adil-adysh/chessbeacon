@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from ..application.online_activity import (
 	AccountActivityState,
 	GameLifecycle,
+	GameOrigin,
 	InteractionMode,
 	MatchmakingState,
 	OnlineActivitySnapshot,
@@ -17,6 +18,7 @@ from ..lichess.models import MoveSubmissionState, OnlineSessionState
 __all__ = [
 	"AccountActivityState",
 	"GameLifecycle",
+	"GameOrigin",
 	"MatchmakingState",
 	"OnlineActivityView",
 	"OnlineSurface",
@@ -57,6 +59,12 @@ class OnlineActivityView:
 	retry_sync_enabled: bool
 	fallback_focus: str
 	activity_visible: bool
+	game_origin: GameOrigin = GameOrigin.UNKNOWN
+	review_visible: bool = False
+	rematch_visible: bool = False
+	find_another_visible: bool = False
+	follow_opponent_visible: bool = False
+	open_game_page_visible: bool = False
 
 	@property
 	def game_present(self) -> bool:
@@ -153,6 +161,7 @@ def project_online_activity(state: OnlineActivitySnapshot) -> OnlineActivityView
 				else "refresh_games"
 			),
 			activity_visible=activity_visible,
+			game_origin=state.game_origin,
 		)
 	if state.game is GameLifecycle.CONNECTING and state.game_connection is OnlineSessionState.ERROR:
 		status = "The game connection failed before a position arrived. Retry the game connection."
@@ -181,8 +190,15 @@ def project_online_activity(state: OnlineActivitySnapshot) -> OnlineActivityView
 					updates.append("You offered a draw. Waiting for your opponent.")
 				else:
 					updates.append("Your opponent offered a draw. Accept or decline the offer.")
+			if state.opponent_gone:
+				updates.append(
+					"You can now claim victory or a draw."
+					if state.claim_eligible
+					else "Your opponent disconnected. Claim actions become available when the countdown ends."
+				)
 			if updates:
 				status = " ".join(updates)
+	result_actions = activity_visible and state.game is GameLifecycle.COMPLETED
 	return OnlineActivityView(
 		phase=phase, title="Game Finished" if state.game is GameLifecycle.COMPLETED else "Play Online",
 		status=status,
@@ -205,7 +221,7 @@ def project_online_activity(state: OnlineActivitySnapshot) -> OnlineActivityView
 		board_move_enabled=move_enabled,
 		command_input_visible=board,
 		history_navigation_visible=board,
-		result_actions_visible=activity_visible and state.game is GameLifecycle.COMPLETED,
+		result_actions_visible=result_actions,
 		save_pgn_visible=(
 			activity_visible and state.game is GameLifecycle.COMPLETED
 			and state.can_export_completed_game
@@ -225,4 +241,10 @@ def project_online_activity(state: OnlineActivitySnapshot) -> OnlineActivityView
 		),
 		fallback_focus="board" if board else "online_status",
 		activity_visible=activity_visible,
+		game_origin=state.game_origin,
+		review_visible=result_actions and state.review_available,
+		rematch_visible=result_actions and state.rematch_available,
+		find_another_visible=result_actions and state.find_another_available,
+		follow_opponent_visible=result_actions and state.follow_opponent_available,
+		open_game_page_visible=result_actions and state.open_game_page_available,
 	)

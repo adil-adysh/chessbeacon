@@ -624,6 +624,7 @@ class OnlineGameSession:
 		opponent_label = opponent_data.get("name") or opponent_data.get("id")
 		if not opponent_label and isinstance(opponent_data.get("aiLevel"), int):
 			opponent_label = f"Stockfish level {opponent_data['aiLevel']}"
+		opponent_id = opponent_data.get("id")
 		base_snapshot = OnlineGameSnapshot(
 			game_id=game_id,
 			player_color=player_color,
@@ -638,6 +639,8 @@ class OnlineGameSession:
 			draw_offered_by=None,
 			revision=previous_revision,
 			initial_fen=initial_fen_value,
+			opponent_id=opponent_id if isinstance(opponent_id, str) else None,
+			opponent_is_ai=isinstance(opponent_data.get("aiLevel"), int),
 		)
 		updated = self._build_state(
 			state,
@@ -729,6 +732,11 @@ class OnlineGameSession:
 			clock_values[1] / 1000.0 if clock_is_valid else None,
 			increment_seconds,
 			takeback_offer,
+			# gameState does not repeat opponentGone; the separate event owns it.
+			opponent_gone=snapshot.opponent_gone,
+			opponent_gone_claim_seconds=snapshot.opponent_gone_claim_seconds,
+			opponent_id=snapshot.opponent_id,
+			opponent_is_ai=snapshot.opponent_is_ai,
 		)
 		return board, new_snapshot, clock_values if clock_is_valid else None
 

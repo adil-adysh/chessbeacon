@@ -10,6 +10,12 @@ The Play Online challenge section shows incoming and outgoing challenges in one
 list with filters for opponent, rating range, format and rated status. Each row
 carries the opponent, rating, variant, time control, rated status and status.
 
+The filters are never hidden by their own result count. Filtering down to no
+matches keeps every filter control available, leaves the list empty, and the
+status line reports how many challenges exist and that clearing the filters
+shows all of them. A blind player therefore always has a keyboard path back to
+the full list.
+
 - **Accept** is available for an incoming challenge that is still `created`.
 - **Decline** is available for an incoming challenge; a documented reason can
   be chosen.
@@ -88,7 +94,10 @@ path; no second game session is created.
 
 ## Limitations
 
-- Lichess has no documented rematch operation; use the finished game page.
+- Lichess has no documented rematch operation. After a completed game,
+  **Challenge opponent again** returns to Play Online with the opponent's
+  username prefilled in the direct-challenge editor; **Open on Lichess** opens
+  the official game page.
 - Open challenge management and cancellation follow the website's rules.
 - Only standard chess is supported for live play.
 - Private messages and the notification inbox are not available through the

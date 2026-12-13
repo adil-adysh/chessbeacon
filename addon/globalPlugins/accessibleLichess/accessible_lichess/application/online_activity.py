@@ -11,6 +11,7 @@ from .interaction_mode import InteractionMode
 __all__ = [
 	"AccountActivityState",
 	"GameLifecycle",
+	"GameOrigin",
 	"MatchmakingState",
 	"OnlineActivitySnapshot",
 	"OnlineSurface",
@@ -32,6 +33,16 @@ class GameLifecycle(str, Enum):
 	ACTIVE = "active"
 	FINALIZING = "finalizing"
 	COMPLETED = "completed"
+
+
+class GameOrigin(str, Enum):
+	"""How the open game was created, for contextual post-game actions."""
+
+	UNKNOWN = "unknown"
+	MATCHMAKING = "matchmaking"
+	CHALLENGE = "challenge"
+	COMPUTER = "computer"
+	RESUMED = "resumed"
 
 
 class MatchmakingState(str, Enum):
@@ -78,6 +89,14 @@ class OnlineActivitySnapshot:
 	policy_allows_analysis: bool = False
 	final_sync_pending: bool = False
 	completed_export_pending: bool = False
+	game_origin: GameOrigin = GameOrigin.UNKNOWN
+	review_available: bool = False
+	rematch_available: bool = False
+	find_another_available: bool = False
+	follow_opponent_available: bool = False
+	open_game_page_available: bool = False
+	opponent_gone: bool = False
+	claim_eligible: bool = False
 
 	def __post_init__(self) -> None:
 		if self.account is AccountActivityState.READY and not self.authenticated:
@@ -102,6 +121,14 @@ class OnlineActivitySnapshot:
 			raise ValueError("Online player color and turn must be white or black")
 		if self.draw_offer_by not in {None, "white", "black"}:
 			raise ValueError("Draw offer identity must be white or black")
+		if any((
+			self.review_available,
+			self.rematch_available,
+			self.find_another_available,
+			self.follow_opponent_available,
+			self.open_game_page_available,
+		)) and self.game is not GameLifecycle.COMPLETED:
+			raise ValueError("Post-game actions require a completed game")
 
 	@property
 	def player_to_move(self) -> bool:

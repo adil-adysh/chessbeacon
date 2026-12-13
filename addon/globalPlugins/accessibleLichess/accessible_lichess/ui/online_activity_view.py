@@ -21,12 +21,16 @@ class OnlineActivityView:
 		*,
 		has_games: bool,
 		has_challenges: bool,
+		challenge_filter_active: bool = False,
 	) -> None:
 		workspace = self._workspace
 		if not hasattr(workspace, "_online_games_box"):
 			return
 		lobby_visible = activity.lobby_visible
 		challenge_visible = activity.challenge_panel_visible
+		challenge_filters_available = challenge_visible and (
+			has_challenges or challenge_filter_active
+		)
 		visibility_controls = (
 			workspace._online_account_box, workspace._online_games_box, workspace._challenge_box,
 			workspace.refresh_lichess_button, workspace.online_lists_status, workspace.ongoing_games,
@@ -36,7 +40,9 @@ class OnlineActivityView:
 			workspace.seek_button, workspace.cancel_seek_configuration_button,
 			workspace.cancel_seek_button, workspace.seek_status,
 			workspace.review_finished_game_button, workspace.save_finished_game_button,
-			workspace.play_another_game_button, workspace.open_game_page_button, workspace.follow_opponent_button, workspace.play_again_button,
+			workspace.play_another_game_button, workspace.open_game_page_button,
+			workspace.follow_opponent_button, workspace.play_again_button,
+			workspace.challenge_again_button,
 			workspace.retry_final_sync_button,
 			*workspace._seek_configuration_controls, *workspace._challenge_form_controls,
 			*workspace._challenge_filter_controls, workspace.accept_challenge_button,
@@ -75,6 +81,9 @@ class OnlineActivityView:
 			workspace.ongoing_games_label, lobby_visible and has_games, workspace.refresh_lichess_button,
 		)
 		workspace._set_control_visibility(
+			workspace.ongoing_filter, lobby_visible and has_games, workspace.refresh_lichess_button,
+		)
+		workspace._set_control_visibility(
 			workspace.resume_game_button,
 			lobby_visible and has_games and workspace.ongoing_games.GetSelection() != wx.NOT_FOUND,
 			workspace.refresh_lichess_button,
@@ -85,7 +94,7 @@ class OnlineActivityView:
 		)
 		for control in workspace._challenge_filter_controls:
 			workspace._set_control_visibility(
-				control, challenge_visible and has_challenges, workspace.create_challenge_button,
+				control, challenge_filters_available, workspace.create_challenge_button,
 			)
 
 		if lobby_visible:
@@ -103,7 +112,7 @@ class OnlineActivityView:
 			else "Review the completed Lichess game; engine analysis is unavailable"
 		)
 		workspace._set_control_visibility(
-			workspace.review_finished_game_button, activity.result_actions_visible, result_fallback,
+			workspace.review_finished_game_button, activity.review_visible, result_fallback,
 		)
 		workspace._set_control_visibility(
 			workspace.save_finished_game_button, activity.save_pgn_visible, result_fallback,
@@ -118,13 +127,24 @@ class OnlineActivityView:
 			workspace.play_another_game_button, activity.result_actions_visible, result_fallback,
 		)
 		workspace._set_control_visibility(
-			workspace.open_game_page_button, activity.result_actions_visible, result_fallback,
+			workspace.open_game_page_button, activity.open_game_page_visible, result_fallback,
 		)
 		workspace._set_control_visibility(
-			workspace.follow_opponent_button, activity.result_actions_visible, result_fallback,
+			workspace.follow_opponent_button, activity.follow_opponent_visible, result_fallback,
+		)
+		workspace.play_again_button.SetLabel("Find another opponent with these settings")
+		workspace.play_again_button.SetName(
+			"Start another public game search with the settings this game was matched with"
 		)
 		workspace._set_control_visibility(
-			workspace.play_again_button, activity.result_actions_visible, result_fallback,
+			workspace.play_again_button, activity.find_another_visible, result_fallback,
+		)
+		workspace.challenge_again_button.SetLabel("Challenge opponent again")
+		workspace.challenge_again_button.SetName(
+			"Open the direct challenge form for the opponent from the completed game"
+		)
+		workspace._set_control_visibility(
+			workspace.challenge_again_button, activity.rematch_visible, result_fallback,
 		)
 		workspace._set_control_visibility(
 			workspace.retry_final_sync_button, activity.retry_sync_visible, result_fallback,

@@ -112,20 +112,37 @@ user terms and keeps the previous state usable.
 
 - Lobby offers cannot be browsed or accepted natively.
 - A correspondence seek cannot be cancelled from ChessBeacon.
-- Rematch is not in the Board API; the finished game page remains a browser
-  action.
+- Rematch is not in the Board API. **Challenge opponent again** opens a
+  prefilled direct-challenge form; no rematch request is sent automatically.
 - Only standard chess is supported for live games.
 
 ### Ongoing-game filters
 
 The **Ongoing games** list has a filter for **All**, **My turn**, **Correspondence**, and
 **Correspondence, my turn**. Filtering is local, preserves the selected game when it
-is still visible, and announces the resulting count. Correspondence rows show days
-per move instead of a ticking clock.
+is still visible, and announces the resulting count. A filter that matches no
+games stays visible and announces the authoritative total, so the list cannot
+look mysteriously empty. The filter itself is restored with the lobby after a
+game, and game lookup for opening by ID uses the full ongoing collection rather
+than the filtered list. Correspondence rows show days per move instead of a
+ticking clock.
 
 ### Finished-game actions
 
-The completed state offers **Review & Analyze**, **Save PGN**, **Open on Lichess**
-(rematch lives on the website), **Follow opponent**, **Play again with same
-settings**, and **Return to Play Online**. **Play again** restores the last
-validated seek configuration before starting a new search.
+The completed state offers only the actions that make sense for that game:
+
+- **Review & Analyze** needs confirmed moves.
+- **Save PGN** needs exportable game data.
+- **Open on Lichess** needs a valid game identity.
+- **Follow opponent** needs a human opponent who is not already followed.
+- **Find another opponent with these settings** appears only when this game was
+  created by the stored public seek; it reuses that game's validated settings,
+  not a cancelled earlier search.
+- **Challenge opponent again** returns to Play Online with the opponent's
+  username prefilled in the direct-challenge editor.
+- **Return to Play Online** is always available.
+
+Claim victory/draw buttons appear only after the documented opponent-gone
+countdown; the activity announces the disconnect and when claiming becomes
+available, and removes the actions immediately if the opponent reconnects.
+Takeback actions require an active playable session and no pending operation.

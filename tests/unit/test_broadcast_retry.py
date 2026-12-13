@@ -3690,7 +3690,7 @@ def test_platform_matchmaking_game_start_automatically_opens_the_confirmed_game(
 		_ongoing_games=(),
 		_cancel_public_seek=lambda **kwargs: canceled.append(kwargs),
 		_render_ongoing_games=lambda games: None,
-		_start_online_game=lambda game_id, *, announce=None: opened.append((game_id, announce)),
+		_start_online_game=lambda game_id, **kwargs: opened.append((game_id, kwargs.get("announce"))),
 		_refresh_lichess_lists=lambda **kwargs: refreshed.append(kwargs),
 		_stop_seek_match_timer=lambda: module.ChessDialog._stop_seek_match_timer(dlg),
 		_expire_seek_match_window=lambda *args: module.ChessDialog._expire_seek_match_window(dlg, *args),
@@ -3910,6 +3910,104 @@ def test_ongoing_filter_rerenders_previously_hidden_games_and_announces_the_coun
 		"the filter must re-render from the full list, not the already-filtered one"
 	)
 	assert announcements == ["Showing 1 of 3 ongoing games. Correspondence, my turn."]
+
+
+def test_ongoing_filter_with_no_matches_reports_the_authoritative_total(monkeypatch):
+	_ensure_fake_wx_and_nvda()
+	monkeypatch.setitem(sys.modules, "config", SimpleNamespace(conf={}))
+	from accessible_lichess.ui import workspace_dialog as module
+
+	their_turn = module.OngoingGame("b", "white", False, False, "standard", "B", "")
+	announcements = []
+	dlg = SimpleNamespace(
+		_all_ongoing_games=(their_turn,),
+		_ongoing_games=[their_turn],
+		ongoing_filter=SimpleNamespace(GetSelection=lambda: 1, GetStringSelection=lambda: "My turn"),
+		_render_ongoing_games=lambda _games: None,
+		_announce=lambda text, **_kwargs: announcements.append(text),
+	)
+	dlg._filtered_ongoing_games = lambda games: module.ChessDialog._filtered_ongoing_games(dlg, games)
+
+	module.ChessDialog._on_ongoing_filter_changed(dlg, None)
+
+	assert announcements == ["No games match My turn. 1 ongoing games in total."]
+
+
+def test_a_game_hidden_by_a_filter_can_still_be_opened(monkeypatch):
+	_ensure_fake_wx_and_nvda()
+	monkeypatch.setitem(sys.modules, "config", SimpleNamespace(conf={}))
+	from accessible_lichess.ui import workspace_dialog as module
+
+	hidden = module.OngoingGame("hidden", "white", False, False, "standard", "Opponent", "")
+	started, announcements = [], []
+	dlg = SimpleNamespace(
+		_all_ongoing_games=(hidden,),
+		_ongoing_games=[],
+		_online_account=SimpleNamespace(id="account"),
+		_logout_pending=False,
+		_current_game_id=None,
+		_platform=None,
+		_announce=lambda text, **_kwargs: announcements.append(text),
+		_start_online_game=lambda game_id, **kwargs: started.append((game_id, kwargs)),
+	)
+	module.ChessDialog.continue_online_game(dlg, "hidden")
+
+	assert started and started[0][0] == "hidden"
+	assert started[0][1]["origin"] is module.GameOrigin.RESUMED
+	assert announcements == []
+
+
+def test_play_again_refuses_settings_not_owned_by_the_completed_game(monkeypatch):
+	_ensure_fake_wx_and_nvda()
+	monkeypatch.setitem(sys.modules, "config", SimpleNamespace(conf={}))
+	from accessible_lichess.ui import workspace_dialog as module
+
+	announcements = []
+	dlg = SimpleNamespace(
+		_game_seek_config=None,
+		_game_seek_game_id=None,
+		_completed_opponent_snapshot=lambda: SimpleNamespace(game_id="game-2"),
+		_announce=lambda text, **_kwargs: announcements.append(text),
+		_return_to_online_lobby_after_game=lambda **_kwargs: pytest.fail("must not leave the game"),
+	)
+	module.ChessDialog._play_again_same_settings(dlg)
+
+	assert announcements and "not created by a public search" in announcements[0]
+
+
+def test_opponent_gone_countdown_controls_the_claim_announcements(monkeypatch):
+	_ensure_fake_wx_and_nvda()
+	monkeypatch.setitem(sys.modules, "config", SimpleNamespace(conf={}))
+	from accessible_lichess.ui import workspace_dialog as module
+
+	snapshot = module.OnlineGameSnapshot(
+		game_id="game-1", player_color="white", opponent="Opponent", variant="standard",
+		rated=False, moves=("e2e4",), fen="", turn="black", status="started", winner=None,
+		draw_offered_by=None, opponent_gone=True, opponent_gone_claim_seconds=45,
+	)
+	announcements = []
+	dlg = SimpleNamespace(
+		_last_opponent_gone=False,
+		_claim_game_id=None,
+		_claim_deadline=None,
+		_claim_ready_announced=False,
+		_notification_allowed=lambda _kind: True,
+		_announce=lambda text, **_kwargs: announcements.append(text),
+		_refresh_claim_surfaces=lambda: None,
+	)
+	module.ChessDialog._sync_opponent_gone(dlg, snapshot)
+	assert announcements == ["Your opponent disconnected. You can claim victory in 45 seconds."]
+	assert not module.ChessDialog._claim_is_eligible(dlg, snapshot)
+
+	dlg._claim_deadline = module.monotonic() - 1
+	module.ChessDialog._sync_opponent_gone(dlg, snapshot)
+	assert announcements[-1] == "You can now claim victory or a draw."
+	assert module.ChessDialog._claim_is_eligible(dlg, snapshot)
+
+	reconnected = replace(snapshot, opponent_gone=False, opponent_gone_claim_seconds=None)
+	module.ChessDialog._sync_opponent_gone(dlg, reconnected)
+	assert announcements[-1] == "Your opponent reconnected."
+	assert not module.ChessDialog._claim_is_eligible(dlg, reconnected)
 
 
 def test_challenge_that_disappears_never_reaches_accept_endpoint(monkeypatch):

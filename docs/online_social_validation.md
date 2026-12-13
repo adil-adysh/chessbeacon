@@ -9,7 +9,7 @@ with the installed add-on.
 
 | Check | Result |
 |---|---|
-| `python -m pytest -q` | 2562 passed, 7 skipped |
+| `python -m pytest -q` | 2576 passed, 7 skipped |
 | `python -m ruff check ...` | passed for every changed module and test |
 | `python scripts/check_architecture.py --base-ref 57f0d2f` | boundaries passed |
 | `scons -c` + `scons` | built `accessibleLichess-0.1.0.nvda-addon` |
@@ -80,8 +80,54 @@ suppression, and the Friends projection and wording.
 - Dynamically shown authorize, search-result and profile-action controls were
   stacked at the panel origin because layout ran on the dialog instead of the
   panel; the panel is now laid out when sections appear.
-- The lobby-fallback focus move raced the choice event; it now runs after the
-  event settles.
+- The lobby-fallback focus move raced the choice event and stole focus from the
+  preset selector. The delayed focus change was removed; choosing a
+  browser-only preset now only fills the clock and announces the lobby
+  fallback.
+
+## Post-audit behaviour fixes
+
+A follow-up audit found lifecycle and eligibility defects that unit tests of
+single methods had not covered. Each was fixed at the shared projection or
+transition boundary and covered by a regression test.
+
+| Defect | Fix and evidence |
+|---|---|
+| Play again reused an unrelated cancelled seek | The seek configuration is now owned by the confirmed game (`_game_seek_config` / `_game_seek_game_id`), cleared on account change and lobby return. `_play_again_same_settings` refuses without that association. |
+| Ongoing filter disappeared after playing | The renderer explicitly shows `ongoing_filter` whenever the lobby has games; a transition test hides and restores it. |
+| Challenge filters vanished at zero matches | Filter visibility now depends on the repository total or an active filter, not the filtered row count; the status line reports the total and clearing path. |
+| Filtering changed game opening | `continue_online_game` searches `_all_ongoing_games`; a game hidden by the My turn filter still opens. |
+| Correspondence discovery false positives | `correspondence_turns_started` treats an unknown game as a discovery, and account changes reset the baseline. |
+| Quick pairing stole focus | The delayed `wx.CallLater` focus move was deleted. |
+| Claim victory before the countdown | `project_online_game_controls` exposes claims only when eligible; the dialog tracks `claimWinInSeconds`, announces disconnect/readiness/reconnect, and hides claims on reconnect. `gameState` no longer clears the opponent-gone fact. |
+| Takeback offered while reconnecting | Takeback request/accept/decline now share the active-session, offer and busy projection; accept/decline are disabled during a pending operation. |
+| Focus restoration bypassed Resume eligibility | `focus()` recomputes openability before restoring a remembered control and focuses the game list; Resume enables only from `project_ongoing_game_openability()`. |
+| Follow opponent shown without relationship data | Follow requires a human opponent, loaded following data, and an opponent not already followed; the opponent account id is used for the mutation. |
+| Matchmaking settings survived account changes | Seek configuration, claim state and the correspondence baseline reset on account change. |
+| Post-game actions were not contextual | New projection fields drive Review, Save PGN, Follow, Find another opponent, Challenge opponent again and Open on Lichess independently. |
+| Hidden correspondence field stayed in the tab order | The bulk seek-configuration visibility pass re-showed "Days per move" in real-time mode. `_update_seek_controls` now re-applies the clock/days choice after the bulk pass; live Shift+Tab from Seek minutes moved to the game-type choice instead of the hidden field. |
+
+Automated coverage includes lobby → game → lobby, filter-at-zero, hidden-game
+opening, preset focus, cancelled-seek ownership, claim countdown and reconnect,
+takeback eligibility, contextual post-game controls, and correspondence
+discovery/account-switch baselines.
+
+A post-fix NVDA pass with the rebuilt add-on on 2026-12-13 confirmed:
+
+- Play Online opened from the main menu without an add-on error.
+- **Find Public Game…** opened the configuration and focused **Seek minutes**.
+- Shift+Tab from **Seek minutes** reached **Real-time or correspondence game**;
+  the hidden **Days per move** field is no longer in the tab order.
+- Selecting **Bullet. One minute.** announced "Bullet. One minute. This clock
+  needs the Lichess lobby. Use Open Lichess lobby, or choose a rapid or
+  classical preset." and focus stayed on **Quick pairing preset** with no
+  delayed focus change.
+- Repeated native-log searches for `accessibleLichess` at ERROR/CRITICAL or
+  WARNING returned zero records for the session. The only error in the window
+  was an unrelated NVDA add-on-store `KeyError: 'virusTotal'`.
+
+Live re-validation of the changed buttons is still limited by the absence of
+in-progress and completed games on the test account; see the limitations below.
 
 ## Not validated live
 
@@ -92,8 +138,9 @@ These require explicit authorization for account mutations or a second account:
 - Sending, accepting, declining or cancelling a real challenge.
 - Starting a rated or casual seek, a correspondence seek, or a Lichess computer
   game; the request forms and adapters are tested, but no game was created.
-- Rematch, which is intentionally a browser action because no documented Board
-  API operation exists.
+- Rematch: the Board API has no rematch operation, so **Challenge opponent
+  again** only opens a prefilled direct challenge form; no rematch request is
+  sent. Sending that challenge remains an account mutation.
 - Performance under NVDA for cached lists was not instrumented; local list
   projection is pure Python and the network work stays off the UI thread.
 

@@ -98,6 +98,33 @@ rated, colour, rating range), **Open Lichess lobby**, the challenge section
 (filters, incoming/outgoing list, accept/decline/cancel, challenge editor with
 open link and Lichess computer actions), and the game/board sections.
 
+Presentation is derived from the projected activity state on every render:
+
+- The ongoing-game filter is restored whenever the lobby is shown, even after a
+  game hid it. A filter that matches no games keeps the filter control and
+  announces the total, so the list cannot silently appear empty.
+- Challenge filters stay available at zero matches and the status line reports
+  the total and how to clear the filters.
+- Opening a game by ID searches the authoritative ongoing collection, not the
+  filtered presentation list, so a filter cannot make an existing game
+  unreachable.
+- Resume availability always comes from `project_ongoing_game_openability()`;
+  returning to Play Online focuses the game list and lets Enter resume an
+  eligible game instead of enabling the button from focus code.
+- Selecting a browser-only quick-pairing preset no longer moves focus after a
+  delay; focus stays on the preset selector.
+- Takeback and claim controls share `project_online_game_controls()`. Takeback
+  actions require an active playable session, a clear offer, and no pending
+  operation. Claim actions appear only after the documented
+  `claimWinInSeconds` countdown, are announced at disconnect and readiness, and
+  disappear immediately on reconnect.
+- Completed-game actions are contextual. Review requires confirmed moves; Save
+  PGN requires exportable data; Follow requires a human opponent who is not
+  already followed; **Find another opponent with these settings** appears only
+  when this game was matched by the stored public seek; **Challenge opponent
+  again** opens a prefilled challenge form; **Open on Lichess** requires a game
+  URL; and **Return to Play Online** is always available.
+
 ## 8. Friends and Following navigation
 
 Followed-player list with presence filter and local name filter; actions
@@ -139,13 +166,14 @@ exception text is not read during routine use.
 | Challenge followed player | Native | Prefilled editor |
 | Ongoing games | Native | Move number, time, correspondence deadline, My turn/Correspondence filters |
 | Resume games | Native | Existing session/board |
-| Rematch | Browser | No documented Board API operation |
+| Rematch | Browser | No documented Board API operation; **Challenge opponent again** opens a prefilled direct challenge |
 | Game history / analysis | Native | My Games and Review & Analyze |
 | Chat | Not implemented | Deliberately omitted; privacy and configuration |
 
 ## 11. Validation
 
-- `python -m pytest -q`: 2559 passed, 7 skipped (including 4 scenario tests and 3 correspondence-turn tests).
+- `python -m pytest -q`: 2576 passed, 7 skipped (including the post-audit lobby,
+  filter, post-game, claim-countdown and seek-visibility regressions).
 - Ruff, architecture boundaries, clean SCons build and package validation pass.
 - Live NVDA: social scope re-authorization, following/presence, Watch game,
   search/profile, preset and correspondence controls, challenge editor actions,

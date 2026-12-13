@@ -7,19 +7,30 @@ from globalPlugins.accessibleLichess.accessible_lichess.presentation.online_cont
 )
 
 
-def _snapshot(status: str = "started", *, offered_by: str | None = None) -> OnlineGameSnapshot:
+def _snapshot(
+	status: str = "started",
+	*,
+	offered_by: str | None = None,
+	takeback_by: str | None = None,
+	moves: tuple[str, ...] = (),
+	gone: bool = False,
+	claim_seconds: int | None = None,
+) -> OnlineGameSnapshot:
 	return OnlineGameSnapshot(
 		game_id="game-1",
 		player_color="white",
 		opponent="opponent",
 		variant="standard",
 		rated=False,
-		moves=(),
+		moves=moves,
 		fen="rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
 		turn="white",
 		status=status,
 		winner=None,
 		draw_offered_by=offered_by,
+		takeback_offered_by=takeback_by,
+		opponent_gone=gone,
+		opponent_gone_claim_seconds=claim_seconds,
 	)
 
 
@@ -94,6 +105,83 @@ def test_busy_online_action_disables_controls_without_hiding_them() -> None:
 	assert controls.accept_draw_enabled is False
 	assert controls.resign_visible is True
 	assert controls.resign_enabled is False
+
+
+def test_takeback_controls_require_a_playable_game_and_a_clear_offer() -> None:
+	fresh = project_online_game_controls(
+		_snapshot(moves=("e2e4",)), connected=True, busy=False,
+	)
+	assert fresh.takeback_request_visible
+	assert fresh.takeback_request_enabled
+	assert not fresh.takeback_accept_visible
+	assert not fresh.takeback_decline_visible
+
+	no_moves = project_online_game_controls(_snapshot(), connected=True, busy=False)
+	assert not no_moves.takeback_request_visible
+
+	incoming = project_online_game_controls(
+		_snapshot(moves=("e2e4",), takeback_by="black"), connected=True, busy=False,
+	)
+	assert not incoming.takeback_request_visible
+	assert incoming.takeback_accept_visible
+	assert incoming.takeback_accept_enabled
+	assert incoming.takeback_decline_visible
+
+	busy = project_online_game_controls(
+		_snapshot(moves=("e2e4",), takeback_by="black"), connected=True, busy=True,
+	)
+	assert busy.takeback_accept_visible
+	assert not busy.takeback_accept_enabled
+	assert not busy.takeback_decline_enabled
+
+	reconnecting = project_online_game_controls(
+		_snapshot(moves=("e2e4",), takeback_by="black"),
+		connected=True,
+		busy=False,
+		actions_allowed=False,
+	)
+	assert not reconnecting.takeback_accept_visible
+	assert not reconnecting.takeback_decline_visible
+
+
+def test_claim_actions_wait_for_the_countdown_and_clear_on_reconnect() -> None:
+	waiting = project_online_game_controls(
+		_snapshot(gone=True, claim_seconds=45),
+		connected=True,
+		busy=False,
+		claim_eligible=False,
+	)
+	assert not waiting.claim_victory_visible
+	assert not waiting.claim_draw_visible
+
+	ready = project_online_game_controls(
+		_snapshot(gone=True, claim_seconds=45),
+		connected=True,
+		busy=False,
+		claim_eligible=True,
+	)
+	assert ready.claim_victory_visible
+	assert ready.claim_victory_enabled
+	assert ready.claim_draw_visible
+	assert ready.claim_draw_enabled
+
+	busy = project_online_game_controls(
+		_snapshot(gone=True, claim_seconds=45),
+		connected=True,
+		busy=True,
+		claim_eligible=True,
+	)
+	assert busy.claim_victory_visible
+	assert not busy.claim_victory_enabled
+
+	reconnected = project_online_game_controls(
+		_snapshot(gone=False),
+		connected=True,
+		busy=False,
+		claim_eligible=True,
+	)
+	assert not reconnected.claim_victory_visible
+	assert not reconnected.claim_draw_visible
 
 
 def test_challenge_actions_depend_on_selection_direction() -> None:

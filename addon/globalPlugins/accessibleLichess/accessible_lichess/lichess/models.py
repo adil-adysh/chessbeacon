@@ -57,6 +57,8 @@ class OnlineGameSnapshot:
 	takeback_offered_by: str | None = None
 	opponent_gone: bool = False
 	opponent_gone_claim_seconds: int | None = None
+	opponent_id: str | None = None
+	opponent_is_ai: bool = False
 
 
 def new_move_request_id() -> str:

@@ -44,6 +44,17 @@ class ChallengeFilter:
 			and self.rated in (None, challenge.rated)
 		)
 
+	@property
+	def is_empty(self) -> bool:
+		"""Whether the filter can be cleared to reveal more challenges."""
+		return (
+			not self.opponent.strip()
+			and self.minimum_rating is None
+			and self.maximum_rating is None
+			and self.game_format is None
+			and self.rated is None
+		)
+
 
 def format_challenge_row(challenge: ChallengeSummary, direction: str) -> str:
 	parts = [f"{direction}: {challenge.opponent}"]
@@ -79,6 +90,16 @@ class OnlineGameControls:
 	decline_draw_enabled: bool
 	resign_visible: bool
 	resign_enabled: bool
+	takeback_request_visible: bool = False
+	takeback_request_enabled: bool = False
+	takeback_accept_visible: bool = False
+	takeback_accept_enabled: bool = False
+	takeback_decline_visible: bool = False
+	takeback_decline_enabled: bool = False
+	claim_victory_visible: bool = False
+	claim_victory_enabled: bool = False
+	claim_draw_visible: bool = False
+	claim_draw_enabled: bool = False
 
 
 def project_online_game_controls(
@@ -87,8 +108,14 @@ def project_online_game_controls(
 	connected: bool,
 	busy: bool,
 	actions_allowed: bool = True,
+	claim_eligible: bool = False,
 ) -> OnlineGameControls:
-	"""Derive draw and resignation affordances from the authoritative game snapshot."""
+	"""Derive in-game affordances from the authoritative game snapshot.
+
+	``claim_eligible`` says the opponent-gone countdown has elapsed; the caller
+	owns the timer, but this projection owns the resulting visibility so every
+	button, command and announcement agrees.
+	"""
 	active = (
 		connected
 		and actions_allowed
@@ -106,11 +133,16 @@ def project_online_game_controls(
 			resign_visible=False,
 			resign_enabled=False,
 		)
+	assert snapshot is not None
 	incoming_offer = (
 		snapshot.draw_offered_by is not None
 		and snapshot.draw_offered_by != snapshot.player_color
 	)
 	offer_available = snapshot.draw_offered_by is None and not busy
+	opponent_color = "black" if snapshot.player_color == "white" else "white"
+	opponent_takeback = snapshot.takeback_offered_by == opponent_color
+	takeback_request = bool(snapshot.moves) and snapshot.takeback_offered_by is None
+	claim_available = snapshot.opponent_gone and claim_eligible
 	return OnlineGameControls(
 		offer_draw_visible=snapshot.draw_offered_by is None,
 		offer_draw_enabled=offer_available,
@@ -120,6 +152,16 @@ def project_online_game_controls(
 		decline_draw_enabled=incoming_offer and not busy,
 		resign_visible=True,
 		resign_enabled=not busy,
+		takeback_request_visible=takeback_request,
+		takeback_request_enabled=takeback_request and not busy,
+		takeback_accept_visible=opponent_takeback,
+		takeback_accept_enabled=opponent_takeback and not busy,
+		takeback_decline_visible=opponent_takeback,
+		takeback_decline_enabled=opponent_takeback and not busy,
+		claim_victory_visible=claim_available,
+		claim_victory_enabled=claim_available and not busy,
+		claim_draw_visible=claim_available,
+		claim_draw_enabled=claim_available and not busy,
 	)
 
 
