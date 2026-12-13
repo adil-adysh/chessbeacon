@@ -9,7 +9,7 @@ with the installed add-on.
 
 | Check | Result |
 |---|---|
-| `python -m pytest -q` | 2577 passed, 7 skipped |
+| `python -m pytest -q` | 2579 passed, 7 skipped |
 | `python -m ruff check ...` | passed for every changed module and test |
 | `python scripts/check_architecture.py --base-ref 57f0d2f` | boundaries passed |
 | `scons -c` + `scons` | built `accessibleLichess-0.1.0.nvda-addon` |

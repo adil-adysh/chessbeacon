@@ -4010,6 +4010,68 @@ def test_opponent_gone_countdown_controls_the_claim_announcements(monkeypatch):
 	assert not module.ChessDialog._claim_is_eligible(dlg, reconnected)
 
 
+def test_focus_restoration_never_decides_resume_eligibility(monkeypatch):
+	_ensure_fake_wx_and_nvda()
+	monkeypatch.setitem(sys.modules, "config", SimpleNamespace(conf={}))
+	from accessible_lichess.ui import workspace_dialog as module
+
+	game = module.OngoingGame("game-1", "white", True, False, "standard", "Opponent", "")
+	selection = [-1]
+	recorded = []
+	focused = []
+	monkeypatch.setattr(module, "focus_if_available", lambda control: focused.append(control))
+	dlg = SimpleNamespace(
+		_activity=module.Activity.ONLINE,
+		account_username="account",
+		_current_game_id=None,
+		_ongoing_games=[game],
+		_all_ongoing_games=(game,),
+		_focus_policy=SimpleNamespace(target=lambda *_args: None),
+		_focus_target_is_valid=lambda _target: False,
+		ongoing_games=SimpleNamespace(
+			GetSelection=lambda: selection[0],
+			SetSelection=lambda index: selection.__setitem__(0, index),
+		),
+		resume_game_button=SimpleNamespace(
+			Enable=lambda value: recorded.append(("enable", value)),
+			SetFocus=lambda: recorded.append(("resume-focus",)),
+		),
+		_on_ongoing_game_selected=lambda _event: recorded.append(("policy",)),
+		_update_online_activity_surfaces=lambda: recorded.append(("render",)),
+	)
+
+	module.ChessDialog.focus(dlg)
+
+	assert selection[0] == 0
+	assert ("policy",) in recorded
+	assert ("render",) in recorded
+	assert focused == [dlg.ongoing_games], "focus belongs on the game list, not Resume game"
+	assert not any(entry[0] == "resume-focus" for entry in recorded)
+
+
+def test_follow_is_offered_only_for_an_unfollowed_human_opponent(monkeypatch):
+	_ensure_fake_wx_and_nvda()
+	monkeypatch.setitem(sys.modules, "config", SimpleNamespace(conf={}))
+	from accessible_lichess.ui import workspace_dialog as module
+
+	snapshot = SimpleNamespace(opponent="Opponent", opponent_id="opponent", opponent_is_ai=False)
+	followed = SimpleNamespace(
+		has_value=True,
+		players=(SimpleNamespace(id="opponent", username="Opponent"),),
+	)
+	unfollowed = SimpleNamespace(has_value=True, players=())
+	dlg = SimpleNamespace(
+		_platform=SimpleNamespace(social=SimpleNamespace(snapshot=lambda: followed)),
+	)
+	assert not module.ChessDialog._opponent_is_not_followed(dlg, snapshot)
+
+	dlg._platform = SimpleNamespace(social=SimpleNamespace(snapshot=lambda: unfollowed))
+	assert module.ChessDialog._opponent_is_not_followed(dlg, snapshot)
+
+	ai = SimpleNamespace(opponent="Stockfish level 3", opponent_id=None, opponent_is_ai=True)
+	assert not module.ChessDialog._opponent_is_not_followed(dlg, ai)
+
+
 def test_challenge_filter_clears_a_stale_selection_when_no_rows_match(monkeypatch):
 	_ensure_fake_wx_and_nvda()
 	monkeypatch.setitem(sys.modules, "config", SimpleNamespace(conf={}))
