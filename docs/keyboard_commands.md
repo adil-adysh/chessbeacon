@@ -277,3 +277,15 @@ existing spectator workspace and returns to the same selection when it closes.
 responses; Tab reaches the results and the Follow action. F5 refreshes the list
 and presence. When an older token lacks the social permissions, **Authorize
 Lichess access** requests consent again without signing out.
+
+### Play Online quick pairing and correspondence
+
+Open **Play online** and choose **Find Public Game…**. **Quick pairing** lists the
+Lichess presets; choosing one fills the clock and announces it. Rapid and
+classical presets run a native Board seek. Bullet and blitz presets explain that
+they need the Lichess lobby and move focus to **Open Lichess lobby**, which opens
+the official lobby in the browser. Set **Game type** to **Correspondence** to
+replace the clock with **Days per move** (1, 2, 3, 5, 7, 10 or 14); a
+correspondence seek stays active on Lichess until an opponent accepts and cannot
+be cancelled from ChessBeacon. The custom clock, rating range, color and
+rated/casual choice are validated before **Start search** sends anything.

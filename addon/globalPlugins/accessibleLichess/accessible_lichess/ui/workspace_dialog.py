@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import threading
+import webbrowser
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import datetime
@@ -39,6 +40,15 @@ from ..application.interaction_mode import (
 	historical_position_blocks_real_move,
 )
 from ..application.line_document import LineHistory, branch_line_history
+from ..application.matchmaking import (
+	PRESETS,
+	BoardSeekSupport,
+	MatchmakingConfig,
+	MatchmakingMode,
+	format_config_summary,
+	format_preset_announcement,
+	validate_config,
+)
 from ..application.online_activity import (
 	AccountActivityState,
 	GameLifecycle,
@@ -496,6 +506,7 @@ class ChessDialog(wx.Dialog):
 		self._seek_stream = None
 		self._seek_cancel: threading.Event | None = None
 		self._seek_configuration_open = False
+		self._correspondence_seek_pending = False
 		self._seek_rating_auto_range: tuple[int, int] | None = None
 		self._seek_rating_user_modified = False
 		self._updating_seek_rating_defaults = False
@@ -4158,13 +4169,42 @@ class ChessDialog(wx.Dialog):
 			elif label == "Resign…":
 				self.resign_online_button = button
 		games_section.Add(action_row, 0, wx.ALL, 5)
+		preset_row = wx.FlexGridSizer(rows=0, cols=2, vgap=4, hgap=8)
+		preset_label = wx.StaticText(games_box, label="Quick pairing")
+		self.seek_preset = wx.Choice(
+			games_box,
+			choices=tuple(
+				["Custom game"] + [format_preset_announcement(preset) for preset in PRESETS]
+			),
+		)
+		name_field(self.seek_preset, "Quick pairing preset", store=self._named_accessibles)
+		self.seek_preset.SetSelection(0)
+		self.seek_preset.Bind(wx.EVT_CHOICE, self._on_seek_preset_changed)
+		preset_row.Add(preset_label, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 3)
+		preset_row.Add(self.seek_preset, 0, wx.RIGHT, 5)
+		mode_label = wx.StaticText(games_box, label="Game type")
+		self.seek_mode = wx.Choice(games_box, choices=["Real-time", "Correspondence"])
+		name_field(self.seek_mode, "Real-time or correspondence game", store=self._named_accessibles)
+		self.seek_mode.SetSelection(0)
+		self.seek_mode.Bind(wx.EVT_CHOICE, self._on_seek_mode_changed)
+		preset_row.Add(mode_label, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 3)
+		preset_row.Add(self.seek_mode, 0, wx.RIGHT, 5)
+		days_label = wx.StaticText(games_box, label="Days per move")
+		self._seek_days_label = days_label
+		self.seek_days = wx.SpinCtrl(games_box, min=1, max=14, initial=3)
+		name_field(self.seek_days, "Correspondence days per move", store=self._named_accessibles)
+		preset_row.Add(days_label, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 3)
+		preset_row.Add(self.seek_days, 0, wx.RIGHT, 5)
+		games_section.Add(preset_row, 0, wx.ALL | wx.EXPAND, 5)
 		seek_row = wx.FlexGridSizer(rows=0, cols=2, vgap=4, hgap=8)
 		seek_minutes_label = wx.StaticText(games_box, label="Seek minutes")
+		self._seek_minutes_label = seek_minutes_label
 		self.seek_minutes = wx.SpinCtrl(games_box, min=1, max=180, initial=10)
 		name_field(self.seek_minutes, "Public seek clock minutes", store=self._named_accessibles)
 		self.seek_minutes.Bind(wx.EVT_SPINCTRL, self._on_seek_clock_changed)
 		self.seek_minutes.Bind(wx.EVT_TEXT, self._on_seek_clock_changed)
 		seek_increment_label = wx.StaticText(games_box, label="Increment")
+		self._seek_increment_label = seek_increment_label
 		self.seek_increment = wx.SpinCtrl(games_box, min=0, max=180, initial=0)
 		name_field(self.seek_increment, "Public seek clock increment seconds", store=self._named_accessibles)
 		self.seek_increment.Bind(wx.EVT_SPINCTRL, self._on_seek_clock_changed)
@@ -4190,6 +4230,9 @@ class ChessDialog(wx.Dialog):
 		self.seek_rating_max.Bind(wx.EVT_SPINCTRL, self._on_seek_rating_range_changed)
 		self.seek_rating_max.Bind(wx.EVT_TEXT, self._on_seek_rating_range_changed)
 		self._seek_configuration_controls = []
+		self._seek_configuration_controls.extend((
+			preset_label, self.seek_preset, mode_label, self.seek_mode, days_label, self.seek_days,
+		))
 		for label_control, control in ((seek_minutes_label, self.seek_minutes), (seek_increment_label, self.seek_increment),
 			(seek_color_label, self.seek_color), (seek_min_rating_label, self.seek_rating_min),
 			(seek_max_rating_label, self.seek_rating_max)):
@@ -4217,7 +4260,14 @@ class ChessDialog(wx.Dialog):
 		self.cancel_seek_button = wx.Button(games_box, label="Cancel search")
 		self.cancel_seek_button.SetName("Cancel pending public seek")
 		self.cancel_seek_button.Bind(wx.EVT_BUTTON, lambda _event: self._cancel_public_seek())
+		self.open_lobby_button = wx.Button(games_box, label="Open Lichess lobby")
+		self.open_lobby_button.SetName(
+			"Open the official Lichess lobby in the browser for bullet, blitz and lobby offers"
+		)
+		self.open_lobby_button.Bind(wx.EVT_BUTTON, lambda _event: self._open_lichess_lobby())
+		self._seek_configuration_controls.extend((self.open_lobby_button,))
 		seek_actions = wx.BoxSizer(wx.HORIZONTAL)
+		seek_actions.Add(self.open_lobby_button, 0, wx.RIGHT, 5)
 		seek_actions.Add(self.find_public_game_button, 0, wx.RIGHT, 5)
 		seek_actions.Add(self.seek_button, 0, wx.RIGHT, 5)
 		seek_actions.Add(self.cancel_seek_configuration_button, 0, wx.RIGHT, 5)
@@ -5009,17 +5059,19 @@ class ChessDialog(wx.Dialog):
 		account = self._online_account
 		platform = self._platform
 		account_service = platform.account_service if platform is not None else None
-		minimum, maximum = self.seek_rating_min.GetValue(), self.seek_rating_max.GetValue()
-		if (minimum, maximum) != (0, 0) and minimum > maximum:
-			self._announce("Enter an ordered opponent rating range, or leave both at zero.")
+		try:
+			config = self._matchmaking_config()
+			validate_config(config)
+		except ValueError as error:
+			self._announce(str(error))
 			return
-		rating_range = (minimum, maximum) if (minimum, maximum) != (0, 0) else None
-		color = ("random", "white", "black")[max(0, self.seek_color.GetSelection())]
-		minutes, increment = self.seek_minutes.GetValue(), self.seek_increment.GetValue()
-		if 60 * minutes + 40 * increment < 480:
-			self._announce("Public matchmaking requires a rapid or classical clock. Try 10 minutes.")
+		if config.mode is MatchmakingMode.CORRESPONDENCE:
+			self._start_correspondence_seek(config)
 			return
-		rated = self.seek_rated.GetValue()
+		minutes, increment = config.minutes, config.increment
+		rating_range = config.rating_range
+		color = config.color
+		rated = config.rated
 		generation = account_service.state().session_generation if account_service is not None else None
 		operations = getattr(self, "_operations", None)
 		ticket = operations.begin(
@@ -5039,9 +5091,7 @@ class ChessDialog(wx.Dialog):
 		self._seek_configuration_open = False
 		self._matched_seek_game_id = None
 		self._seek_known_games = frozenset(game.game_id for game in self._ongoing_games)
-		self._seek_summary = ChessDialog._format_seek_summary(
-			minutes, increment, rated, color, rating_range,
-		)
+		self._seek_summary = format_config_summary(config)
 
 		def run_seek() -> None:
 			stream = None
@@ -5090,6 +5140,87 @@ class ChessDialog(wx.Dialog):
 		self._update_challenge_controls()
 		self._announce("Searching for a public standard game. Use Cancel search to stop.")
 
+	def _start_correspondence_seek(self, config: MatchmakingConfig) -> None:
+		"""Create a correspondence seek; Lichess owns it after the response."""
+		if getattr(self, "_correspondence_seek_pending", False):
+			self._announce("A correspondence seek is already being created.")
+			return
+		eligible, reason = self._public_seek_eligibility()
+		if not eligible:
+			self._announce(reason)
+			return
+		challenges = self._challenges
+		platform = self._platform
+		account_service = platform.account_service if platform is not None else None
+		if challenges is None or account_service is None:
+			self._announce("Connect to Lichess before creating a correspondence seek.")
+			return
+		generation = account_service.state().session_generation
+		summary = format_config_summary(config)
+		operations = getattr(self, "_operations", None)
+		ticket = operations.begin(
+			OperationKind.PUBLIC_MATCHMAKING,
+			identity=f"account:{account_service.state().account_id}:{generation}",
+		) if operations is not None else None
+		if ticket is not None and not operations.start(ticket):
+			operations.fail(ticket)
+			return
+		self._seek_ticket = ticket
+		self._correspondence_seek_pending = True
+		self._seek_summary = summary
+		self._seek_configuration_open = False
+		self._update_seek_controls()
+
+		def run() -> None:
+			error_message: str | None = None
+			seek_id: str | None = None
+			try:
+				current = account_service.state()
+				if current.account_id is None or current.session_generation != generation:
+					return
+				seek_id = challenges.seek_correspondence(
+					days=config.days, rated=config.rated, color=config.color,
+				)
+			except (LichessAPIError, OSError, TimeoutError, ValueError) as error:
+				error_message = str(error)
+			wx.CallAfter(self._finish_correspondence_seek, seek_id, error_message)
+
+		if not self._start_online_worker(run, "ChessBeaconCorrespondenceSeek"):
+			if ticket is not None and operations is not None:
+				operations.fail(ticket)
+			self._correspondence_seek_pending = False
+			self._seek_ticket = None
+			self._seek_configuration_open = True
+			self._update_seek_controls()
+			return
+		self._announce(
+			f"{summary} Creating a correspondence seek. "
+			"It stays active on Lichess until an opponent accepts."
+		)
+
+	def _finish_correspondence_seek(self, seek_id: str | None, error: str | None) -> None:
+		self._correspondence_seek_pending = False
+		operations = getattr(self, "_operations", None)
+		ticket, self._seek_ticket = getattr(self, "_seek_ticket", None), None
+		if error is not None:
+			if ticket is not None and operations is not None:
+				operations.fail(ticket)
+			self._seek_failure_message = f"Correspondence seek failed. {error}"
+			self._announce(self._seek_failure_message)
+		else:
+			if ticket is not None and operations is not None:
+				operations.complete(ticket)
+			self._seek_failure_message = None
+			self._seek_summary = (
+				f"Correspondence seek {seek_id} is active on Lichess. "
+				"Cancel it from the Lichess website if needed."
+			)
+			self._announce(
+				"Correspondence seek created. It stays active on Lichess until an opponent accepts. "
+				"Manage or cancel it on the Lichess website."
+			)
+		self._update_seek_controls()
+
 	def _public_seek_eligibility(self) -> tuple[bool, str]:
 		account_ready, event_ready, active_game, operation_busy = self._public_seek_availability()
 		if not account_ready:
@@ -5102,6 +5233,8 @@ class ChessDialog(wx.Dialog):
 			return False, "Wait for the Lichess event connection before starting a public search."
 		if getattr(self, "_seek_cancel", None) is not None:
 			return False, "A public game search is still active."
+		if getattr(self, "_correspondence_seek_pending", False):
+			return False, "A correspondence seek is being created."
 		return True, ""
 
 	def _public_seek_availability(self) -> tuple[bool, bool, bool, bool]:
@@ -5126,22 +5259,10 @@ class ChessDialog(wx.Dialog):
 		action_lock = getattr(self, "_online_action_lock", None)
 		operation_busy = (
 			action_lock is not None and action_lock.locked()
-		) or getattr(self, "_challenge_creation_pending", False)
+		) or getattr(self, "_challenge_creation_pending", False) or getattr(
+			self, "_correspondence_seek_pending", False,
+		)
 		return account_ready, event_ready, active_game, operation_busy
-
-	@staticmethod
-	def _format_seek_summary(
-		minutes: int,
-		increment: int,
-		rated: bool,
-		color: str,
-		rating_range: tuple[int, int] | None,
-	) -> str:
-		time_control = f"{minutes} minutes plus {increment} seconds"
-		parts = ["rated" if rated else "casual", "standard game", time_control, f"{color} color"]
-		if rating_range is not None:
-			parts.append(f"opponent rating {rating_range[0]} to {rating_range[1]}")
-		return "Searching for a " + ", ".join(parts) + "."
 
 	def _open_seek_configuration(self) -> None:
 		eligible, reason = self._public_seek_eligibility()
@@ -5151,12 +5272,80 @@ class ChessDialog(wx.Dialog):
 		self._update_default_seek_rating_range()
 		self._seek_configuration_open = True
 		self._seek_failure_message = None
+		self._apply_seek_mode_visibility()
 		self._update_seek_controls()
 		self.seek_minutes.SetFocus()
 
 	def _on_seek_clock_changed(self, event: wx.CommandEvent) -> None:
 		self._update_default_seek_rating_range()
 		event.Skip()
+
+	def _on_seek_preset_changed(self, event: wx.CommandEvent) -> None:
+		"""Fill the custom clock from a lobby preset and say where it can run."""
+		index = self.seek_preset.GetSelection()
+		if index <= 0:
+			event.Skip()
+			return
+		preset = PRESETS[index - 1]
+		self.seek_mode.SetSelection(0)
+		self._apply_seek_mode_visibility()
+		self.seek_minutes.SetValue(preset.minutes)
+		self.seek_increment.SetValue(preset.increment)
+		self._update_default_seek_rating_range()
+		if preset.support is BoardSeekSupport.LOBBY_ONLY:
+			self._announce(
+				f"{format_preset_announcement(preset)} This clock needs the Lichess lobby. "
+				"Use Open Lichess lobby, or choose a rapid or classical preset."
+			)
+			focus_if_available(self.open_lobby_button)
+		else:
+			self._announce(format_preset_announcement(preset))
+		event.Skip()
+
+	def _on_seek_mode_changed(self, event: wx.CommandEvent) -> None:
+		self._apply_seek_mode_visibility()
+		event.Skip()
+
+	def _apply_seek_mode_visibility(self) -> None:
+		"""Show correspondence days instead of the clock for a correspondence seek."""
+		if not hasattr(self, "seek_days"):
+			return
+		correspondence = self.seek_mode.GetSelection() == 1
+		for control in (
+			self._seek_minutes_label, self.seek_minutes,
+			self._seek_increment_label, self.seek_increment,
+		):
+			control.Show(not correspondence)
+		for control in (self._seek_days_label, self.seek_days):
+			control.Show(correspondence)
+		self.online_panel.Layout()
+
+	def _open_lichess_lobby(self) -> None:
+		webbrowser.open("https://lichess.org/lobby")
+		self._announce(
+			"Opening the official Lichess lobby. Bullet, blitz and lobby offers are available there; "
+			"Quick pairing in ChessBeacon serves rapid and classical clocks."
+		)
+
+	def _matchmaking_config(self) -> MatchmakingConfig:
+		mode = (
+			MatchmakingMode.CORRESPONDENCE
+			if self.seek_mode.GetSelection() == 1
+			else MatchmakingMode.REAL_TIME
+		)
+		minimum, maximum = self.seek_rating_min.GetValue(), self.seek_rating_max.GetValue()
+		if minimum == 0 and maximum == 0:
+			minimum = maximum = 0
+		return MatchmakingConfig(
+			mode=mode,
+			minutes=self.seek_minutes.GetValue(),
+			increment=self.seek_increment.GetValue(),
+			days=self.seek_days.GetValue(),
+			rated=self.seek_rated.GetValue(),
+			color=("random", "white", "black")[max(0, self.seek_color.GetSelection())],
+			rating_min=minimum,
+			rating_max=maximum,
+		)
 
 	def _on_seek_rating_range_changed(self, event: wx.CommandEvent) -> None:
 		if not self._updating_seek_rating_defaults:

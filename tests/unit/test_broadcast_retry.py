@@ -3658,6 +3658,9 @@ def test_public_seek_can_be_canceled_before_open_and_blocks_a_duplicate(monkeypa
 		seek_minutes=SimpleNamespace(GetValue=lambda: 10), seek_increment=SimpleNamespace(GetValue=lambda: 0),
 		seek_color=SimpleNamespace(GetSelection=lambda: 0), seek_rated=SimpleNamespace(GetValue=lambda: False),
 		seek_rating_min=SimpleNamespace(GetValue=lambda: 1200), seek_rating_max=SimpleNamespace(GetValue=lambda: 1800),
+		seek_mode=SimpleNamespace(GetSelection=lambda: 0),
+		seek_days=SimpleNamespace(GetValue=lambda: 3),
+		_matchmaking_config=lambda: module.ChessDialog._matchmaking_config(dlg),
 	)
 	dlg._finish_public_seek = lambda *args: module.ChessDialog._finish_public_seek(dlg, *args)
 	module.ChessDialog._start_public_seek(dlg)

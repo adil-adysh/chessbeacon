@@ -107,7 +107,10 @@ def test_public_seek_rating_defaults_follow_the_clock_until_user_edits_them() ->
 	assert "self._update_default_seek_rating_range()" in source
 	assert "self._seek_rating_user_modified" in source
 	assert "current != self._seek_rating_auto_range" in source
-	assert '(minimum, maximum) != (0, 0) and minimum > maximum' in source
+	application = Path("addon/globalPlugins/accessibleLichess/accessible_lichess/application")
+	matchmaking_source = (application / "matchmaking.py").read_text(encoding="utf-8")
+	assert "not 0 <= minimum <= maximum <= 4000" in matchmaking_source
+	assert "validate_config(config)" in source
 
 
 def test_public_matchmaking_configuration_has_a_cancel_path() -> None:

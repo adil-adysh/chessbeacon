@@ -285,6 +285,8 @@ class FriendsDialog(wx.Dialog):
 		self.profile_label.Show(visible)
 		if visible != was_visible:
 			self.Layout()
+			if visible:
+				wx.CallLater(20, focus_if_available, self.close_profile_button)
 		if not visible:
 			self.profile_label.SetLabel("")
 			self.profile_text.SetValue("")
