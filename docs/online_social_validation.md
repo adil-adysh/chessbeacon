@@ -94,7 +94,7 @@ transition boundary and covered by a regression test.
 | Defect | Fix and evidence |
 |---|---|
 | Play again reused an unrelated cancelled seek | The seek configuration is now owned by the confirmed game (`_game_seek_config` / `_game_seek_game_id`), cleared on account change and lobby return. `_play_again_same_settings` refuses without that association. |
-| Ongoing filter disappeared after playing | The renderer explicitly shows `ongoing_filter` whenever the lobby has games; a transition test hides and restores it. |
+| Ongoing filter disappeared after playing | The renderer explicitly shows `ongoing_filter` whenever the lobby has games; a transition test hides and restores it. The lobby status also reports the filtered count, such as "1 of 3 ongoing games (My turn)". |
 | Challenge filters vanished at zero matches | Filter visibility now depends on the repository total or an active filter, not the filtered row count; the status line reports the total and clearing path. |
 | Filtering changed game opening | `continue_online_game` searches `_all_ongoing_games`; a game hidden by the My turn filter still opens. |
 | Correspondence discovery false positives | `correspondence_turns_started` treats an unknown game as a discovery, and account changes reset the baseline. |

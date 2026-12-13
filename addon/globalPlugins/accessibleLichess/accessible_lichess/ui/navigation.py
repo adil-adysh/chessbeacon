@@ -243,8 +243,10 @@ def context_help_text(activity: Activity) -> str:
 			"in the custom editor; a correspondence seek stays active on Lichess until accepted. Browse and "
 			"filter challenges, accept or decline incoming ones, create a direct challenge, a shareable link, "
 			"or a Lichess computer game. Moves, draws, takebacks and claims are confirmed by the game stream; "
-			"completed games offer review, save, rematch on Lichess, follow opponent and play again. Manage "
-			"sign-in from Lichess Account. Escape returns to the menu without resigning."
+			"claim actions wait for the opponent-gone countdown. Completed games offer review, save, "
+			"challenge the opponent again, find another opponent with the matched settings, follow the "
+			"opponent, and open the game on Lichess. Manage sign-in from Lichess Account. Escape returns to "
+			"the menu without resigning."
 		),
 		Activity.FRIENDS: (
 			"Friends and Following: the list shows players you follow, with online and playing status when "
