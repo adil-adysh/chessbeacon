@@ -4406,3 +4406,245 @@ def test_stale_completed_game_export_is_discarded_after_account_switch(monkeypat
 	assert coordinator.status(ticket).state is OperationState.FAILED
 	assert announcements == []
 	assert updates == [True]
+
+def _waiting_workspace_session():
+	from accessible_lichess.application.analysis_modes import AnalysisModeCoordinator, ViewSnapshot
+	from accessible_lichess.application.board_workspace import BoardWorkspaceSession
+	from accessible_lichess.application.commands import CommandResult
+	from accessible_lichess.application.interaction_mode import InteractionModeState
+	from accessible_lichess.application.workspace import (
+		DisplayPosition,
+		PositionReadiness,
+		PositionRef,
+		SourceIdentity,
+		WorkspaceSnapshot,
+	)
+
+	mode = InteractionModeState()
+	position = PositionRef(
+		SourceIdentity("spectator-session"),
+		"spectator:0",
+		"rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+	)
+	snapshot_calls = []
+
+	def snapshot_provider(revision: int) -> WorkspaceSnapshot:
+		snapshot_calls.append(revision)
+		return WorkspaceSnapshot(
+			"spectator-session",
+			revision,
+			position,
+			DisplayPosition(position, "e4", True),
+			mode.mode,
+		)
+
+	coordinator = AnalysisModeCoordinator(
+		"spectator-session",
+		mode,
+		get_source_position=lambda: (position.fen, position.cursor_id),
+		get_view_snapshot=lambda: ViewSnapshot("spectator-session", position.cursor_id, position.fen, "e4", True),
+		restore_view=lambda _snapshot: None,
+		show_branch=lambda _branch: None,
+		can_analyze=lambda: False,
+		can_use_engine=lambda: False,
+		can_play=lambda: False,
+		announce_mode=lambda _mode: None,
+		get_source_session_id=lambda: "spectator-session",
+	)
+	workspace = BoardWorkspaceSession(
+		"spectator-session",
+		coordinator,
+		snapshot_provider=snapshot_provider,
+		before_mode_change=lambda _mode: None,
+		before_branch_change=lambda: None,
+		on_branch_position_changed=lambda _node: None,
+		start_exploration=lambda _action, _request: True,
+		request_branch_analysis=lambda _action, _rank: True,
+		cycle_engine_variation=lambda _forward: True,
+		stop_analysis=lambda: True,
+		format_line_summary=str,
+		format_inspection=lambda _fen, _query: "inspection",
+		format_line_details=str,
+		format_branch_choices=lambda _moves: "choices",
+		fallback=lambda _command: CommandResult(False, False, "unsupported"),
+		position_readiness=lambda: PositionReadiness.WAITING,
+	)
+	return workspace, snapshot_calls
+
+
+def test_watch_game_engine_controls_do_not_require_the_first_position():
+	workspace, snapshot_calls = _waiting_workspace_session()
+	dlg = spectator_dialogs.WatchGameDialog.__new__(spectator_dialogs.WatchGameDialog)
+	dlg.engine_analysis_toggle_button = sys.modules["wx"].Button()
+	dlg.engine_controller = SimpleNamespace(auto_analysis_enabled=False)
+	dlg.analysis_orchestrator = AnalysisIntentStub(active_search_id=None)
+	dlg.engine_exploration = SimpleNamespace(has_active_job=False)
+	dlg._engine_service = SimpleNamespace(get_analysis_status=lambda: AnalysisStatus.IDLE)
+	dlg.workspace_session = workspace
+	dlg.cursor = SimpleNamespace(
+		position_available=False,
+		view=property(lambda _self: (_ for _ in ()).throw(RuntimeError("no position"))),
+	)
+
+	dlg._update_workspace_availability_controls()
+
+	assert dlg.engine_analysis_toggle_button.IsEnabled() is False
+	assert "waitingForPosition" in dlg.engine_analysis_toggle_button.GetName()
+	assert snapshot_calls == []
+
+
+def test_spectator_close_before_first_position_releases_workspace_and_shared_jobs():
+	from accessible_lichess.application.analysis_jobs import AnalysisCancellationReason, AnalysisJobManager
+	from accessible_lichess.sessions.spectator import SpectatorCursor
+
+	shared_manager = AnalysisJobManager()
+	workspace, snapshot_calls = _waiting_workspace_session()
+	ticket = shared_manager.begin(
+		"other-workspace", "other-source", "other-position", "analysis"
+	)
+
+	closed = []
+	cancelled = []
+
+	class _Speech:
+		foreground_session = None
+
+		def invalidate_session(self, session_id):
+			cancelled.append(("speech", session_id))
+
+		def set_foreground_session(self, session_id):
+			cancelled.append(("foreground", session_id))
+
+	class _Timer:
+		def Stop(self):
+			cancelled.append(("timer", None))
+
+	dlg = spectator_dialogs.WatchGameDialog.__new__(spectator_dialogs.WatchGameDialog)
+	dlg._closing = False
+	dlg._unsubscribe_engine_settings = None
+	dlg._unsubscribe_engine_selection = None
+	dlg.cursor = SpectatorCursor("game-1")
+	dlg.workspace_session = workspace
+	dlg._analysis_job_workspace_id = "spectator-workspace"
+	dlg.analysis_job_manager = shared_manager
+	dlg.analysis_orchestrator = SimpleNamespace(close=lambda: cancelled.append(("orchestrator", None)))
+	dlg._unsubscribe_policy_revision = lambda: cancelled.append(("policy", None))
+	dlg._unsubscribe_broadcast_session = lambda: cancelled.append(("broadcast", None))
+	dlg._speech = _Speech()
+	dlg._speech_session_id = "spectator-session"
+	dlg._sound_feedback = None
+	dlg._timer = _Timer()
+	dlg._unsubscribe_cursor = lambda: cancelled.append(("cursor", None))
+	dlg.position_source = None
+	dlg.engine_exploration = SimpleNamespace(close=lambda: cancelled.append(("exploration", None)))
+	dlg._stop_branch_analysis = lambda reason: cancelled.append(("branch", reason))
+	dlg.engine_controller = SimpleNamespace(release=lambda: cancelled.append(("controller", None)))
+	dlg._engine_service = SimpleNamespace(shutdown=lambda: closed.append("engine"))
+	dlg.analysis_source = SimpleNamespace(close=lambda: cancelled.append(("analysis-source", None)))
+	dlg.stream = None
+	dlg.workspace_session.subscribe(lambda event: closed.append(event))
+
+	dlg._begin_close()
+	dlg._begin_close()
+
+	assert snapshot_calls == []
+	close_events = [
+		event for event in closed if getattr(event, "workspace_id", None) == "spectator-session"
+	]
+	assert len(close_events) == 1
+	assert close_events[0].kind.value == "closed"
+	assert ("timer", None) in cancelled
+	assert ("analysis-source", None) in cancelled
+	# The borrowed manager must remain usable for the other activity.
+	assert shared_manager.is_current(ticket)
+	assert shared_manager.cancel(ticket, reason=AnalysisCancellationReason.USER_STOPPED) is True
+
+
+def test_workspace_dialog_shutdown_borrows_the_shared_job_manager():
+	from accessible_lichess.application.analysis_jobs import AnalysisJobManager
+	from accessible_lichess.ui import workspace_dialog
+
+	shared_manager = AnalysisJobManager()
+	workspace, _snapshot_calls = _waiting_workspace_session()
+	calls = []
+
+	class _Speech:
+		def invalidate_session(self, _session_id):
+			calls.append("speech")
+
+	class _Timer:
+		def Stop(self):
+			calls.append("timer")
+
+	dlg = workspace_dialog.ChessDialog.__new__(workspace_dialog.ChessDialog)
+	dlg._engine_shutdown = False
+	dlg._owns_analysis_job_manager = False
+	dlg.analysis_job_manager = shared_manager
+	dlg._analysis_job_workspace_id = "review-workspace"
+	dlg.workspace_session = workspace
+	dlg._position_source = None
+	dlg.analysis_orchestrator = SimpleNamespace(close=lambda: calls.append("orchestrator"))
+	dlg._unsubscribe_policy_revision = lambda: calls.append("policy")
+	dlg._speech = _Speech()
+	dlg._speech_session_id = "review-session"
+	dlg._sound_feedback = None
+	dlg._clock_timer = _Timer()
+	dlg._game_unsubscribe = [lambda: calls.append("game-event")]
+	dlg.game_controller = SimpleNamespace(close=lambda: calls.append("game-controller"))
+	dlg.engine_exploration = SimpleNamespace(close=lambda: calls.append("exploration"))
+	dlg._stop_branch_analysis = lambda _reason: calls.append("branch")
+	dlg.engine_controller = SimpleNamespace(
+		stop_analysis=lambda _reason: calls.append("stop-analysis"),
+		shutdown=lambda: calls.append("engine"),
+	)
+	dlg._displayed_analysis_source = SimpleNamespace(close=lambda: calls.append("displayed-source"))
+	dlg._shutdown_online = lambda: calls.append("online")
+	dlg._unsubscribe_engine_settings = None
+	dlg._unsub_engine_selection = None
+	dlg._engine_shutdown_thread = None
+
+	dlg._shutdown_engine()
+	dlg._shutdown_engine()
+
+	assert "timer" in calls
+	assert "engine" in calls
+	assert "online" in calls
+	# The shared manager is borrowed, so it still accepts a new job afterwards.
+	shared_manager.begin("review-workspace", "source", "position", "analysis")
+
+
+def test_workspace_dialog_shutdown_closes_its_own_job_manager():
+	from accessible_lichess.application.analysis_jobs import AnalysisJobManager
+	from accessible_lichess.ui import workspace_dialog
+
+	owned_manager = AnalysisJobManager()
+	workspace, _snapshot_calls = _waiting_workspace_session()
+
+	dlg = workspace_dialog.ChessDialog.__new__(workspace_dialog.ChessDialog)
+	dlg._engine_shutdown = False
+	dlg._owns_analysis_job_manager = True
+	dlg.analysis_job_manager = owned_manager
+	dlg._analysis_job_workspace_id = "offline-workspace"
+	dlg.workspace_session = workspace
+	dlg._position_source = None
+	dlg.analysis_orchestrator = SimpleNamespace(close=lambda: None)
+	dlg._unsubscribe_policy_revision = lambda: None
+	dlg._speech = SimpleNamespace(invalidate_session=lambda _session: None)
+	dlg._speech_session_id = "offline-session"
+	dlg._sound_feedback = None
+	dlg._clock_timer = SimpleNamespace(Stop=lambda: None)
+	dlg._game_unsubscribe = []
+	dlg.game_controller = SimpleNamespace(close=lambda: None)
+	dlg.engine_exploration = SimpleNamespace(close=lambda: None)
+	dlg._stop_branch_analysis = lambda _reason: None
+	dlg.engine_controller = SimpleNamespace(stop_analysis=lambda _reason: None, shutdown=lambda: None)
+	dlg._displayed_analysis_source = SimpleNamespace(close=lambda: None)
+	dlg._shutdown_online = lambda: None
+	dlg._unsubscribe_engine_settings = None
+	dlg._unsub_engine_selection = None
+	dlg._engine_shutdown_thread = None
+
+	dlg._shutdown_engine()
+
+	with pytest.raises(RuntimeError, match="closed"):
+		owned_manager.begin("offline-workspace", "source", "position", "analysis")

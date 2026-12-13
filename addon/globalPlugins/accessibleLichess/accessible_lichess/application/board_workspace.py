@@ -21,17 +21,25 @@ from .spatial_dsl import SpatialQuery
 log = logging.getLogger(__name__)
 from .workspace import (
 	DisplayKind,
+	PositionFailure,
+	PositionReadiness,
 	PositionRef,
+	PositionState,
+	PositionUnavailable,
+	ReadyPosition,
+	WaitingForPosition,
 	WorkspaceAvailability,
+	WorkspaceClosed,
 	WorkspaceEvent,
 	WorkspaceEventKind,
+	WorkspaceLifecycleEvent,
 	WorkspaceOperation,
 	WorkspaceSnapshot,
 	WorkspaceSourceBinding,
 )
 
 _CommandOutcome = bool | CommandResult
-_WorkspaceListener = Callable[[WorkspaceEvent], None]
+_WorkspaceListener = Callable[[WorkspaceLifecycleEvent], None]
 
 
 class BoardWorkspaceSession:
@@ -64,6 +72,7 @@ class BoardWorkspaceSession:
 		leave_line_preview: Callable[[], bool] | None = None,
 		line_history: Callable[[], LineHistory] | None = None,
 		engine_position_id_provider: Callable[[], str] | None = None,
+		position_readiness: Callable[[], PositionReadiness] | None = None,
 	):
 		if not workspace_id.strip():
 			raise ValueError("Workspace identity must not be empty")
@@ -93,6 +102,7 @@ class BoardWorkspaceSession:
 		self._leave_line_preview = leave_line_preview
 		self._line_history = line_history
 		self._engine_position_id_provider = engine_position_id_provider
+		self._position_readiness = position_readiness or (lambda: PositionReadiness.READY)
 		self._revision = 0
 		self._listeners: list[_WorkspaceListener] = []
 		self._closed = False
@@ -112,6 +122,19 @@ class BoardWorkspaceSession:
 				),
 			)
 			return CommandResult(False, False, "Workspace is closed")
+		readiness = self.readiness
+		if readiness is not PositionReadiness.READY:
+			record_diagnostic(
+				self._diagnostic_sink,
+				DiagnosticEvent(
+					DiagnosticKind.COMMAND_COMPLETED,
+					correlation_id=correlation_id,
+					operation="board_command",
+					outcome="rejected",
+					reason_code="position_unavailable",
+				),
+			)
+			return CommandResult(False, False, self._position_unavailable_message(readiness))
 		before_source = self.snapshot().source_position
 		reason_code = None
 		try:
@@ -156,8 +179,30 @@ class BoardWorkspaceSession:
 		self._publish(event)
 		return result
 
+	@property
+	def readiness(self) -> PositionReadiness:
+		"""Report whether this workspace can currently present a chess position."""
+		return PositionReadiness(self._position_readiness())
+
+	def position_state(self) -> PositionState:
+		"""Return the explicit readiness union: ready snapshot, waiting, or failure."""
+		readiness = self.readiness
+		if readiness is PositionReadiness.READY:
+			return ReadyPosition(self.snapshot())
+		if readiness is PositionReadiness.FAILED:
+			return PositionFailure(
+				self.workspace_id,
+				self._revision,
+				"The position for this activity is unavailable.",
+				retryable=True,
+			)
+		return WaitingForPosition(self.workspace_id, self._revision, "waitingForPosition")
+
 	def snapshot(self) -> WorkspaceSnapshot:
 		"""Return the current immutable source/display state at this workspace revision."""
+		readiness = self.readiness
+		if readiness is not PositionReadiness.READY:
+			raise PositionUnavailable(self.workspace_id, readiness)
 		snapshot = self._snapshot_provider(self._revision)
 		if snapshot.workspace_id != self.workspace_id or snapshot.revision != self._revision:
 			raise ValueError("Snapshot provider returned a different workspace identity or revision")
@@ -177,7 +222,28 @@ class BoardWorkspaceSession:
 		return self._history_navigator.history_state
 
 	def availability(self) -> WorkspaceAvailability:
-		"""Project current affordances for UI rendering; this snapshot does not authorize actions."""
+		"""Project current affordances for UI rendering; this snapshot does not authorize actions.
+
+		The projection is answerable before a position exists; rendering must never
+		discover unavailability by asking for the missing position.
+		"""
+		readiness = self.readiness
+		policy_revision = self._policy_revision()
+		if readiness is not PositionReadiness.READY:
+			reason = (
+				"positionUnavailable"
+				if readiness is PositionReadiness.FAILED
+				else "waitingForPosition"
+			)
+			return WorkspaceAvailability(
+				self.workspace_id,
+				None,
+				policy_revision,
+				self.analysis_modes.mode_state.mode,
+				frozenset(),
+				tuple((operation, reason) for operation in WorkspaceOperation),
+				readiness,
+			)
 		snapshot = self.snapshot()
 		position = snapshot.source_position
 		operations = {WorkspaceOperation.BOARD_NAVIGATION}
@@ -220,6 +286,7 @@ class BoardWorkspaceSession:
 			snapshot.mode,
 			frozenset(operations),
 			tuple(denials.items()),
+			PositionReadiness.READY,
 		)
 
 	def set_position_source(
@@ -256,6 +323,17 @@ class BoardWorkspaceSession:
 		self._move_submitter = binding.move_submitter
 		self.analysis_modes.replace_source(default_mode)
 		self._revision += 1
+		if self.readiness is not PositionReadiness.READY:
+			record_diagnostic(
+				self._diagnostic_sink,
+				DiagnosticEvent(
+					DiagnosticKind.SOURCE_CHANGED,
+					operation="set_position_source",
+					outcome="waiting",
+					reason_code="position_unavailable",
+				),
+			)
+			return
 		self._publish(WorkspaceEvent(self.snapshot(), WorkspaceEventKind.STATE_CHANGED))
 
 	def submit_real_move(self, uci: str, *, expected_position: PositionRef | None = None) -> str:
@@ -422,16 +500,23 @@ class BoardWorkspaceSession:
 		return unsubscribe
 
 	def close(self) -> None:
-		"""Stop workspace analysis and publish a final close event before detaching listeners."""
+		"""Retire the workspace without reading the position source.
+
+		Closing is idempotent and safe for a workspace that never received a
+		position: the lifecycle event carries identity and revision only, while a
+		failing pre-close hook is reported and cannot skip the remaining cleanup.
+		"""
 		if self._closed:
 			return
 		try:
 			self._before_mode_change(InteractionMode.VIEW)
+		except Exception:
+			log.exception("Workspace %s failed to leave its analysis mode while closing", self.workspace_id)
 		finally:
 			self._closed = True
 			self._revision += 1
 			try:
-				self._publish(WorkspaceEvent(self.snapshot(), WorkspaceEventKind.CLOSED))
+				self._publish(WorkspaceClosed(self.workspace_id, self._revision))
 			finally:
 				record_diagnostic(
 					self._diagnostic_sink,
@@ -442,6 +527,11 @@ class BoardWorkspaceSession:
 					),
 				)
 				self._listeners.clear()
+
+	def _position_unavailable_message(self, readiness: PositionReadiness) -> str:
+		if readiness is PositionReadiness.FAILED:
+			return "The position for this activity is unavailable."
+		return "Waiting for this activity's position."
 
 	def _dispatch_common(self, command: BoardCommand) -> CommandResult | None:
 		name = command.name

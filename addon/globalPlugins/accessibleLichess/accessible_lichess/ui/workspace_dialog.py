@@ -365,6 +365,11 @@ class ChessDialog(wx.Dialog):
 			dispatch=lambda callback: wx.CallAfter(callback),
 		)
 		self._analysis_job_workspace_id = f"workspace:{uuid4().hex}"
+		# Ownership is explicit: an injected manager is borrowed from the global
+		# plugin and outlives this dialog, while a privately created one is closed
+		# here. Closing a borrowed manager used to disable analysis for every other
+		# activity in the add-on.
+		self._owns_analysis_job_manager = analysis_job_manager is None
 		self.analysis_job_manager = analysis_job_manager or AnalysisJobManager(diagnostic_sink=diagnostic_sink)
 		self.engine_service = EngineService(
 			authorize=lambda: self._require_source_capability(Capability.ENGINE_RECOMMENDATIONS),
@@ -7878,51 +7883,88 @@ class ChessDialog(wx.Dialog):
 		self._apply_engine_configuration_change()
 
 	def _shutdown_engine(self) -> None:
+		if self._engine_shutdown:
+			return
+		self._engine_shutdown = True
+
+		def attempt(description: str, step) -> None:
+			# Closing must attempt every owned release: one failing cleanup step
+			# cannot strand the rest of the workspace's resources.
+			try:
+				step()
+			except Exception:
+				log.exception("Workspace could not %s during shutdown", description)
+
+		def close_position_source() -> None:
+			if self._position_source is not None:
+				self._position_source.close()
+				self._position_source = None
+
+		def close_analysis_jobs() -> None:
+			self.analysis_job_manager.cancel_workspace(self._analysis_job_workspace_id)
+			if self._owns_analysis_job_manager:
+				self.analysis_job_manager.close()
+
+		def shutdown_engine_process() -> None:
+			def shutdown_engine() -> None:
+				try:
+					self.engine_controller.shutdown()
+				except Exception:
+					log.exception("Could not shut down the chess engine")
+
+			try:
+				self._engine_shutdown_thread = lifecycle.start(
+					shutdown_engine,
+					name="ChessBeaconEngineShutdown",
+					owner="ui.workspace_dialog",
+					essential=True,
+				)
+			except lifecycle.LifecycleClosed:
+				self._engine_shutdown_thread = None
+				shutdown_engine()
+
+		attempt("unsubscribe engine settings", self._unsubscribe_engine_settings_subscription)
+		attempt("unsubscribe engine selection", self._unsubscribe_engine_selection_subscription)
+		attempt("retire its workspace lifecycle", self.workspace_session.close)
+		attempt("close its position source", close_position_source)
+		attempt("cancel and release analysis jobs", close_analysis_jobs)
+		attempt("close its analysis orchestrator", self.analysis_orchestrator.close)
+		attempt("unsubscribe policy revisions", self._unsubscribe_policy_revision)
+		attempt("invalidate its speech session", lambda: self._speech.invalidate_session(self._speech_session_id))
+		attempt("cancel its sound feedback", self._cancel_sound_feedback)
+		attempt("stop its clock timer", self._clock_timer.Stop)
+		attempt("unsubscribe its game events", self._unsubscribe_game_events)
+		attempt("close its game controller", self.game_controller.close)
+		attempt("close engine exploration", self.engine_exploration.close)
+		attempt(
+			"stop branch analysis",
+			lambda: self._stop_branch_analysis(AnalysisCancellationReason.WORKSPACE_CLOSED),
+		)
+		attempt(
+			"stop position analysis",
+			lambda: self.engine_controller.stop_analysis(AnalysisCancellationReason.WORKSPACE_CLOSED),
+		)
+		attempt("close its displayed analysis source", self._displayed_analysis_source.close)
+		attempt("shut down its engine process", shutdown_engine_process)
+		attempt("close its online connections", self._shutdown_online)
+
+	def _unsubscribe_engine_settings_subscription(self) -> None:
 		if getattr(self, "_unsubscribe_engine_settings", None) is not None:
 			self._unsubscribe_engine_settings()
 			self._unsubscribe_engine_settings = None
+
+	def _unsubscribe_engine_selection_subscription(self) -> None:
 		if getattr(self, "_unsub_engine_selection", None) is not None:
 			self._unsub_engine_selection()
 			self._unsub_engine_selection = None
-		if self._engine_shutdown:
-			return
-		self.workspace_session.close()
-		if self._position_source is not None:
-			self._position_source.close()
-			self._position_source = None
-		self._engine_shutdown = True
-		self.analysis_job_manager.close()
-		self.analysis_orchestrator.close()
-		self._unsubscribe_policy_revision()
-		self._speech.invalidate_session(self._speech_session_id)
+
+	def _cancel_sound_feedback(self) -> None:
 		if self._sound_feedback is not None:
 			self._sound_feedback.cancel_workspace(self._speech_session_id)
-		if self._clock_timer.IsRunning():
-			self._clock_timer.Stop()
+
+	def _unsubscribe_game_events(self) -> None:
 		for unsubscribe in self._game_unsubscribe:
 			unsubscribe()
-		self.game_controller.close()
-		self.engine_exploration.close()
-		self._stop_branch_analysis(AnalysisCancellationReason.WORKSPACE_CLOSED)
-		self.engine_controller.stop_analysis(AnalysisCancellationReason.WORKSPACE_CLOSED)
-		self._displayed_analysis_source.close()
-		def shutdown_engine() -> None:
-			try:
-				self.engine_controller.shutdown()
-			except Exception:
-				log.exception("Could not shut down the chess engine")
-
-		try:
-			self._engine_shutdown_thread = lifecycle.start(
-				shutdown_engine,
-				name="ChessBeaconEngineShutdown",
-				owner="ui.workspace_dialog",
-				essential=True,
-			)
-		except lifecycle.LifecycleClosed:
-			self._engine_shutdown_thread = None
-			shutdown_engine()
-		self._shutdown_online()
 
 	def _shutdown_online(self) -> None:
 		if self._online_closed:

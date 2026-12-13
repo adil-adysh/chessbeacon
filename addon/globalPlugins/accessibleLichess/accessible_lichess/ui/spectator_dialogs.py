@@ -36,6 +36,7 @@ from ..application.sound_events import (
 from ..application.square_inspection import SquareInspectionRepeat, square_inspection_command
 from ..application.workspace import (
 	DisplayPosition,
+	PositionReadiness,
 	PositionRef,
 	SourceIdentity,
 	WorkspaceOperation,
@@ -1014,6 +1015,11 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 			policy_revision=lambda: self.analysis_source.policy_service.revision,
 			diagnostic_sink=self.analysis_job_manager.diagnostic_sink,
 			line_history=self._line_history,
+			position_readiness=lambda: (
+				PositionReadiness.READY
+				if self.cursor.position_available
+				else PositionReadiness.WAITING
+			),
 		)
 		self._timer.Start(100)
 		self._update_workspace_availability_controls()
@@ -1782,7 +1788,7 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 			search_status=self._engine_service.get_analysis_status(),
 		)
 		availability = self.workspace_session.availability()
-		allowed = self.cursor.position_available and availability.is_enabled(WorkspaceOperation.ENGINE_ANALYSIS)
+		allowed = availability.is_enabled(WorkspaceOperation.ENGINE_ANALYSIS)
 		self.engine_analysis_toggle_button.SetLabel(controls.label)
 		self.engine_analysis_toggle_button.Enable(
 			controls.enabled and (controls.action == "stop" or allowed)
@@ -1873,13 +1879,9 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 	def _update_workspace_availability_controls(self) -> None:
 		if not hasattr(self, "workspace_session"):
 			return
-		if not self.cursor.position_available:
-			allowed = False
-			reason = "waitingForPosition"
-		else:
-			availability = self.workspace_session.availability()
-			allowed = availability.is_enabled(WorkspaceOperation.ENGINE_ANALYSIS)
-			reason = availability.denial_reason(WorkspaceOperation.ENGINE_ANALYSIS)
+		availability = self.workspace_session.availability()
+		allowed = availability.is_enabled(WorkspaceOperation.ENGINE_ANALYSIS)
+		reason = availability.denial_reason(WorkspaceOperation.ENGINE_ANALYSIS)
 		for control in getattr(self, "_engine_analysis_controls", ()):
 			if control is getattr(self, "engine_analysis_toggle_button", None):
 				continue
@@ -4322,36 +4324,74 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 		if self._closing:
 			return
 		self._closing = True
-		if getattr(self, "_unsubscribe_engine_settings", None) is not None:
-			self._unsubscribe_engine_settings()
-			self._unsubscribe_engine_settings = None
-		if getattr(self, "_unsubscribe_engine_selection", None) is not None:
-			self._unsubscribe_engine_selection()
-			self._unsubscribe_engine_selection = None
-		self.cursor.history_reconciliation.cancel()
-		self.workspace_session.close()
-		self.analysis_job_manager.cancel_workspace(self._analysis_job_workspace_id)
-		self.analysis_orchestrator.close()
-		self._unsubscribe_policy_revision()
-		self._unsubscribe_broadcast_session()
-		self._speech.invalidate_session(self._speech_session_id)
+
+		def attempt(description: str, step) -> None:
+			# Retirement must reach every owned resource even when an earlier
+			# release fails; a stuck cleanup step cannot strand the rest.
+			try:
+				step()
+			except Exception:
+				log.exception("Spectator workspace could not %s during close", description)
+
+		def unsubscribe_engine_settings() -> None:
+			if getattr(self, "_unsubscribe_engine_settings", None) is not None:
+				self._unsubscribe_engine_settings()
+				self._unsubscribe_engine_settings = None
+
+		def unsubscribe_engine_selection() -> None:
+			if getattr(self, "_unsubscribe_engine_selection", None) is not None:
+				self._unsubscribe_engine_selection()
+				self._unsubscribe_engine_selection = None
+
+		def close_position_source() -> None:
+			if self.position_source is not None:
+				self.position_source.close()
+
+		def shutdown_engine_service() -> None:
+			threading.Thread(
+				target=self._engine_service.shutdown, name="ChessBeaconSpectatorEngineShutdown", daemon=True,
+			).start()
+
+		def close_stream() -> None:
+			if self.stream is not None:
+				threading.Thread(
+					target=self.stream.close, name="ChessBeaconSpectatorShutdown", daemon=True
+				).start()
+
+		attempt("unsubscribe engine settings", unsubscribe_engine_settings)
+		attempt("unsubscribe engine selection", unsubscribe_engine_selection)
+		attempt("cancel history reconciliation", self.cursor.history_reconciliation.cancel)
+		attempt("retire its lifecycle", self.workspace_session.close)
+		attempt(
+			"cancel its analysis jobs",
+			lambda: self.analysis_job_manager.cancel_workspace(self._analysis_job_workspace_id),
+		)
+		attempt("close its analysis orchestrator", self.analysis_orchestrator.close)
+		attempt("unsubscribe policy revisions", self._unsubscribe_policy_revision)
+		attempt("unsubscribe the broadcast session", self._unsubscribe_broadcast_session)
+		attempt("invalidate its speech session", lambda: self._speech.invalidate_session(self._speech_session_id))
+		attempt("cancel its sound feedback", self._cancel_sound_feedback)
+		attempt("release speech ownership", self._release_speech_ownership)
+		attempt("stop its timer", self._timer.Stop)
+		attempt("unsubscribe cursor changes", self._unsubscribe_cursor)
+		attempt("close its position source", close_position_source)
+		attempt("close engine exploration", self.engine_exploration.close)
+		attempt(
+			"stop branch analysis",
+			lambda: self._stop_branch_analysis(AnalysisCancellationReason.WORKSPACE_CLOSED),
+		)
+		attempt("release the engine controller", self.engine_controller.release)
+		attempt("shut down the engine service", shutdown_engine_service)
+		attempt("close the analysis source", self.analysis_source.close)
+		attempt("close the spectator stream", close_stream)
+
+	def _cancel_sound_feedback(self) -> None:
 		if self._sound_feedback is not None:
 			self._sound_feedback.cancel_workspace(self._speech_session_id)
+
+	def _release_speech_ownership(self) -> None:
 		if self._speech.foreground_session == self._speech_session_id:
 			self._speech.set_foreground_session(None)
-		self._timer.Stop()
-		self._unsubscribe_cursor()
-		if self.position_source is not None:
-			self.position_source.close()
-		self.engine_exploration.close()
-		self._stop_branch_analysis(AnalysisCancellationReason.WORKSPACE_CLOSED)
-		self.engine_controller.release()
-		threading.Thread(
-			target=self._engine_service.shutdown, name="ChessBeaconSpectatorEngineShutdown", daemon=True,
-		).start()
-		self.analysis_source.close()
-		if self.stream is not None:
-			threading.Thread(target=self.stream.close, name="ChessBeaconSpectatorShutdown", daemon=True).start()
 
 	def prepare_for_shutdown(self) -> None:
 		"""Stop owned timers, streams and engine work without ending the modal loop."""

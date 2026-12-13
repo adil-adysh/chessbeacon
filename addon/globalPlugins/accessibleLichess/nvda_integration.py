@@ -1277,6 +1277,17 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		self._dialog = None
 		self._review_dialog = None
 		self._offline_dialog = None
+		# The shared job manager is owned by this plugin, never by a workspace:
+		# workspaces only cancel their own jobs. Close it exactly once here, after
+		# every dialog that borrows it has stopped.
+		job_manager = getattr(self, "_analysis_job_manager", None)
+		self._analysis_job_manager = None
+		if job_manager is not None:
+			_run_bounded_teardown(
+				"the shared analysis job manager",
+				job_manager.close,
+				budget_seconds=_remaining_budget(deadline, cap=0.2),
+			)
 		platform = None
 		platform_closed = True
 		if self._platform is not None:
