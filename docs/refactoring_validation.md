@@ -63,6 +63,13 @@ loaded 59 in-progress games from the `≤2000 SuperBlitz Arena`. Selecting
 Escape closed the viewer and then Watch Live. This exercises the real Lichess
 spectator stream and source binding, not a mock.
 
+An official-broadcast game viewer was also available in the running session
+(`Watch Official Broadcast Game`, broadcast `Taxz9qK9`): it showed the completed
+round connection, `Validated live broadcast PGN history is available through the
+latest update.` and an open temporary engine variation. The viewer was left
+untouched; this confirms the real broadcast history and preview surface render,
+not the broadcast-browser discovery flow.
+
 One recovery gap surfaced in the installed build: after Watch Live closed, using
 the menu's **Return to previous activity** could leave the add-on with no visible
 window (the menu was hidden and the transient activity had no workspace page).
@@ -85,8 +92,9 @@ this pass. The packaged HEAD artifact was instead import-checked as above.
 
 - HEAD installed in NVDA and exercised after a restart (including the navigation
   fallback above and the registry-driven workspace selection).
-- Official-broadcast loading before the first position against the real round
-  stream (Arena spectator was verified live; the broadcast browser was not).
+- Official-broadcast discovery and a before-first-position round load were not
+  exercised; a completed-round broadcast viewer with validated history was
+  observed in the live session.
 - Authenticated online gameplay, fair-play gating and account activity changes.
 - Engine analysis started from the UI (the service-level real engine path passed;
   a spectator `V` request produced no visible result within the observation
