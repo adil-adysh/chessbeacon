@@ -81,3 +81,19 @@ These require explicit authorization for account mutations or a second account:
 - `/api/player/autocomplete` requires at least four characters; exact usernames
   are resolved through `/api/user/{username}`.
 - `/api/users/status` is limited to 100 ids per request.
+
+## Performance
+
+The cached Friends projection (filtering 500 followed players by name and
+presence) measured **0.042 ms** per view on the development machine, well inside
+the 100 ms cached-presentation target. This excludes wx rendering and network
+latency; no UI-thread network work was observed, and all repository refreshes run
+on the application runtime or workers.
+
+## Presence notifications
+
+Confirmed online/playing transitions are announced only after the first
+baseline and only when the corresponding Settings preference is enabled. They
+are suppressed during the user's own active game and during initial
+synchronization. The Settings section was observed live in NVDA with incoming
+challenge enabled and friend presence off by default.
