@@ -76,16 +76,20 @@ class _Coordinator:
 
 
 def _plugin(nvda_integration, *, coordinator, workspace=None, review_workspace=None):
+	from globalPlugins.accessibleLichess.accessible_lichess.application.activity_registry import (
+		ActivityRegistry,
+	)
 	from globalPlugins.accessibleLichess.accessible_lichess.ui.navigation import NavigationModel
 
 	plugin = nvda_integration.GlobalPlugin.__new__(nvda_integration.GlobalPlugin)
 	plugin._terminated = False
 	plugin._navigation = NavigationModel()
-	plugin._menu = SimpleNamespace()
+	plugin._menu = SimpleNamespace(
+		hide=lambda: None,
+		show=lambda: None,
+		focus=lambda: None,
+	)
 	plugin._coordinator = coordinator
-	plugin._dialog = workspace
-	plugin._review_dialog = review_workspace
-	plugin._offline_dialog = None
 	plugin._speech = SimpleNamespace()
 	plugin._diagnostics = SimpleNamespace()
 	plugin._sound_feedback = None
@@ -99,13 +103,26 @@ def _plugin(nvda_integration, *, coordinator, workspace=None, review_workspace=N
 	plugin._announce_application = lambda _message: plugin.announcements.append(_message)
 	plugin.menu_shown = []
 	plugin.announcements = []
+	registry = ActivityRegistry(
+		{
+			plugin._WORKSPACE_MAIN: lambda: _FakeWorkspace(None, plugin._on_dialog_destroy),
+			plugin._WORKSPACE_REVIEW: lambda: _FakeWorkspace(None, plugin._on_dialog_destroy),
+			plugin._WORKSPACE_OFFLINE: lambda: _FakeWorkspace(None, plugin._on_dialog_destroy),
+		},
+		dispose=lambda workspace: workspace.Destroy(),
+	)
+	for activity, slot in plugin._WORKSPACE_ACTIVITIES.items():
+		registry.register(activity, slot)
+	if workspace is not None:
+		registry.install(plugin._WORKSPACE_MAIN, workspace)
+	if review_workspace is not None:
+		registry.install(plugin._WORKSPACE_REVIEW, review_workspace)
+	plugin._workspace_registry = registry
 	return plugin
 
 
 def test_a_new_workspace_that_fails_to_open_is_destroyed(monkeypatch) -> None:
 	nvda_integration = _import_plugin(monkeypatch)
-	monkeypatch.setattr(nvda_integration, "ChessDialog", _FakeWorkspace)
-	monkeypatch.setattr(nvda_integration, "OfflineGameArchive", lambda _path: object())
 	_FakeWorkspace.created = []
 	from globalPlugins.accessibleLichess.accessible_lichess.ui.navigation import Activity
 
@@ -117,14 +134,12 @@ def test_a_new_workspace_that_fails_to_open_is_destroyed(monkeypatch) -> None:
 	assert opened is False
 	assert len(_FakeWorkspace.created) == 1
 	assert _FakeWorkspace.created[0].destroyed is True
-	assert plugin._review_dialog is None
+	assert plugin._workspace(plugin._WORKSPACE_REVIEW) is None
 	assert plugin.menu_shown == [True]
 
 
 def test_a_failed_cached_workspace_is_replaced_instead_of_reused(monkeypatch) -> None:
 	nvda_integration = _import_plugin(monkeypatch)
-	monkeypatch.setattr(nvda_integration, "ChessDialog", _FakeWorkspace)
-	monkeypatch.setattr(nvda_integration, "OfflineGameArchive", lambda _path: object())
 	_FakeWorkspace.created = []
 	from globalPlugins.accessibleLichess.accessible_lichess.application.workspace_lifecycle import (
 		WorkspacePhase,
@@ -143,11 +158,11 @@ def test_a_failed_cached_workspace_is_replaced_instead_of_reused(monkeypatch) ->
 	# The failed instance was retried (FAILED is restartable), then discarded
 	# because the retry also failed; no stale instance remains cached.
 	assert _FakeWorkspace.created == [failed]
+	assert plugin._workspace(plugin._WORKSPACE_REVIEW) is None
 
 
 def test_a_cached_workspace_with_an_unrelated_refresh_failure_keeps_its_state(monkeypatch) -> None:
 	nvda_integration = _import_plugin(monkeypatch)
-	monkeypatch.setattr(nvda_integration, "OfflineGameArchive", lambda _path: object())
 	_FakeWorkspace.created = []
 	from globalPlugins.accessibleLichess.accessible_lichess.application.workspace_lifecycle import (
 		WorkspacePhase,
@@ -164,14 +179,12 @@ def test_a_cached_workspace_with_an_unrelated_refresh_failure_keeps_its_state(mo
 
 	assert opened is False
 	assert cached.destroyed is False
-	assert plugin._review_dialog is cached
+	assert plugin._workspace(plugin._WORKSPACE_REVIEW) is cached
 	assert _FakeWorkspace.created == []
 
 
 def test_a_closed_cached_workspace_is_replaced_before_opening(monkeypatch) -> None:
 	nvda_integration = _import_plugin(monkeypatch)
-	monkeypatch.setattr(nvda_integration, "ChessDialog", _FakeWorkspace)
-	monkeypatch.setattr(nvda_integration, "OfflineGameArchive", lambda _path: object())
 	_FakeWorkspace.created = []
 	from globalPlugins.accessibleLichess.accessible_lichess.application.workspace_lifecycle import (
 		WorkspacePhase,
@@ -188,5 +201,32 @@ def test_a_closed_cached_workspace_is_replaced_before_opening(monkeypatch) -> No
 
 	assert opened is True
 	assert retired.destroyed is True
-	assert plugin._review_dialog is not retired
-	assert plugin._review_dialog is _FakeWorkspace.created[0]
+	assert plugin._workspace(plugin._WORKSPACE_REVIEW) is not retired
+	assert plugin._workspace(plugin._WORKSPACE_REVIEW) is _FakeWorkspace.created[0]
+
+
+def test_activities_share_or_separate_workspaces_by_slot(monkeypatch) -> None:
+	nvda_integration = _import_plugin(monkeypatch)
+	_FakeWorkspace.created = []
+	from globalPlugins.accessibleLichess.accessible_lichess.ui.navigation import Activity
+
+	coordinator = _Coordinator(fail=False)
+	plugin = _plugin(nvda_integration, coordinator=coordinator)
+
+	assert plugin._show_workspace(Activity.OFFLINE) is True
+	offline = plugin._workspace(plugin._WORKSPACE_OFFLINE)
+	assert offline is not None
+
+	assert plugin._show_workspace(Activity.SETTINGS) is True
+	assert plugin._workspace(plugin._WORKSPACE_OFFLINE) is offline
+
+	assert plugin._show_workspace(Activity.ONLINE) is True
+	main = plugin._workspace(plugin._WORKSPACE_MAIN)
+	assert main is not None and main is not offline
+
+	assert plugin._show_workspace(Activity.REVIEW_ANALYZE) is True
+	review = plugin._workspace(plugin._WORKSPACE_REVIEW)
+	assert review is not None and review not in (offline, main)
+
+	assert len(set(plugin._workspaces())) == 3
+	assert coordinator.workspace is review

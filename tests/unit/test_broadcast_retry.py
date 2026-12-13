@@ -3515,11 +3515,14 @@ def test_help_entry_points_open_shared_viewer_without_post_close_speech(monkeypa
 	fake_menu = SimpleNamespace(IsShown=lambda: True, focus=lambda: menu_calls.append("menu_focus"))
 	fake_open_button = SimpleNamespace(name="open_button")
 	fake_offline = SimpleNamespace(IsShown=lambda: True)
+	from accessible_lichess.application.activity_registry import ActivityRegistry
+
+	workspace_registry = ActivityRegistry({"offline": lambda: fake_offline})
+	workspace_registry.install("offline", fake_offline)
 	plugin = SimpleNamespace(
 		_menu=fake_menu,
-		_offline_dialog=fake_offline,
-		_review_dialog=None,
-		_dialog=None,
+		_workspace_registry=workspace_registry,
+		_WORKSPACE_ACTIVITIES={nvda_mod.Activity.OFFLINE: "offline"},
 		_announce_application=app_spoken.append,
 	)
 	plugin._help_parent = lambda activity: nvda_mod.GlobalPlugin._help_parent(plugin, activity)
