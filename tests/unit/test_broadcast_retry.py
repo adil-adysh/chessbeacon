@@ -4010,6 +4010,40 @@ def test_opponent_gone_countdown_controls_the_claim_announcements(monkeypatch):
 	assert not module.ChessDialog._claim_is_eligible(dlg, reconnected)
 
 
+def test_challenge_filter_clears_a_stale_selection_when_no_rows_match(monkeypatch):
+	_ensure_fake_wx_and_nvda()
+	monkeypatch.setitem(sys.modules, "config", SimpleNamespace(conf={}))
+	from accessible_lichess.ui import workspace_dialog as module
+
+	selection = [0]
+	labels = ["Old row"]
+	dlg = SimpleNamespace(
+		_displayed_challenges=module.ChallengeLists((), ()),
+		_current_challenge_filter=lambda: module.ChallengeFilter(opponent="nobody"),
+		_selected_challenge_id_quiet=lambda: "old",
+		_challenge_ids=["old"],
+		_incoming_challenge_ids=set(),
+		_outgoing_challenge_ids=set(),
+		_eligible_challenge_ids=set(),
+		challenge_list=SimpleNamespace(
+			GetStrings=lambda: list(labels),
+			Set=lambda rows: labels.__setitem__(slice(None), rows),
+			GetSelection=lambda: selection[0],
+			SetSelection=lambda index: selection.__setitem__(0, index),
+		),
+		challenge_status=SimpleNamespace(SetLabel=lambda _text: None),
+		_update_challenge_controls=lambda: None,
+		_update_online_activity_surfaces=lambda: None,
+	)
+
+	module.ChessDialog._render_challenge_lists(
+		dlg, module.ChallengeLists((), ()), fresh=True,
+	)
+
+	assert labels == []
+	assert selection[0] == -1, "a filtered-out challenge must not stay selected"
+
+
 def test_challenge_that_disappears_never_reaches_accept_endpoint(monkeypatch):
 	_ensure_fake_wx_and_nvda()
 	monkeypatch.setitem(sys.modules, "config", SimpleNamespace(conf={}))

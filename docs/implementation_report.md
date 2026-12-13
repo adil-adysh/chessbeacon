@@ -172,7 +172,7 @@ exception text is not read during routine use.
 
 ## 11. Validation
 
-- `python -m pytest -q`: 2576 passed, 7 skipped (including the post-audit lobby,
+- `python -m pytest -q`: 2577 passed, 7 skipped (including the post-audit lobby,
   filter, post-game, claim-countdown and seek-visibility regressions).
 - Ruff, architecture boundaries, clean SCons build and package validation pass.
 - Live NVDA: social scope re-authorization, following/presence, Watch game,

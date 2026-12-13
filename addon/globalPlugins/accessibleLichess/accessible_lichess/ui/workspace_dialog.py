@@ -4724,6 +4724,9 @@ class ChessDialog(wx.Dialog):
 			self._challenge_ids = ids
 			if selected in ids:
 				self.challenge_list.SetSelection(ids.index(selected))
+			elif self.challenge_list.GetSelection() != wx.NOT_FOUND:
+				# A filter or refresh removed the selected row; never act on a stale index.
+				self.challenge_list.SetSelection(wx.NOT_FOUND)
 		if hasattr(self, "challenge_status"):
 			suffix = " Refresh to act on these challenges." if not fresh else ""
 			available = sum(
