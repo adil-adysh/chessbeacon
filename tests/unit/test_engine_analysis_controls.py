@@ -220,3 +220,61 @@ def test_execute_engine_toggle_does_nothing_while_stopping() -> None:
 
 	assert target is None
 	assert recorder.calls == []
+
+def test_engine_control_state_renders_start_allowed() -> None:
+	from globalPlugins.accessibleLichess.accessible_lichess.presentation.engine_analysis_controls import (
+		EngineAnalysisControls,
+		project_engine_analysis_control_state,
+	)
+
+	state = project_engine_analysis_control_state(
+		EngineAnalysisControls("Analyze current position", "start", True),
+		allowed=True,
+	)
+
+	assert (state.label, state.enabled, state.accessible_name) == (
+		"Analyze current position",
+		True,
+		"Start engine analysis of the current position",
+	)
+
+
+def test_engine_control_state_explains_a_denied_start() -> None:
+	from globalPlugins.accessibleLichess.accessible_lichess.presentation.engine_analysis_controls import (
+		EngineAnalysisControls,
+		project_engine_analysis_control_state,
+	)
+
+	state = project_engine_analysis_control_state(
+		EngineAnalysisControls("Analyze current position", "start", True),
+		allowed=False,
+		denial_reason="waitingForPosition",
+	)
+
+	assert state.enabled is False
+	assert state.accessible_name.endswith("unavailable: waitingForPosition")
+
+	generic = project_engine_analysis_control_state(
+		EngineAnalysisControls("Analyze current position", "start", True),
+		allowed=False,
+	)
+	assert generic.accessible_name.endswith("unavailable: policyRestricted")
+
+
+def test_engine_control_state_always_allows_stop_and_disables_stopping() -> None:
+	from globalPlugins.accessibleLichess.accessible_lichess.presentation.engine_analysis_controls import (
+		EngineAnalysisControls,
+		project_engine_analysis_control_state,
+	)
+
+	stop = project_engine_analysis_control_state(
+		EngineAnalysisControls("Stop analysis", "stop", True), allowed=False
+	)
+	assert stop.enabled is True
+	assert stop.accessible_name == "Stop engine analysis"
+
+	stopping = project_engine_analysis_control_state(
+		EngineAnalysisControls("Stopping analysis", None, False), allowed=True
+	)
+	assert stopping.enabled is False
+	assert stopping.accessible_name == "Engine analysis is stopping"

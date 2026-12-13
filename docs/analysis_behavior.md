@@ -30,6 +30,21 @@ a denied Analyze guard performs no branch work. Both the workspace and spectator
 dialogs call this function with thin callbacks, so the toggle cannot drift to
 one window.
 
+## Engine control rendering
+
+`presentation.engine_analysis_controls.project_engine_analysis_control_state()`
+turns the projected controls plus current availability into one immutable
+`EngineAnalysisControlState` (label, enabled, accessible name). Both dialogs
+render that state directly; the “unavailable: reason” suffix and the stop
+exception live in one place. Availability still comes from the workspace
+projection and still never substitutes for the command-time policy check.
+
+## Board feedback levels
+
+`presentation.speech.resolve_board_feedback_levels()` resolves an explicit
+category/priority, a `FeedbackKind`, or the normal game-event defaults in one
+place. Each dialog keeps only its speech source name and session ID.
+
 ## Escape
 
 `application.escape_behavior.resolve_escape_action()` owns Escape precedence:
@@ -55,8 +70,10 @@ matrix.
 
 ## Required tests
 
-- `tests/unit/test_engine_analysis_controls.py` pins projection and every
-  `execute_engine_toggle` target, including rejected and denied branch starts.
+- `tests/unit/test_engine_analysis_controls.py` pins projection, control-state
+  rendering and every `execute_engine_toggle` target, including rejected and
+  denied branch starts.
+- `tests/unit/test_feedback_levels.py` pins category/priority resolution.
 - `tests/unit/test_escape_behavior.py` pins Escape precedence.
 - `tests/unit/test_capability_probe.py` pins allow/deny and denial reporting.
 - `tests/unit/test_board_workspace.py` covers shared command dispatch and source

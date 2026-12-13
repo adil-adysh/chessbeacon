@@ -178,6 +178,23 @@ def announce_speech_text(
 	)
 
 
+def resolve_board_feedback_levels(
+	*,
+	category: AnnouncementCategory | None = None,
+	priority: AnnouncementPriority | None = None,
+	kind: FeedbackKind | None = None,
+) -> tuple[AnnouncementCategory, AnnouncementPriority]:
+	"""Resolve feedback level and board defaults once for every workspace adapter."""
+	if kind is not None:
+		kind_category, kind_priority = feedback_level(kind)
+		category = kind_category if category is None else category
+		priority = kind_priority if priority is None else priority
+	return (
+		AnnouncementCategory.GAME_EVENT if category is None else category,
+		AnnouncementPriority.NORMAL if priority is None else priority,
+	)
+
+
 def format_interaction_mode(mode: str) -> str:
 	label = str(getattr(mode, "value", mode)).strip().capitalize()
 	if label not in {"View", "Analyze", "Play"}:

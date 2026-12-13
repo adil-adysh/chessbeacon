@@ -115,6 +115,7 @@ from ..presentation.connection_status import (
 from ..presentation.engine_analysis_controls import (
 	EngineToggleHandlers,
 	execute_engine_toggle,
+	project_engine_analysis_control_state,
 	project_engine_analysis_controls,
 )
 from ..presentation.engine_announcements import (
@@ -145,8 +146,8 @@ from ..presentation.speech import (
 	FeedbackKind,
 	SpeechCoordinator,
 	announce_speech_text,
-	feedback_level,
 	format_interaction_mode,
+	resolve_board_feedback_levels,
 )
 from ..presentation.workspace_feedback import (
 	present_board_edge_feedback,
@@ -1814,19 +1815,14 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 		)
 		availability = self.workspace_session.availability()
 		allowed = availability.is_enabled(WorkspaceOperation.ENGINE_ANALYSIS)
-		self.engine_analysis_toggle_button.SetLabel(controls.label)
-		self.engine_analysis_toggle_button.Enable(
-			controls.enabled and (controls.action == "stop" or allowed)
+		state = project_engine_analysis_control_state(
+			controls,
+			allowed=allowed,
+			denial_reason=availability.denial_reason(WorkspaceOperation.ENGINE_ANALYSIS),
 		)
-		name = {
-			"start": "Start engine analysis of the current position",
-			"stop": "Stop engine analysis",
-			None: "Engine analysis is stopping",
-		}[controls.action]
-		if controls.action == "start" and not allowed:
-			reason = availability.denial_reason(WorkspaceOperation.ENGINE_ANALYSIS)
-			name += f"; unavailable: {reason or 'waitingForPosition'}"
-		self.engine_analysis_toggle_button.SetName(name)
+		self.engine_analysis_toggle_button.SetLabel(state.label)
+		self.engine_analysis_toggle_button.Enable(state.enabled)
+		self.engine_analysis_toggle_button.SetName(state.accessible_name)
 
 	def _toggle_engine_analysis_button(self, event: wx.CommandEvent) -> None:
 		self._toggle_analysis()
@@ -3272,12 +3268,9 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 		event_id: str | None = None,
 		revision: int | str | None = None,
 	) -> None:
-		if kind is not None:
-			kind_category, kind_priority = feedback_level(kind)
-			category = kind_category if category is None else category
-			priority = kind_priority if priority is None else priority
-		category = AnnouncementCategory.GAME_EVENT if category is None else category
-		priority = AnnouncementPriority.NORMAL if priority is None else priority
+		category, priority = resolve_board_feedback_levels(
+			category=category, priority=priority, kind=kind,
+		)
 		announce_speech_text(
 			self._speech,
 			message,

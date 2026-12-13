@@ -9,10 +9,12 @@ from typing import Literal
 from ..engine.models import AnalysisStatus
 
 __all__ = [
+	"EngineAnalysisControlState",
 	"EngineAnalysisControls",
 	"EngineToggleHandlers",
 	"engine_analysis_toggle_target",
 	"execute_engine_toggle",
+	"project_engine_analysis_control_state",
 	"project_engine_analysis_controls",
 ]
 
@@ -64,6 +66,36 @@ def project_engine_analysis_controls(
 	if can_stop:
 		return EngineAnalysisControls("Stop analysis", "stop", True)
 	return EngineAnalysisControls("Analyze current position", "start", True)
+
+
+@dataclass(frozen=True)
+class EngineAnalysisControlState:
+	"""Immutable rendering state for the one Analyze/Stop control."""
+
+	label: str
+	enabled: bool
+	accessible_name: str
+
+
+def project_engine_analysis_control_state(
+	controls: EngineAnalysisControls,
+	*,
+	allowed: bool,
+	denial_reason: str | None = None,
+) -> EngineAnalysisControlState:
+	"""Render the toggle's label, enabled state and accessible name once."""
+	name = {
+		"start": "Start engine analysis of the current position",
+		"stop": "Stop engine analysis",
+		None: "Engine analysis is stopping",
+	}[controls.action]
+	if controls.action == "start" and not allowed:
+		name += f"; unavailable: {denial_reason or 'policyRestricted'}"
+	return EngineAnalysisControlState(
+		label=controls.label,
+		enabled=controls.enabled and (controls.action == "stop" or allowed),
+		accessible_name=name,
+	)
 
 
 @dataclass(frozen=True)
