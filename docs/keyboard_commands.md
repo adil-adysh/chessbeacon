@@ -261,3 +261,19 @@ search the concise syntax and examples for one command, `help spatial` for the
 region catalog, or `help all` to read the complete command index. In the full
 viewer, arrow keys read lines, Tab reaches Copy all or Close, and Escape
 returns to the command field.
+
+### Friends and following
+
+Open **Friends and following** from the main menu. The presence filter and name
+filter change the visible list without network work. Up/Down moves through
+followed players; each row announces the username, title and confirmed presence
+(for example "Boris-Trapsky. BOT. Playing a game"). Enter or **View profile**
+opens the public profile summary and a read-only details control; Escape closes
+the profile before it closes the activity. **Unfollow** changes the relationship
+on Lichess. **Watch game** opens the selected player's live public game in the
+existing spectator workspace and returns to the same selection when it closes.
+**Challenge…** opens Play Online with the direct challenge editor prefilled.
+**Find a player** searches after at least four characters and ignores older
+responses; Tab reaches the results and the Follow action. F5 refreshes the list
+and presence. When an older token lacks the social permissions, **Authorize
+Lichess access** requests consent again without signing out.

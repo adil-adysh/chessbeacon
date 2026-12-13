@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from time import monotonic
 from typing import Any
@@ -38,6 +39,7 @@ def default_opponent_rating_range(
 	return max(0, rating - 100), min(4000, rating + 100)
 
 _REALTIME_LIMITS = {0, 15, 30, 45, 60, 90}
+_CORRESPONDENCE_DAYS = {1, 2, 3, 5, 7, 10, 14}
 _DECLINE_REASONS = {
 	"generic",
 	"later",
@@ -72,6 +74,41 @@ class ChallengeSummary:
 class ChallengeLists:
 	incoming: tuple[ChallengeSummary, ...]
 	outgoing: tuple[ChallengeSummary, ...]
+
+
+@dataclass(frozen=True)
+class OpenChallenge:
+	"""A shareable open challenge created by this account."""
+
+	id: str
+	url: str
+	white_url: str
+	black_url: str
+
+
+def validate_challenge_id(value: object) -> str:
+	"""Return an 8-character Lichess challenge id or raise ``ValueError``."""
+	if not isinstance(value, str) or len(value) != 8 or not value.isascii() or not value.isalnum():
+		raise ValueError("Lichess returned an invalid challenge id")
+	return value
+
+
+def parse_open_challenge(data: object) -> OpenChallenge:
+	if not isinstance(data, dict):
+		raise ValueError("Lichess open challenge response must be an object")
+	identifier = validate_challenge_id(data.get("id"))
+	url = data.get("url")
+	white = data.get("urlWhite")
+	black = data.get("urlBlack")
+	if not all(isinstance(value, str) and value.startswith("https://lichess.org/") for value in (url, white, black)):
+		raise ValueError("Lichess open challenge response is missing its shareable URLs")
+	return OpenChallenge(identifier, url, white, black)
+
+
+def _challenge_id(data: object) -> str:
+	if not isinstance(data, dict):
+		raise ValueError("Lichess challenge response must be an object")
+	return validate_challenge_id(data.get("id"))
 
 
 def parse_challenge_lists(data: object) -> ChallengeLists:
@@ -244,6 +281,91 @@ class LichessChallenges:
 				raise ValueError("rating range must be an ordered pair from 0 to 4000")
 			form["ratingRange"] = f"{rating_range[0]}-{rating_range[1]}"
 		return self._api.open_stream("/api/board/seek", method="POST", form=form, read_timeout=30.0)
+
+	def seek_correspondence(self, *, days: int, rated: bool, color: str = "random") -> str:
+		"""Create a correspondence seek; Lichess returns a seek id, not a stream."""
+		if days not in _CORRESPONDENCE_DAYS:
+			raise ValueError("days must be one of 1, 2, 3, 5, 7, 10, or 14")
+		if not isinstance(rated, bool):
+			raise ValueError("rated must be a boolean")
+		if color not in {"random", "white", "black"}:
+			raise ValueError("color must be random, white, or black")
+		form = {
+			"days": str(days),
+			"rated": str(rated).lower(),
+			"variant": "standard",
+		}
+		if color != "random":
+			form["color"] = color
+		return _challenge_id(json.loads(self._api.post_form("/api/board/seek", form)))
+
+	def create_open(
+		self,
+		*,
+		rated: bool,
+		initial_seconds: int | None = None,
+		increment_seconds: int | None = None,
+		days: int | None = None,
+		name: str | None = None,
+	) -> OpenChallenge:
+		"""Create a shareable open challenge, real-time or correspondence."""
+		if not isinstance(rated, bool):
+			raise ValueError("rated must be a boolean")
+		form: dict[str, str] = {"rated": str(rated).lower(), "variant": "standard"}
+		if days is not None:
+			if initial_seconds is not None or increment_seconds is not None:
+				raise ValueError("a correspondence challenge cannot also set a clock")
+			if days not in _CORRESPONDENCE_DAYS:
+				raise ValueError("days must be one of 1, 2, 3, 5, 7, 10, or 14")
+			form["days"] = str(days)
+		else:
+			if initial_seconds is None or increment_seconds is None:
+				raise ValueError("a real-time challenge needs a clock and increment")
+			if not self._valid_initial_time(initial_seconds):
+				raise ValueError("unsupported real-time time control")
+			if not isinstance(increment_seconds, int) or isinstance(increment_seconds, bool) or not 0 <= increment_seconds <= 60:
+				raise ValueError("increment must be an integer from 0 to 60 seconds")
+			form["clock.limit"] = str(initial_seconds)
+			form["clock.increment"] = str(increment_seconds)
+		if name is not None:
+			if not isinstance(name, str) or not name.strip() or len(name) > 60:
+				raise ValueError("name must be a short non-empty label")
+			form["name"] = name.strip()
+		data = json.loads(self._api.post_form("/api/challenge/open", form))
+		return parse_open_challenge(data)
+
+	def create_ai(
+		self,
+		*,
+		level: int,
+		initial_seconds: int | None = None,
+		increment_seconds: int | None = None,
+		days: int | None = None,
+		color: str = "random",
+	) -> str:
+		"""Start a Lichess computer game and return its game id."""
+		if not isinstance(level, int) or isinstance(level, bool) or not 1 <= level <= 8:
+			raise ValueError("level must be from 1 to 8")
+		if color not in {"random", "white", "black"}:
+			raise ValueError("color must be random, white, or black")
+		form: dict[str, str] = {"level": str(level), "variant": "standard", "color": color}
+		if days is not None:
+			if initial_seconds is not None or increment_seconds is not None:
+				raise ValueError("a correspondence game cannot also set a clock")
+			if days not in _CORRESPONDENCE_DAYS:
+				raise ValueError("days must be one of 1, 2, 3, 5, 7, 10, or 14")
+			form["days"] = str(days)
+		else:
+			if initial_seconds is None or increment_seconds is None:
+				raise ValueError("a real-time game needs a clock and increment")
+			if not self._valid_initial_time(initial_seconds):
+				raise ValueError("unsupported real-time time control")
+			if not isinstance(increment_seconds, int) or isinstance(increment_seconds, bool) or not 0 <= increment_seconds <= 60:
+				raise ValueError("increment must be an integer from 0 to 60 seconds")
+			form["clock.limit"] = str(initial_seconds)
+			form["clock.increment"] = str(increment_seconds)
+		data = json.loads(self._api.post_form("/api/challenge/ai", form))
+		return _challenge_id(data)
 
 	def accept(self, challenge_id: str, color: str | None = None) -> None:
 		path = self._challenge_path(challenge_id, "accept")

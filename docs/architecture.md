@@ -210,3 +210,23 @@ Workspace lifecycle and position readiness are independent. A spectator or offic
 Resource ownership is explicit. The global plugin owns and closes the shared `AnalysisJobManager` exactly once during termination; a workspace cancels only its own analysis jobs and closes a manager only when it created it privately. Both the workspace and spectator retirement paths attempt every cleanup step independently and log a failing step instead of skipping the remaining ones.
 
 
+
+## Friends and social data
+
+`application.social` owns the Friends projection and user operations. It knows
+nothing about HTTP: `SocialPort` supplies following data, presence, player
+search, profiles and relationship mutations. `lichess.social_repository` is the
+account-scoped implementation. It consumes the documented relations and player
+adapters on the coroutine runtime, persists only the following list (per account,
+fresh for 24 hours, retained for 30 days), keeps presence in memory with a short
+TTL, and fences every completion by account identity, session generation and
+request generation. A delayed search, profile or presence response for an older
+account or term is dropped rather than rendered.
+
+`lichess.players` owns autocomplete and profile parsing;
+`lichess.relations` owns following, presence and follow/unfollow;
+`lichess.usernames` is the single username normalizer. Presence is always
+tri-state: an absent status row is "presence unavailable", never "offline".
+The Friends dialog renders the controller state only, preserves selection and
+filter text across refreshes, and opens a followed player's live game through
+the existing spectator workspace instead of a second board implementation.

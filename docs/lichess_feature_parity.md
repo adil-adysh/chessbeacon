@@ -89,6 +89,15 @@ no presets, no lobby hand-off, no correspondence creation, no open or AI
 challenge, no following, search, profiles or presence, no friends activity, no
 takeback/claim operations, no notification preferences, and no social caching.
 
+The current branch adds the Friends and Following activity with player search,
+public profiles, follow/unfollow, account-scoped following caching, batched
+presence, and watching a followed player's public game through the existing
+spectator workspace. The OAuth request now includes `follow:read` and
+`follow:write`, while an older token without them still restores and plays.
+Correspondence seek, open challenge links and Lichess computer challenges are
+implemented in the API adapters; their Play Online controls follow in the next
+milestone.
+
 The matrix below reports the **target** status for this work; the workflow
 sections separate current behavior from the target where the two differ.
 
