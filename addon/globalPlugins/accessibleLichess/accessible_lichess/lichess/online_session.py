@@ -4,7 +4,7 @@ import logging
 import math
 import threading
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from time import monotonic
 from typing import Any
 from urllib.parse import quote
@@ -363,6 +363,8 @@ class OnlineGameSession:
 				changed = self._apply_full(event, received_at=received_at)
 			elif type_value == "gameState":
 				changed = self._apply_state(event, received_at=received_at)
+			elif type_value == "opponentGone":
+				changed = self._apply_opponent_gone(event)
 			else:
 				return False
 			snapshot = self._snapshot if changed else None
@@ -493,6 +495,48 @@ class OnlineGameSession:
 		with self._lock:
 			snapshot = self._require_playing()
 			path = self._game_action_path(snapshot.game_id, "abort")
+		self._api.post(path)
+
+	def request_takeback(self) -> None:
+		with self._lock:
+			snapshot = self._require_playing()
+			if snapshot.takeback_offered_by == self._opponent_color(snapshot.player_color):
+				raise ValueError("The opponent has proposed a takeback; accept or decline that offer")
+			if snapshot.takeback_offered_by == snapshot.player_color:
+				raise ValueError("You have already proposed a takeback")
+			path = self._game_action_path(snapshot.game_id, "takeback/yes")
+		self._api.post(path)
+
+	def accept_takeback(self) -> None:
+		with self._lock:
+			snapshot = self._require_playing()
+			if snapshot.takeback_offered_by != self._opponent_color(snapshot.player_color):
+				raise ValueError("There is no opponent takeback offer to accept")
+			path = self._game_action_path(snapshot.game_id, "takeback/yes")
+		self._api.post(path)
+
+	def decline_takeback(self) -> None:
+		with self._lock:
+			snapshot = self._require_playing()
+			if snapshot.takeback_offered_by != self._opponent_color(snapshot.player_color):
+				raise ValueError("There is no opponent takeback offer to decline")
+			path = self._game_action_path(snapshot.game_id, "takeback/no")
+		self._api.post(path)
+
+	def claim_victory(self) -> None:
+		with self._lock:
+			snapshot = self._require_playing()
+			if not snapshot.opponent_gone:
+				raise ValueError("Victory can be claimed only after Lichess reports the opponent gone")
+			path = self._game_action_path(snapshot.game_id, "claim-victory")
+		self._api.post(path)
+
+	def claim_draw(self) -> None:
+		with self._lock:
+			snapshot = self._require_playing()
+			if not snapshot.opponent_gone:
+				raise ValueError("A draw can be claimed only after Lichess reports the opponent gone")
+			path = self._game_action_path(snapshot.game_id, "claim-draw")
 		self._api.post(path)
 
 	@staticmethod
@@ -660,6 +704,11 @@ class OnlineGameSession:
 			draw_offer = "white"
 		elif event.get("bdraw") is True:
 			draw_offer = "black"
+		takeback_offer = None
+		if event.get("wtakeback") is True:
+			takeback_offer = "white"
+		elif event.get("btakeback") is True:
+			takeback_offer = "black"
 		clock_values = event.get("wtime"), event.get("btime")
 		clock_is_valid = all(isinstance(value, int) and not isinstance(value, bool) and value >= 0 for value in clock_values)
 		new_snapshot = OnlineGameSnapshot(
@@ -679,8 +728,26 @@ class OnlineGameSession:
 			clock_values[0] / 1000.0 if clock_is_valid else None,
 			clock_values[1] / 1000.0 if clock_is_valid else None,
 			increment_seconds,
+			takeback_offer,
 		)
 		return board, new_snapshot, clock_values if clock_is_valid else None
+
+	def _apply_opponent_gone(self, event: dict[str, Any]) -> bool:
+		"""Track the documented opponentGone event so claim actions can appear."""
+		gone = event.get("gone")
+		if not isinstance(gone, bool):
+			raise ValueError("opponentGone event is missing its gone flag")
+		claim = event.get("claimWinInSeconds")
+		with self._lock:
+			if self._snapshot is None:
+				return False
+			self._snapshot = replace(
+				self._snapshot,
+				opponent_gone=gone,
+				opponent_gone_claim_seconds=claim if type(claim) is int and claim >= 0 else None,
+				revision=self._snapshot.revision + 1,
+			)
+			return True
 
 	def _commit_state(
 		self,

@@ -47,6 +47,8 @@ class ChallengeFilter:
 
 def format_challenge_row(challenge: ChallengeSummary, direction: str) -> str:
 	parts = [f"{direction}: {challenge.opponent}"]
+	if challenge.opponent_title:
+		parts.append(challenge.opponent_title)
 	if challenge.opponent_rating is not None:
 		parts.append(f"rating {challenge.opponent_rating}")
 	if challenge.speed:
@@ -62,6 +64,8 @@ def format_challenge_row(challenge: ChallengeSummary, direction: str) -> str:
 	elif challenge.time_control_type == "unlimited":
 		parts.append("No clock")
 	parts.extend((challenge.variant.capitalize(), "rated" if challenge.rated else "casual"))
+	if challenge.color in {"white", "black"}:
+		parts.append(f"you play {challenge.color}")
 	return ", ".join(parts)
 
 

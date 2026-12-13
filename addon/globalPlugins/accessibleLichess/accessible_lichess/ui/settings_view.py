@@ -6,6 +6,7 @@ from collections.abc import Callable
 
 import wx
 
+from ..application.notifications import NotificationPreferencesStore
 from ..application.sound_preferences import SoundPreferencesStore
 from ..engine.settings import EngineSettingsStore
 from ..presentation.move_speech import Verbosity
@@ -23,6 +24,7 @@ class SettingsView:
 		*,
 		engine_settings: EngineSettingsStore,
 		sound_preferences: SoundPreferencesStore | None,
+		notification_preferences: NotificationPreferencesStore | None = None,
 		edit_game_defaults: Callable[[], None],
 		edit_engine: Callable[[], None] | None,
 		choose_sound_pack: Callable[[], None],
@@ -33,6 +35,8 @@ class SettingsView:
 	) -> None:
 		self.engine_settings = engine_settings
 		self.sound_preferences = sound_preferences
+		self.notification_preferences = notification_preferences
+		self.notification_switches = {}
 		self.sound_theme = None
 		self.sound_enabled = None
 		self.sound_volume = None
@@ -91,6 +95,42 @@ class SettingsView:
 			sound_section.Add(preview, 0, wx.ALL, 5)
 			layout.Add(sound_section, 0, wx.ALL | wx.EXPAND, 8)
 
+		if notification_preferences is not None:
+			notification_section = wx.StaticBoxSizer(wx.VERTICAL, parent, label="Lichess notifications")
+			notification_box = notification_section.GetStaticBox()
+			notification_section.Add(
+				wx.StaticText(
+					notification_box,
+					label="Game-critical events always take priority. Friend presence is off by default.",
+				),
+				0,
+				wx.ALL | wx.EXPAND,
+				5,
+			)
+			for field, label in (
+				("incoming_challenge", "Announce incoming challenges"),
+				("challenge_accepted", "Announce accepted challenges"),
+				("challenge_declined", "Announce declined challenges"),
+				("game_start", "Announce game start"),
+				("opponent_move", "Announce opponent moves"),
+				("draw_offer", "Announce draw offers"),
+				("takeback_offer", "Announce takeback offers"),
+				("opponent_disconnect", "Announce opponent disconnect"),
+				("correspondence_turn", "Announce correspondence turns"),
+				("friend_online", "Announce when a followed player comes online (off by default)"),
+				("friend_playing", "Announce when a followed player starts a game (off by default)"),
+			):
+				control = wx.CheckBox(notification_box, label=label)
+				control.SetName(label)
+				control.Bind(
+					wx.EVT_CHECKBOX,
+					lambda event, setting=field: notification_preferences.update(
+						**{setting: event.IsChecked()}
+					),
+				)
+				notification_section.Add(control, 0, wx.ALL, 4)
+				self.notification_switches[field] = control
+			layout.Add(notification_section, 0, wx.ALL | wx.EXPAND, 8)
 		game_section = wx.StaticBoxSizer(wx.VERTICAL, parent, label="Offline game defaults")
 		game_box = game_section.GetStaticBox()
 		game_section.Add(wx.StaticText(game_box, label="Choose the default opponent, color, clock, increment, and board orientation."), 0, wx.ALL | wx.EXPAND, 5)
@@ -137,3 +177,7 @@ class SettingsView:
 			self.sound_theme.SetSelection(1 if prefs.theme == "custom" else 0)
 			for key, control in self.sound_switches.items():
 				control.SetValue(getattr(prefs, key))
+		if self.notification_preferences is not None:
+			notification = self.notification_preferences.current()
+			for field, control in self.notification_switches.items():
+				control.SetValue(getattr(notification, field))

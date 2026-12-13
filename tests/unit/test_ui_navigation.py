@@ -23,6 +23,7 @@ from addon.globalPlugins.accessibleLichess.accessible_lichess.ui.navigation impo
 	context_help_report,
 	context_help_text,
 	continue_game_choices,
+	format_ongoing_game_label,
 	menu_accessible_labels,
 	menu_close_action,
 	menu_key_action,
@@ -324,7 +325,7 @@ def test_workspace_activity_selects_its_matching_page(activity: Activity, page: 
 
 @pytest.mark.parametrize(
 	"activity",
-	[Activity.MAIN_MENU, Activity.CONTINUE_GAME, Activity.HELP, Activity.WATCH_LIVE, Activity.OFFICIAL_BROADCASTS],
+	[Activity.MAIN_MENU, Activity.CONTINUE_GAME, Activity.HELP, Activity.WATCH_LIVE, Activity.OFFICIAL_BROADCASTS, Activity.FRIENDS],
 )
 def test_non_workspace_destinations_do_not_map_to_a_workspace_page(activity: Activity) -> None:
 	with pytest.raises(ValueError, match="workspace page"):
@@ -336,6 +337,7 @@ def test_main_menu_exposes_a_tournament_watching_destination() -> None:
 		Activity.CONTINUE_GAME,
 		Activity.OFFLINE,
 		Activity.ONLINE,
+		Activity.FRIENDS,
 		Activity.MY_GAMES,
 		Activity.WATCH_LIVE,
 		Activity.OFFICIAL_BROADCASTS,
@@ -356,9 +358,10 @@ def test_menu_list_item_names_include_a_concise_purpose_once() -> None:
 
 	assert labels[1] == "New offline game — Choose settings and start a local chess game"
 	assert labels[2] == "Play online — Manage active Lichess games and challenges"
-	assert labels[3] == "My games — Browse, filter, and review your Lichess games"
-	assert labels[7] == "Lichess account — Sign in, view account status, or sign out"
-	assert len(labels) == len(set(labels)) == 11
+	assert labels[3] == "Friends and following — See followed players, online presence, and find Lichess players"
+	assert labels[4] == "My games — Browse, filter, and review your Lichess games"
+	assert labels[8] == "Lichess account — Sign in, view account status, or sign out"
+	assert len(labels) == len(set(labels)) == 12
 
 
 def test_account_status_shows_username_or_signed_out_state_without_secrets() -> None:
@@ -455,3 +458,55 @@ def test_context_help_report_builds_line_navigable_document_for_every_activity()
 	assert "Retry broadcast" in watcher_with_id.contents
 	watcher_no_id = broadcast_watcher_help_report()
 	assert watcher_no_id.title == "ChessBeacon Help — Official broadcast game"
+
+class FailingWorkspace(FakeWorkspace):
+	def __init__(self, failing: Activity) -> None:
+		super().__init__()
+		self.failing = failing
+
+	def show_activity(self, activity: Activity) -> None:
+		if activity is self.failing:
+			raise ValueError(f"activity {activity.value} has no workspace page")
+		super().show_activity(activity)
+
+
+@pytest.mark.parametrize("restore", ["menu", "back"])
+def test_restoring_an_activity_without_a_workspace_recovers_to_the_menu(restore: str) -> None:
+	navigation = NavigationModel()
+	menu = FakeMenu()
+	workspace = FailingWorkspace(Activity.WATCH_LIVE)
+	coordinator = ApplicationCoordinator(navigation, menu, workspace)
+	navigation.open(Activity.WATCH_LIVE)
+	coordinator.show_menu()
+	menu_focus_before = menu.focus_count
+
+	activity = (
+		coordinator.return_to_previous_activity()
+		if restore == "menu"
+		else coordinator.back()
+	)
+
+	assert activity is Activity.MAIN_MENU
+	assert navigation.current_activity is Activity.MAIN_MENU
+	assert menu.visible
+	assert menu.focus_count > menu_focus_before
+	assert workspace.visible is False
+	assert workspace.activity is None
+
+def test_ongoing_game_label_includes_move_clock_and_correspondence_deadline() -> None:
+	live = OngoingGameSummary(
+		"live1234", "Opponent", "black", "standard", True, False,
+		opponent_rating=1520, speed="blitz", board_compatible=True,
+		move_number=18, seconds_left=252,
+	)
+	assert format_ongoing_game_label(live) == (
+		"Opponent, rating 1520, Blitz, black, rated, standard, opponent turn, move 18, "
+		"4 minutes 12 seconds remaining"
+	)
+	correspondence = OngoingGameSummary(
+		"corr1234", "Friend", "white", "standard", False, True,
+		speed="correspondence", move_number=1, seconds_left=259200, days_per_turn=3,
+	)
+	assert format_ongoing_game_label(correspondence) == (
+		"Friend, Correspondence, white, casual, standard, your turn, move 1, 3 days per move"
+	)

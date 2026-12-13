@@ -170,3 +170,96 @@ def test_async_challenge_list_parses_schedules_and_reuses_the_cache() -> None:
 	assert again is result
 	assert len(api.calls) == 1
 	assert len(gateway.identities) == 1
+
+def test_correspondence_seek_uses_days_and_returns_the_seek_id() -> None:
+	class Api(FakeAPI):
+		def post_form(self, path, values):
+			self.calls.append(("POST", path, values))
+			return b'{"id":"seek1234"}'
+
+	api = Api()
+	assert LichessChallenges(api).seek_correspondence(days=3, rated=True, color="white") == "seek1234"
+	assert api.calls == [
+		("POST", "/api/board/seek", {"days": "3", "rated": "true", "variant": "standard", "color": "white"}),
+	]
+	with pytest.raises(ValueError, match="days"):
+		LichessChallenges(api).seek_correspondence(days=4, rated=True)
+
+
+def test_open_challenge_uses_documented_urls_and_rejects_bad_payloads() -> None:
+	class Api(FakeAPI):
+		def post_form(self, path, values):
+			self.calls.append(("POST", path, values))
+			return (
+				b'{"id":"open1234","url":"https://lichess.org/game/open1234",'
+				b'"urlWhite":"https://lichess.org/game/open1234?color=white",'
+				b'"urlBlack":"https://lichess.org/game/open1234?color=black"}'
+			)
+
+	api = Api()
+	challenge = LichessChallenges(api).create_open(
+		rated=False, initial_seconds=600, increment_seconds=5, name="Friday blitz",
+	)
+	assert challenge.id == "open1234"
+	assert challenge.white_url.endswith("color=white")
+	assert api.calls == [("POST", "/api/challenge/open", {
+		"rated": "false", "variant": "standard", "clock.limit": "600",
+		"clock.increment": "5", "name": "Friday blitz",
+	})]
+	class Broken(FakeAPI):
+		def post_form(self, path, values):
+			return b'{"id":"open1234","url":"https://lichess.org/game/open1234"}'
+	with pytest.raises(ValueError, match="shareable"):
+		LichessChallenges(Broken()).create_open(rated=False, days=3)
+
+
+def test_ai_challenge_uses_level_and_clock_and_returns_game_id() -> None:
+	class Api(FakeAPI):
+		def post_form(self, path, values):
+			self.calls.append(("POST", path, values))
+			return b'{"id":"ai123456"}'
+
+	api = Api()
+	assert LichessChallenges(api).create_ai(level=5, initial_seconds=300, increment_seconds=2) == "ai123456"
+	assert api.calls == [("POST", "/api/challenge/ai", {
+		"level": "5", "variant": "standard", "color": "random",
+		"clock.limit": "300", "clock.increment": "2",
+	})]
+	with pytest.raises(ValueError, match="level"):
+		LichessChallenges(api).create_ai(level=9, initial_seconds=300, increment_seconds=2)
+	with pytest.raises(ValueError, match="correspondence"):
+		LichessChallenges(api).create_ai(level=2, days=3, initial_seconds=300, increment_seconds=0)
+
+def test_correspondence_challenge_uses_days_without_a_clock_or_keepalive() -> None:
+	class Api(FakeAPI):
+		def post_form(self, path, values):
+			self.calls.append(("POST", path, values))
+			return b'{"id":"corr1234","status":"created"}'
+
+	api = Api()
+	assert LichessChallenges(api).create_correspondence(
+		"Friend", days=3, rated=False, color="white",
+	) == "corr1234"
+	assert api.calls == [("POST", "/api/challenge/Friend", {
+		"days": "3", "rated": "false", "color": "white", "variant": "standard",
+	})]
+	with pytest.raises(ValueError, match="days"):
+		LichessChallenges(api).create_correspondence("Friend", days=4, rated=False)
+
+def test_challenge_row_includes_title_and_requested_color() -> None:
+	api = FakeAPI()
+	api.get_json = lambda path: {
+		"in": [{
+			"id": "in1", "status": "created", "rated": True, "color": "white",
+			"challenger": {"name": "Opponent", "title": "IM", "rating": 1642},
+			"variant": {"key": "standard"}, "speed": "rapid",
+			"timeControl": {"type": "clock", "limit": 1200, "increment": 15},
+		}],
+		"out": [],
+	}
+	item = LichessChallenges(api).list_challenges().incoming[0]
+	assert (item.opponent_title, item.color) == ("IM", "white")
+	assert format_challenge_row(item, "Incoming") == (
+		"Incoming: Opponent, IM, rating 1642, Rapid, 20 minutes plus 15 seconds, "
+		"Standard, rated, you play white"
+	)

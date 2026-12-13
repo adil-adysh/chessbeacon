@@ -4,6 +4,7 @@ import os
 from collections.abc import Callable
 from pathlib import Path
 from time import monotonic
+from typing import ClassVar
 
 import globalPluginHandler
 import gui
@@ -13,6 +14,7 @@ from scriptHandler import script
 
 from .accessible_lichess.application import lifecycle
 from .accessible_lichess.application import runtime as runtime_module
+from .accessible_lichess.application.activity_registry import ActivityRegistry
 from .accessible_lichess.application.blocking import BlockingWorker
 from .accessible_lichess.application.broadcast_browser import (
 	BroadcastAccountState,
@@ -25,7 +27,9 @@ from .accessible_lichess.application.engine_manager import EngineManagerControll
 from .accessible_lichess.application.my_games import MyGamesController
 from .accessible_lichess.application.operations import OperationCoordinator
 from .accessible_lichess.application.position_sources import PGNReviewPositionSource
+from .accessible_lichess.application.social import FriendsController
 from .accessible_lichess.application.sound_coordinator import SoundCoordinator
+from .accessible_lichess.application.workspace_lifecycle import WorkspacePhase
 from .accessible_lichess.chess_core.pgn import PGNReview
 from .accessible_lichess.controller.controller import ChessController
 from .accessible_lichess.engine.catalogue import EngineCatalogue
@@ -56,6 +60,7 @@ from .accessible_lichess.ui.account_control_state import account_control_state_f
 from .accessible_lichess.ui.account_dialog import LichessAccountDialog
 from .accessible_lichess.ui.broadcast_dialog import OfficialBroadcastsDialog
 from .accessible_lichess.ui.engine_manager_dialog import EngineManagerDialog
+from .accessible_lichess.ui.friends_dialog import FriendsDialog
 from .accessible_lichess.ui.line_document_view import present_text_document
 from .accessible_lichess.ui.main_menu import MainMenuDialog
 from .accessible_lichess.ui.main_thread_watchdog import MainThreadWatchdog
@@ -75,7 +80,9 @@ from .accessible_lichess.ui.settings_adapter import (
 )
 from .accessible_lichess.ui.settings_adapter import (
 	create_engine_settings_store,
+	create_notification_preferences_store,
 	create_sound_preferences_store,
+	register_notification_config,
 )
 from .accessible_lichess.ui.settings_adapter import (
 	register_broadcast_config as _register_broadcast_config,
@@ -273,24 +280,48 @@ class _BroadcastAccountPortAdapter:
 class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 	"""Register the ChessBeacon main menu and own shared application services."""
 
+	_WORKSPACE_MAIN = "main"
+	_WORKSPACE_REVIEW = "review"
+	_WORKSPACE_OFFLINE = "offline"
+	_WORKSPACE_ACTIVITIES: ClassVar[dict] = {
+		Activity.OFFLINE: _WORKSPACE_OFFLINE,
+		Activity.SETTINGS: _WORKSPACE_OFFLINE,
+		Activity.REVIEW_ANALYZE: _WORKSPACE_REVIEW,
+		Activity.ONLINE: _WORKSPACE_MAIN,
+	}
+
 	def __init__(self):
 		super().__init__()
 		_register_engine_config()
 		_register_broadcast_config()
-		self._dialog: ChessDialog | None = None
-		self._review_dialog: ChessDialog | None = None
-		self._offline_dialog: ChessDialog | None = None
+		register_notification_config()
+		# The registry is the one authority for which workspace instance belongs to
+		# each activity. Factories keep native construction in this composition root;
+		# the application registry never imports wxPython.
+		self._workspace_registry: ActivityRegistry[ChessDialog] = ActivityRegistry(
+			{
+				self._WORKSPACE_MAIN: lambda: self._create_workspace(self._WORKSPACE_MAIN),
+				self._WORKSPACE_REVIEW: lambda: self._create_workspace(self._WORKSPACE_REVIEW),
+				self._WORKSPACE_OFFLINE: lambda: self._create_workspace(self._WORKSPACE_OFFLINE),
+			},
+			dispose=_destroy_window_quietly,
+		)
+		for activity, slot in self._WORKSPACE_ACTIVITIES.items():
+			self._workspace_registry.register(activity, slot)
 		self._menu: MainMenuDialog | None = None
 		self._opening_main_menu = False
 		self._watch_live_window: WatchLiveDialog | None = None
 		self._broadcast_window: OfficialBroadcastsDialog | None = None
 		self._my_games_window: MyGamesDialog | None = None
+		self._friends_window: FriendsDialog | None = None
+		self._last_friends_selection: str | None = None
 		self._account_window: LichessAccountDialog | None = None
 		self._navigation = NavigationModel()
 		self._speech = SpeechCoordinator(
 			verbosity=lambda: self._shared_engine_settings().verbosity,
 		)
 		self._sound_preferences = create_sound_preferences_store()
+		self._notification_preferences = create_notification_preferences_store()
 		self._sound_sink = NVDAWaveSoundSink(
 			Path(__file__).parent / "sounds" / "chessbeacon",
 			Path(__file__).parent / "sounds" / "packs",
@@ -393,7 +424,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			raise PolicyError("Engine probing is deferred while an active competitive game is in progress.")
 
 	def _retire_engine_across_dialogs(self, installation_id: str, executable_path: str) -> None:
-		for dialog in (self._dialog, self._review_dialog, self._offline_dialog):
+		for dialog in self._workspaces():
 			if dialog is not None:
 				try:
 					dialog.engine_service.retire_engine(
@@ -443,10 +474,11 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		return self._spectator_guard
 
 	def _can_sign_out_message(self) -> str | None:
+		main_workspace = self._workspace(self._WORKSPACE_MAIN)
 		if (
-			self._dialog is not None
-			and self._dialog._game_session is not None
-			and self._dialog._game_session.state.value == "playing"
+			main_workspace is not None
+			and main_workspace._game_session is not None
+			and main_workspace._game_session.state.value == "playing"
 		):
 			return "Finish or resign from the active game before signing out."
 		return None
@@ -534,13 +566,43 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			log.exception("Could not schedule the ChessBeacon main menu")
 			self._announce_application("Unable to open the ChessBeacon main menu.")
 
+	def _workspace(self, slot: str) -> ChessDialog | None:
+		registry = getattr(self, "_workspace_registry", None)
+		return None if registry is None else registry.instance(slot)
+
+	def _workspaces(self) -> tuple[ChessDialog, ...]:
+		registry = getattr(self, "_workspace_registry", None)
+		return () if registry is None else registry.instances()
+
+	def _create_workspace(self, slot: str) -> ChessDialog:
+		"""Construct the native workspace that belongs to one registry slot."""
+		review_only = slot == self._WORKSPACE_REVIEW
+		offline_only = slot == self._WORKSPACE_OFFLINE
+		platform = self._ensure_platform()
+		workspace = ChessDialog(
+			gui.mainFrame,
+			self._on_dialog_destroy,
+			self._show_main_menu,
+			self._show_context_help,
+			self._speech,
+			diagnostic_sink=self._diagnostics,
+			policy_service=None if review_only or offline_only else self._account_policy(),
+			review_only=review_only,
+			offline_only=offline_only,
+			sound_feedback=self._sound_feedback,
+			sound_preferences=self._sound_preferences,
+			notification_preferences=self._notification_preferences,
+			lichess_platform=platform,
+			engine_settings=self._shared_engine_settings(),
+			analysis_job_manager=self._shared_analysis_job_manager(),
+			engine_selection=self._shared_engine_selection(),
+			offline_game_archive=OfflineGameArchive(_offline_games_data_dir()),
+			on_manage_engines=lambda: self._open_chess_engines_modal(workspace),
+		)
+		return workspace
+
 	def _active_workspace_for_current_activity(self) -> ChessDialog | None:
-		current = self._navigation.current_activity
-		if current is Activity.REVIEW_ANALYZE:
-			return self._review_dialog
-		if current in {Activity.OFFLINE, Activity.SETTINGS}:
-			return self._offline_dialog
-		return self._dialog
+		return self._workspace_registry.resolve(self._navigation.current_activity)
 
 	def _show_main_menu(self) -> None:
 		if self._terminated or self._opening_main_menu:
@@ -566,9 +628,12 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 
 	def _active_modal_dialog(self) -> wx.Dialog | None:
 		"""Find the enabled modal dialog owned by this add-on, including nested dialogs."""
+		registry = getattr(self, "_workspace_registry", None)
+		workspaces = () if registry is None else registry.instances()
 		roots = (
-			self._menu, self._dialog, self._offline_dialog, self._review_dialog,
-			self._account_window, self._my_games_window, self._watch_live_window,
+			self._menu, *workspaces,
+			self._account_window, self._my_games_window, getattr(self, "_friends_window", None),
+			self._watch_live_window,
 			self._broadcast_window, self._engine_manager_window,
 		)
 		for dialog in wx.GetTopLevelWindows():
@@ -622,6 +687,8 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			self._continue_game()
 		elif activity is Activity.MY_GAMES:
 			self._open_my_games()
+		elif activity is Activity.FRIENDS:
+			self._open_friends()
 		elif activity is Activity.LICHESS_ACCOUNT:
 			self._open_lichess_account()
 		elif activity is Activity.WATCH_LIVE:
@@ -646,7 +713,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 
 	def _active_analysis_engine_ids(self) -> tuple[str, ...]:
 		ids: list[str] = []
-		for dialog in (self._dialog, self._review_dialog, self._offline_dialog):
+		for dialog in self._workspaces():
 			if dialog is not None and dialog.engine_service.active_search_id is not None:
 				opts = dialog._engine_options_from_controls()
 				if opts.installation_id:
@@ -655,7 +722,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 
 	def _active_opponent_engine_ids(self) -> tuple[str, ...]:
 		ids: list[str] = []
-		for dialog in (self._dialog, self._offline_dialog):
+		for dialog in (self._workspace(self._WORKSPACE_MAIN), self._workspace(self._WORKSPACE_OFFLINE)):
 			if dialog is not None and dialog.engine_opponent_controller is not None:
 				opts = dialog.session.settings.engine_options
 				if opts is not None and opts.installation_id:
@@ -663,7 +730,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		return tuple(ids)
 
 	def _cancel_active_analyses(self) -> None:
-		for dialog in (self._dialog, self._review_dialog, self._offline_dialog):
+		for dialog in self._workspaces():
 			if dialog is not None:
 				dialog.engine_controller.stop_analysis()
 				dialog.engine_service.stop_analysis()
@@ -760,16 +827,17 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 				nonlocal opened_review
 				if not self._show_workspace(Activity.REVIEW_ANALYZE, setup_new_game=False):
 					return
-				if self._review_dialog is not None:
+				review_workspace = self._workspace(self._WORKSPACE_REVIEW)
+				if review_workspace is not None:
 					try:
-						self._review_dialog.controller.load_review(review)
+						review_workspace.controller.load_review(review)
 					except (PolicyError, ValueError, RuntimeError) as error:
 						self._announce_application(f"Could not open game in Review & Analyze: {error}")
 						return
 					pgn_source = PGNReviewPositionSource(review, fork_review=False)
-					self._review_dialog._bind_position_source(pgn_source, pgn_source)
-					self._review_dialog._render_all()
-					self._review_dialog.focus_selected_square()
+					review_workspace._bind_position_source(pgn_source, pgn_source)
+					review_workspace._render_all()
+					review_workspace.focus_selected_square()
 					opened_review = True
 
 			def open_game_for_review(_game_id: str, pgn_text: str) -> None:
@@ -810,6 +878,113 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 					self._menu.set_return_action(self._navigation.can_return_to_previous_activity)
 					self._menu.show()
 					self._menu.focus()
+
+	def _open_friends(self) -> None:
+		"""Open Friends modally; watching a game returns to the same selection."""
+		if self._terminated or self._menu is None:
+			return
+		try:
+			platform = self._ensure_platform()
+			self._navigation.open(Activity.FRIENDS)
+			self._menu.hide()
+			selected_id = self._last_friends_selection
+			while not self._terminated:
+				controller = FriendsController(platform.account_service, platform.social)
+				if selected_id:
+					controller.select(selected_id)
+				dialog = FriendsDialog(
+					gui.mainFrame,
+					controller,
+					self._speech,
+					on_open_account=self._open_lichess_account,
+					on_authorize=self._authorize_friends,
+					notification_preferences=self._notification_preferences,
+					game_active=self._friends_game_active,
+				)
+				self._friends_window = dialog
+				try:
+					dialog.ShowModal()
+				finally:
+					selected_id = controller.state().selected_id
+					self._last_friends_selection = selected_id
+					dialog.dispose()
+					_destroy_window_quietly(dialog)
+					self._friends_window = None
+				action = dialog.chosen_action
+				if action is None:
+					break
+				if action[0] == "watch":
+					if not self._watch_public_game(action[1]):
+						break
+					continue
+				if action[0] == "challenge":
+					self._open_online_challenge(action[1])
+					break
+		except Exception:
+			log.exception("Could not open Friends and Following")
+			if not self._terminated:
+				self._announce_application("Unable to open Friends and Following.")
+		finally:
+			if self._navigation.current_activity is Activity.FRIENDS:
+				self._navigation.close_current_dialog()
+			if self._menu is not None and not self._terminated:
+				self._menu.set_account_snapshot(self._ensure_platform().account_service.state())
+				self._menu.set_return_action(self._navigation.can_return_to_previous_activity)
+				self._menu.show()
+				self._menu.focus()
+
+	def _friends_game_active(self) -> bool:
+		workspace = self._workspace_registry.instance(self._WORKSPACE_MAIN)
+		return bool(getattr(workspace, "_current_game_id", None))
+
+	def _authorize_friends(self) -> None:
+		"""Request the social scopes again without disturbing existing gameplay."""
+		platform = self._ensure_platform()
+		account = platform.account_service
+		self._announce_application(
+			"Opening Lichess to request permission to read followed players and change relationships."
+		)
+
+		def failed(message: str) -> None:
+			if not self._terminated:
+				self._announce_application(message)
+
+		account.reauthorize(on_failure=failed)
+
+	def _watch_public_game(self, game_id: str) -> bool:
+		"""Open one public game in the existing spectator workspace."""
+		try:
+			platform = self._ensure_platform()
+			viewer = WatchGameDialog(
+				gui.mainFrame,
+				game_id,
+				self._spectator_guard_controller(),
+				self._shared_engine_settings(),
+				self._speech,
+				analysis_job_manager=self._shared_analysis_job_manager(),
+				sound_feedback=self._sound_feedback,
+				spectator_stream_factory=platform.spectator_stream,
+				engine_selection=self._shared_engine_selection(),
+				on_manage_engines=self._open_chess_engines_modal,
+			)
+			try:
+				viewer.ShowModal()
+			finally:
+				_destroy_window_quietly(viewer)
+			return not self._terminated
+		except Exception:
+			log.exception("Could not open the followed player's game")
+			if not self._terminated:
+				self._announce_application("That game could not be opened. It may have finished.")
+			return True
+
+	def _open_online_challenge(self, username: str) -> None:
+		"""Open Play Online with the challenge editor prefilled for a known player."""
+		if not self._show_workspace(Activity.ONLINE):
+			return
+		workspace = self._workspace_registry.instance(self._WORKSPACE_MAIN)
+		if workspace is not None:
+			workspace.show_challenge_for(username)
 
 	def _watch_live(self) -> None:
 		if self._terminated or self._menu is None:
@@ -957,36 +1132,18 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		created_workspace = False
 		workspace: ChessDialog | None = None
 		try:
-			platform = self._ensure_platform()
-			review_only = activity is Activity.REVIEW_ANALYZE
-			offline_only = activity in {Activity.OFFLINE, Activity.SETTINGS}
-			workspace = self._offline_dialog if offline_only else self._review_dialog if review_only else self._dialog
+			slot = self._workspace_registry.slot_for(activity)
+			if slot is None:
+				log.error("Activity %s has no workspace slot", activity.value)
+				return False
+			workspace = self._workspace_registry.instance(slot)
+			if workspace is not None and not getattr(workspace, "workspace_is_reusable", True):
+				# A cached workspace that already retired cannot be presented again;
+				# retire it and let the cache clear so this attempt builds a fresh one.
+				self._workspace_registry.retire(slot)
+				workspace = None
 			if workspace is None:
-				workspace = ChessDialog(
-					gui.mainFrame,
-					self._on_dialog_destroy,
-					self._show_main_menu,
-					self._show_context_help,
-					self._speech,
-					diagnostic_sink=self._diagnostics,
-					policy_service=None if review_only or offline_only else self._account_policy(),
-					review_only=review_only,
-					offline_only=offline_only,
-					sound_feedback=self._sound_feedback,
-					sound_preferences=self._sound_preferences,
-					lichess_platform=platform,
-					engine_settings=self._shared_engine_settings(),
-					analysis_job_manager=self._shared_analysis_job_manager(),
-					engine_selection=self._shared_engine_selection(),
-					offline_game_archive=OfflineGameArchive(_offline_games_data_dir()),
-					on_manage_engines=lambda: self._open_chess_engines_modal(workspace),
-				)
-				if offline_only:
-					self._offline_dialog = workspace
-				elif review_only:
-					self._review_dialog = workspace
-				else:
-					self._dialog = workspace
+				workspace = self._workspace_registry.get_or_create(activity)
 				created_workspace = True
 			if self._coordinator is None:
 				if self._menu is None:
@@ -999,8 +1156,14 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			self._coordinator.open_activity(activity, setup_new_game=setup_new_game)
 		except Exception:
 			log.exception(f"Could not open ChessBeacon activity {activity.value}")
-			if created_workspace:
+			# A workspace whose activation failed part-way cannot be reused, and a
+			# newly created one must not be cached half-initialized. A cached
+			# workspace that merely failed a non-lifecycle refresh (for example an
+			# online list reload) keeps its live session for the next attempt.
+			if created_workspace or getattr(workspace, "workspace_phase", None) is WorkspacePhase.FAILED:
 				self._discard_failed_workspace(workspace)
+				if self._coordinator is not None and self._coordinator.workspace is workspace:
+					self._coordinator.set_workspace(None)
 			self._navigation.close_current_dialog()
 			self._show_main_menu()
 			self._announce_application("Unable to open that ChessBeacon activity.")
@@ -1008,35 +1171,38 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		return True
 
 	def _discard_failed_workspace(self, workspace: ChessDialog | None) -> None:
-		"""Destroy a workspace whose open sequence raised, instead of caching it.
+		"""Retire a workspace whose open sequence raised, instead of caching it.
 
 		A dialog that fails to finish opening is already partially transitioned:
 		its constructor started the clock and online timers, and ``show_activity``
 		may have switched the notebook page and recorded the activity before the
 		failure. Keeping it cached means every later attempt reuses that state and
 		fails the same way, and letting it live means timer callbacks keep running
-		against a window that is never shown. ``Destroy()`` deletes a window that
-		has not been shown yet, which stops its timers; ``_on_dialog_destroy``
-		then clears the cached references and the coordinator's workspace.
+		against a window that is never shown.
 		"""
 		if workspace is None:
 			return
 		try:
-			workspace.Destroy()
+			slot = self._workspace_registry.slot_of(workspace)
+			if slot is not None:
+				self._workspace_registry.retire(slot)
+			else:
+				_destroy_window_quietly(workspace)
 		except Exception:  # closing a half-built window must not raise
 			log.warning("Could not destroy a workspace that failed to open", exc_info=True)
 
 	def _help_parent(self, activity: Activity):
 		if activity is Activity.MAIN_MENU:
 			return self._menu
+		registry = getattr(self, "_workspace_registry", None)
+		preferred_slot = getattr(self, "_WORKSPACE_ACTIVITIES", {}).get(activity)
 		preferred = (
-			self._offline_dialog
-			if activity in {Activity.OFFLINE, Activity.SETTINGS}
-			else self._review_dialog
-			if activity is Activity.REVIEW_ANALYZE
-			else self._dialog
+			registry.instance(preferred_slot)
+			if registry is not None and preferred_slot is not None
+			else None
 		)
-		for dialog in (preferred, self._offline_dialog, self._review_dialog, self._dialog):
+		workspaces = () if registry is None else registry.instances()
+		for dialog in (preferred, *workspaces):
 			if dialog is not None and dialog.IsShown():
 				return dialog
 		return self._menu
@@ -1065,13 +1231,14 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 
 	def _continue_game(self) -> None:
 		platform = self._ensure_platform()
-		dialog = self._dialog
+		dialog = self._workspace(self._WORKSPACE_MAIN)
+		offline_workspace = self._workspace(self._WORKSPACE_OFFLINE)
 		offline_session_available = False
 		active_online_game_id = None
 		account_connected = platform.account_service.state().is_verified
 		online_games: tuple[OngoingGameSummary, ...] = ()
-		if self._offline_dialog is not None:
-			local = self._offline_dialog.session
+		if offline_workspace is not None:
+			local = offline_workspace.session
 			offline_session_available = (
 				not local.settings.analysis_only
 				and local.snapshot.status.value in ("active", "paused", "engineError")
@@ -1143,20 +1310,20 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		)
 		if not self._show_workspace(activity, setup_new_game=False):
 			return
-		if choice.source is ContinueSource.ONLINE_GAME and choice.game_id is not None and self._dialog is not None:
-			self._dialog.continue_online_game(choice.game_id)
-		elif choice.source is ContinueSource.SAVED_PGN and self._offline_dialog is not None:
-			self._offline_dialog._resume_pgn()
-		elif choice.source is ContinueSource.CHECK_ONLINE_GAMES and self._dialog is not None:
-			self._dialog.refresh_account_lists()
+		main_workspace = self._workspace(self._WORKSPACE_MAIN)
+		offline_workspace = self._workspace(self._WORKSPACE_OFFLINE)
+		if choice.source is ContinueSource.ONLINE_GAME and choice.game_id is not None and main_workspace is not None:
+			main_workspace.continue_online_game(choice.game_id)
+		elif choice.source is ContinueSource.SAVED_PGN and offline_workspace is not None:
+			offline_workspace._resume_pgn()
+		elif choice.source is ContinueSource.CHECK_ONLINE_GAMES and main_workspace is not None:
+			main_workspace.refresh_account_lists()
 
 	def _on_dialog_destroy(self, dialog: ChessDialog) -> None:
-		if self._dialog is dialog:
-			self._dialog = None
-		elif self._review_dialog is dialog:
-			self._review_dialog = None
-		elif self._offline_dialog is dialog:
-			self._offline_dialog = None
+		registry = getattr(self, "_workspace_registry", None)
+		slot = None if registry is None else registry.slot_of(dialog)
+		if slot is not None:
+			registry.drop(slot)
 		if self._coordinator is not None and self._coordinator.workspace is dialog:
 			self._navigation.close_current_dialog()
 			self._coordinator.set_workspace(None)
@@ -1245,7 +1412,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 				engine_manager.shutdown()
 			except Exception:
 				log.exception("Could not stop the engine manager during add-on termination")
-		for attribute in ("_account_window", "_my_games_window", "_watch_live_window", "_broadcast_window", "_engine_manager_window"):
+		for attribute in ("_account_window", "_my_games_window", "_friends_window", "_watch_live_window", "_broadcast_window", "_engine_manager_window"):
 			window = getattr(self, attribute, None)
 			if window is None:
 				continue
@@ -1267,16 +1434,28 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 				wx.CallAfter(menu.Destroy)
 			except RuntimeError:
 				log.debug("wx was already shutting down; menu destruction skipped")
-		for dialog in (self._dialog, self._review_dialog, self._offline_dialog):
-			if dialog is not None:
-				try:
-					dialog._shutdown_engine()
-				except Exception:
-					log.exception("Could not stop the chess engine during add-on termination")
-				wx.CallAfter(self._destroy_dialog, dialog)
-		self._dialog = None
-		self._review_dialog = None
-		self._offline_dialog = None
+		for dialog in self._workspaces():
+			try:
+				dialog._shutdown_engine()
+			except Exception:
+				log.exception("Could not stop the chess engine during add-on termination")
+			wx.CallAfter(self._destroy_dialog, dialog)
+		registry = getattr(self, "_workspace_registry", None)
+		if registry is not None:
+			for slot in registry.slots():
+				# Destruction is scheduled above; forget every reference now so a
+				# late callback cannot present a workspace being removed.
+				registry.drop(slot)		# The shared job manager is owned by this plugin, never by a workspace:
+		# workspaces only cancel their own jobs. Close it exactly once here, after
+		# every dialog that borrows it has stopped.
+		job_manager = getattr(self, "_analysis_job_manager", None)
+		self._analysis_job_manager = None
+		if job_manager is not None:
+			_run_bounded_teardown(
+				"the shared analysis job manager",
+				job_manager.close,
+				budget_seconds=_remaining_budget(deadline, cap=0.2),
+			)
 		platform = None
 		platform_closed = True
 		if self._platform is not None:

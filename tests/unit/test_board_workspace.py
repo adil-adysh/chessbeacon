@@ -97,6 +97,8 @@ def _workspace(
 	engine_denial=None, analyze_denial=None, policy_revision=None, leave_line_preview=None,
 	line_history=None,
 	engine_position_id_provider=None,
+	before_mode_change=None,
+	position_readiness=None,
 ):
 	source = FakeSource(fen=source_fen)
 	mode = InteractionModeState()
@@ -172,7 +174,11 @@ def _workspace(
 		"workspace-1",
 		coordinator,
 		snapshot_provider=get_snapshot,
-		before_mode_change=lambda target: stop_calls.append(f"mode:{target.value}"),
+		before_mode_change=(
+			before_mode_change
+			if before_mode_change is not None
+			else lambda target: stop_calls.append(f"mode:{target.value}")
+		),
 		before_branch_change=lambda: stop_calls.append("before"),
 		on_branch_position_changed=branch_updates.append,
 		start_exploration=start_exploration or (
@@ -195,6 +201,7 @@ def _workspace(
 		leave_line_preview=leave_line_preview,
 		line_history=line_history,
 		engine_position_id_provider=engine_position_id_provider,
+		position_readiness=position_readiness,
 	)
 	workspace_holder.append(workspace)
 	return workspace, source, mode, views, shown, branch_updates, stop_calls, exploration_calls, analysis_calls
@@ -1993,3 +2000,133 @@ def test_completed_pgn_analysis_prefetch_orders_next_before_previous():
 		"pgn-prefetch:prefetch:2", "pgn-prefetch:prefetch:0",
 	]
 	assert [len(board.move_stack) for board, _position_id in positions] == [2, 0]
+
+def test_source_preparation_failure_leaves_binding_mode_and_work_untouched() -> None:
+	from globalPlugins.accessibleLichess.accessible_lichess.chess_core.pgn import PGNReview
+
+	first = PGNReviewPositionSource(PGNReview.from_text('[Event "First"]\n\n1. e4 e5 *\n'), source_id="session-1")
+	workspace, _source, mode, _views, _shown, _updates, stop_calls, *_ = _workspace(
+		can_analyze=lambda: True,
+		position_reader=first,
+		history_navigator=first,
+	)
+	binding = WorkspaceSourceBinding(first, first, default_mode_intent=first.default_mode_intent)
+	workspace.set_position_source(binding, on_position_changed=None)
+	assert workspace.dispatch(BoardCommand("move", "e2e4")).accepted
+	branch = workspace.analysis_modes.active_branch
+	assert branch is not None
+	stop_count = len(stop_calls)
+
+	class _UnavailableReader:
+		source_identity = SourceIdentity("session-1")
+		default_mode_intent = InteractionMode.VIEW
+		play_ready = False
+
+		@property
+		def current_position(self):
+			raise ValueError("source unavailable")
+
+	with pytest.raises(ValueError, match="source unavailable"):
+		workspace.prepare_source(WorkspaceSourceBinding(_UnavailableReader()))
+
+	assert workspace._position_reader is first
+	assert workspace.current_source_binding() == binding
+	assert workspace.analysis_modes.active_branch is branch
+	assert mode.mode is InteractionMode.ANALYZE
+	assert len(stop_calls) == stop_count
+	first.close()
+
+
+def test_prepare_source_is_side_effect_free_until_commit() -> None:
+	from globalPlugins.accessibleLichess.accessible_lichess.chess_core.pgn import PGNReview
+
+	source = PGNReviewPositionSource(PGNReview.from_text('[Event "Review"]\n\n1. e4 *\n'), source_id="session-1")
+	workspace, _source, mode, *_ = _workspace(can_analyze=lambda: True)
+	prepared = workspace.prepare_source(
+		WorkspaceSourceBinding(source, source, default_mode_intent=source.default_mode_intent)
+	)
+
+	assert prepared.binding.reader is source
+	assert workspace._position_reader is None
+	assert workspace.history_state is None
+	assert mode.mode is InteractionMode.VIEW
+
+	workspace.commit_source(prepared)
+
+	assert workspace._position_reader is source
+	assert workspace.history_state is not None
+	assert mode.mode is InteractionMode.ANALYZE
+	assert workspace.snapshot().source_position == source.current_position
+	source.close()
+
+
+def test_source_commit_failure_preserves_the_previous_binding() -> None:
+	from globalPlugins.accessibleLichess.accessible_lichess.chess_core.pgn import PGNReview
+
+	calls = []
+
+	def before_mode_change(mode) -> None:
+		calls.append(mode)
+		if len(calls) == 2:
+			raise RuntimeError("mode hook failed")
+
+	first = PGNReviewPositionSource(PGNReview.from_text('[Event "First"]\n\n1. e4 *\n'), source_id="session-1")
+	second = PGNReviewPositionSource(PGNReview.from_text('[Event "Second"]\n\n1. d4 *\n'), source_id="session-1")
+	workspace, _source, mode, _views, _shown, _updates, _stop_calls, *_ = _workspace(
+		can_analyze=lambda: True,
+		position_reader=first,
+		history_navigator=first,
+		before_mode_change=before_mode_change,
+	)
+	workspace.set_position_source(
+		WorkspaceSourceBinding(first, first, default_mode_intent=first.default_mode_intent)
+	)
+	branch = workspace.analysis_modes.active_branch
+	assert branch is not None
+
+	with pytest.raises(RuntimeError, match="mode hook failed"):
+		workspace.set_position_source(
+			WorkspaceSourceBinding(second, second, default_mode_intent=second.default_mode_intent),
+			on_position_changed=lambda *_args: None,
+		)
+
+	assert workspace._position_reader is first
+	assert workspace.current_source_binding().reader is first
+	assert workspace.analysis_modes.active_branch is branch
+	assert mode.mode is InteractionMode.ANALYZE
+	assert workspace.snapshot().source_position == first.current_position
+	first.close()
+	second.close()
+
+
+def test_source_replacement_returns_the_previous_binding_and_retires_stale_callback() -> None:
+	from globalPlugins.accessibleLichess.accessible_lichess.chess_core.pgn import PGNReview
+
+	first = PGNReviewPositionSource(PGNReview.from_text('[Event "First"]\n\n1. e4 e5 *\n'), source_id="session-1")
+	second = PGNReviewPositionSource(PGNReview.from_text('[Event "Second"]\n\n1. d4 d5 *\n'), source_id="session-1")
+	workspace, _source, _mode, *_ = _workspace(
+		can_analyze=lambda: True,
+		position_reader=first,
+		history_navigator=first,
+	)
+	first_callback = []
+	second_callback = []
+
+	previous = workspace.set_position_source(
+		WorkspaceSourceBinding(first, first, default_mode_intent=first.default_mode_intent),
+		on_position_changed=lambda command, position, following: first_callback.append(position),
+	)
+	assert previous is not None and previous.reader is first
+
+	previous = workspace.set_position_source(
+		WorkspaceSourceBinding(second, second, default_mode_intent=second.default_mode_intent),
+		on_position_changed=lambda command, position, following: second_callback.append(position),
+	)
+	assert previous is not None and previous.reader is first
+	assert workspace.current_source_binding().reader is second
+
+	assert workspace.dispatch(BoardCommand("next_move")).accepted
+	assert first_callback == []
+	assert len(second_callback) == 1
+	first.close()
+	second.close()

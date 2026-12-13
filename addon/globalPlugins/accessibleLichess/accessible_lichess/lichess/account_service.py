@@ -26,7 +26,6 @@ from ..policies.service import (
 	protected_marker_revision_is_current,
 )
 from .auth import (
-	AUTHORIZATION_SCOPES,
 	LichessOAuth,
 	OAuthError,
 	OAuthMissingScopeError,
@@ -146,6 +145,7 @@ class LichessAccountService:
 		self._event_listeners: list[Callable[[AccountEvent], None]] = []
 		self._stream_state_listeners: list[Callable[[AccountConnectionState], None]] = []
 		self._restoration_waiters: list[Callable[[AccountStateSnapshot], None]] = []
+		self._reauth_previous: AccountStateSnapshot | None = None
 		self._pending_continuations: list[
 			tuple[int, AuthorizationRequirement, Callable[[], None], PendingOperationContext | None, Callable[[str], None] | None]
 		] = []
@@ -763,13 +763,21 @@ class LichessAccountService:
 		pending: PendingOperationContext | None = None,
 		browser_open=None,
 		callback_timeout: float = 180.0,
+		force_reauthorization: bool = False,
 	) -> bool:
-		"""Start single-flight browser OAuth sign-in off the UI thread."""
+		"""Start single-flight browser OAuth sign-in off the UI thread.
+
+		``force_reauthorization`` runs the consent flow again for an already
+		verified account, which is how an older token gains the social scopes.
+		The previous verified state is kept until the new token is committed, so
+		a declined or cancelled consent leaves gameplay untouched.
+		"""
 		verified_snap: AccountStateSnapshot | None = None
+		reauthorizing = False
 		with self._lock:
 			if self._closed or self._sign_out_in_flight:
 				return False
-			if self._state.is_verified:
+			if self._state.is_verified and not force_reauthorization:
 				verified_snap = self._state
 			elif self._auth_in_flight:
 				if pending is not None or on_success is not None:
@@ -797,14 +805,22 @@ class LichessAccountService:
 				generation = self._session_generation
 				self._policy_service.mark_account_activity_unknown()
 				pending_label = pending.description if pending is not None else self._state.pending_operation_label
+				if force_reauthorization and self._state.is_verified:
+					reauthorizing = True
+					self._reauth_previous = self._state
 				notify_signin = self._set_state_locked(
 					AccountStateSnapshot(
 						status=AccountAuthStatus.AUTHORIZING,
 						account_id=self._state.account_id,
 						username=self._state.username,
+						granted_scopes=self._state.granted_scopes,
 						session_generation=generation,
 						pending_operation_label=pending_label,
-						message="Waiting for Lichess browser sign-in…",
+						message=(
+							"Waiting for Lichess permission…"
+							if reauthorizing
+							else "Waiting for Lichess browser sign-in…"
+						),
 					)
 				)
 		if verified_snap is not None:
@@ -825,11 +841,10 @@ class LichessAccountService:
 				}
 				if browser_open is not None:
 					kwargs["browser_open"] = browser_open
-				account = self._oauth.authorize(**kwargs)  # type: ignore[arg-type]
+				validated = self._oauth.authorize_validated(**kwargs)  # type: ignore[arg-type]
 				if cancel_event.is_set():
 					error_message = "Lichess sign-in was canceled."
-				else:
-					validated = ValidatedAccount(account, frozenset(AUTHORIZATION_SCOPES))
+					validated = None
 			except (OAuthError, LichessAPIError, OSError, ValueError) as error:
 				error_message = str(error)
 
@@ -864,6 +879,8 @@ class LichessAccountService:
 							lambda cb=unavail_cb: cb("The Lichess session does not include all required permissions.")
 						)
 					if committed is not None:
+						with self._lock:
+							self._reauth_previous = None
 						if on_success is not None:
 							self._deliver_callback(lambda snap=committed, cb=on_success: cb(snap))
 						for callback, context in continuations_to_run:
@@ -878,11 +895,23 @@ class LichessAccountService:
 				self._auth_in_flight = False
 				if self._closed or generation != self._session_generation:
 					return
-				snapshot = AccountStateSnapshot(
-					status=AccountAuthStatus.SIGNED_OUT,
-					session_generation=generation,
-					message=error_message or "Could not connect to Lichess.",
-				)
+				previous = self._reauth_previous
+				self._reauth_previous = None
+				if previous is not None and previous.is_verified:
+					# Declined or failed additional authorization: keep every
+					# capability the session already had.
+					snapshot = replace(
+						previous,
+						session_generation=generation,
+						message=error_message
+						or "Additional Lichess permission was not granted. Existing features remain available.",
+					)
+				else:
+					snapshot = AccountStateSnapshot(
+						status=AccountAuthStatus.SIGNED_OUT,
+						session_generation=generation,
+						message=error_message or "Could not connect to Lichess.",
+					)
 				notify_done = self._set_state_locked(snapshot)
 				self._pending_continuations.clear()
 
@@ -905,15 +934,58 @@ class LichessAccountService:
 			self._session_generation += 1
 			self._auth_in_flight = False
 			self._pending_continuations.clear()
-			notify = self._set_state_locked(
-				AccountStateSnapshot(
-					status=AccountAuthStatus.SIGNED_OUT,
-					session_generation=self._session_generation,
-					message="Lichess sign-in was canceled.",
+			previous = self._reauth_previous
+			self._reauth_previous = None
+			if previous is not None and previous.is_verified:
+				notify = self._set_state_locked(
+					replace(
+						previous,
+						session_generation=self._session_generation,
+						message=(
+							"Additional Lichess permission was not granted. "
+							"Existing features remain available."
+						),
+					)
 				)
-			)
+			else:
+				notify = self._set_state_locked(
+					AccountStateSnapshot(
+						status=AccountAuthStatus.SIGNED_OUT,
+						session_generation=self._session_generation,
+						message="Lichess sign-in was canceled.",
+					)
+				)
 		if notify is not None:
 			self._emit_state(*notify)
+
+	def reauthorize(
+		self,
+		*,
+		pending: PendingOperationContext | None = None,
+		on_success: Callable[[AccountStateSnapshot], None] | None = None,
+		on_failure: Callable[[str], None] | None = None,
+		browser_open=None,
+		callback_timeout: float = 180.0,
+	) -> bool:
+		"""Ask Lichess for consent again so an older token gains newer scopes.
+
+		Refused while a competitive game is guarded, because restarting the
+		account event stream mid-game could hide a game-critical event.
+		"""
+		if self._can_sign_out_check is not None:
+			refusal = self._can_sign_out_check()
+			if refusal:
+				if on_failure is not None:
+					self._deliver_callback(lambda msg=refusal: on_failure(msg))
+				return False
+		return self.sign_in(
+			on_success=on_success,
+			on_failure=on_failure,
+			pending=pending,
+			browser_open=browser_open,
+			callback_timeout=callback_timeout,
+			force_reauthorization=True,
+		)
 
 	# --- Operation-Level Authorization & Continuation ---
 
@@ -956,6 +1028,17 @@ class LichessAccountService:
 				return False
 			elif snap.status is AccountAuthStatus.TEMPORARILY_UNAVAILABLE:
 				message = snap.message or "Lichess verification is temporarily unavailable while offline."
+				if on_unavailable is not None:
+					pending_callback = (on_unavailable, message)
+			elif snap.is_verified and requirement.scopes and snap.missing_scopes(requirement.scopes):
+				# An older token can still play; a social operation needs one
+				# explicit consent instead of silently doing nothing.
+				missing = ", ".join(sorted(snap.missing_scopes(requirement.scopes)))
+				message = (
+					f"Additional Lichess permission is required to "
+					f"{requirement.description or 'continue'}. Missing permission: {missing}. "
+					"Authorize Lichess access from the account section, then retry."
+				)
 				if on_unavailable is not None:
 					pending_callback = (on_unavailable, message)
 			else:

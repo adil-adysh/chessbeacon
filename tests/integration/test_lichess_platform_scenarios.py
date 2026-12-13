@@ -224,8 +224,8 @@ def test_scenario_b_and_f_and_g_continuation_rate_limit_and_account_switch(tmp_p
 		).start()
 		return True
 
-	orig_auth = oauth.authorize
-	oauth.authorize = lambda **kw: orig_auth(browser_open=browser_open, callback_timeout=2, cancel_event=kw.get("cancel_event"))  # type: ignore[method-assign]
+	orig_auth = oauth.authorize_validated
+	oauth.authorize_validated = lambda **kw: orig_auth(browser_open=browser_open, callback_timeout=2, cancel_event=kw.get("cancel_event"))  # type: ignore[method-assign]
 
 	platform = LichessPlatform(
 		db_path=db,

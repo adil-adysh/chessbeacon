@@ -1,6 +1,6 @@
 import logging
 from collections.abc import Callable
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from uuid import uuid4
 
 from ..chess_core.board import BoardState, MoveRecord, resolve_move_notation
@@ -21,17 +21,35 @@ from .spatial_dsl import SpatialQuery
 log = logging.getLogger(__name__)
 from .workspace import (
 	DisplayKind,
+	PositionFailure,
+	PositionReadiness,
 	PositionRef,
+	PositionState,
+	PositionUnavailable,
+	ReadyPosition,
+	WaitingForPosition,
 	WorkspaceAvailability,
+	WorkspaceClosed,
 	WorkspaceEvent,
 	WorkspaceEventKind,
+	WorkspaceLifecycleEvent,
 	WorkspaceOperation,
 	WorkspaceSnapshot,
 	WorkspaceSourceBinding,
 )
 
 _CommandOutcome = bool | CommandResult
-_WorkspaceListener = Callable[[WorkspaceEvent], None]
+_WorkspaceListener = Callable[[WorkspaceLifecycleEvent], None]
+_SourcePositionCallback = Callable[[BoardCommand, PositionRef, bool], None]
+
+
+@dataclass(frozen=True)
+class PreparedSourceTransition:
+	"""A validated source replacement that has not changed workspace state yet."""
+
+	binding: WorkspaceSourceBinding
+	default_mode: InteractionMode
+	on_position_changed: _SourcePositionCallback | None = None
 
 
 class BoardWorkspaceSession:
@@ -64,6 +82,7 @@ class BoardWorkspaceSession:
 		leave_line_preview: Callable[[], bool] | None = None,
 		line_history: Callable[[], LineHistory] | None = None,
 		engine_position_id_provider: Callable[[], str] | None = None,
+		position_readiness: Callable[[], PositionReadiness] | None = None,
 	):
 		if not workspace_id.strip():
 			raise ValueError("Workspace identity must not be empty")
@@ -93,6 +112,9 @@ class BoardWorkspaceSession:
 		self._leave_line_preview = leave_line_preview
 		self._line_history = line_history
 		self._engine_position_id_provider = engine_position_id_provider
+		self._position_readiness = position_readiness or (lambda: PositionReadiness.READY)
+		self._default_mode_intent = InteractionMode.VIEW
+		self._source_play_ready = False
 		self._revision = 0
 		self._listeners: list[_WorkspaceListener] = []
 		self._closed = False
@@ -112,6 +134,19 @@ class BoardWorkspaceSession:
 				),
 			)
 			return CommandResult(False, False, "Workspace is closed")
+		readiness = self.readiness
+		if readiness is not PositionReadiness.READY:
+			record_diagnostic(
+				self._diagnostic_sink,
+				DiagnosticEvent(
+					DiagnosticKind.COMMAND_COMPLETED,
+					correlation_id=correlation_id,
+					operation="board_command",
+					outcome="rejected",
+					reason_code="position_unavailable",
+				),
+			)
+			return CommandResult(False, False, self._position_unavailable_message(readiness))
 		before_source = self.snapshot().source_position
 		reason_code = None
 		try:
@@ -156,8 +191,30 @@ class BoardWorkspaceSession:
 		self._publish(event)
 		return result
 
+	@property
+	def readiness(self) -> PositionReadiness:
+		"""Report whether this workspace can currently present a chess position."""
+		return PositionReadiness(self._position_readiness())
+
+	def position_state(self) -> PositionState:
+		"""Return the explicit readiness union: ready snapshot, waiting, or failure."""
+		readiness = self.readiness
+		if readiness is PositionReadiness.READY:
+			return ReadyPosition(self.snapshot())
+		if readiness is PositionReadiness.FAILED:
+			return PositionFailure(
+				self.workspace_id,
+				self._revision,
+				"The position for this activity is unavailable.",
+				retryable=True,
+			)
+		return WaitingForPosition(self.workspace_id, self._revision, "waitingForPosition")
+
 	def snapshot(self) -> WorkspaceSnapshot:
 		"""Return the current immutable source/display state at this workspace revision."""
+		readiness = self.readiness
+		if readiness is not PositionReadiness.READY:
+			raise PositionUnavailable(self.workspace_id, readiness)
 		snapshot = self._snapshot_provider(self._revision)
 		if snapshot.workspace_id != self.workspace_id or snapshot.revision != self._revision:
 			raise ValueError("Snapshot provider returned a different workspace identity or revision")
@@ -177,7 +234,28 @@ class BoardWorkspaceSession:
 		return self._history_navigator.history_state
 
 	def availability(self) -> WorkspaceAvailability:
-		"""Project current affordances for UI rendering; this snapshot does not authorize actions."""
+		"""Project current affordances for UI rendering; this snapshot does not authorize actions.
+
+		The projection is answerable before a position exists; rendering must never
+		discover unavailability by asking for the missing position.
+		"""
+		readiness = self.readiness
+		policy_revision = self._policy_revision()
+		if readiness is not PositionReadiness.READY:
+			reason = (
+				"positionUnavailable"
+				if readiness is PositionReadiness.FAILED
+				else "waitingForPosition"
+			)
+			return WorkspaceAvailability(
+				self.workspace_id,
+				None,
+				policy_revision,
+				self.analysis_modes.mode_state.mode,
+				frozenset(),
+				tuple((operation, reason) for operation in WorkspaceOperation),
+				readiness,
+			)
 		snapshot = self.snapshot()
 		position = snapshot.source_position
 		operations = {WorkspaceOperation.BOARD_NAVIGATION}
@@ -220,43 +298,99 @@ class BoardWorkspaceSession:
 			snapshot.mode,
 			frozenset(operations),
 			tuple(denials.items()),
+			PositionReadiness.READY,
 		)
 
-	def set_position_source(
+	def current_source_binding(self) -> WorkspaceSourceBinding:
+		"""Return the binding currently installed, for rollback and diagnostics."""
+		return WorkspaceSourceBinding(
+			self._position_reader,
+			history_navigator=self._history_navigator,
+			move_submitter=self._move_submitter,
+			default_mode_intent=self._default_mode_intent,
+			play_ready=self._source_play_ready,
+		)
+
+	def prepare_source(
 		self,
 		binding: WorkspaceSourceBinding,
 		*,
-		on_position_changed: Callable[[BoardCommand, PositionRef, bool], None] | None = None,
-	) -> None:
-		"""Replace all source ports transactionally after validating identity, readiness and mode."""
+		on_position_changed: _SourcePositionCallback | None = None,
+	) -> PreparedSourceTransition:
+		"""Validate a candidate source completely without changing workspace state.
+
+		Every rejection here happens before mode hooks, branch invalidation or
+		revision changes, so the previous binding remains the installed one.
+		"""
 		if self._closed:
 			raise RuntimeError("Workspace is closed")
 		if not isinstance(binding, WorkspaceSourceBinding):
 			raise TypeError("binding must be a WorkspaceSourceBinding")
-		position_reader = binding.reader
-		if position_reader is not None:
-			position = position_reader.current_position
-			if position.source_id != position_reader.source_identity:
-				raise ValueError("Source position identity does not match its reader")
-			if position_reader.default_mode_intent is not binding.default_mode_intent:
-				raise ValueError("Source default mode intent changed before binding")
-			if position_reader.play_ready is not binding.play_ready:
-				raise ValueError("Source play readiness changed before binding")
+		self._validate_source_binding(binding)
 		default_mode = AnalysisModeCoordinator.resolve_source_mode(
 			binding.default_mode_intent,
 			play_ready=binding.play_ready,
 			can_analyze=self.analysis_modes.can_analyze_current_source(),
 		)
 		self.analysis_modes.validate_mode(default_mode)
+		return PreparedSourceTransition(binding, default_mode, on_position_changed)
+
+	def commit_source(self, prepared: PreparedSourceTransition) -> None:
+		"""Install a prepared transition and publish the committed state."""
+		if self._closed:
+			raise RuntimeError("Workspace is closed")
+		if not isinstance(prepared, PreparedSourceTransition):
+			raise TypeError("prepared must be a PreparedSourceTransition")
+		# A freshly prepared transition may have aged while the caller awaited
+		# another operation; revalidate the complete binding before committing.
+		self._validate_source_binding(prepared.binding)
+		reader = prepared.binding.reader
 		self._before_branch_change()
-		self._before_mode_change(default_mode)
-		self._position_reader = position_reader
-		self._history_navigator = binding.history_navigator
-		self._on_source_position_changed = on_position_changed
-		self._move_submitter = binding.move_submitter
-		self.analysis_modes.replace_source(default_mode)
+		self._before_mode_change(prepared.default_mode)
+		self._position_reader = reader
+		self._history_navigator = prepared.binding.history_navigator
+		self._on_source_position_changed = prepared.on_position_changed
+		self._move_submitter = prepared.binding.move_submitter
+		self._default_mode_intent = prepared.binding.default_mode_intent
+		self._source_play_ready = prepared.binding.play_ready
+		self.analysis_modes.replace_source(prepared.default_mode)
 		self._revision += 1
+		if self.readiness is not PositionReadiness.READY:
+			record_diagnostic(
+				self._diagnostic_sink,
+				DiagnosticEvent(
+					DiagnosticKind.SOURCE_CHANGED,
+					operation="set_position_source",
+					outcome="waiting",
+					reason_code="position_unavailable",
+				),
+			)
+			return
 		self._publish(WorkspaceEvent(self.snapshot(), WorkspaceEventKind.STATE_CHANGED))
+
+	def _validate_source_binding(self, binding: WorkspaceSourceBinding) -> None:
+		"""Reject a source whose reader, identity, intent or readiness changed."""
+		reader = binding.reader
+		if reader is None:
+			return
+		position = reader.current_position
+		if position.source_id != reader.source_identity:
+			raise ValueError("Source position identity does not match its reader")
+		if reader.default_mode_intent is not binding.default_mode_intent:
+			raise ValueError("Source default mode intent changed before binding")
+		if reader.play_ready is not binding.play_ready:
+			raise ValueError("Source play readiness changed before binding")
+
+	def set_position_source(
+		self,
+		binding: WorkspaceSourceBinding,
+		*,
+		on_position_changed: Callable[[BoardCommand, PositionRef, bool], None] | None = None,
+	) -> WorkspaceSourceBinding | None:
+		"""Replace all source ports transactionally after validating identity, readiness and mode."""
+		previous = self.current_source_binding()
+		self.commit_source(self.prepare_source(binding, on_position_changed=on_position_changed))
+		return previous
 
 	def submit_real_move(self, uci: str, *, expected_position: PositionRef | None = None) -> str:
 		"""Submit a real move through the active source owner from the current display position."""
@@ -422,16 +556,23 @@ class BoardWorkspaceSession:
 		return unsubscribe
 
 	def close(self) -> None:
-		"""Stop workspace analysis and publish a final close event before detaching listeners."""
+		"""Retire the workspace without reading the position source.
+
+		Closing is idempotent and safe for a workspace that never received a
+		position: the lifecycle event carries identity and revision only, while a
+		failing pre-close hook is reported and cannot skip the remaining cleanup.
+		"""
 		if self._closed:
 			return
 		try:
 			self._before_mode_change(InteractionMode.VIEW)
+		except Exception:
+			log.exception("Workspace %s failed to leave its analysis mode while closing", self.workspace_id)
 		finally:
 			self._closed = True
 			self._revision += 1
 			try:
-				self._publish(WorkspaceEvent(self.snapshot(), WorkspaceEventKind.CLOSED))
+				self._publish(WorkspaceClosed(self.workspace_id, self._revision))
 			finally:
 				record_diagnostic(
 					self._diagnostic_sink,
@@ -442,6 +583,11 @@ class BoardWorkspaceSession:
 					),
 				)
 				self._listeners.clear()
+
+	def _position_unavailable_message(self, readiness: PositionReadiness) -> str:
+		if readiness is PositionReadiness.FAILED:
+			return "The position for this activity is unavailable."
+		return "Waiting for this activity's position."
 
 	def _dispatch_common(self, command: BoardCommand) -> CommandResult | None:
 		name = command.name

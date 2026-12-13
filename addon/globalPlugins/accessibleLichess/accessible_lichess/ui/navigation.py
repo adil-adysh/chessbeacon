@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from enum import Enum
+from logging import getLogger
 from typing import Protocol
 
 from ..application.lichess_platform import AccountStateSnapshot
@@ -10,12 +11,15 @@ from ..application.text_document import ReadOnlyTextDocument
 from ..presentation.account_status import format_account_summary_label
 from ..presentation.command_help import build_context_help_report
 
+log = getLogger(__name__)
+
 
 class Activity(str, Enum):
 	MAIN_MENU = "mainMenu"
 	CONTINUE_GAME = "continueGame"
 	OFFLINE = "offline"
 	ONLINE = "online"
+	FRIENDS = "friends"
 	MY_GAMES = "myGames"
 	REVIEW_ANALYZE = "reviewAnalyze"
 	LICHESS_ACCOUNT = "lichessAccount"
@@ -97,6 +101,9 @@ class OngoingGameSummary:
 	opponent_rating: int | None = None
 	speed: str | None = None
 	board_compatible: bool | None = None
+	move_number: int | None = None
+	seconds_left: int | None = None
+	days_per_turn: int | None = None
 
 
 @dataclass(frozen=True)
@@ -148,15 +155,35 @@ def format_ongoing_game_label(game: OngoingGameSummary) -> str:
 	if game.speed:
 		parts.append(game.speed.capitalize())
 	parts.extend((game.color, rating, game.variant, turn))
+	if game.move_number is not None:
+		parts.append(f"move {game.move_number}")
+	if game.days_per_turn is not None:
+		parts.append(f"{game.days_per_turn} days per move")
+	elif game.seconds_left is not None and game.speed != "correspondence":
+		parts.append(f"{_remaining_time(game.seconds_left)} remaining")
 	if game.board_compatible is False:
 		parts.append("unavailable in the Board API")
 	return ", ".join(parts)
+
+
+def _remaining_time(seconds: int) -> str:
+	minutes, remainder = divmod(max(0, seconds), 60)
+	if minutes and remainder:
+		return f"{minutes} minutes {remainder} seconds"
+	if minutes:
+		return f"{minutes} minutes"
+	return f"{remainder} seconds"
 
 
 MAIN_MENU_ENTRIES = (
 	MenuEntry(Activity.CONTINUE_GAME, "Continue a game", "Resume an unfinished local, online, or saved game"),
 	MenuEntry(Activity.OFFLINE, "New offline game", "Choose settings and start a local chess game"),
 	MenuEntry(Activity.ONLINE, "Play online", "Manage active Lichess games and challenges"),
+	MenuEntry(
+		Activity.FRIENDS,
+		"Friends and following",
+		"See followed players, online presence, and find Lichess players",
+	),
 	MenuEntry(Activity.MY_GAMES, "My games", "Browse, filter, and review your Lichess games"),
 	MenuEntry(
 		Activity.WATCH_LIVE,
@@ -210,11 +237,23 @@ def context_help_text(activity: Activity) -> str:
 			"opponent. Use Continue a game to resume an existing game. Escape returns to the menu."
 		),
 		Activity.ONLINE: (
-			"Play Online: press Enter on an ongoing game to open it. Browse and filter pending challenges, "
-			"then use Accept on an incoming challenge. Find a public standard game searches for an opponent "
-			"without a username. Set your clock and optional opponent rating range before starting the search. "
-			"Moves are confirmed by the Lichess game stream. Manage sign-in or sign-out from Lichess Account. "
-			"Escape returns to the menu without resigning."
+			"Play Online: press Enter on an ongoing game to open it; the ongoing filter narrows the list to "
+			"your turn or correspondence games. Quick pairing presets run a native Board seek for rapid and "
+			"classical, while bullet and blitz point to Open Lichess lobby. Choose Real-time or Correspondence "
+			"in the custom editor; a correspondence seek stays active on Lichess until accepted. Browse and "
+			"filter challenges, accept or decline incoming ones, create a direct challenge, a shareable link, "
+			"or a Lichess computer game. Moves, draws, takebacks and claims are confirmed by the game stream; "
+			"completed games offer review, save, rematch on Lichess, follow opponent and play again. Manage "
+			"sign-in from Lichess Account. Escape returns to the menu without resigning."
+		),
+		Activity.FRIENDS: (
+			"Friends and Following: the list shows players you follow, with online and playing status when "
+			"Lichess reports it. Filter by presence or name without leaving the dialog. View profile reads "
+			"public ratings and account information and offers Challenge, Follow or Unfollow, View games on "
+			"Lichess, and Close profile. Watch game opens a followed player's public game in the existing "
+			"spectator viewer. Find a player searches Lichess usernames, Open exact username resolves a typed "
+			"name directly, and Follow changes the relationship. Presence is refreshed when the activity "
+			"opens; press F5 or Refresh to check again."
 		),
 		Activity.MY_GAMES: (
 			"My Games: browse and filter your downloaded Lichess games locally, load older history from Lichess, "
@@ -285,7 +324,13 @@ _CONTEXT_HELP_DETAILS: dict[Activity, tuple[str, tuple[str, ...], tuple[str, ...
 		"ChessBeacon Help — Play online",
 		(
 			"Enter in Ongoing games: open the selected game. A new public match is selected if no game is already selected.",
+			"Ongoing filter: All, My turn, Correspondence, or Correspondence, my turn",
+			"Quick pairing: presets fill the clock; bullet and blitz open the official Lichess lobby",
+			"Game type: switch between Real-time and Correspondence (days per move)",
 			"Find a public standard game: search using clock, color, rated or casual, and opponent rating",
+			"Create Challenge: direct real-time or correspondence challenge, open link, or Lichess computer game",
+			"Takeback and claim actions appear only when the stream state allows them",
+			"Completed game: Review & Analyze, Save PGN, Open on Lichess, Follow opponent, Play again",
 			"Cancel search: stop public matchmaking",
 			"Arrow keys: move around the 8x8 board",
 			"Space / Enter: select a piece or submit a move when following live",
@@ -548,27 +593,45 @@ class ApplicationCoordinator:
 			return self.return_to_previous_activity()
 		activity = self.navigation.back()
 		if activity is Activity.MAIN_MENU or self.workspace is None:
-			if self.workspace is not None:
-				self.workspace.hide()
-			self.menu.show()
-			self.menu.focus()
-		else:
-			self.menu.hide()
-			self.workspace.show_activity(activity)
-			self.workspace.show()
-			self.workspace.focus()
+			self._return_to_menu()
+		elif not self._present_workspace(activity):
+			activity = self.navigation.current_activity
 		return activity
 
 	def return_to_previous_activity(self) -> Activity:
 		activity = self.navigation.return_to_previous_activity()
 		if activity is Activity.MAIN_MENU or self.workspace is None:
-			if self.workspace is not None:
-				self.workspace.hide()
-			self.menu.show()
-			self.menu.focus()
-		else:
+			self._return_to_menu()
+		elif not self._present_workspace(activity):
+			activity = self.navigation.current_activity
+		return activity
+
+	def _present_workspace(self, activity: Activity) -> bool:
+		"""Present a restored activity, falling back to the menu if it has no workspace surface.
+
+		A transient activity (Watch Live, broadcasts, help, engines) can remain on
+		the navigation history after its modal has closed. Presenting it must not
+		hide the menu without showing anything, which left the add-on with no
+		visible window; recover to the menu instead.
+		"""
+		try:
 			self.menu.hide()
 			self.workspace.show_activity(activity)
 			self.workspace.show()
 			self.workspace.focus()
-		return activity
+		except (ValueError, RuntimeError):
+			log.exception("Could not restore activity %s; returning to the menu", activity.value)
+			try:
+				self.workspace.hide()
+			finally:
+				self.navigation.close_current_dialog()
+				self.menu.show()
+				self.menu.focus()
+			return False
+		return True
+
+	def _return_to_menu(self) -> None:
+		if self.workspace is not None:
+			self.workspace.hide()
+		self.menu.show()
+		self.menu.focus()

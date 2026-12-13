@@ -3,6 +3,7 @@ from __future__ import annotations
 import config
 
 from ..application.broadcast_preferences import BroadcastPreferences
+from ..application.notifications import NotificationPreferencesStore
 from ..application.sound_preferences import SoundPreferencesStore
 from ..engine.settings import EngineSettingsStore
 
@@ -10,6 +11,7 @@ ENGINE_CONFIG_SECTION = "chessbeaconEngine"
 GAME_CONFIG_SECTION = "chessbeaconOfflineGame"
 BROADCAST_CONFIG_SECTION = "chessbeaconBroadcast"
 SOUND_CONFIG_SECTION = "chessbeaconSounds"
+NOTIFICATION_CONFIG_SECTION = "chessbeaconNotifications"
 
 
 def create_engine_settings_store() -> EngineSettingsStore:
@@ -68,3 +70,24 @@ def register_broadcast_config() -> None:
 def create_broadcast_preferences() -> BroadcastPreferences:
 	"""Bind recent broadcast history to the user's existing NVDA preferences."""
 	return BroadcastPreferences(config.conf[BROADCAST_CONFIG_SECTION])
+
+
+def register_notification_config() -> None:
+	config.conf.spec[NOTIFICATION_CONFIG_SECTION] = {
+		"incomingChallenge": "boolean(default=True)",
+		"challengeAccepted": "boolean(default=True)",
+		"challengeDeclined": "boolean(default=True)",
+		"gameStart": "boolean(default=True)",
+		"opponentMove": "boolean(default=True)",
+		"opponentDisconnect": "boolean(default=True)",
+		"drawOffer": "boolean(default=True)",
+		"takebackOffer": "boolean(default=True)",
+		"rematchRequest": "boolean(default=True)",
+		"correspondenceTurn": "boolean(default=True)",
+		"friendOnline": "boolean(default=False)",
+		"friendPlaying": "boolean(default=False)",
+	}
+
+
+def create_notification_preferences_store() -> NotificationPreferencesStore:
+	return NotificationPreferencesStore(config.conf[NOTIFICATION_CONFIG_SECTION])

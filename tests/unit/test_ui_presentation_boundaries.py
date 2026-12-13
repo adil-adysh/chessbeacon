@@ -86,7 +86,9 @@ def test_online_activity_rendering_is_delegated_to_its_view() -> None:
 
 def test_direct_challenge_form_is_built_by_its_focused_view() -> None:
 	source = (UI / "workspace_dialog.py").read_text(encoding="utf-8")
-	assert "ChallengeCreationForm(challenges_box, self._create_challenge)" in source
+	assert "ChallengeCreationForm(" in source
+	assert "self._create_challenge," in source
+	assert "on_create_link=self._create_challenge_link" in source
 	assert "self.challenge_username = wx.TextCtrl" not in source
 	assert 'name_field(self.seek_minutes, "Public seek clock minutes"' in source
 	assert source.index('wx.StaticText(games_box, label="Seek minutes")') < source.index(
@@ -107,7 +109,10 @@ def test_public_seek_rating_defaults_follow_the_clock_until_user_edits_them() ->
 	assert "self._update_default_seek_rating_range()" in source
 	assert "self._seek_rating_user_modified" in source
 	assert "current != self._seek_rating_auto_range" in source
-	assert '(minimum, maximum) != (0, 0) and minimum > maximum' in source
+	application = Path("addon/globalPlugins/accessibleLichess/accessible_lichess/application")
+	matchmaking_source = (application / "matchmaking.py").read_text(encoding="utf-8")
+	assert "not 0 <= minimum <= maximum <= 4000" in matchmaking_source
+	assert "validate_config(config)" in source
 
 
 def test_public_matchmaking_configuration_has_a_cancel_path() -> None:

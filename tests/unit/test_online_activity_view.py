@@ -58,11 +58,11 @@ class _Workspace:
 		controls = (
 			"_online_account_box", "_online_games_box", "_challenge_box",
 			"refresh_lichess_button", "online_lists_status", "ongoing_games",
-			"ongoing_games_label", "resume_game_button", "challenge_status",
+			"ongoing_games_label", "ongoing_filter", "resume_game_button", "challenge_status",
 			"challenge_list", "create_challenge_button", "find_public_game_button",
 			"seek_button", "cancel_seek_configuration_button", "cancel_seek_button", "seek_status",
 			"review_finished_game_button", "save_finished_game_button",
-			"play_another_game_button", "retry_final_sync_button",
+			"play_another_game_button", "open_game_page_button", "follow_opponent_button", "play_again_button", "retry_final_sync_button",
 			"accept_challenge_button", "decline_challenge_button", "cancel_challenge_button",
 			"connect_account_button", "activity_notebook",
 		)
@@ -160,6 +160,9 @@ def test_online_activity_view_renders_projected_lobby_and_completed_actions(monk
 		assert workspace.save_finished_game_button.IsShown()
 		assert workspace.save_finished_game_button.IsEnabled()
 		assert workspace.play_another_game_button.IsShown()
+		assert workspace.open_game_page_button.IsShown()
+		assert workspace.follow_opponent_button.IsShown()
+		assert workspace.play_again_button.IsShown()
 		assert not workspace.retry_final_sync_button.IsShown()
 		assert workspace.board_visible is True
 

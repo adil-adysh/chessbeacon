@@ -30,13 +30,14 @@ class OnlineActivityView:
 		visibility_controls = (
 			workspace._online_account_box, workspace._online_games_box, workspace._challenge_box,
 			workspace.refresh_lichess_button, workspace.online_lists_status, workspace.ongoing_games,
-			workspace.ongoing_games_label, workspace.resume_game_button,
+			workspace.ongoing_games_label, workspace.ongoing_filter, workspace.resume_game_button,
 			workspace.challenge_status,
 			workspace.challenge_list, workspace.create_challenge_button, workspace.find_public_game_button,
 			workspace.seek_button, workspace.cancel_seek_configuration_button,
 			workspace.cancel_seek_button, workspace.seek_status,
 			workspace.review_finished_game_button, workspace.save_finished_game_button,
-			workspace.play_another_game_button, workspace.retry_final_sync_button,
+			workspace.play_another_game_button, workspace.open_game_page_button, workspace.follow_opponent_button, workspace.play_again_button,
+			workspace.retry_final_sync_button,
 			*workspace._seek_configuration_controls, *workspace._challenge_form_controls,
 			*workspace._challenge_filter_controls, workspace.accept_challenge_button,
 			workspace.decline_challenge_button, workspace.cancel_challenge_button,
@@ -117,6 +118,15 @@ class OnlineActivityView:
 			workspace.play_another_game_button, activity.result_actions_visible, result_fallback,
 		)
 		workspace._set_control_visibility(
+			workspace.open_game_page_button, activity.result_actions_visible, result_fallback,
+		)
+		workspace._set_control_visibility(
+			workspace.follow_opponent_button, activity.result_actions_visible, result_fallback,
+		)
+		workspace._set_control_visibility(
+			workspace.play_again_button, activity.result_actions_visible, result_fallback,
+		)
+		workspace._set_control_visibility(
 			workspace.retry_final_sync_button, activity.retry_sync_visible, result_fallback,
 		)
 		workspace.retry_final_sync_button.Enable(activity.retry_sync_enabled)
@@ -131,7 +141,7 @@ class OnlineActivityView:
 		if not lobby_visible:
 			for control in (
 				workspace.refresh_lichess_button, workspace.online_lists_status, workspace.ongoing_games,
-				workspace.ongoing_games_label, workspace.resume_game_button,
+				workspace.ongoing_games_label, workspace.ongoing_filter, workspace.resume_game_button,
 				workspace.find_public_game_button, workspace.seek_button, workspace.cancel_seek_button,
 				workspace.cancel_seek_configuration_button,
 				workspace.seek_status, *workspace._seek_configuration_controls,

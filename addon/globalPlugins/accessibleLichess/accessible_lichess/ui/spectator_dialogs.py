@@ -18,9 +18,17 @@ from ..application.analysis_jobs import (
 from ..application.analysis_modes import AnalysisModeCoordinator, ViewSnapshot
 from ..application.analysis_orchestrator import AnalysisOrchestrator, AnalysisResultDisposition
 from ..application.board_workspace import BoardWorkspaceSession
+from ..application.capability_probe import CapabilityProbe
 from ..application.clock_models import ClockFreshness, ClockReading, ClockSource, ClockState
 from ..application.commands import BoardCommand, CommandCategory, CommandKind, CommandResult
+from ..application.displayed_position import (
+	DisplayBranch,
+	DisplayOverride,
+	DisplayPreview,
+	resolve_display_position,
+)
 from ..application.engine_line_viewer import EngineLineViewer, PreviewCursor
+from ..application.escape_behavior import EscapeAction, resolve_escape_action
 from ..application.exploration_dsl import ExplorationRequest
 from ..application.exploration_origin import resolve_exploration_origin
 from ..application.interaction_mode import InteractionMode, InteractionModeState
@@ -35,13 +43,14 @@ from ..application.sound_events import (
 )
 from ..application.square_inspection import SquareInspectionRepeat, square_inspection_command
 from ..application.workspace import (
+	DisplayKind,
 	DisplayPosition,
+	PositionReadiness,
 	PositionRef,
 	SourceIdentity,
 	WorkspaceOperation,
 	WorkspaceSnapshot,
 	WorkspaceSourceBinding,
-	display_kind_for,
 )
 from ..chess_core.board import BoardState, MoveRecord
 from ..chess_core.time_control import parse_pgn_time_control
@@ -104,7 +113,9 @@ from ..presentation.connection_status import (
 	plan_spectator_connection_announcement,
 )
 from ..presentation.engine_analysis_controls import (
-	engine_analysis_toggle_target,
+	EngineToggleHandlers,
+	execute_engine_toggle,
+	project_engine_analysis_control_state,
 	project_engine_analysis_controls,
 )
 from ..presentation.engine_announcements import (
@@ -135,8 +146,8 @@ from ..presentation.speech import (
 	FeedbackKind,
 	SpeechCoordinator,
 	announce_speech_text,
-	feedback_level,
 	format_interaction_mode,
+	resolve_board_feedback_levels,
 )
 from ..presentation.workspace_feedback import (
 	present_board_edge_feedback,
@@ -1014,6 +1025,7 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 			policy_revision=lambda: self.analysis_source.policy_service.revision,
 			diagnostic_sink=self.analysis_job_manager.diagnostic_sink,
 			line_history=self._line_history,
+			position_readiness=self._spectator_position_readiness,
 		)
 		self._timer.Start(100)
 		self._update_workspace_availability_controls()
@@ -1039,6 +1051,17 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 		if self._spectator_stream_factory is not None:
 			return self._spectator_stream_factory(self.session, game_id)
 		return SpectatorStreamService(self._client, self.session, game_id)
+
+	def _spectator_position_readiness(self) -> PositionReadiness:
+		"""Report waiting, ready or failed without reading a missing position."""
+		if self.cursor.position_available:
+			return PositionReadiness.READY
+		if (
+			not self._broadcast_mode
+			and self.session.connection_state is SpectatorConnectionState.FAILED
+		):
+			return PositionReadiness.FAILED
+		return PositionReadiness.WAITING
 
 	def _on_broadcast_round_snapshot(self, snapshot: BroadcastRoundSnapshot) -> None:
 		game = snapshot.games.get(self.session.game_id)
@@ -1588,43 +1611,52 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 			if self.position_source is not None
 			else self._speech_session_id
 		)
-		engine_preview = self._variation_navigator is not None
-		analysis_branch = (
-			self._analysis_branch is not None
-			and self._analysis_mode_state.mode is InteractionMode.ANALYZE
-		)
-		display_kind = display_kind_for(engine_preview=engine_preview, analysis_branch=analysis_branch)
-		if engine_preview:
+		preview = None
+		if self._variation_navigator is not None:
 			variation = self._variation_navigator.selected_variation
-			display_cursor = f"{self._variation_root_position_id}:pv:{variation.rank}:{self._variation_navigator.current_ply}"
-			fen = BoardState(self._variation_navigator.board).fen
-		elif analysis_branch:
-			display_cursor = self._analysis_branch.current_node.position_id
-			fen = BoardState(self._analysis_branch.board).fen
-		elif self._view_snapshot_override is not None:
-			display_cursor = self._view_snapshot_override.position_id
-			fen = self._view_snapshot_override.fen
+			preview = DisplayPreview(
+				self._variation_root_position_id or self._variation_navigator.source_position_id,
+				variation.rank,
+				self._variation_navigator.current_ply,
+				BoardState(self._variation_navigator.board).fen,
+			)
+		branch = (
+			DisplayBranch(
+				self._analysis_branch.current_node.position_id,
+				BoardState(self._analysis_branch.board).fen,
+			)
+			if self._analysis_branch is not None
+			else None
+		)
+		override = None
+		if self._view_snapshot_override is not None:
+			override = DisplayOverride(
+				self._view_snapshot_override.position_id,
+				self._view_snapshot_override.fen,
+			)
 		elif self.analysis_source.position_id != self.cursor.position_id:
-			display_cursor = self.analysis_source.position_id
-			fen = self.analysis_source.fen
-		else:
-			view = self.cursor.view
-			display_cursor = view.position_id
-			fen = view.fen
-		return DisplayPosition(
-			PositionRef(source_id, display_cursor, fen),
-			self._focused_square,
-			self._white_at_bottom,
-			display_kind,
+			override = DisplayOverride(self.analysis_source.position_id, self.analysis_source.fen)
+		view = self.cursor.view
+		return resolve_display_position(
+			source_id=source_id,
+			source_cursor_id=view.position_id,
+			source_fen=view.fen,
+			focused_square=self._focused_square,
+			white_at_bottom=self._white_at_bottom,
+			mode=self._analysis_mode_state.mode,
+			preview=preview,
+			branch=branch,
+			override=override,
 		)
 
 	def _derive_display_board(self) -> BoardState:
 		"""Keep the move stack when the displayed subject has one, so last-move speech matches."""
-		if getattr(self, "_variation_navigator", None) is not None:
+		display = self._derive_display_position()
+		if display.kind is DisplayKind.ENGINE_PREVIEW:
 			return BoardState(self._variation_navigator.board)
-		if self._analysis_branch is not None and self._analysis_mode_state.mode is InteractionMode.ANALYZE:
+		if display.kind is DisplayKind.ANALYSIS_BRANCH:
 			return BoardState(self._analysis_branch.board)
-		return BoardState(self._derive_display_position().position.fen)
+		return BoardState(display.position.fen)
 
 	def _display_last_move(self):
 		"""The move before the displayed position, from that position's own subject."""
@@ -1782,20 +1814,15 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 			search_status=self._engine_service.get_analysis_status(),
 		)
 		availability = self.workspace_session.availability()
-		allowed = self.cursor.position_available and availability.is_enabled(WorkspaceOperation.ENGINE_ANALYSIS)
-		self.engine_analysis_toggle_button.SetLabel(controls.label)
-		self.engine_analysis_toggle_button.Enable(
-			controls.enabled and (controls.action == "stop" or allowed)
+		allowed = availability.is_enabled(WorkspaceOperation.ENGINE_ANALYSIS)
+		state = project_engine_analysis_control_state(
+			controls,
+			allowed=allowed,
+			denial_reason=availability.denial_reason(WorkspaceOperation.ENGINE_ANALYSIS),
 		)
-		name = {
-			"start": "Start engine analysis of the current position",
-			"stop": "Stop engine analysis",
-			None: "Engine analysis is stopping",
-		}[controls.action]
-		if controls.action == "start" and not allowed:
-			reason = availability.denial_reason(WorkspaceOperation.ENGINE_ANALYSIS)
-			name += f"; unavailable: {reason or 'waitingForPosition'}"
-		self.engine_analysis_toggle_button.SetName(name)
+		self.engine_analysis_toggle_button.SetLabel(state.label)
+		self.engine_analysis_toggle_button.Enable(state.enabled)
+		self.engine_analysis_toggle_button.SetName(state.accessible_name)
 
 	def _toggle_engine_analysis_button(self, event: wx.CommandEvent) -> None:
 		self._toggle_analysis()
@@ -1808,26 +1835,21 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 			exploration_active=self.engine_exploration.has_active_job,
 			search_status=self._engine_service.get_analysis_status(),
 		)
-		target = engine_analysis_toggle_target(
+		execute_engine_toggle(
 			controls,
 			analyze_mode=self._analysis_mode_state.mode is InteractionMode.ANALYZE,
+			handlers=EngineToggleHandlers(
+				stop=self._stop_workspace_analysis,
+				guard_analyze=self._guard_analysis_mode,
+				set_branch_auto=self.analysis_orchestrator.set_branch_analysis_auto_enabled,
+				request_branch_evaluation=lambda: self._analyze_branch_position(
+					"evaluation", request_origin=AnalysisRequestOrigin.AUTOMATIC,
+				),
+				start_position=self._start_analysis,
+				announce=self._announce,
+				update_controls=self._update_engine_analysis_controls,
+			),
 		)
-		if target == "stop":
-			self._stop_workspace_analysis()
-		elif target == "branch":
-			if not self._guard_analysis_mode():
-				return
-			self.analysis_orchestrator.set_branch_analysis_auto_enabled(True)
-			accepted = self._analyze_branch_position(
-				"evaluation", request_origin=AnalysisRequestOrigin.AUTOMATIC,
-			)
-			if not accepted:
-				self.analysis_orchestrator.set_branch_analysis_auto_enabled(False)
-			else:
-				self._announce("Automatic analysis enabled for the current analysis branch.")
-			self._update_engine_analysis_controls()
-		elif target == "position":
-			self._start_analysis()
 
 	def _update_engine_line_controls(self) -> None:
 		if not hasattr(self, "_engine_line_control_view"):
@@ -1873,13 +1895,9 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 	def _update_workspace_availability_controls(self) -> None:
 		if not hasattr(self, "workspace_session"):
 			return
-		if not self.cursor.position_available:
-			allowed = False
-			reason = "waitingForPosition"
-		else:
-			availability = self.workspace_session.availability()
-			allowed = availability.is_enabled(WorkspaceOperation.ENGINE_ANALYSIS)
-			reason = availability.denial_reason(WorkspaceOperation.ENGINE_ANALYSIS)
+		availability = self.workspace_session.availability()
+		allowed = availability.is_enabled(WorkspaceOperation.ENGINE_ANALYSIS)
+		reason = availability.denial_reason(WorkspaceOperation.ENGINE_ANALYSIS)
 		for control in getattr(self, "_engine_analysis_controls", ()):
 			if control is getattr(self, "engine_analysis_toggle_button", None):
 				continue
@@ -1983,26 +2001,18 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 		self._sync_variation_analysis_position(clear_results=viewer.current_ply > 0)
 		self._render_position()
 
+	@property
+	def _capability_probe(self) -> CapabilityProbe:
+		return CapabilityProbe(self.analysis_source.require_capability)
+
 	def _can_analyze_mode(self) -> bool:
-		try:
-			self.analysis_source.require_capability(Capability.ENGINE_RECOMMENDATIONS)
-			return True
-		except PolicyError:
-			return False
+		return self._capability_probe.allows(Capability.ENGINE_RECOMMENDATIONS)
 
 	def _can_edit_hypothetical(self) -> bool:
-		try:
-			self.analysis_source.require_capability(Capability.HYPOTHETICAL_BRANCH_EDITING)
-			return True
-		except PolicyError:
-			return False
+		return self._capability_probe.allows(Capability.HYPOTHETICAL_BRANCH_EDITING)
 
 	def _source_capability_denial(self, capability: Capability) -> PolicyError:
-		try:
-			self.analysis_source.require_capability(capability)
-		except PolicyError as error:
-			return error
-		return PolicyError(f"{capability.value} is not available for this source.")
+		return self._capability_probe.denial(capability)
 
 	def _clock_text(self, snapshot: SpectatorSnapshot) -> str:
 		# The clock belongs to the game position, not to a temporary engine board:
@@ -2189,16 +2199,18 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 			event.Skip()
 			return
 		if event.GetKeyCode() == wx.WXK_ESCAPE and self.FindFocus() not in self.square_buttons.values():
-			if getattr(self, "_variation_navigator", None) is not None:
-				self._execute_semantic_action("analysis_return_line")
-			elif (
-				getattr(getattr(self, "_analysis_mode_state", None), "mode", None)
-				is InteractionMode.ANALYZE
-				and self._analysis_branch is not None
-			):
-				self._execute_semantic_action("analysis_back")
-			else:
+			escape = resolve_escape_action(
+				line_preview_open=getattr(self, "_variation_navigator", None) is not None,
+				analyze_mode=(
+					getattr(getattr(self, "_analysis_mode_state", None), "mode", None)
+					is InteractionMode.ANALYZE
+				),
+				analysis_branch_active=self._analysis_branch is not None,
+			)
+			if escape is EscapeAction.LEAVE_ACTIVITY:
 				self.Close()
+			else:
+				self._execute_semantic_action(escape.value)
 			return
 		board_focused = self.FindFocus() in self.square_buttons.values()
 		engine_controls_focused = self.FindFocus() in {
@@ -3256,12 +3268,9 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 		event_id: str | None = None,
 		revision: int | str | None = None,
 	) -> None:
-		if kind is not None:
-			kind_category, kind_priority = feedback_level(kind)
-			category = kind_category if category is None else category
-			priority = kind_priority if priority is None else priority
-		category = AnnouncementCategory.GAME_EVENT if category is None else category
-		priority = AnnouncementPriority.NORMAL if priority is None else priority
+		category, priority = resolve_board_feedback_levels(
+			category=category, priority=priority, kind=kind,
+		)
 		announce_speech_text(
 			self._speech,
 			message,
@@ -4322,36 +4331,74 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 		if self._closing:
 			return
 		self._closing = True
-		if getattr(self, "_unsubscribe_engine_settings", None) is not None:
-			self._unsubscribe_engine_settings()
-			self._unsubscribe_engine_settings = None
-		if getattr(self, "_unsubscribe_engine_selection", None) is not None:
-			self._unsubscribe_engine_selection()
-			self._unsubscribe_engine_selection = None
-		self.cursor.history_reconciliation.cancel()
-		self.workspace_session.close()
-		self.analysis_job_manager.cancel_workspace(self._analysis_job_workspace_id)
-		self.analysis_orchestrator.close()
-		self._unsubscribe_policy_revision()
-		self._unsubscribe_broadcast_session()
-		self._speech.invalidate_session(self._speech_session_id)
+
+		def attempt(description: str, step) -> None:
+			# Retirement must reach every owned resource even when an earlier
+			# release fails; a stuck cleanup step cannot strand the rest.
+			try:
+				step()
+			except Exception:
+				log.exception("Spectator workspace could not %s during close", description)
+
+		def unsubscribe_engine_settings() -> None:
+			if getattr(self, "_unsubscribe_engine_settings", None) is not None:
+				self._unsubscribe_engine_settings()
+				self._unsubscribe_engine_settings = None
+
+		def unsubscribe_engine_selection() -> None:
+			if getattr(self, "_unsubscribe_engine_selection", None) is not None:
+				self._unsubscribe_engine_selection()
+				self._unsubscribe_engine_selection = None
+
+		def close_position_source() -> None:
+			if self.position_source is not None:
+				self.position_source.close()
+
+		def shutdown_engine_service() -> None:
+			threading.Thread(
+				target=self._engine_service.shutdown, name="ChessBeaconSpectatorEngineShutdown", daemon=True,
+			).start()
+
+		def close_stream() -> None:
+			if self.stream is not None:
+				threading.Thread(
+					target=self.stream.close, name="ChessBeaconSpectatorShutdown", daemon=True
+				).start()
+
+		attempt("unsubscribe engine settings", unsubscribe_engine_settings)
+		attempt("unsubscribe engine selection", unsubscribe_engine_selection)
+		attempt("cancel history reconciliation", self.cursor.history_reconciliation.cancel)
+		attempt("retire its lifecycle", self.workspace_session.close)
+		attempt(
+			"cancel its analysis jobs",
+			lambda: self.analysis_job_manager.cancel_workspace(self._analysis_job_workspace_id),
+		)
+		attempt("close its analysis orchestrator", self.analysis_orchestrator.close)
+		attempt("unsubscribe policy revisions", self._unsubscribe_policy_revision)
+		attempt("unsubscribe the broadcast session", self._unsubscribe_broadcast_session)
+		attempt("invalidate its speech session", lambda: self._speech.invalidate_session(self._speech_session_id))
+		attempt("cancel its sound feedback", self._cancel_sound_feedback)
+		attempt("release speech ownership", self._release_speech_ownership)
+		attempt("stop its timer", self._timer.Stop)
+		attempt("unsubscribe cursor changes", self._unsubscribe_cursor)
+		attempt("close its position source", close_position_source)
+		attempt("close engine exploration", self.engine_exploration.close)
+		attempt(
+			"stop branch analysis",
+			lambda: self._stop_branch_analysis(AnalysisCancellationReason.WORKSPACE_CLOSED),
+		)
+		attempt("release the engine controller", self.engine_controller.release)
+		attempt("shut down the engine service", shutdown_engine_service)
+		attempt("close the analysis source", self.analysis_source.close)
+		attempt("close the spectator stream", close_stream)
+
+	def _cancel_sound_feedback(self) -> None:
 		if self._sound_feedback is not None:
 			self._sound_feedback.cancel_workspace(self._speech_session_id)
+
+	def _release_speech_ownership(self) -> None:
 		if self._speech.foreground_session == self._speech_session_id:
 			self._speech.set_foreground_session(None)
-		self._timer.Stop()
-		self._unsubscribe_cursor()
-		if self.position_source is not None:
-			self.position_source.close()
-		self.engine_exploration.close()
-		self._stop_branch_analysis(AnalysisCancellationReason.WORKSPACE_CLOSED)
-		self.engine_controller.release()
-		threading.Thread(
-			target=self._engine_service.shutdown, name="ChessBeaconSpectatorEngineShutdown", daemon=True,
-		).start()
-		self.analysis_source.close()
-		if self.stream is not None:
-			threading.Thread(target=self.stream.close, name="ChessBeaconSpectatorShutdown", daemon=True).start()
 
 	def prepare_for_shutdown(self) -> None:
 		"""Stop owned timers, streams and engine work without ending the modal loop."""

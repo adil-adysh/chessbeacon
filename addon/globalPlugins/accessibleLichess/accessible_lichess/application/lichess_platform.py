@@ -129,6 +129,14 @@ class AccountStateSnapshot:
 			AccountAuthStatus.TEMPORARILY_UNAVAILABLE,
 		}
 
+	def missing_scopes(self, scopes: Iterable[str]) -> frozenset[str]:
+		"""Return the requested scopes this session has not been granted."""
+		return frozenset(scopes) - self.granted_scopes
+
+	def grants(self, scopes: Iterable[str]) -> bool:
+		"""Whether the session holds every scope an operation needs."""
+		return not self.missing_scopes(scopes)
+
 
 @dataclass(frozen=True)
 class AuthorizationRequirement:
