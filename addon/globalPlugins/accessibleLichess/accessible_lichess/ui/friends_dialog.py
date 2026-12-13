@@ -8,6 +8,7 @@ from uuid import uuid4
 
 import wx
 
+from ..application.notifications import NotificationKind, NotificationPreferences, should_notify
 from ..application.social import (
 	FriendsController,
 	FriendsState,
@@ -45,17 +46,21 @@ class FriendsDialog(wx.Dialog):
 		*,
 		on_open_account: Callable[[], None] | None = None,
 		on_authorize: Callable[[], None] | None = None,
+		notification_preferences=None,
+		game_active: Callable[[], bool] | None = None,
 	) -> None:
 		super().__init__(parent, title="ChessBeacon — Friends and Following", size=(1020, 920))
 		self._controller = controller
 		self._speech = speech or SpeechCoordinator()
 		self._on_open_account = on_open_account
 		self._on_authorize = on_authorize
+		self._notification_preferences = notification_preferences
+		self._game_active = game_active
 		self._speech_session_id = f"friends-{uuid4().hex}"
 		self._speech.set_foreground_session(self._speech_session_id)
 		self._closing = False
 		self._search_timer: wx.CallLater | None = None
-		self._announce_selection_after_render = False
+		self._presence_baseline: dict[str, bool | None] | None = None
 		self.chosen_action: tuple[str, str] | None = None
 
 		self._panel = wx.Panel(self)
@@ -281,8 +286,38 @@ class FriendsDialog(wx.Dialog):
 		self._update_action_buttons(state)
 		self._render_profile(state)
 		self._render_search(state)
+		self._announce_presence_transitions(state)
 		if focused is not None and not focused.IsShown():
 			focus_if_available(self.player_list)
+
+	def _announce_presence_transitions(self, state: FriendsState) -> None:
+		"""Announce only confirmed changes after the first baseline is established."""
+		current = {player.id: (player.online, player.playing) for player in state.data.players}
+		baseline, self._presence_baseline = self._presence_baseline, current
+		if baseline is None:
+			return
+		store = self._notification_preferences
+		preferences = store.current() if store is not None else NotificationPreferences()
+		active = bool(self._game_active()) if self._game_active is not None else False
+		names = {player.id: player.username for player in state.data.players}
+		for player_id, (online, playing) in current.items():
+			previous = baseline.get(player_id)
+			if previous is None:
+				continue
+			name = names.get(player_id, player_id)
+			if (
+				online is not None
+				and previous[0] is not None
+				and online != previous[0]
+				and should_notify(preferences, NotificationKind.FRIEND_ONLINE, game_active=active)
+			):
+				self._announce(f"{name} is now {'online' if online else 'offline'}.")
+			if (
+				playing
+				and not previous[1]
+				and should_notify(preferences, NotificationKind.FRIEND_PLAYING, game_active=active)
+			):
+				self._announce(f"{name} started a public game.")
 
 	def _update_action_buttons(self, state: FriendsState) -> None:
 		selected = state.selected

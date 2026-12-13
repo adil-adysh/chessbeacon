@@ -80,13 +80,13 @@ from .accessible_lichess.ui.settings_adapter import (
 )
 from .accessible_lichess.ui.settings_adapter import (
 	create_engine_settings_store,
+	create_notification_preferences_store,
 	create_sound_preferences_store,
+	register_notification_config,
 )
 from .accessible_lichess.ui.settings_adapter import (
 	register_broadcast_config as _register_broadcast_config,
 )
-from .accessible_lichess.ui.settings_adapter import create_notification_preferences_store
-from .accessible_lichess.ui.settings_adapter import register_notification_config
 from .accessible_lichess.ui.settings_adapter import register_engine_config as _register_engine_config
 from .accessible_lichess.ui.sound_player import NVDAWaveSoundSink
 from .accessible_lichess.ui.spectator_dialogs import WatchGameDialog, WatchLiveDialog
@@ -898,6 +898,8 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 					self._speech,
 					on_open_account=self._open_lichess_account,
 					on_authorize=self._authorize_friends,
+					notification_preferences=self._notification_preferences,
+					game_active=self._friends_game_active,
 				)
 				self._friends_window = dialog
 				try:
@@ -930,6 +932,10 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 				self._menu.set_return_action(self._navigation.can_return_to_previous_activity)
 				self._menu.show()
 				self._menu.focus()
+
+	def _friends_game_active(self) -> bool:
+		workspace = self._workspace_registry.instance(self._WORKSPACE_MAIN)
+		return bool(getattr(workspace, "_current_game_id", None))
 
 	def _authorize_friends(self) -> None:
 		"""Request the social scopes again without disturbing existing gameplay."""
