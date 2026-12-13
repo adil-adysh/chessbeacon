@@ -1,7 +1,7 @@
 # Play Online and Friends implementation report
 
 Starting commit: `57f0d2f` (`main`, 2026-12-13).
-Final commit for this work: `047e84b` on `feature/online-social-experience`.
+Final commit for this work: `a494386` on `feature/online-social-experience`.
 PR #14 (`0f85d5b`) is integrated by cherry-pick onto the refactoring branch.
 
 ## 1. Official workflows investigated
@@ -137,7 +137,7 @@ exception text is not read during routine use.
 | Following list / presence | Native | NDJSON + batched status |
 | Watch public game | Native | Existing spectator workspace |
 | Challenge followed player | Native | Prefilled editor |
-| Ongoing games | Native | Move number, time, correspondence deadline |
+| Ongoing games | Native | Move number, time, correspondence deadline, My turn/Correspondence filters |
 | Resume games | Native | Existing session/board |
 | Rematch | Browser | No documented Board API operation |
 | Game history / analysis | Native | My Games and Review & Analyze |
