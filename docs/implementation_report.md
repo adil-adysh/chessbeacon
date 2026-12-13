@@ -1,7 +1,7 @@
 # Play Online and Friends implementation report
 
 Starting commit: `57f0d2f` (`main`, 2026-12-13).
-Final commit for this work: `pending` on `feature/online-social-experience`.
+Final code commit: `180fa6b`; this report is updated on the branch head that follows it. on `feature/online-social-experience`.
 PR #14 (`0f85d5b`) is integrated by cherry-pick onto the refactoring branch.
 
 ## 1. Official workflows investigated
