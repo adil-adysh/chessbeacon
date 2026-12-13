@@ -58,7 +58,8 @@ class FriendsDialog(wx.Dialog):
 		self._announce_selection_after_render = False
 		self.chosen_action: tuple[str, str] | None = None
 
-		panel = wx.Panel(self)
+		self._panel = wx.Panel(self)
+		panel = self._panel
 		layout = wx.BoxSizer(wx.VERTICAL)
 		heading = wx.StaticText(
 			panel,
@@ -281,7 +282,7 @@ class FriendsDialog(wx.Dialog):
 		self.open_lichess_button.Enable(selected is not None)
 		if self.authorize_button.IsShown() != state.authorization_required:
 			self.authorize_button.Show(state.authorization_required)
-			self.Layout()
+			self._panel.Layout()
 		self.authorize_button.Enable(self._on_authorize is not None)
 		if selected is not None:
 			self.unfollow_button.SetName(f"Unfollow {selected.username}")
@@ -299,7 +300,7 @@ class FriendsDialog(wx.Dialog):
 		self.profile_challenge_button.Show(visible and loaded)
 		self.profile_follow_button.Show(visible and loaded)
 		if visible != was_visible:
-			self.Layout()
+			self._panel.Layout()
 			if visible:
 				wx.CallLater(20, focus_if_available, self.close_profile_button)
 		if not visible:
@@ -338,7 +339,7 @@ class FriendsDialog(wx.Dialog):
 		for control in (self.follow_selected_button, self.search_profile_button):
 			control.Show(visible)
 		if visible != was_visible:
-			self.Layout()
+			self._panel.Layout()
 		items = tuple(
 			AccessibleListItem(hit.id, format_player_hit(hit)) for hit in state.search_results
 		)
