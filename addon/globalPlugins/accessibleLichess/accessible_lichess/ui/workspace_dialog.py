@@ -515,6 +515,7 @@ class ChessDialog(wx.Dialog):
 		self._seek_cancel: threading.Event | None = None
 		self._seek_configuration_open = False
 		self._correspondence_seek_pending = False
+		self._last_seek_config: MatchmakingConfig | None = None
 		self._seek_rating_auto_range: tuple[int, int] | None = None
 		self._seek_rating_user_modified = False
 		self._updating_seek_rating_defaults = False
@@ -4141,11 +4142,15 @@ class ChessDialog(wx.Dialog):
 		self.follow_opponent_button = wx.Button(games_box, label="Follow opponent")
 		self.follow_opponent_button.SetName("Follow the opponent from the completed Lichess game")
 		self.follow_opponent_button.Bind(wx.EVT_BUTTON, lambda _event: self._follow_completed_opponent())
+		self.play_again_button = wx.Button(games_box, label="Play again with same settings")
+		self.play_again_button.SetName("Start another search with the previous game settings")
+		self.play_again_button.Bind(wx.EVT_BUTTON, lambda _event: self._play_again_same_settings())
 		self.retry_final_sync_button = wx.Button(games_box, label="Retry game connection or sync")
 		self.retry_final_sync_button.SetName("Reconnect to synchronize the finished online game")
 		self.retry_final_sync_button.Bind(wx.EVT_BUTTON, lambda _event: self._retry_final_game_sync())
 		result_actions.Add(self.review_finished_game_button, 0, wx.RIGHT, 5)
 		result_actions.Add(self.save_finished_game_button, 0, wx.RIGHT, 5)
+		result_actions.Add(self.play_again_button, 0, wx.RIGHT, 5)
 		result_actions.Add(self.follow_opponent_button, 0, wx.RIGHT, 5)
 		result_actions.Add(self.open_game_page_button, 0, wx.RIGHT, 5)
 		result_actions.Add(self.play_another_game_button, 0)
@@ -4155,6 +4160,7 @@ class ChessDialog(wx.Dialog):
 		self.save_finished_game_button.Hide()
 		self.open_game_page_button.Hide()
 		self.follow_opponent_button.Hide()
+		self.play_again_button.Hide()
 		self.play_another_game_button.Hide()
 		self.retry_final_sync_button.Hide()
 		self.online_clock = wx.StaticText(games_box, label="Clock: unavailable")
@@ -5240,6 +5246,7 @@ class ChessDialog(wx.Dialog):
 		except ValueError as error:
 			self._announce(str(error))
 			return
+		self._last_seek_config = config
 		if config.mode is MatchmakingMode.CORRESPONDENCE:
 			self._start_correspondence_seek(config)
 			return
@@ -6497,6 +6504,26 @@ class ChessDialog(wx.Dialog):
 		self._announce(
 			"Opening the finished game on Lichess. Use the website to request a rematch."
 		)
+
+	def _play_again_same_settings(self) -> None:
+		"""Restore the last seek configuration and start another search."""
+		config = self._last_seek_config
+		if config is None:
+			self._announce("No previous matchmaking settings are available. Use Find Public Game.")
+			return
+		self.seek_mode.SetSelection(1 if config.mode is MatchmakingMode.CORRESPONDENCE else 0)
+		self.seek_days.SetValue(config.days)
+		self.seek_minutes.SetValue(config.minutes)
+		self.seek_increment.SetValue(config.increment)
+		self.seek_rated.SetValue(config.rated)
+		self.seek_color.SetSelection({"random": 0, "white": 1, "black": 2}[config.color])
+		self.seek_rating_min.SetValue(config.rating_min)
+		self.seek_rating_max.SetValue(config.rating_max)
+		self._seek_rating_user_modified = True
+		self._seek_configuration_open = True
+		self._apply_seek_mode_visibility()
+		self._update_seek_controls()
+		self._start_public_seek()
 
 	def _follow_completed_opponent(self) -> None:
 		snapshot = self._game_session.snapshot if self._game_session is not None else None

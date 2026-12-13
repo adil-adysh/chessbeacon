@@ -36,7 +36,7 @@ class OnlineActivityView:
 			workspace.seek_button, workspace.cancel_seek_configuration_button,
 			workspace.cancel_seek_button, workspace.seek_status,
 			workspace.review_finished_game_button, workspace.save_finished_game_button,
-			workspace.play_another_game_button, workspace.open_game_page_button, workspace.follow_opponent_button,
+			workspace.play_another_game_button, workspace.open_game_page_button, workspace.follow_opponent_button, workspace.play_again_button,
 			workspace.retry_final_sync_button,
 			*workspace._seek_configuration_controls, *workspace._challenge_form_controls,
 			*workspace._challenge_filter_controls, workspace.accept_challenge_button,
@@ -122,6 +122,9 @@ class OnlineActivityView:
 		)
 		workspace._set_control_visibility(
 			workspace.follow_opponent_button, activity.result_actions_visible, result_fallback,
+		)
+		workspace._set_control_visibility(
+			workspace.play_again_button, activity.result_actions_visible, result_fallback,
 		)
 		workspace._set_control_visibility(
 			workspace.retry_final_sync_button, activity.retry_sync_visible, result_fallback,
