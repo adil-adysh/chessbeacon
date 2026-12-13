@@ -100,6 +100,11 @@ challenge links, correspondence challenges, and Lichess computer games. Ongoing
 games show move number, remaining time and correspondence deadlines; takeback
 and claim actions follow the documented stream state; the finished-game actions
 include opening the official page because the Board API has no rematch.
+Notification permissions are centralized in Settings (challenge, game, move,
+offer, disconnect and correspondence turn events; friend presence is opt-in and
+suppressed during play). Player search can open an exact username directly
+through the profile endpoint even when it is shorter than the autocomplete
+minimum.
 
 The matrix below reports the **target** status for this work; the workflow
 sections separate current behavior from the target where the two differ.

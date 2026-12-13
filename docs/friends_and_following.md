@@ -97,3 +97,9 @@ opens Play Online with the direct challenge editor prefilled, **Follow** or
 **Close profile** returns to the list with the same selection. These actions
 stay disabled while a relationship change is pending, so a double press cannot
 send two mutations.
+
+**Open exact username** resolves the typed value through `/api/user/{username}`
+even when it is shorter than the four-character autocomplete minimum. A profile
+also offers **View games on Lichess**, which opens the player's public games page
+in the browser because no documented endpoint lists a player's games for native
+browsing; completed games remain available in My Games.

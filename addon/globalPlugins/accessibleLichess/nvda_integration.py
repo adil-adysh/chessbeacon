@@ -85,6 +85,8 @@ from .accessible_lichess.ui.settings_adapter import (
 from .accessible_lichess.ui.settings_adapter import (
 	register_broadcast_config as _register_broadcast_config,
 )
+from .accessible_lichess.ui.settings_adapter import create_notification_preferences_store
+from .accessible_lichess.ui.settings_adapter import register_notification_config
 from .accessible_lichess.ui.settings_adapter import register_engine_config as _register_engine_config
 from .accessible_lichess.ui.sound_player import NVDAWaveSoundSink
 from .accessible_lichess.ui.spectator_dialogs import WatchGameDialog, WatchLiveDialog
@@ -292,6 +294,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		super().__init__()
 		_register_engine_config()
 		_register_broadcast_config()
+		register_notification_config()
 		# The registry is the one authority for which workspace instance belongs to
 		# each activity. Factories keep native construction in this composition root;
 		# the application registry never imports wxPython.
@@ -318,6 +321,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			verbosity=lambda: self._shared_engine_settings().verbosity,
 		)
 		self._sound_preferences = create_sound_preferences_store()
+		self._notification_preferences = create_notification_preferences_store()
 		self._sound_sink = NVDAWaveSoundSink(
 			Path(__file__).parent / "sounds" / "chessbeacon",
 			Path(__file__).parent / "sounds" / "packs",
@@ -587,6 +591,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			offline_only=offline_only,
 			sound_feedback=self._sound_feedback,
 			sound_preferences=self._sound_preferences,
+			notification_preferences=self._notification_preferences,
 			lichess_platform=platform,
 			engine_settings=self._shared_engine_settings(),
 			analysis_job_manager=self._shared_analysis_job_manager(),

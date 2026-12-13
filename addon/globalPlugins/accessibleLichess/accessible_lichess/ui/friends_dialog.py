@@ -167,6 +167,11 @@ class FriendsDialog(wx.Dialog):
 		self.profile_follow_button.Bind(wx.EVT_BUTTON, lambda _event: self._toggle_profile_follow())
 		self.profile_follow_button.Hide()
 		profile_actions.Add(self.profile_follow_button, 0, wx.RIGHT, 6)
+		self.profile_games_button = wx.Button(panel, label="View games on Lichess")
+		self.profile_games_button.SetName("Open this player's public games on Lichess in the browser")
+		self.profile_games_button.Bind(wx.EVT_BUTTON, lambda _event: self._open_profile_games())
+		self.profile_games_button.Hide()
+		profile_actions.Add(self.profile_games_button, 0, wx.RIGHT, 6)
 		self.close_profile_button = wx.Button(panel, label="Close profile")
 		self.close_profile_button.SetName("Close the player profile and return to the friends list")
 		self.close_profile_button.Bind(wx.EVT_BUTTON, lambda _event: self._close_profile())
@@ -191,7 +196,13 @@ class FriendsDialog(wx.Dialog):
 		self.clear_search_button = wx.Button(panel, label="Clear search")
 		self.clear_search_button.SetName("Clear search results and return to followed players")
 		self.clear_search_button.Bind(wx.EVT_BUTTON, lambda _event: self._clear_search())
-		search_row.Add(self.clear_search_button)
+		search_row.Add(self.clear_search_button, 0, wx.RIGHT, 6)
+		self.exact_profile_button = wx.Button(panel, label="Open exact username")
+		self.exact_profile_button.SetName(
+			"Open the typed username's profile directly, including names shorter than four characters"
+		)
+		self.exact_profile_button.Bind(wx.EVT_BUTTON, lambda _event: self._open_exact_profile())
+		search_row.Add(self.exact_profile_button)
 		layout.Add(search_row, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 10)
 
 		self.search_results = wx.ListBox(panel, style=wx.LB_SINGLE, size=(-1, 120))
@@ -299,6 +310,7 @@ class FriendsDialog(wx.Dialog):
 		loaded = state.profile is not None
 		self.profile_challenge_button.Show(visible and loaded)
 		self.profile_follow_button.Show(visible and loaded)
+		self.profile_games_button.Show(visible and loaded)
 		if visible != was_visible:
 			self._panel.Layout()
 			if visible:
@@ -409,6 +421,15 @@ class FriendsDialog(wx.Dialog):
 		self._search_timer = None
 		self._controller.search(self.search_input.GetValue())
 
+	def _open_exact_profile(self) -> None:
+		"""Open the typed username through the documented profile endpoint."""
+		term = self.search_input.GetValue().strip()
+		if not term:
+			self._announce("Type a Lichess username first.")
+			focus_if_available(self.search_input)
+			return
+		self._controller.open_profile(term)
+
 	def _clear_search(self) -> None:
 		self._controller.clear_search()
 		self.search_input.SetValue("")
@@ -451,6 +472,17 @@ class FriendsDialog(wx.Dialog):
 			return
 		self.chosen_action = ("challenge", profile.username)
 		self.EndModal(wx.ID_OK)
+
+	def _open_profile_games(self) -> None:
+		"""Public game history is a website route; there is no documented listing call."""
+		profile = self._controller.state().profile
+		if profile is None:
+			return
+		webbrowser.open(f"https://lichess.org/@/{profile.username}/all")
+		self._announce(
+			"Opening this player's public games on Lichess. "
+			"Completed games can also be reviewed in My Games."
+		)
 
 	def _toggle_profile_follow(self) -> None:
 		state = self._controller.state()

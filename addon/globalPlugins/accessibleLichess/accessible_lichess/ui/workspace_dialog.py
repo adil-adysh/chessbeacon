@@ -49,6 +49,12 @@ from ..application.matchmaking import (
 	format_preset_announcement,
 	validate_config,
 )
+from ..application.notifications import (
+	NotificationKind,
+	NotificationPreferences,
+	NotificationPreferencesStore,
+	should_notify,
+)
 from ..application.online_activity import (
 	AccountActivityState,
 	GameLifecycle,
@@ -349,6 +355,7 @@ class ChessDialog(wx.Dialog):
 		policy_service: PolicyService | None = None,
 		sound_feedback: SoundFeedbackService | None = None,
 		sound_preferences: SoundPreferencesStore | None = None,
+		notification_preferences: NotificationPreferencesStore | None = None,
 		lichess_platform: LichessPlatform | None = None,
 		engine_settings: EngineSettingsStore | None = None,
 		analysis_job_manager: AnalysisJobManager | None = None,
@@ -372,6 +379,7 @@ class ChessDialog(wx.Dialog):
 		self._diagnostic_sink = diagnostic_sink
 		self._sound_feedback = sound_feedback
 		self._sound_preferences = sound_preferences
+		self._notification_preferences = notification_preferences
 		# wx.Accessible adapters must outlive the windows they describe. A local
 		# list can be collected while the native control still holds the pointer.
 		self._named_accessibles: list[wx.Accessible] = []
@@ -631,6 +639,7 @@ class ChessDialog(wx.Dialog):
 				settings_layout,
 				engine_settings=self.engine_settings,
 				sound_preferences=self._sound_preferences,
+				notification_preferences=self._notification_preferences,
 				edit_game_defaults=self._edit_game_defaults,
 				edit_engine=self._on_manage_engines,
 				choose_sound_pack=self._choose_sound_pack,
@@ -1903,6 +1912,17 @@ class ChessDialog(wx.Dialog):
 	def _render_move(self, move) -> None:
 		self.view.update_squares({square: self._square_accessible_name(square) for square in move.changed_squares})
 		self.view.update_summary(summary_announcement(self._display_board, current_speech_verbosity(self)))
+
+	def _notification_allowed(self, kind: NotificationKind, *, initial_sync: bool = False) -> bool:
+		"""Apply the user's notification preferences and activity context."""
+		store = getattr(self, "_notification_preferences", None)
+		preferences = store.current() if store is not None else NotificationPreferences()
+		return should_notify(
+			preferences,
+			kind,
+			game_active=getattr(self, "_current_game_id", None) is not None,
+			initial_sync=initial_sync,
+		)
 
 	def _announce(
 		self,
@@ -4597,9 +4617,11 @@ class ChessDialog(wx.Dialog):
 		if self._online_closed:
 			return
 		if event.kind is AccountEventKind.CHALLENGE:
-			self._announce("You received a Lichess challenge.")
+			if self._notification_allowed(NotificationKind.INCOMING_CHALLENGE):
+				self._announce("You received a Lichess challenge.")
 		elif event.kind in {AccountEventKind.CHALLENGE_CANCELED, AccountEventKind.CHALLENGE_DECLINED}:
-			self._announce("A Lichess challenge was canceled or declined.")
+			if self._notification_allowed(NotificationKind.CHALLENGE_DECLINED):
+				self._announce("A Lichess challenge was canceled or declined.")
 		elif event.kind is AccountEventKind.GAME_START:
 			game = event.payload.get("game", {})
 			if (
@@ -6821,7 +6843,8 @@ class ChessDialog(wx.Dialog):
 						),
 					)
 			if (
-				previous is not None
+				self._notification_allowed(NotificationKind.DRAW_OFFER)
+				and previous is not None
 				and snapshot.draw_offered_by is not None
 				and snapshot.draw_offered_by != previous.draw_offered_by
 				and snapshot.draw_offered_by != snapshot.player_color
@@ -6829,6 +6852,18 @@ class ChessDialog(wx.Dialog):
 				self._announce(
 					"Your opponent offered a draw. Choose Accept draw or Decline draw.",
 					event_id=f"draw-offer:{snapshot.game_id}",
+					revision=snapshot.revision,
+				)
+			if (
+				self._notification_allowed(NotificationKind.TAKEBACK_OFFER)
+				and previous is not None
+				and snapshot.takeback_offered_by is not None
+				and snapshot.takeback_offered_by != previous.takeback_offered_by
+				and snapshot.takeback_offered_by != snapshot.player_color
+			):
+				self._announce(
+					"Your opponent proposed a takeback. Choose Accept takeback or Decline takeback.",
+					event_id=f"takeback-offer:{snapshot.game_id}",
 					revision=snapshot.revision,
 				)
 			if snapshot.status != "started":
@@ -6866,12 +6901,14 @@ class ChessDialog(wx.Dialog):
 		if event.kind is AccountEventKind.CHALLENGE:
 			if self._challenges is not None:
 				self._challenges.invalidate_cache()
-			self._announce("You received a Lichess challenge.")
+			if self._notification_allowed(NotificationKind.INCOMING_CHALLENGE):
+				self._announce("You received a Lichess challenge.")
 			self._refresh_lichess_lists(force_challenges=False)
 		elif event.kind in {AccountEventKind.CHALLENGE_CANCELED, AccountEventKind.CHALLENGE_DECLINED}:
 			if self._challenges is not None:
 				self._challenges.invalidate_cache()
-			self._announce("A Lichess challenge was canceled or declined.")
+			if self._notification_allowed(NotificationKind.CHALLENGE_DECLINED):
+				self._announce("A Lichess challenge was canceled or declined.")
 			self._refresh_lichess_lists(force_challenges=False)
 		elif event.kind is AccountEventKind.GAME_START:
 			game = event.payload.get("game", {})
