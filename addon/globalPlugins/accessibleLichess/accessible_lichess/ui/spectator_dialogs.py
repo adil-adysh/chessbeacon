@@ -1015,11 +1015,7 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 			policy_revision=lambda: self.analysis_source.policy_service.revision,
 			diagnostic_sink=self.analysis_job_manager.diagnostic_sink,
 			line_history=self._line_history,
-			position_readiness=lambda: (
-				PositionReadiness.READY
-				if self.cursor.position_available
-				else PositionReadiness.WAITING
-			),
+			position_readiness=self._spectator_position_readiness,
 		)
 		self._timer.Start(100)
 		self._update_workspace_availability_controls()
@@ -1045,6 +1041,17 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 		if self._spectator_stream_factory is not None:
 			return self._spectator_stream_factory(self.session, game_id)
 		return SpectatorStreamService(self._client, self.session, game_id)
+
+	def _spectator_position_readiness(self) -> PositionReadiness:
+		"""Report waiting, ready or failed without reading a missing position."""
+		if self.cursor.position_available:
+			return PositionReadiness.READY
+		if (
+			not self._broadcast_mode
+			and self.session.connection_state is SpectatorConnectionState.FAILED
+		):
+			return PositionReadiness.FAILED
+		return PositionReadiness.WAITING
 
 	def _on_broadcast_round_snapshot(self, snapshot: BroadcastRoundSnapshot) -> None:
 		game = snapshot.games.get(self.session.game_id)

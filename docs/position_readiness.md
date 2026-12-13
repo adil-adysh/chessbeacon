@@ -50,7 +50,31 @@ callback reports anything other than `READY`:
 
 Source binding still requires a real reader and real position. The spectator dialogs
 bind their source after the first confirmed position arrives; readiness gates only the
-rendering and command paths before that point.
+rendering and command paths before that point. A failed spectator stream reports
+`FAILED` (rather than an endless `WAITING`) until the first position is confirmed or
+the stream recovers; official broadcasts keep reporting `WAITING` because their retry
+is an explicit browser action.
+
+## Atomic source transitions
+
+`BoardWorkspaceSession` splits source replacement into a side-effect-free preparation
+and a commit:
+
+- `prepare_source(binding, on_position_changed)` validates the reader identity, its
+  current position, the mode intent, Play readiness, and the resolved default mode.
+  A rejection leaves the installed binding, mode, branch and in-flight work untouched.
+- `commit_source(prepared)` revalidates the reader identity, runs the pre-branch and
+  pre-mode hooks, installs every port, replaces the source in the mode coordinator,
+  advances the revision and publishes the committed state.
+- `set_position_source(binding, ...)` prepares then commits and returns the previous
+  `WorkspaceSourceBinding`, so the caller can retire the old source after the new one
+  is installed. `current_source_binding()` exposes the installed binding for rollback
+  and diagnostics.
+
+The workspace never partially installs a candidate: a preparation failure changes
+nothing, and a commit-phase hook failure leaves the previous binding installed. The
+callback installed for the new source replaces the previous one, so history navigation
+updates only the active binding's consumer.
 
 ## UI invariants
 
@@ -70,6 +94,10 @@ rendering and command paths before that point.
 - `tests/unit/test_workspace_readiness.py` pins the waiting/failed projections,
   snapshot refusal, command rejection, ready transition, close-before-position and
   pre-close hook failure.
+- `tests/unit/test_board_workspace.py` pins side-effect-free preparation, commit
+  installation, commit-failure rollback, previous-binding return and stale-callback
+  replacement.
 - `tests/unit/test_broadcast_retry.py` pins the spectator dialog's engine-control
   projection before the first position, closure of an uninitialized spectator
-  workspace, and shared-versus-owned analysis manager shutdown.
+  workspace, shared-versus-owned analysis manager shutdown, and waiting/ready/failed
+  stream readiness.

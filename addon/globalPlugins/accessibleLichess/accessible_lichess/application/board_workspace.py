@@ -1,6 +1,6 @@
 import logging
 from collections.abc import Callable
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from uuid import uuid4
 
 from ..chess_core.board import BoardState, MoveRecord, resolve_move_notation
@@ -40,6 +40,16 @@ from .workspace import (
 
 _CommandOutcome = bool | CommandResult
 _WorkspaceListener = Callable[[WorkspaceLifecycleEvent], None]
+_SourcePositionCallback = Callable[[BoardCommand, PositionRef, bool], None]
+
+
+@dataclass(frozen=True)
+class PreparedSourceTransition:
+	"""A validated source replacement that has not changed workspace state yet."""
+
+	binding: WorkspaceSourceBinding
+	default_mode: InteractionMode
+	on_position_changed: _SourcePositionCallback | None = None
 
 
 class BoardWorkspaceSession:
@@ -103,6 +113,8 @@ class BoardWorkspaceSession:
 		self._line_history = line_history
 		self._engine_position_id_provider = engine_position_id_provider
 		self._position_readiness = position_readiness or (lambda: PositionReadiness.READY)
+		self._default_mode_intent = InteractionMode.VIEW
+		self._source_play_ready = False
 		self._revision = 0
 		self._listeners: list[_WorkspaceListener] = []
 		self._closed = False
@@ -289,39 +301,59 @@ class BoardWorkspaceSession:
 			PositionReadiness.READY,
 		)
 
-	def set_position_source(
+	def current_source_binding(self) -> WorkspaceSourceBinding:
+		"""Return the binding currently installed, for rollback and diagnostics."""
+		return WorkspaceSourceBinding(
+			self._position_reader,
+			history_navigator=self._history_navigator,
+			move_submitter=self._move_submitter,
+			default_mode_intent=self._default_mode_intent,
+			play_ready=self._source_play_ready,
+		)
+
+	def prepare_source(
 		self,
 		binding: WorkspaceSourceBinding,
 		*,
-		on_position_changed: Callable[[BoardCommand, PositionRef, bool], None] | None = None,
-	) -> None:
-		"""Replace all source ports transactionally after validating identity, readiness and mode."""
+		on_position_changed: _SourcePositionCallback | None = None,
+	) -> PreparedSourceTransition:
+		"""Validate a candidate source completely without changing workspace state.
+
+		Every rejection here happens before mode hooks, branch invalidation or
+		revision changes, so the previous binding remains the installed one.
+		"""
 		if self._closed:
 			raise RuntimeError("Workspace is closed")
 		if not isinstance(binding, WorkspaceSourceBinding):
 			raise TypeError("binding must be a WorkspaceSourceBinding")
-		position_reader = binding.reader
-		if position_reader is not None:
-			position = position_reader.current_position
-			if position.source_id != position_reader.source_identity:
-				raise ValueError("Source position identity does not match its reader")
-			if position_reader.default_mode_intent is not binding.default_mode_intent:
-				raise ValueError("Source default mode intent changed before binding")
-			if position_reader.play_ready is not binding.play_ready:
-				raise ValueError("Source play readiness changed before binding")
+		self._validate_source_binding(binding)
 		default_mode = AnalysisModeCoordinator.resolve_source_mode(
 			binding.default_mode_intent,
 			play_ready=binding.play_ready,
 			can_analyze=self.analysis_modes.can_analyze_current_source(),
 		)
 		self.analysis_modes.validate_mode(default_mode)
+		return PreparedSourceTransition(binding, default_mode, on_position_changed)
+
+	def commit_source(self, prepared: PreparedSourceTransition) -> None:
+		"""Install a prepared transition and publish the committed state."""
+		if self._closed:
+			raise RuntimeError("Workspace is closed")
+		if not isinstance(prepared, PreparedSourceTransition):
+			raise TypeError("prepared must be a PreparedSourceTransition")
+		# A freshly prepared transition may have aged while the caller awaited
+		# another operation; revalidate the complete binding before committing.
+		self._validate_source_binding(prepared.binding)
+		reader = prepared.binding.reader
 		self._before_branch_change()
-		self._before_mode_change(default_mode)
-		self._position_reader = position_reader
-		self._history_navigator = binding.history_navigator
-		self._on_source_position_changed = on_position_changed
-		self._move_submitter = binding.move_submitter
-		self.analysis_modes.replace_source(default_mode)
+		self._before_mode_change(prepared.default_mode)
+		self._position_reader = reader
+		self._history_navigator = prepared.binding.history_navigator
+		self._on_source_position_changed = prepared.on_position_changed
+		self._move_submitter = prepared.binding.move_submitter
+		self._default_mode_intent = prepared.binding.default_mode_intent
+		self._source_play_ready = prepared.binding.play_ready
+		self.analysis_modes.replace_source(prepared.default_mode)
 		self._revision += 1
 		if self.readiness is not PositionReadiness.READY:
 			record_diagnostic(
@@ -335,6 +367,30 @@ class BoardWorkspaceSession:
 			)
 			return
 		self._publish(WorkspaceEvent(self.snapshot(), WorkspaceEventKind.STATE_CHANGED))
+
+	def _validate_source_binding(self, binding: WorkspaceSourceBinding) -> None:
+		"""Reject a source whose reader, identity, intent or readiness changed."""
+		reader = binding.reader
+		if reader is None:
+			return
+		position = reader.current_position
+		if position.source_id != reader.source_identity:
+			raise ValueError("Source position identity does not match its reader")
+		if reader.default_mode_intent is not binding.default_mode_intent:
+			raise ValueError("Source default mode intent changed before binding")
+		if reader.play_ready is not binding.play_ready:
+			raise ValueError("Source play readiness changed before binding")
+
+	def set_position_source(
+		self,
+		binding: WorkspaceSourceBinding,
+		*,
+		on_position_changed: Callable[[BoardCommand, PositionRef, bool], None] | None = None,
+	) -> WorkspaceSourceBinding | None:
+		"""Replace all source ports transactionally after validating identity, readiness and mode."""
+		previous = self.current_source_binding()
+		self.commit_source(self.prepare_source(binding, on_position_changed=on_position_changed))
+		return previous
 
 	def submit_real_move(self, uci: str, *, expected_position: PositionRef | None = None) -> str:
 		"""Submit a real move through the active source owner from the current display position."""

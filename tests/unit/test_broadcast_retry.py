@@ -4651,3 +4651,24 @@ def test_workspace_dialog_shutdown_closes_its_own_job_manager():
 
 	with pytest.raises(RuntimeError, match="closed"):
 		owned_manager.begin("offline-workspace", "source", "position", "analysis")
+
+def test_spectator_readiness_distinguishes_waiting_ready_and_failed_streams():
+	from accessible_lichess.application.workspace import PositionReadiness
+	from accessible_lichess.lichess.spectator_stream import SpectatorConnectionState
+
+	dlg = spectator_dialogs.WatchGameDialog.__new__(spectator_dialogs.WatchGameDialog)
+	dlg._broadcast_mode = False
+	dlg.cursor = SimpleNamespace(position_available=False)
+	dlg.session = SimpleNamespace(connection_state=SpectatorConnectionState.FAILED)
+	assert dlg._spectator_position_readiness() is PositionReadiness.FAILED
+
+	dlg.session.connection_state = SpectatorConnectionState.RECONNECTING
+	assert dlg._spectator_position_readiness() is PositionReadiness.WAITING
+
+	dlg._broadcast_mode = True
+	dlg.session.connection_state = SpectatorConnectionState.FAILED
+	assert dlg._spectator_position_readiness() is PositionReadiness.WAITING
+
+	dlg.cursor.position_available = True
+	dlg._broadcast_mode = False
+	assert dlg._spectator_position_readiness() is PositionReadiness.READY
