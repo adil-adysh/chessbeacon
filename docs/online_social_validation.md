@@ -1,14 +1,15 @@
 # Online and social validation
 
-This record covers the Play Online, challenges, Friends and notifications work on
-`feature/online-social-experience`. Automated results are reproducible; live
-results were observed through NVDA 2026.3.1 on Windows with the installed add-on.
+This record covers the Play Online, challenges, Friends and notifications work,
+now merged to `main` from `feature/online-social-experience`. Automated results
+are reproducible; live results were observed through NVDA 2026.3.1 on Windows
+with the installed add-on.
 
 ## Automated
 
 | Check | Result |
 |---|---|
-| `python -m pytest -q` | 2551 passed, 7 skipped |
+| `python -m pytest -q` | 2562 passed, 7 skipped |
 | `python -m ruff check ...` | passed for every changed module and test |
 | `python scripts/check_architecture.py --base-ref 57f0d2f` | boundaries passed |
 | `scons -c` + `scons` | built `accessibleLichess-0.1.0.nvda-addon` |
@@ -46,9 +47,33 @@ suppression, and the Friends projection and wording.
   was laid out correctly after the panel-layout fixes.
 - Settings exposes the **Lichess notifications** section with incoming
   challenge and friend-presence checkboxes; friend presence is off by default.
+- A post-merge NVDA pass confirmed the main menu announces **ChessBeacon
+  activities** as the list name, Friends announces **Followed Lichess players**
+  and **Filter by name**, My Games announces **Filter by your color**, **Filter
+  by game result**, **Filter by rated or casual**, **Sort downloaded games** and
+  **Completed Lichess games**, and the player search box announces **Search
+  username, at least four characters**.
+- Closing My Games or Friends with Escape returned focus to the matching main
+  menu item after the deferred focus change.
 
 ## Bugs found live and fixed
 
+- Opening Play Online raised `AttributeError: '_on_ongoing_filter_changed'`
+  and left the activity unusable: the filter bound a handler that was never
+  defined. The handler now re-renders from the full ongoing list and announces
+  the visible count.
+- Best-move or evaluation searches in an unloaded spectator game raised
+  `RuntimeError: No spectator position is available`, logged a traceback and
+  told the user to check the engine path. Both paths now answer that no
+  confirmed position is ready yet and do not start the engine.
+- Friends announced its name filter as "Name filter:" and had no label for the
+  player search box; My Games filter choices had no accessible names at all.
+  Labels lost their stray punctuation, the search box gained a visible label,
+  ambiguous refresh and challenge buttons were renamed, and the list controls
+  now carry authored accessible names.
+- Focus restoration after modal Friends/My Games/account/engine/broadcast
+  dialogs could race the closing window and land outside ChessBeacon; it is now
+  deferred with `wx.CallAfter`.
 - A queued `CallAfter` render touched a destroyed Friends `ListBox` after the
   dialog closed; the dialog now disposes resources before the host destroys it
   and guards the render.
