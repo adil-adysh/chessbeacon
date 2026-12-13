@@ -4138,11 +4138,15 @@ class ChessDialog(wx.Dialog):
 			"Open the finished game on Lichess for a rematch or the official page"
 		)
 		self.open_game_page_button.Bind(wx.EVT_BUTTON, lambda _event: self._open_finished_game_page())
+		self.follow_opponent_button = wx.Button(games_box, label="Follow opponent")
+		self.follow_opponent_button.SetName("Follow the opponent from the completed Lichess game")
+		self.follow_opponent_button.Bind(wx.EVT_BUTTON, lambda _event: self._follow_completed_opponent())
 		self.retry_final_sync_button = wx.Button(games_box, label="Retry game connection or sync")
 		self.retry_final_sync_button.SetName("Reconnect to synchronize the finished online game")
 		self.retry_final_sync_button.Bind(wx.EVT_BUTTON, lambda _event: self._retry_final_game_sync())
 		result_actions.Add(self.review_finished_game_button, 0, wx.RIGHT, 5)
 		result_actions.Add(self.save_finished_game_button, 0, wx.RIGHT, 5)
+		result_actions.Add(self.follow_opponent_button, 0, wx.RIGHT, 5)
 		result_actions.Add(self.open_game_page_button, 0, wx.RIGHT, 5)
 		result_actions.Add(self.play_another_game_button, 0)
 		games_section.Add(result_actions, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 5)
@@ -4150,6 +4154,7 @@ class ChessDialog(wx.Dialog):
 		self.review_finished_game_button.Hide()
 		self.save_finished_game_button.Hide()
 		self.open_game_page_button.Hide()
+		self.follow_opponent_button.Hide()
 		self.play_another_game_button.Hide()
 		self.retry_final_sync_button.Hide()
 		self.online_clock = wx.StaticText(games_box, label="Clock: unavailable")
@@ -6492,6 +6497,19 @@ class ChessDialog(wx.Dialog):
 		self._announce(
 			"Opening the finished game on Lichess. Use the website to request a rematch."
 		)
+
+	def _follow_completed_opponent(self) -> None:
+		snapshot = self._game_session.snapshot if self._game_session is not None else None
+		platform = getattr(self, "_platform", None)
+		if snapshot is None or platform is None:
+			self._announce("There is no completed online game to follow an opponent from.")
+			return
+		opponent = snapshot.opponent
+
+		def completed(error: str | None) -> None:
+			self._announce_online_action(error or f"Following {opponent}.")
+
+		platform.social.follow(opponent, on_complete=completed)
 
 	def _return_to_online_lobby_after_game(self) -> None:
 		if not isinstance(self._position_source, OnlineGamePositionSource):

@@ -68,6 +68,9 @@ class ChallengeSummary:
 	time_control_type: str = "unknown"
 	speed: str | None = None
 	days_per_turn: int | None = None
+	opponent_title: str | None = None
+	color: str | None = None
+	created_at_ms: int | None = None
 
 
 @dataclass(frozen=True)
@@ -148,6 +151,9 @@ def _parse_challenge_list(value: object, opponent_key: str) -> tuple[ChallengeSu
 		time_control_type = clock.get("type", "unknown") if isinstance(clock, dict) else "unknown"
 		days = clock.get("daysPerTurn") if time_control_type == "correspondence" else None
 		speed = item.get("speed")
+		title = person.get("title")
+		color = item.get("color")
+		created_at = item.get("createdAt")
 		result.append(ChallengeSummary(
 			item["id"], name, status, item.get("rated") is True, variant,
 			limit if isinstance(limit, int) and not isinstance(limit, bool) else None,
@@ -156,6 +162,9 @@ def _parse_challenge_list(value: object, opponent_key: str) -> tuple[ChallengeSu
 			time_control_type if isinstance(time_control_type, str) else "unknown",
 			speed if isinstance(speed, str) else None,
 			days if type(days) is int and days > 0 else None,
+			title if isinstance(title, str) and title else None,
+			color if color in {"white", "black", "random"} else None,
+			created_at if type(created_at) is int and created_at > 0 else None,
 		))
 	return tuple(result)
 

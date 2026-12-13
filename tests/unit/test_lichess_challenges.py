@@ -245,3 +245,21 @@ def test_correspondence_challenge_uses_days_without_a_clock_or_keepalive() -> No
 	})]
 	with pytest.raises(ValueError, match="days"):
 		LichessChallenges(api).create_correspondence("Friend", days=4, rated=False)
+
+def test_challenge_row_includes_title_and_requested_color() -> None:
+	api = FakeAPI()
+	api.get_json = lambda path: {
+		"in": [{
+			"id": "in1", "status": "created", "rated": True, "color": "white",
+			"challenger": {"name": "Opponent", "title": "IM", "rating": 1642},
+			"variant": {"key": "standard"}, "speed": "rapid",
+			"timeControl": {"type": "clock", "limit": 1200, "increment": 15},
+		}],
+		"out": [],
+	}
+	item = LichessChallenges(api).list_challenges().incoming[0]
+	assert (item.opponent_title, item.color) == ("IM", "white")
+	assert format_challenge_row(item, "Incoming") == (
+		"Incoming: Opponent, IM, rating 1642, Rapid, 20 minutes plus 15 seconds, "
+		"Standard, rated, you play white"
+	)
