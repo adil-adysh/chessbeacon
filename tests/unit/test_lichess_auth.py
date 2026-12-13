@@ -9,6 +9,9 @@ from urllib.request import urlopen
 
 import pytest
 from globalPlugins.accessibleLichess.accessible_lichess.lichess.auth import (
+	AUTHORIZATION_SCOPES,
+	REQUIRED_SCOPES,
+	SOCIAL_SCOPES,
 	LichessOAuth,
 	OAuthError,
 )
@@ -37,7 +40,9 @@ def test_authorization_url_uses_pkce_s256_and_minimum_online_scopes() -> None:
 	assert query["response_type"] == ["code"]
 	assert query["code_challenge_method"] == ["S256"]
 	assert query["code_challenge"]
-	assert query["scope"] == ["board:play challenge:read challenge:write study:read"]
+	assert query["scope"] == [
+		"board:play challenge:read challenge:write study:read follow:read follow:write"
+	]
 	assert query["state"] == [request.state]
 
 
@@ -291,3 +296,31 @@ def test_cancelled_during_token_exchange_still_commits_nothing() -> None:
 
 	assert credentials.load() is None
 	assert not any(call.endswith("/api/token/test") for call in calls)
+
+def test_older_token_without_social_scopes_still_validates_for_gameplay() -> None:
+	"""A token saved before the social scopes existed must keep working."""
+	credentials = MemoryCredentials()
+	credentials.save("saved-token")
+
+	def transport(url, timeout, headers, method, body):
+		if url.endswith("/api/token/test"):
+			return HTTPResponse(
+				200,
+				{},
+				b'{"saved-token":{"userId":"chessuser","scopes":"board:play,challenge:read,challenge:write,study:read"}}',
+			)
+		if url.endswith("/api/account"):
+			return HTTPResponse(200, {}, b'{"id":"chessuser","username":"ChessUser"}')
+		raise AssertionError(url)
+
+	oauth = LichessOAuth("chessbeacon-nvda", credentials, transport=transport)
+	validated = oauth.validate_saved_account()
+	assert validated is not None
+	assert validated.granted_scopes == frozenset(REQUIRED_SCOPES)
+	assert validated.granted_scopes.isdisjoint(SOCIAL_SCOPES)
+
+
+def test_social_scopes_are_requested_but_not_required() -> None:
+	assert set(SOCIAL_SCOPES) <= set(AUTHORIZATION_SCOPES)
+	assert set(SOCIAL_SCOPES).isdisjoint(REQUIRED_SCOPES)
+	assert "board:play" in REQUIRED_SCOPES

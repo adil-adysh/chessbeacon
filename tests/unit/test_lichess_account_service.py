@@ -11,7 +11,7 @@ from globalPlugins.accessibleLichess.accessible_lichess.application.lichess_plat
 	PendingOperationContext,
 )
 from globalPlugins.accessibleLichess.accessible_lichess.lichess.account_service import LichessAccountService
-from globalPlugins.accessibleLichess.accessible_lichess.lichess.auth import LichessOAuth
+from globalPlugins.accessibleLichess.accessible_lichess.lichess.auth import LichessOAuth, OAuthError
 from globalPlugins.accessibleLichess.accessible_lichess.lichess.gateway import LichessApiGateway
 from globalPlugins.accessibleLichess.accessible_lichess.lichess.persistent_store import PersistentLichessStore
 from globalPlugins.accessibleLichess.accessible_lichess.lichess.transport import HTTPResponse
@@ -169,9 +169,10 @@ def test_account_service_resumes_non_mutation_operation_after_sign_in_and_blocks
 			).start()
 			return True
 
-		# Patch oauth.authorize default browser_open for this test via monkey-free wrapper
-		orig_authorize = oauth.authorize
-		oauth.authorize = lambda **kw: orig_authorize(browser_open=browser_open, callback_timeout=2, cancel_event=kw.get("cancel_event"))  # type: ignore[method-assign]
+		# Patch the validated authorization entry point so the loopback callback
+		# is delivered without opening a real browser.
+		orig_authorize = oauth.authorize_validated
+		oauth.authorize_validated = lambda **kw: orig_authorize(browser_open=browser_open, callback_timeout=2, cancel_event=kw.get("cancel_event"))  # type: ignore[method-assign]
 
 		svc.authorize_operation(
 			AuthorizationRequirement(scopes=("study:read",), description="Search broadcasts"),
@@ -239,6 +240,76 @@ def test_account_service_blocks_sign_out_when_game_is_actively_playing_and_saves
 		assert done.wait(timeout=2.0)
 		assert svc.state().status is AccountAuthStatus.SIGNED_OUT
 		assert "livegame1" in (guard.load() or "")
+		svc.close()
+	finally:
+		gateway.close()
+		store.close()
+
+def test_missing_social_scope_is_reported_without_restarting_authorization() -> None:
+	store = PersistentLichessStore(":memory:")
+	creds = MemoryCredentials("saved-token")
+	gateway = LichessApiGateway(transport=_valid_transport)
+	try:
+		svc = LichessAccountService(
+			oauth=LichessOAuth("chessbeacon-nvda", creds, transport=_valid_transport),
+			gateway=gateway,
+			store=store,
+			active_game_guard=MemoryCredentials(),
+			account_events_factory=lambda c, on_e, on_s: FakeAccountEvents(),
+		)
+		assert svc.restore_saved_account().status is AccountAuthStatus.VERIFIED
+		ran: list[bool] = []
+		messages: list[str] = []
+		result = svc.authorize_operation(
+			AuthorizationRequirement(scopes=("follow:read",), description="read followed players"),
+			lambda: ran.append(True),
+			on_unavailable=messages.append,
+		)
+		assert result is False
+		assert ran == []
+		assert len(messages) == 1
+		assert "Additional Lichess permission" in messages[0]
+		assert "follow:read" in messages[0]
+		# The session is untouched: gameplay and challenges keep working.
+		assert svc.state().status is AccountAuthStatus.VERIFIED
+		assert svc.state().grants(("board:play", "challenge:write"))
+		svc.close()
+	finally:
+		gateway.close()
+		store.close()
+
+
+def test_declined_reauthorization_preserves_existing_capabilities() -> None:
+	store = PersistentLichessStore(":memory:")
+	creds = MemoryCredentials("saved-token")
+	gateway = LichessApiGateway(transport=_valid_transport)
+	try:
+		oauth = LichessOAuth("chessbeacon-nvda", creds, transport=_valid_transport)
+		svc = LichessAccountService(
+			oauth=oauth,
+			gateway=gateway,
+			store=store,
+			active_game_guard=MemoryCredentials(),
+			account_events_factory=lambda c, on_e, on_s: FakeAccountEvents(),
+		)
+		before = svc.restore_saved_account()
+		assert before.status is AccountAuthStatus.VERIFIED
+
+		def declined(**_kwargs):
+			raise OAuthError("Lichess authorization was not completed")
+
+		oauth.authorize_validated = declined  # type: ignore[method-assign]
+		failures: list[str] = []
+		assert svc.reauthorize(on_failure=failures.append) is True
+		deadline = time.monotonic() + 2.0
+		while time.monotonic() < deadline and svc.state().status is AccountAuthStatus.AUTHORIZING:
+			threading.Event().wait(0.01)
+		assert failures
+		state = svc.state()
+		assert state.status is AccountAuthStatus.VERIFIED
+		assert state.account_id == "acc-1"
+		assert state.granted_scopes == before.granted_scopes
+		assert creds.load() == "saved-token"
 		svc.close()
 	finally:
 		gateway.close()

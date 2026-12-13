@@ -33,7 +33,17 @@ from .transport import RequestTransport, urllib_request_transport
 
 OAUTH_URL = "https://lichess.org/oauth"
 TOKEN_URL = "https://lichess.org/api/token"
-AUTHORIZATION_SCOPES = ("board:play", "challenge:read", "challenge:write", "study:read")
+
+# Gameplay, challenge and study permissions are required for the add-on to be
+# usable as before; a saved token that lacks one of them is genuinely
+# under-scoped.
+REQUIRED_SCOPES = ("board:play", "challenge:read", "challenge:write", "study:read")
+
+# Social permissions are requested with every new authorization, but an older
+# saved token that predates them must keep working for gameplay and challenges.
+SOCIAL_SCOPES = ("follow:read", "follow:write")
+
+AUTHORIZATION_SCOPES = REQUIRED_SCOPES + SOCIAL_SCOPES
 
 
 class Credentials(Protocol):
@@ -160,6 +170,7 @@ class LichessOAuth:
 		transport: RequestTransport = urllib_request_transport,
 		timeout: float = 10.0,
 		scopes: tuple[str, ...] = AUTHORIZATION_SCOPES,
+		required_scopes: tuple[str, ...] = REQUIRED_SCOPES,
 	):
 		if not client_id.strip():
 			raise ValueError("client_id must not be empty")
@@ -167,11 +178,16 @@ class LichessOAuth:
 			raise ValueError("timeout must be greater than zero")
 		if "board:play" not in scopes:
 			raise ValueError("online gameplay requires the board:play scope")
+		if "board:play" not in required_scopes:
+			raise ValueError("board:play must remain a required scope")
+		if not set(required_scopes) <= set(scopes):
+			raise ValueError("required scopes must also be requested")
 		self._client_id = client_id
 		self._credentials = credentials or WindowsCredentialStore()
 		self._transport = transport
 		self._timeout = timeout
 		self._scopes = scopes
+		self._required_scopes = required_scopes
 
 	def begin(self, redirect_uri: str) -> AuthorizationRequest:
 		parts = urlsplit(redirect_uri)
@@ -201,6 +217,20 @@ class LichessOAuth:
 		cancel_event: threading.Event | None = None,
 	) -> LichessAccount:
 		"""Open the system browser and receive the redirect on an ephemeral loopback port."""
+		return self.authorize_validated(
+			browser_open=browser_open,
+			callback_timeout=callback_timeout,
+			cancel_event=cancel_event,
+		).account
+
+	def authorize_validated(
+		self,
+		*,
+		browser_open=webbrowser.open,
+		callback_timeout: float = 180.0,
+		cancel_event: threading.Event | None = None,
+	) -> ValidatedAccount:
+		"""Authorize and report the scopes Lichess actually granted with the token."""
 		if callback_timeout <= 0:
 			raise ValueError("callback_timeout must be greater than zero")
 		server = _CallbackServer()
@@ -222,7 +252,7 @@ class LichessOAuth:
 			callback_url = server.callback_url
 			if callback_url is None:
 				raise OAuthError("Lichess sign-in did not deliver a callback")
-			return self.complete(request, callback_url, cancel_event=cancel_event)
+			return self.complete_validated(request, callback_url, cancel_event=cancel_event)
 		finally:
 			server.server_close()
 
@@ -233,6 +263,15 @@ class LichessOAuth:
 		*,
 		cancel_event: threading.Event | None = None,
 	) -> LichessAccount:
+		return self.complete_validated(request, callback_url, cancel_event=cancel_event).account
+
+	def complete_validated(
+		self,
+		request: AuthorizationRequest,
+		callback_url: str,
+		*,
+		cancel_event: threading.Event | None = None,
+	) -> ValidatedAccount:
 		callback = urlsplit(callback_url)
 		redirect = urlsplit(request.redirect_uri)
 		if urlunsplit((callback.scheme, callback.netloc, callback.path, "", "")) != urlunsplit(
@@ -250,11 +289,11 @@ class LichessOAuth:
 		self._raise_if_canceled(cancel_event)
 		token = self._exchange_code(request, code[0])
 		self._raise_if_canceled(cancel_event)
-		account = self._validate_token(token)
+		validated = self._validate_token_details(token)
 		# The credential commit boundary: a cancelled sign-in stores nothing.
 		self._raise_if_canceled(cancel_event)
 		self._credentials.save(token)
-		return account
+		return validated
 
 	@staticmethod
 	def _raise_if_canceled(cancel_event: threading.Event | None) -> None:
@@ -287,17 +326,19 @@ class LichessOAuth:
 
 	@property
 	def scopes(self) -> tuple[str, ...]:
-		"""The scopes a saved token must still grant."""
+		"""The scopes requested from Lichess for a new authorization."""
 		return self._scopes
+
+	@property
+	def required_scopes(self) -> tuple[str, ...]:
+		"""The scopes a saved token must still grant for core functionality."""
+		return self._required_scopes
 
 	def authenticated_client(self) -> AuthenticatedLichessClient:
 		token = self._credentials.load()
 		if not token:
 			raise OAuthError("No Lichess account is connected")
 		return AuthenticatedLichessClient(token, transport=self._transport, timeout=self._timeout)
-
-	def _validate_token(self, token: str) -> LichessAccount:
-		return self._validate_token_details(token).account
 
 	def _validate_token_details(self, token: str) -> ValidatedAccount:
 		client = AuthenticatedLichessClient(token, transport=self._transport, timeout=self._timeout)
@@ -308,7 +349,7 @@ class LichessOAuth:
 			OSError, TimeoutError, UnicodeDecodeError, json.JSONDecodeError, ValueError,
 			LichessAPIError) as error:
 			raise_validation_failure(error)
-		granted = interpret_token_record(token, token_records, self._scopes)
+		granted = interpret_token_record(token, token_records, self._required_scopes)
 		try:
 			account_data: Any = client.get_json("/api/account")
 		except (LichessRateLimitError, LichessTimeoutError, LichessConnectionError, LichessHTTPError,
@@ -539,7 +580,7 @@ class AsyncLichessOAuthValidation:
 				priority,
 			)
 			token_records = json.loads(raw.decode("utf-8"))
-			granted = interpret_token_record(token, token_records, self._oauth.scopes)
+			granted = interpret_token_record(token, token_records, self._oauth.required_scopes)
 			account_data = await self._run(
 				RequestIdentity(
 					method="GET",
