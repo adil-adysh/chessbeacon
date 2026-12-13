@@ -5,6 +5,7 @@ from collections.abc import Callable
 import wx
 
 from ..application.lichess_platform import AccountStateSnapshot
+from .accessibility import name_field
 from .navigation import (
 	MAIN_MENU_ENTRIES,
 	Activity,
@@ -52,7 +53,8 @@ class MainMenuDialog(wx.Dialog):
 			choices=menu_accessible_labels(),
 			style=wx.LB_SINGLE,
 		)
-		self.activity_list.SetName("ChessBeacon activities")
+		self._named_accessibles: list[wx.Accessible] = []
+		name_field(self.activity_list, "ChessBeacon activities", store=self._named_accessibles)
 		self.activity_list.SetSelection(0)
 		layout.Add(self.activity_list, 1, wx.LEFT | wx.RIGHT | wx.EXPAND, 12)
 		buttons = wx.BoxSizer(wx.HORIZONTAL)

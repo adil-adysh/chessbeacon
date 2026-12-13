@@ -3792,6 +3792,14 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 
 	def _request_candidate_search(self, rank: int, *, action: str = "best_move") -> bool:
 		"""Search this viewed position again with at least ``rank`` lines."""
+		cursor = getattr(self, "cursor", None)
+		if cursor is not None and not cursor.position_available:
+			self.analysis_orchestrator.set_pending_engine_action(None)
+			self._announce(
+				"No confirmed game position is available yet. Wait for the game to load, then try again.",
+				kind=FeedbackKind.USER_QUERY,
+			)
+			return False
 		if (
 			getattr(self, "_variation_navigator", None) is None
 			and self._analysis_mode_state.mode is InteractionMode.ANALYZE
@@ -3845,6 +3853,14 @@ class WatchGameDialog(_EngineOptionsSource, wx.Dialog):
 
 	def _request_evaluation_search(self) -> bool:
 		"""Run or join an analysis when evaluation is explicitly requested."""
+		cursor = getattr(self, "cursor", None)
+		if cursor is not None and not cursor.position_available:
+			self.analysis_orchestrator.set_pending_engine_action(None)
+			self._announce(
+				"No confirmed game position is available yet. Wait for the game to load, then try again.",
+				kind=FeedbackKind.USER_QUERY,
+			)
+			return False
 		try:
 			options = self._current_engine_options()
 			if options.path is None:

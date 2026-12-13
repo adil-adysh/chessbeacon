@@ -27,6 +27,7 @@ from ..presentation.speech import (
 	SpeechCoordinator,
 	SpeechEvent,
 )
+from .accessibility import name_field
 from .accessible_list import AccessibleListAdapter, AccessibleListItem
 from .dialog_lifecycle import dismiss_dialog
 from .focus import focus_if_available
@@ -80,13 +81,13 @@ class FriendsDialog(wx.Dialog):
 		layout.Add(self.status_label, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 10)
 
 		filter_row = wx.BoxSizer(wx.HORIZONTAL)
-		filter_row.Add(wx.StaticText(panel, label="Show:"), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
+		filter_row.Add(wx.StaticText(panel, label="Show"), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
 		self.presence_choice = wx.Choice(panel, choices=["All followed players", "Online only", "Playing now"])
 		self.presence_choice.SetName("Filter followed players by presence")
 		self.presence_choice.SetSelection(0)
 		self.presence_choice.Bind(wx.EVT_CHOICE, self._on_filter_changed)
 		filter_row.Add(self.presence_choice, 0, wx.RIGHT, 10)
-		filter_row.Add(wx.StaticText(panel, label="Name filter:"), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
+		filter_row.Add(wx.StaticText(panel, label="Filter by name"), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
 		self.name_filter = wx.TextCtrl(panel)
 		self.name_filter.SetName("Filter followed players by username")
 		self.name_filter.Bind(wx.EVT_TEXT, self._on_name_filter)
@@ -94,14 +95,15 @@ class FriendsDialog(wx.Dialog):
 		layout.Add(filter_row, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 10)
 
 		self.player_list = wx.ListBox(panel, style=wx.LB_SINGLE)
-		self.player_list.SetName("Followed Lichess players")
+		self._named_accessibles: list[wx.Accessible] = []
+		name_field(self.player_list, "Followed Lichess players", store=self._named_accessibles)
 		self.player_list.Bind(wx.EVT_LISTBOX, self._on_player_selected)
 		self.player_list.Bind(wx.EVT_LISTBOX_DCLICK, lambda _event: self._open_selected_profile())
 		self._player_rows = AccessibleListAdapter(self.player_list)
 		layout.Add(self.player_list, 1, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 10)
 
 		actions = wx.BoxSizer(wx.HORIZONTAL)
-		self.refresh_button = wx.Button(panel, label="Refresh")
+		self.refresh_button = wx.Button(panel, label="Refresh list")
 		self.refresh_button.SetName("Refresh followed players and presence; F5")
 		self.refresh_button.Bind(wx.EVT_BUTTON, lambda _event: self._controller.refresh())
 		actions.Add(self.refresh_button, 0, wx.RIGHT, 6)
@@ -189,6 +191,10 @@ class FriendsDialog(wx.Dialog):
 		search_heading.SetName("Find a player heading")
 		layout.Add(search_heading, 0, wx.LEFT | wx.RIGHT, 10)
 		search_row = wx.BoxSizer(wx.HORIZONTAL)
+		search_row.Add(
+			wx.StaticText(panel, label="Search username, at least four characters"),
+			0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6,
+		)
 		self.search_input = wx.TextCtrl(panel, style=wx.TE_PROCESS_ENTER)
 		self.search_input.SetName("Search Lichess usernames; at least four characters")
 		self.search_input.Bind(wx.EVT_TEXT, self._on_search_text)
@@ -211,7 +217,7 @@ class FriendsDialog(wx.Dialog):
 		layout.Add(search_row, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 10)
 
 		self.search_results = wx.ListBox(panel, style=wx.LB_SINGLE, size=(-1, 120))
-		self.search_results.SetName("Lichess player search results")
+		name_field(self.search_results, "Lichess player search results", store=self._named_accessibles)
 		self.search_results.Bind(wx.EVT_LISTBOX, self._on_search_result_selected)
 		self.search_results.Bind(wx.EVT_LISTBOX_DCLICK, lambda _event: self._open_search_profile())
 		self._search_rows = AccessibleListAdapter(self.search_results)

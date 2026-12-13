@@ -13,7 +13,7 @@ carries the opponent, rating, variant, time control, rated status and status.
 - **Accept** is available for an incoming challenge that is still `created`.
 - **Decline** is available for an incoming challenge; a documented reason can
   be chosen.
-- **Cancel outgoing** is available for an outgoing challenge you created.
+- **Cancel challenge** is available for an outgoing challenge you created.
 - Details, the opponent profile and follow/unfollow use the same player
   information as Friends.
 

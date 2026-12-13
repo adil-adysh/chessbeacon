@@ -23,9 +23,9 @@ claim that a followed player is a mutual friend.
 | Control | Behaviour |
 |---|---|
 | Show | All followed players, Online only, or Playing now |
-| Name filter | Local substring filter, applied without network work |
+| Filter by name | Local substring filter, applied without network work |
 | Followed players list | Up/Down move the selection and announce the row |
-| Refresh | Reload the following list and presence; F5 works anywhere in the dialog |
+| Refresh list | Reload the following list and presence; F5 works anywhere in the dialog |
 | Refresh presence | Confirm online/playing flags again |
 | View profile | Open the selected player's public profile in the dialog |
 | Unfollow | Remove the relationship on Lichess after the server confirms |
@@ -33,6 +33,7 @@ claim that a followed player is a mutual friend.
 | Watch game | Open the selected player's live public game in the existing spectator workspace |
 | Open on Lichess | Open the player's profile in the browser |
 | Find a player | Search Lichess usernames; at least four characters |
+| Search username | Type at least four characters, then Search or Enter |
 | Main menu | Return to the ChessBeacon main menu |
 
 Selection and typed filter text survive background refreshes. A presence

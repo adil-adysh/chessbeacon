@@ -15,16 +15,16 @@ Record the build commit, NVDA version, account state, and observed speech/UIA na
 
 1. From the second account, send an unrated challenge to the test account.
 2. Select the incoming challenge in **Pending challenges**.
-3. Confirm **Accept** and **Decline** become enabled and **Cancel outgoing** remains disabled.
-4. Activate **Decline**.
+3. Confirm **Accept challenge** and **Decline challenge** become enabled and **Cancel challenge** remains disabled.
+4. Activate **Decline challenge**.
 5. Confirm the challenge disappears, controls return to disabled, and no stale success message appears.
 
 ## B. Outgoing challenge
 
 1. Enter the second account's username and activate **Send challenge**.
 2. Select the outgoing challenge.
-3. Confirm **Cancel outgoing** becomes enabled and **Accept**/**Decline** remain disabled.
-4. Activate **Cancel outgoing** and confirm the entry disappears.
+3. Confirm **Cancel challenge** becomes enabled and **Accept challenge**/**Decline challenge** remain disabled.
+4. Activate **Cancel challenge** and confirm the entry disappears.
 
 ## C. Active game actions
 

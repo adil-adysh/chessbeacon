@@ -423,6 +423,7 @@ def _line_dialog(kind: str):
 		dialog._mode_source_position = lambda: (chess.STARTING_FEN, "p1")
 		dialog._analysis_mode_state = InteractionModeState(InteractionMode.VIEW)
 		dialog._current_engine_options = lambda: EngineOptions(path="engine.exe", multipv=3)
+		dialog.cursor = SimpleNamespace(position_available=True)
 	dialog._analysis_result = _result(3)
 	dialog.analysis_modes = Modes()
 	dialog.workspace_session = SimpleNamespace(dispatch=dispatch)
@@ -441,6 +442,34 @@ def _line_dialog(kind: str):
 	dialog._announce = lambda message, **_kwargs: dialog.spoken.append(message)
 	dialog.coordination = coordination
 	return dialog
+
+
+def test_watch_candidate_search_before_a_position_exists_answers_without_an_engine_error(monkeypatch) -> None:
+	monkeypatch.setitem(sys.modules, "config", SimpleNamespace(conf={}))
+	dialog = _line_dialog("watch")
+	dialog.cursor = SimpleNamespace(position_available=False)
+	dialog.analysis_orchestrator.set_pending_engine_action("best_move:2")
+
+	assert dialog._request_candidate_search(2) is False
+
+	assert dialog.coordination["started"] == [], "no engine search without a board position"
+	assert dialog.analysis_orchestrator.pending_engine_action is None
+	assert dialog.spoken[-1] == (
+		"No confirmed game position is available yet. Wait for the game to load, then try again."
+	)
+
+
+def test_watch_evaluation_before_a_position_exists_does_not_start_the_engine(monkeypatch) -> None:
+	monkeypatch.setitem(sys.modules, "config", SimpleNamespace(conf={}))
+	dialog = _line_dialog("watch")
+	dialog.cursor = SimpleNamespace(position_available=False)
+	dialog.analysis_orchestrator.set_pending_engine_action("evaluation")
+
+	assert dialog._request_evaluation_search() is False
+
+	assert dialog.coordination["started"] == []
+	assert dialog.analysis_orchestrator.pending_engine_action is None
+	assert "No confirmed game position is available yet" in dialog.spoken[-1]
 
 
 @pytest.mark.parametrize("kind", ["workspace", "watch"])

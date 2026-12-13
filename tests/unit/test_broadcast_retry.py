@@ -3880,6 +3880,38 @@ def test_public_match_is_selected_only_if_no_ongoing_game_is_selected(
 	assert dlg._matched_seek_game_id == "match"
 
 
+def test_ongoing_filter_rerenders_previously_hidden_games_and_announces_the_count(monkeypatch):
+	_ensure_fake_wx_and_nvda()
+	monkeypatch.setitem(sys.modules, "config", SimpleNamespace(conf={}))
+	from accessible_lichess.ui import workspace_dialog as module
+
+	my_correspondence = module.OngoingGame(
+		"a", "white", True, False, "standard", "A", "", days_per_turn=3
+	)
+	their_correspondence = module.OngoingGame(
+		"b", "white", False, False, "standard", "B", "", days_per_turn=3
+	)
+	my_rapid = module.OngoingGame("c", "white", True, False, "standard", "C", "", speed="rapid")
+	rendered, announcements = [], []
+	dlg = SimpleNamespace(
+		_all_ongoing_games=(my_correspondence, their_correspondence, my_rapid),
+		_ongoing_games=[their_correspondence],
+		ongoing_filter=SimpleNamespace(
+			GetSelection=lambda: 3, GetStringSelection=lambda: "Correspondence, my turn",
+		),
+		_render_ongoing_games=lambda games: rendered.append(games),
+		_announce=lambda text, **_kwargs: announcements.append(text),
+	)
+	dlg._filtered_ongoing_games = lambda games: module.ChessDialog._filtered_ongoing_games(dlg, games)
+
+	module.ChessDialog._on_ongoing_filter_changed(dlg, None)
+
+	assert rendered == [(my_correspondence, their_correspondence, my_rapid)], (
+		"the filter must re-render from the full list, not the already-filtered one"
+	)
+	assert announcements == ["Showing 1 of 3 ongoing games. Correspondence, my turn."]
+
+
 def test_challenge_that_disappears_never_reaches_accept_endpoint(monkeypatch):
 	_ensure_fake_wx_and_nvda()
 	monkeypatch.setitem(sys.modules, "config", SimpleNamespace(conf={}))

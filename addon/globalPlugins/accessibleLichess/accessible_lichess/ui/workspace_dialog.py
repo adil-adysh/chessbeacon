@@ -4186,7 +4186,7 @@ class ChessDialog(wx.Dialog):
 		self.ongoing_filter.Bind(wx.EVT_CHOICE, self._on_ongoing_filter_changed)
 		games_section.Add(self.ongoing_filter, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 5)
 		self.ongoing_games = wx.ListBox(games_box, name="Ongoing Lichess games", size=(-1, 70))
-		self.ongoing_games.SetName("Ongoing Lichess games")
+		name_field(self.ongoing_games, "Ongoing Lichess games", store=self._named_accessibles)
 		self.ongoing_games.Bind(wx.EVT_LISTBOX, self._on_ongoing_game_selected)
 		self.ongoing_games.Bind(wx.EVT_LISTBOX_DCLICK, lambda _event: self._resume_selected_game())
 		self.ongoing_games.Bind(wx.EVT_KEY_DOWN, self._on_ongoing_game_key)
@@ -4388,25 +4388,29 @@ class ChessDialog(wx.Dialog):
 				self._on_challenge_filter_changed)
 		challenges_section.Add(wx.StaticText(challenges_box, label="Pending challenges"), 0, wx.LEFT | wx.RIGHT | wx.TOP, 5)
 		self.challenge_list = wx.ListBox(challenges_box, name="Pending Lichess challenges", size=(-1, 80))
-		self.challenge_list.SetName("Pending Lichess challenges")
+		name_field(self.challenge_list, "Pending Lichess challenges", store=self._named_accessibles)
 		self.challenge_list.Bind(wx.EVT_LISTBOX, self._on_challenge_selected)
 		challenges_section.Add(self.challenge_list, 0, wx.ALL | wx.EXPAND, 5)
 		challenge_actions = wx.BoxSizer(wx.HORIZONTAL)
-		for label, name, handler in (
-			("Accept", "Accept selected incoming challenge", self._accept_challenge),
-			("Decline", "Decline selected incoming challenge", self._decline_challenge),
-			("Cancel outgoing", "Cancel selected outgoing challenge", self._cancel_challenge),
+		for label, name, handler, attribute in (
+			(
+				"Accept challenge", "Accept selected incoming challenge",
+				self._accept_challenge, "accept_challenge_button",
+			),
+			(
+				"Decline challenge", "Decline selected incoming challenge",
+				self._decline_challenge, "decline_challenge_button",
+			),
+			(
+				"Cancel challenge", "Cancel selected outgoing challenge",
+				self._cancel_challenge, "cancel_challenge_button",
+			),
 		):
 			button = wx.Button(challenges_box, label=label)
 			button.SetName(name)
 			button.Bind(wx.EVT_BUTTON, lambda _event, action=handler: action())
 			challenge_actions.Add(button, 0, wx.RIGHT, 5)
-			if label == "Accept":
-				self.accept_challenge_button = button
-			elif label == "Decline":
-				self.decline_challenge_button = button
-			else:
-				self.cancel_challenge_button = button
+			setattr(self, attribute, button)
 		challenges_section.Add(challenge_actions, 0, wx.ALL, 5)
 		self.create_challenge_button = wx.Button(challenges_box, label="Create Challenge…")
 		self.create_challenge_button.SetName("Open direct challenge configuration")
@@ -4568,6 +4572,19 @@ class ChessDialog(wx.Dialog):
 				if game.is_my_turn and (game.days_per_turn is not None or game.speed == "correspondence")
 			)
 		return games
+
+	def _on_ongoing_filter_changed(self, _event: wx.CommandEvent) -> None:
+		"""Re-render the ongoing list for the chosen filter and say what remains."""
+		games = getattr(self, "_all_ongoing_games", tuple(self._ongoing_games))
+		if not games:
+			return
+		visible = self._filtered_ongoing_games(games)
+		self._render_ongoing_games(games)
+		label = self.ongoing_filter.GetStringSelection()
+		if visible:
+			self._announce(f"Showing {len(visible)} of {len(games)} ongoing games. {label}.")
+		else:
+			self._announce(f"No ongoing games match the filter. {label}.")
 
 	def _announce_correspondence_turns(self, games: tuple[OngoingGame, ...]) -> None:
 		"""Announce a correspondence game that has newly become the user's turn."""

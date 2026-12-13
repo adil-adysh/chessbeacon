@@ -25,6 +25,7 @@ from ..presentation.speech import (
 	SpeechCoordinator,
 	SpeechEvent,
 )
+from .accessibility import name_field
 from .accessible_list import AccessibleListAdapter, AccessibleListItem
 from .dialog_lifecycle import dismiss_dialog
 from .focus import focus_if_available
@@ -68,39 +69,40 @@ class MyGamesDialog(wx.Dialog):
 
 		# Local filtering row (never performs remote requests per keystroke)
 		filter_row = wx.BoxSizer(wx.HORIZONTAL)
-		filter_row.Add(wx.StaticText(panel, label="Filter opponent:"), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
+		filter_row.Add(wx.StaticText(panel, label="Filter opponent"), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
 		self.opponent_filter = wx.TextCtrl(panel)
 		self.opponent_filter.SetName("Filter downloaded games by opponent name")
 		self.opponent_filter.Bind(wx.EVT_TEXT, self._on_opponent_text)
 		filter_row.Add(self.opponent_filter, 1, wx.RIGHT, 8)
 
+		self._named_accessibles: list[wx.Accessible] = []
 		self.color_choice = wx.Choice(panel, choices=["All colors", "White", "Black"])
-		self.color_choice.SetName("Filter by your color")
+		name_field(self.color_choice, "Filter by your color", store=self._named_accessibles)
 		self.color_choice.SetSelection(0)
 		self.color_choice.Bind(wx.EVT_CHOICE, self._on_filter_changed)
 		filter_row.Add(self.color_choice, 0, wx.RIGHT, 6)
 
 		self.result_choice = wx.Choice(panel, choices=["All results", "Won", "Lost", "Draw"])
-		self.result_choice.SetName("Filter by game result")
+		name_field(self.result_choice, "Filter by game result", store=self._named_accessibles)
 		self.result_choice.SetSelection(0)
 		self.result_choice.Bind(wx.EVT_CHOICE, self._on_filter_changed)
 		filter_row.Add(self.result_choice, 0, wx.RIGHT, 6)
 
 		self.rated_choice = wx.Choice(panel, choices=["Rated and casual", "Rated only", "Casual only"])
-		self.rated_choice.SetName("Filter by rated or casual")
+		name_field(self.rated_choice, "Filter by rated or casual", store=self._named_accessibles)
 		self.rated_choice.SetSelection(0)
 		self.rated_choice.Bind(wx.EVT_CHOICE, self._on_filter_changed)
 		filter_row.Add(self.rated_choice, 0, wx.RIGHT, 6)
 
 		self.sort_choice = wx.Choice(panel, choices=["Most recent", "Oldest first", "Opponent"])
-		self.sort_choice.SetName("Sort downloaded games")
+		name_field(self.sort_choice, "Sort downloaded games", store=self._named_accessibles)
 		self.sort_choice.SetSelection(0)
 		self.sort_choice.Bind(wx.EVT_CHOICE, self._on_sort_changed)
 		filter_row.Add(self.sort_choice)
 		layout.Add(filter_row, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 10)
 
 		self.game_list = wx.ListBox(panel, style=wx.LB_SINGLE)
-		self.game_list.SetName("Completed Lichess games")
+		name_field(self.game_list, "Completed Lichess games", store=self._named_accessibles)
 		self.game_list.Bind(wx.EVT_LISTBOX, self._on_game_selected)
 		self.game_list.Bind(wx.EVT_LISTBOX_DCLICK, lambda _event: self._open_selected_game())
 		self._game_rows = AccessibleListAdapter(self.game_list)
@@ -108,7 +110,7 @@ class MyGamesDialog(wx.Dialog):
 
 		# Optional direct ID input
 		direct_row = wx.BoxSizer(wx.HORIZONTAL)
-		direct_row.Add(wx.StaticText(panel, label="Open by game ID:"), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
+		direct_row.Add(wx.StaticText(panel, label="Open by game ID"), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
 		self.direct_id_input = wx.TextCtrl(panel, style=wx.TE_PROCESS_ENTER)
 		self.direct_id_input.SetName("Optional 8-character Lichess game ID")
 		self.direct_id_input.Bind(wx.EVT_TEXT_ENTER, lambda _event: self._open_direct_id())

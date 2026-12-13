@@ -772,7 +772,8 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			if self._menu is not None and not self._terminated:
 				self._menu.set_return_action(self._navigation.can_return_to_previous_activity)
 				self._menu.show()
-				self._menu.focus()
+				# Let the modal window finish activating before the menu reclaims focus.
+				wx.CallAfter(self._menu.focus)
 
 	def _open_lichess_account(self) -> None:
 		if self._terminated or self._menu is None:
@@ -803,7 +804,8 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 				self._menu.set_account_snapshot(self._ensure_platform().account_service.state())
 				self._menu.set_return_action(self._navigation.can_return_to_previous_activity)
 				self._menu.show()
-				self._menu.focus()
+				# Let the modal window finish activating before the menu reclaims focus.
+				wx.CallAfter(self._menu.focus)
 
 	def _open_my_games(self) -> None:
 		if self._terminated or self._menu is None:
@@ -877,7 +879,8 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 					self._menu.set_account_snapshot(self._ensure_platform().account_service.state())
 					self._menu.set_return_action(self._navigation.can_return_to_previous_activity)
 					self._menu.show()
-					self._menu.focus()
+					# Let the modal window finish activating before the menu reclaims focus.
+					wx.CallAfter(self._menu.focus)
 
 	def _open_friends(self) -> None:
 		"""Open Friends modally; watching a game returns to the same selection."""
@@ -931,7 +934,8 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 				self._menu.set_account_snapshot(self._ensure_platform().account_service.state())
 				self._menu.set_return_action(self._navigation.can_return_to_previous_activity)
 				self._menu.show()
-				self._menu.focus()
+				# Let the modal window finish activating before the menu reclaims focus.
+				wx.CallAfter(self._menu.focus)
 
 	def _friends_game_active(self) -> bool:
 		workspace = self._workspace_registry.instance(self._WORKSPACE_MAIN)
@@ -1025,7 +1029,8 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 				self._menu.set_account_snapshot(self._ensure_platform().account_service.state())
 				self._menu.set_return_action(self._navigation.can_return_to_previous_activity)
 				self._menu.show()
-				self._menu.focus()
+				# Let the modal window finish activating before the menu reclaims focus.
+				wx.CallAfter(self._menu.focus)
 
 	def _browse_official_broadcasts(self) -> None:
 		if self._terminated or self._menu is None:
@@ -1124,7 +1129,8 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 				self._menu.set_account_snapshot(self._ensure_platform().account_service.state())
 				self._menu.set_return_action(self._navigation.can_return_to_previous_activity)
 				self._menu.show()
-				self._menu.focus()
+				# Let the modal window finish activating before the menu reclaims focus.
+				wx.CallAfter(self._menu.focus)
 
 	def _show_workspace(self, activity: Activity, *, setup_new_game: bool = True) -> bool:
 		if self._terminated:

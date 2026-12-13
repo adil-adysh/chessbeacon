@@ -101,7 +101,7 @@ open link and Lichess computer actions), and the game/board sections.
 ## 8. Friends and Following navigation
 
 Followed-player list with presence filter and local name filter; actions
-Refresh, Refresh presence, View profile, Unfollow, Challenge…, Watch game,
+Refresh list, Refresh presence, View profile, Unfollow, Challenge…, Watch game,
 Open on Lichess; player search with debounce, superseded-response rejection and
 exact-username lookup; profile panel with ratings, biography, federation,
 dates, Challenge, Follow/Unfollow, View games on Lichess and Close profile.
