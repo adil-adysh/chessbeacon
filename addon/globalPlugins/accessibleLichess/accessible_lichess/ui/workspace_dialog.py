@@ -53,6 +53,7 @@ from ..application.notifications import (
 	NotificationKind,
 	NotificationPreferences,
 	NotificationPreferencesStore,
+	correspondence_turns_started,
 	should_notify,
 )
 from ..application.online_activity import (
@@ -540,7 +541,7 @@ class ChessDialog(wx.Dialog):
 		self._outgoing_challenge_ids: set[str] = set()
 		self._ongoing_games: list[OngoingGame] = []
 		self._all_ongoing_games: tuple[OngoingGame, ...] = ()
-		self._all_ongoing_games: tuple[OngoingGame, ...] = ()
+		self._correspondence_turn_baseline: dict[str, bool] | None = None
 		self._online_timer = wx.Timer(self)
 		self._online_cancel = threading.Event()
 		self._logout_pending = False
@@ -4529,6 +4530,9 @@ class ChessDialog(wx.Dialog):
 
 	def _render_ongoing_games(self, games: tuple[OngoingGame, ...]) -> None:
 		self._all_ongoing_games = tuple(games)
+		announce_turns = getattr(self, "_announce_correspondence_turns", None)
+		if announce_turns is not None:
+			announce_turns(self._all_ongoing_games)
 		visible = self._filtered_ongoing_games(self._all_ongoing_games)
 		selection = self.ongoing_games.GetSelection()
 		selected_id = self._ongoing_games[selection].game_id if 0 <= selection < len(self._ongoing_games) else None
@@ -4565,11 +4569,24 @@ class ChessDialog(wx.Dialog):
 			)
 		return games
 
-	def _on_ongoing_filter_changed(self, _event: wx.CommandEvent) -> None:
-		self._render_ongoing_games(self._all_ongoing_games)
-		count = len(self._ongoing_games)
-		label = self.ongoing_filter.GetStringSelection()
-		self._announce(f"{label}: {count} game{'s' if count != 1 else ''}.")
+	def _announce_correspondence_turns(self, games: tuple[OngoingGame, ...]) -> None:
+		"""Announce a correspondence game that has newly become the user's turn."""
+		current = {
+			game.game_id: game.is_my_turn
+			for game in games
+			if game.days_per_turn is not None or game.speed == "correspondence"
+		}
+		previous, self._correspondence_turn_baseline = self._correspondence_turn_baseline, current
+		if previous is None:
+			return
+		for game_id in correspondence_turns_started(previous, current):
+			if game_id == self._current_game_id:
+				continue
+			if not self._notification_allowed(NotificationKind.CORRESPONDENCE_TURN):
+				continue
+			game = next((item for item in games if item.game_id == game_id), None)
+			if game is not None:
+				self._announce(f"Your turn in the correspondence game against {game.opponent}.")
 
 	def _apply_active_games_snapshot(self, snapshot) -> None:
 		if self._online_closed or self._platform is None:

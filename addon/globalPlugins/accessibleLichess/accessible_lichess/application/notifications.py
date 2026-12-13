@@ -113,6 +113,19 @@ def should_notify(
 	return bool(getattr(preferences, field))
 
 
+def correspondence_turns_started(
+	previous: dict[str, bool] | None,
+	current: dict[str, bool],
+) -> tuple[str, ...]:
+	"""Return game ids that newly became the user's turn; the first snapshot is a baseline."""
+	if previous is None:
+		return ()
+	return tuple(
+		game_id for game_id, is_my_turn in current.items()
+		if is_my_turn and not previous.get(game_id, False)
+	)
+
+
 class NotificationPreferencesStore:
 	"""Preferences backed by a mutable NVDA config subsection."""
 

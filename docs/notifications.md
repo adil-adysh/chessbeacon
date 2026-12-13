@@ -62,3 +62,12 @@ the speech coordinator; no module calls NVDA speech directly.
   last confirmed refresh.
 - Correspondence turn notifications depend on account event or refresh
   reconciliation; they are not a continuous poller.
+
+## Correspondence turns
+
+When the ongoing-game refresh shows a correspondence game that has newly become
+the user's turn, ChessBeacon announces "Your turn in the correspondence game
+against NAME." once. The first refresh establishes a baseline, the currently
+open game is skipped, and the event obeys the Correspondence turn switch and the
+normal suppression rules. It depends on the periodic ongoing-game refresh, not
+a separate poller.

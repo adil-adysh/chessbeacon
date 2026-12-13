@@ -1,7 +1,7 @@
 # Play Online and Friends implementation report
 
 Starting commit: `57f0d2f` (`main`, 2026-12-13).
-Final commit for this work: `a494386` on `feature/online-social-experience`.
+Final commit for this work: `pending` on `feature/online-social-experience`.
 PR #14 (`0f85d5b`) is integrated by cherry-pick onto the refactoring branch.
 
 ## 1. Official workflows investigated
@@ -145,7 +145,7 @@ exception text is not read during routine use.
 
 ## 11. Validation
 
-- `python -m pytest -q`: 2556 passed, 7 skipped (including 4 new scenario tests).
+- `python -m pytest -q`: 2559 passed, 7 skipped (including 4 scenario tests and 3 correspondence-turn tests).
 - Ruff, architecture boundaries, clean SCons build and package validation pass.
 - Live NVDA: social scope re-authorization, following/presence, Watch game,
   search/profile, preset and correspondence controls, challenge editor actions,
