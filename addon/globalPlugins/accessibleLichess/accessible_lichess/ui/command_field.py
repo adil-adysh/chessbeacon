@@ -15,11 +15,14 @@ class CommandField:
 		dispatch: Callable[[BoardCommand], bool | CommandResult],
 		focus_board: Callable[[], None],
 		present: Callable[[CommandResult], None],
+		*,
+		generic_error_message: str | None = None,
 	):
 		self.control = control
 		self._dispatch = dispatch
 		self._focus_board = focus_board
 		self._present = present
+		self._generic_error_message = generic_error_message
 		self._history = CommandHistory()
 		control.SetName("Command input")
 		control.SetHint("Enter a board command. Type help for commands.")
@@ -48,6 +51,13 @@ class CommandField:
 		result = CommandResult(False, False)
 		try:
 			result = execute_board_command(text, self._dispatch)
+			if (
+				self._generic_error_message is not None
+				and not result.accepted
+				and result.message is not None
+				and result.message.startswith("Use b <square>")
+			):
+				result = CommandResult(False, False, self._generic_error_message)
 			if result.accepted:
 				self._history.remember(text)
 		finally:

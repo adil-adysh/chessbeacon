@@ -11,7 +11,13 @@ from globalPlugins.accessibleLichess.accessible_lichess.application.lichess_plat
 	PendingOperationContext,
 )
 from globalPlugins.accessibleLichess.accessible_lichess.lichess.account_service import LichessAccountService
-from globalPlugins.accessibleLichess.accessible_lichess.lichess.auth import LichessOAuth, OAuthError
+from globalPlugins.accessibleLichess.accessible_lichess.lichess.auth import (
+	RACER_SCOPES,
+	REQUESTABLE_SCOPES,
+	REQUIRED_SCOPES,
+	LichessOAuth,
+	OAuthError,
+)
 from globalPlugins.accessibleLichess.accessible_lichess.lichess.gateway import LichessApiGateway
 from globalPlugins.accessibleLichess.accessible_lichess.lichess.persistent_store import PersistentLichessStore
 from globalPlugins.accessibleLichess.accessible_lichess.lichess.transport import HTTPResponse
@@ -295,16 +301,24 @@ def test_declined_reauthorization_preserves_existing_capabilities() -> None:
 		before = svc.restore_saved_account()
 		assert before.status is AccountAuthStatus.VERIFIED
 
-		def declined(**_kwargs):
+		requested_scopes = tuple(
+			scope
+			for scope in REQUESTABLE_SCOPES
+			if scope in before.granted_scopes | set(REQUIRED_SCOPES) | set(RACER_SCOPES)
+		)
+		seen_scopes: list[tuple[str, ...]] = []
+		def declined(**kwargs):
+			seen_scopes.append(kwargs["scopes"])
 			raise OAuthError("Lichess authorization was not completed")
 
 		oauth.authorize_validated = declined  # type: ignore[method-assign]
 		failures: list[str] = []
-		assert svc.reauthorize(on_failure=failures.append) is True
+		assert svc.reauthorize(on_failure=failures.append, scopes=requested_scopes) is True
 		deadline = time.monotonic() + 2.0
 		while time.monotonic() < deadline and svc.state().status is AccountAuthStatus.AUTHORIZING:
 			threading.Event().wait(0.01)
 		assert failures
+		assert seen_scopes == [requested_scopes]
 		state = svc.state()
 		assert state.status is AccountAuthStatus.VERIFIED
 		assert state.account_id == "acc-1"

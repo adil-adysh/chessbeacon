@@ -40,7 +40,7 @@ from .accessible_lichess.engine.selection import EngineSelectionService
 from .accessible_lichess.engine.settings import EngineSettingsStore
 from .accessible_lichess.lichess.async_client import AsyncAuthenticatedLichessClient
 from .accessible_lichess.lichess.async_streams import AsyncBroadcastRoundStreamService
-from .accessible_lichess.lichess.auth import PUZZLE_SCOPES
+from .accessible_lichess.lichess.auth import PUZZLE_SCOPES, RACER_SCOPES, REQUESTABLE_SCOPES, REQUIRED_SCOPES
 from .accessible_lichess.lichess.broadcast_stream import BroadcastRoundStreamService
 from .accessible_lichess.lichess.client import LichessClient
 from .accessible_lichess.lichess.credentials import WindowsCredentialStore
@@ -54,10 +54,13 @@ from .accessible_lichess.presentation.sound_feedback_service import SoundFeedbac
 from .accessible_lichess.presentation.speech import (
 	AnnouncementCategory,
 	AnnouncementPriority,
+	FeedbackKind,
 	SpeechCoordinator,
 	announce_speech_text,
+	resolve_board_feedback_levels,
 )
 from .accessible_lichess.puzzles.api import PuzzleApi
+from .accessible_lichess.puzzles.offline_database import OfflinePuzzleHistory
 from .accessible_lichess.sessions.broadcast_round import BroadcastRoundSession
 from .accessible_lichess.ui.account_control_state import account_control_state_from_snapshot
 from .accessible_lichess.ui.account_dialog import LichessAccountDialog
@@ -87,6 +90,10 @@ from .accessible_lichess.ui.settings_adapter import (
 	create_notification_preferences_store,
 	create_sound_preferences_store,
 	register_notification_config,
+	register_puzzle_config,
+)
+from .accessible_lichess.ui.settings_adapter import (
+	create_puzzle_training_preferences as _create_puzzle_training_preferences,
 )
 from .accessible_lichess.ui.settings_adapter import (
 	register_broadcast_config as _register_broadcast_config,
@@ -133,6 +140,11 @@ def _engines_data_dir() -> Path:
 def _offline_games_data_dir() -> Path:
 	"""Resolve completed local games beside other per-user ChessBeacon data."""
 	return _engines_data_dir().parent / "offline_games"
+
+
+def _puzzle_training_data_dir() -> Path:
+	"""Resolve account-independent local puzzle history storage."""
+	return _engines_data_dir().parent / "puzzles"
 
 
 def _persistent_cache_db_path() -> Path | None:
@@ -286,11 +298,13 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 
 	_WORKSPACE_MAIN = "main"
 	_WORKSPACE_REVIEW = "review"
+	_WORKSPACE_PUZZLE_REVIEW = "puzzle_review"
 	_WORKSPACE_OFFLINE = "offline"
 	_WORKSPACE_ACTIVITIES: ClassVar[dict] = {
 		Activity.OFFLINE: _WORKSPACE_OFFLINE,
 		Activity.SETTINGS: _WORKSPACE_OFFLINE,
 		Activity.REVIEW_ANALYZE: _WORKSPACE_REVIEW,
+		Activity.PUZZLE_ANALYSIS: _WORKSPACE_PUZZLE_REVIEW,
 		Activity.ONLINE: _WORKSPACE_MAIN,
 	}
 
@@ -299,6 +313,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		_register_engine_config()
 		_register_broadcast_config()
 		register_notification_config()
+		register_puzzle_config()
 		# The registry is the one authority for which workspace instance belongs to
 		# each activity. Factories keep native construction in this composition root;
 		# the application registry never imports wxPython.
@@ -306,6 +321,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			{
 				self._WORKSPACE_MAIN: lambda: self._create_workspace(self._WORKSPACE_MAIN),
 				self._WORKSPACE_REVIEW: lambda: self._create_workspace(self._WORKSPACE_REVIEW),
+				self._WORKSPACE_PUZZLE_REVIEW: lambda: self._create_workspace(self._WORKSPACE_PUZZLE_REVIEW),
 				self._WORKSPACE_OFFLINE: lambda: self._create_workspace(self._WORKSPACE_OFFLINE),
 			},
 			dispose=_destroy_window_quietly,
@@ -313,6 +329,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		for activity, slot in self._WORKSPACE_ACTIVITIES.items():
 			self._workspace_registry.register(activity, slot)
 		self._menu: MainMenuDialog | None = None
+		self._puzzles_window: PuzzlesDialog | None = None
 		self._opening_main_menu = False
 		self._watch_live_window: WatchLiveDialog | None = None
 		self._broadcast_window: OfficialBroadcastsDialog | None = None
@@ -580,7 +597,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 
 	def _create_workspace(self, slot: str) -> ChessDialog:
 		"""Construct the native workspace that belongs to one registry slot."""
-		review_only = slot == self._WORKSPACE_REVIEW
+		review_only = slot in {self._WORKSPACE_REVIEW, self._WORKSPACE_PUZZLE_REVIEW}
 		offline_only = slot == self._WORKSPACE_OFFLINE
 		platform = self._ensure_platform()
 		workspace = ChessDialog(
@@ -635,7 +652,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		registry = getattr(self, "_workspace_registry", None)
 		workspaces = () if registry is None else registry.instances()
 		roots = (
-			self._menu, *workspaces,
+			self._menu, getattr(self, "_puzzles_window", None), *workspaces,
 			self._account_window, self._my_games_window, getattr(self, "_friends_window", None),
 			self._watch_live_window,
 			self._broadcast_window, self._engine_manager_window,
@@ -711,6 +728,14 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 	def _open_puzzles(self) -> None:
 		if self._terminated or self._menu is None:
 			return
+		if self._puzzles_window is not None:
+			if self._puzzles_window.IsShown():
+				self._puzzles_window.Raise()
+			else:
+				self._announce_application("Return to puzzle in Review & Analyze to resume the active session.")
+			return
+		dialog: PuzzlesDialog | None = None
+		handed_off = False
 		try:
 			platform = self._ensure_platform()
 			self._navigation.open(Activity.PUZZLES)
@@ -720,21 +745,84 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 				gui.mainFrame,
 				api,
 				self._announce_application,
-			account_context=lambda: (platform.account_service.account_id, platform.account_service.session_generation),
+				preferences=_create_puzzle_training_preferences(),
+				offline_history=OfflinePuzzleHistory(_puzzle_training_data_dir() / "offline_history.json"),
+				account_context=lambda: (
+					platform.account_service.account_id,
+					platform.account_service.session_generation,
+				),
+				verbosity=lambda: self._speech.verbosity,
+				speech=self._speech,
+				announce_feedback=self._announce_puzzle_feedback,
 			)
+			self._puzzles_window = dialog
 			dialog.set_authorize_callback(lambda: self._authorize_puzzle_access(dialog))
-			dialog.start()
+			dialog.set_racer_callback(lambda: self._authorize_and_create_puzzle_racer(dialog))
+			request = dialog.start()
+			if request is not None:
+				handed_off = self._show_puzzle_analysis(dialog, request)
 		except Exception:
 			log.exception("Could not open Puzzles")
 			if not self._terminated:
 				self._announce_application("Unable to open Puzzles.")
 		finally:
-			if self._navigation.current_activity is Activity.PUZZLES:
-				self._navigation.close_current_dialog()
-			if self._menu is not None and not self._terminated:
-				self._menu.set_return_action(self._navigation.can_return_to_previous_activity)
-				self._menu.show()
-				wx.CallAfter(self._menu.focus)
+			if not handed_off:
+				self._finish_puzzle_activity(dialog)
+
+	def _show_puzzle_analysis(self, dialog: PuzzlesDialog, request) -> bool:
+		try:
+			review = PGNReview.from_text(request.pgn)
+		except ValueError:
+			self._announce_application("Could not prepare the puzzle review.")
+			return False
+		if not self._show_workspace(Activity.PUZZLE_ANALYSIS, setup_new_game=False):
+			return False
+		workspace = self._workspace(self._WORKSPACE_PUZZLE_REVIEW)
+		if workspace is None:
+			self._announce_application("Could not open the puzzle analysis workspace.")
+			return False
+		try:
+			workspace.controller.load_review(review)
+			pgn_source = PGNReviewPositionSource(review, fork_review=False)
+			workspace._bind_position_source(pgn_source, pgn_source)
+			workspace._render_all()
+			workspace.focus_selected_square()
+		except (PolicyError, ValueError, RuntimeError):
+			log.exception("Could not load puzzle %s in Review & Analyze", request.puzzle_id)
+			workspace.set_temporary_return_action(None)
+			workspace.hide()
+			self._announce_application("Could not load the puzzle in Review & Analyze.")
+			return False
+
+		def return_to_puzzle() -> None:
+			workspace.set_temporary_return_action(None)
+			workspace.hide()
+			self._navigation.back()
+			request_after_review = dialog.start()
+			if (
+				request_after_review is not None
+				and not self._terminated
+				and self._show_puzzle_analysis(dialog, request_after_review)
+			):
+				return
+			self._finish_puzzle_activity(dialog)
+
+		workspace.set_temporary_return_action(return_to_puzzle)
+		self._announce_application(
+			f"Puzzle {request.puzzle_id} is open in Review & Analyze. Use Return to puzzle to resume training."
+		)
+		return True
+
+	def _finish_puzzle_activity(self, dialog: PuzzlesDialog | None) -> None:
+		if dialog is not None:
+			self._puzzles_window = None
+			_destroy_window_quietly(dialog)
+		if self._navigation.current_activity is not Activity.MAIN_MENU:
+			self._navigation.close_current_dialog()
+		if self._menu is not None and not self._terminated:
+			self._menu.set_return_action(self._navigation.can_return_to_previous_activity)
+			self._menu.show()
+			wx.CallAfter(self._menu.focus)
 
 	def _authorize_puzzle_access(self, dialog: PuzzlesDialog) -> None:
 		platform = self._ensure_platform()
@@ -755,6 +843,35 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 				self._announce_application(message)
 
 		account.reauthorize(on_success=authorized, on_failure=failed)
+
+	def _authorize_and_create_puzzle_racer(self, dialog: PuzzlesDialog) -> None:
+		platform = self._ensure_platform()
+		account = platform.account_service
+		snapshot = account.state()
+		if snapshot.is_verified and set(RACER_SCOPES) <= snapshot.granted_scopes:
+			dialog.create_puzzle_racer(PuzzleApi(LichessClient(), account.authenticated_client()))
+			return
+		self._announce_application("Opening Lichess to authorize the optional Puzzle Racer permission.")
+
+		def authorized(updated_snapshot) -> None:
+			if self._terminated or dialog._closed:
+				return
+			missing = sorted(set(RACER_SCOPES) - set(updated_snapshot.granted_scopes))
+			if missing:
+				self._announce_application("Lichess did not grant " + ", ".join(missing) + ".")
+				return
+			wx.CallAfter(
+				dialog.create_puzzle_racer,
+				PuzzleApi(LichessClient(), account.authenticated_client()),
+			)
+
+		def failed(message: str) -> None:
+			if not self._terminated and not dialog._closed:
+				self._announce_application(message)
+
+		requested = set(snapshot.granted_scopes) | set(REQUIRED_SCOPES) | set(RACER_SCOPES)
+		racer_scopes = tuple(scope for scope in REQUESTABLE_SCOPES if scope in requested)
+		account.reauthorize(on_success=authorized, on_failure=failed, scopes=racer_scopes)
 
 	def _account_policy(self) -> PolicyService:
 		if self._account_policy_service is None:
@@ -1289,6 +1406,18 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			priority=AnnouncementPriority.NORMAL,
 		)
 
+	def _announce_puzzle_feedback(self, text: str, kind: FeedbackKind, session_id: str) -> None:
+		category, priority = resolve_board_feedback_levels(kind=kind)
+		announce_speech_text(
+			self._speech,
+			text,
+			lambda message: _deliver_speech_message(message, priority),
+			source="chess-puzzle",
+			category=category,
+			priority=priority,
+			session_id=session_id,
+		)
+
 	def _continue_game(self) -> None:
 		platform = self._ensure_platform()
 		dialog = self._workspace(self._WORKSPACE_MAIN)
@@ -1494,6 +1623,14 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 				wx.CallAfter(menu.Destroy)
 			except RuntimeError:
 				log.debug("wx was already shutting down; menu destruction skipped")
+		puzzles_window = getattr(self, "_puzzles_window", None)
+		self._puzzles_window = None
+		if puzzles_window is not None:
+			try:
+				if _app_main_loop_running():
+					wx.CallAfter(puzzles_window.Destroy)
+			except RuntimeError:
+				log.debug("wx was already shutting down; puzzle window destruction skipped")
 		for dialog in self._workspaces():
 			try:
 				dialog._shutdown_engine()

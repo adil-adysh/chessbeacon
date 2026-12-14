@@ -78,23 +78,34 @@ class PuzzleApi:
 		return data
 
 	def replay_ids(self, days: int = 30, theme: str = "mix") -> tuple[str, ...]:
-		if days < 1:
-			raise ValueError("Replay days must be positive")
+		if not isinstance(days, int) or isinstance(days, bool) or days < 1:
+			raise ValueError("Replay days must be a positive integer")
 		data = self._private().get_json(f"/api/puzzle/replay/{days}/{quote(_validate_angle(theme), safe='')}")
-		if not isinstance(data, dict) or not isinstance(data.get("puzzles"), list):
+		replay = data.get("replay") if isinstance(data, dict) else None
+		if not isinstance(replay, dict) or not isinstance(replay.get("remaining"), list):
 			raise ValueError("Lichess returned invalid replay data")  # noqa: TRY004
-		return tuple(item for item in data["puzzles"] if isinstance(item, str))
+		remaining = replay["remaining"]
+		if any(not isinstance(item, str) or not item for item in remaining):
+			raise ValueError("Lichess returned invalid replay puzzle IDs")
+		return tuple(remaining)
 
 	def dashboard(self, days: int = 30) -> dict[str, Any]:
-		if days < 1:
-			raise ValueError("Dashboard days must be positive")
+		if not isinstance(days, int) or isinstance(days, bool) or days < 1:
+			raise ValueError("Dashboard days must be a positive integer")
 		data = self._private().get_json(f"/api/puzzle/dashboard/{days}")
 		if not isinstance(data, dict):
 			raise ValueError("Lichess returned invalid dashboard data")  # noqa: TRY004
 		return data
 
 	def storm_dashboard(self, username: str, days: int = 30) -> dict[str, Any]:
-		if not isinstance(username, str) or not username.strip() or not 0 <= days <= 365:
+		if (
+			not isinstance(username, str)
+			or not 2 <= len(username.strip()) <= 30
+			or any(character.isspace() or ord(character) < 32 for character in username.strip())
+			or not isinstance(days, int)
+			or isinstance(days, bool)
+			or not 0 <= days <= 365
+		):
 			raise ValueError("Invalid username or Puzzle Storm history range")
 		data = self._public.get_json(
 			f"/api/storm/dashboard/{quote(username.strip(), safe='')}?{urlencode({'days': days})}"
@@ -111,11 +122,27 @@ class PuzzleApi:
 			raise ValueError("Lichess returned invalid puzzle race data")  # noqa: TRY004
 		return data
 
-	def activity(self, *, maximum: int = 100) -> tuple[dict[str, Any], ...]:
-		if maximum < 1:
-			raise ValueError("Puzzle activity limit must be positive")
+	def activity(
+		self,
+		*,
+		maximum: int = 100,
+		before: int | None = None,
+		since: int | None = None,
+	) -> tuple[dict[str, Any], ...]:
+		if not isinstance(maximum, int) or isinstance(maximum, bool) or maximum < 1:
+			raise ValueError("Puzzle activity limit must be a positive integer")
+		if before is not None and (not isinstance(before, int) or isinstance(before, bool) or before < 1_356_998_400_070):
+			raise ValueError("Puzzle activity cursor must be a valid timestamp")
+		if since is not None and (not isinstance(since, int) or isinstance(since, bool) or since < 1_356_998_400_070):
+			raise ValueError("Puzzle activity start must be a valid timestamp")
 		cancel = threading.Event()
-		return tuple(islice(self._private().iter_ndjson(f"/api/puzzle/activity?max={maximum}", cancel), maximum))
+		query = {"max": str(maximum)}
+		if before is not None:
+			query["before"] = str(before)
+		if since is not None:
+			query["since"] = str(since)
+		path = f"/api/puzzle/activity?{urlencode(query)}"
+		return tuple(islice(self._private().iter_ndjson(path, cancel), maximum))
 
 	def racer_create(self) -> dict[str, Any]:
 		data = self._private().post("/api/racer")
@@ -125,6 +152,18 @@ class PuzzleApi:
 			raise ValueError("Lichess returned invalid puzzle race data") from error
 		if not isinstance(parsed, dict):
 			raise ValueError("Lichess returned invalid puzzle race data")  # noqa: TRY004
+		tracer_id = parsed.get("id")
+		tracer_url = parsed.get("url")
+		url = urlsplit(tracer_url) if isinstance(tracer_url, str) else None
+		if (
+			not isinstance(tracer_id, str)
+			or not tracer_id
+			or url is None
+			or url.scheme != "https"
+			or url.hostname not in {"lichess.org", "www.lichess.org"}
+			or not url.path.startswith("/racer")
+		):
+			raise ValueError("Lichess returned invalid puzzle race data")
 		return parsed
 
 	def _private(self) -> AuthenticatedLichessClient:

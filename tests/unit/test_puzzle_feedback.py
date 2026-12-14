@@ -1,0 +1,99 @@
+import chess
+import pytest
+from globalPlugins.accessibleLichess.accessible_lichess.presentation.move_speech import Verbosity
+from globalPlugins.accessibleLichess.accessible_lichess.presentation.puzzle_feedback import (
+	describe_puzzle_completion,
+	describe_puzzle_previous_move,
+	first_solver_square,
+	puzzle_links,
+)
+from globalPlugins.accessibleLichess.accessible_lichess.puzzles.models import Puzzle
+
+
+def test_initial_focus_square_belongs_to_side_to_move() -> None:
+	board = chess.Board("4k3/8/8/8/8/8/8/4K3 b - - 0 1")
+
+	assert first_solver_square(board) == "e8"
+
+
+def test_initial_focus_prefers_a_piece_with_a_legal_move() -> None:
+	assert first_solver_square(chess.Board()) == "b1"
+
+
+def test_initial_focus_falls_back_for_empty_position() -> None:
+	board = chess.Board(None)
+
+	assert first_solver_square(board) == "e4"
+
+
+def test_preceding_puzzle_move_uses_shared_move_wording() -> None:
+	puzzle = Puzzle(
+		"p1",
+		"g1",
+		"rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq e6 0 2",
+		("g1f3",),
+		initial_ply=2,
+		last_move="e7e5",
+		game_pgn="1. e4 e5",
+	)
+
+	assert describe_puzzle_previous_move(puzzle, Verbosity.BEGINNER) == "Black pawn from e7 to e5"
+
+
+def test_puzzle_completion_reports_solver_move_count_and_catalogue_themes() -> None:
+	puzzle = Puzzle(
+		"p1", None, chess.STARTING_FEN, ("e2e4", "e7e5", "g1f3"), themes=("fork", "backRankMate")
+	)
+
+	assert describe_puzzle_completion(puzzle, 2) == "Puzzle solved in 2 moves. Themes: Fork, Back rank mate."
+
+
+def test_puzzle_completion_without_theme_metadata_only_reports_known_move_count() -> None:
+	puzzle = Puzzle("p1", None, chess.STARTING_FEN, ("e2e4",))
+
+	assert describe_puzzle_completion(puzzle, 1) == "Puzzle solved in one move."
+	with pytest.raises(ValueError, match="positive integer"):
+		describe_puzzle_completion(puzzle, 0)
+
+
+def test_preceding_move_is_unknown_without_game_history() -> None:
+	puzzle = Puzzle("p1", None, chess.STARTING_FEN, ("e2e4",), last_move="d7d5")
+
+	assert describe_puzzle_previous_move(puzzle, Verbosity.STANDARD) is None
+
+
+def test_puzzle_links_quote_ids_and_original_game_is_optional() -> None:
+	puzzle = Puzzle("local:p/1", "g/1", chess.STARTING_FEN, ("e2e4",))
+
+	assert puzzle_links(puzzle) == (
+		"https://lichess.org/training/p%2F1",
+		"https://lichess.org/g%2F1",
+	)
+	assert puzzle_links(Puzzle("p1", None, chess.STARTING_FEN, ("e2e4",))) == (
+		"https://lichess.org/training/p1",
+		None,
+	)
+
+
+def test_preceding_move_uses_last_uci_when_game_history_is_missing() -> None:
+	puzzle = Puzzle(
+		"p1",
+		None,
+		"rnbqkb1r/pppppppp/5n2/8/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 1 2",
+		("d2d4",),
+		last_move="g8f6",
+	)
+
+	assert describe_puzzle_previous_move(puzzle, Verbosity.BEGINNER) == "Black knight moved from g8 to f6"
+
+
+def test_preceding_move_fallback_does_not_claim_unknown_capture_status() -> None:
+	puzzle = Puzzle(
+		"p1",
+		None,
+		"4k3/8/8/8/4p3/8/8/4K3 w - - 0 3",
+		("e1d1",),
+		last_move="d5e4",
+	)
+
+	assert describe_puzzle_previous_move(puzzle, Verbosity.STANDARD) == "Black pawn moved from d5 to e4"

@@ -11,6 +11,7 @@ import pytest
 from globalPlugins.accessibleLichess.accessible_lichess.lichess.auth import (
 	AUTHORIZATION_SCOPES,
 	PUZZLE_SCOPES,
+	RACER_SCOPES,
 	REQUIRED_SCOPES,
 	SOCIAL_SCOPES,
 	LichessOAuth,
@@ -45,6 +46,15 @@ def test_authorization_url_uses_pkce_s256_and_minimum_online_scopes() -> None:
 		"board:play challenge:read challenge:write study:read follow:read follow:write puzzle:read puzzle:write"
 	]
 	assert query["state"] == [request.state]
+
+
+def test_racer_permission_is_requested_only_for_an_explicit_racer_authorization() -> None:
+	oauth = LichessOAuth("chessbeacon-nvda", MemoryCredentials(), transport=lambda *args: HTTPResponse(200))
+	request = oauth.begin("http://127.0.0.1:43121/callback", scopes=AUTHORIZATION_SCOPES + RACER_SCOPES)
+	query = parse_qs(urlsplit(request.authorization_url).query)
+	assert query["scope"][0].endswith("racer:write")
+	with pytest.raises(ValueError):
+		oauth.begin("http://127.0.0.1:43121/callback", scopes=RACER_SCOPES)
 
 
 def test_callback_state_mismatch_does_not_exchange_or_store_token() -> None:
@@ -327,3 +337,5 @@ def test_social_scopes_are_requested_but_not_required() -> None:
 	assert "board:play" in REQUIRED_SCOPES
 	assert set(PUZZLE_SCOPES) <= set(AUTHORIZATION_SCOPES)
 	assert set(PUZZLE_SCOPES).isdisjoint(REQUIRED_SCOPES)
+	assert "racer:write" not in AUTHORIZATION_SCOPES
+	assert "racer:write" not in REQUIRED_SCOPES

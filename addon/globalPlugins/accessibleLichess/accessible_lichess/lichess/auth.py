@@ -43,8 +43,10 @@ REQUIRED_SCOPES = ("board:play", "challenge:read", "challenge:write", "study:rea
 # saved token that predates them must keep working for gameplay and challenges.
 SOCIAL_SCOPES = ("follow:read", "follow:write")
 PUZZLE_SCOPES = ("puzzle:read", "puzzle:write")
+RACER_SCOPES = ("racer:write",)
 
 AUTHORIZATION_SCOPES = REQUIRED_SCOPES + SOCIAL_SCOPES + PUZZLE_SCOPES
+REQUESTABLE_SCOPES = AUTHORIZATION_SCOPES + RACER_SCOPES
 
 
 class Credentials(Protocol):
@@ -190,10 +192,17 @@ class LichessOAuth:
 		self._scopes = scopes
 		self._required_scopes = required_scopes
 
-	def begin(self, redirect_uri: str) -> AuthorizationRequest:
+	def begin(self, redirect_uri: str, *, scopes: tuple[str, ...] | None = None) -> AuthorizationRequest:
 		parts = urlsplit(redirect_uri)
 		if parts.scheme != "http" or parts.hostname not in {"127.0.0.1", "localhost", "::1"} or not parts.port:
 			raise ValueError("redirect_uri must be an HTTP loopback URI with a port")
+		requested_scopes = self._scopes if scopes is None else tuple(dict.fromkeys(scopes))
+		if (
+			not requested_scopes
+			or not set(self._required_scopes) <= set(requested_scopes)
+			or not set(requested_scopes) <= set(REQUESTABLE_SCOPES)
+		):
+			raise ValueError("authorization scopes must include core permissions and use supported scopes")
 		verifier = secrets.token_urlsafe(64)
 		state = secrets.token_urlsafe(32)
 		challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).decode("ascii").rstrip("=")
@@ -202,7 +211,7 @@ class LichessOAuth:
 				"client_id": self._client_id,
 				"redirect_uri": redirect_uri,
 				"response_type": "code",
-				"scope": " ".join(self._scopes),
+				"scope": " ".join(requested_scopes),
 				"code_challenge_method": "S256",
 				"code_challenge": challenge,
 				"state": state,
@@ -216,12 +225,14 @@ class LichessOAuth:
 		browser_open=webbrowser.open,
 		callback_timeout: float = 180.0,
 		cancel_event: threading.Event | None = None,
+		scopes: tuple[str, ...] | None = None,
 	) -> LichessAccount:
 		"""Open the system browser and receive the redirect on an ephemeral loopback port."""
 		return self.authorize_validated(
 			browser_open=browser_open,
 			callback_timeout=callback_timeout,
 			cancel_event=cancel_event,
+			scopes=scopes,
 		).account
 
 	def authorize_validated(
@@ -230,6 +241,7 @@ class LichessOAuth:
 		browser_open=webbrowser.open,
 		callback_timeout: float = 180.0,
 		cancel_event: threading.Event | None = None,
+		scopes: tuple[str, ...] | None = None,
 	) -> ValidatedAccount:
 		"""Authorize and report the scopes Lichess actually granted with the token."""
 		if callback_timeout <= 0:
@@ -237,7 +249,7 @@ class LichessOAuth:
 		server = _CallbackServer()
 		try:
 			redirect_uri = f"http://127.0.0.1:{server.server_port}/callback"
-			request = self.begin(redirect_uri)
+			request = self.begin(redirect_uri, scopes=scopes)
 			server.expected_state = request.state
 			server.deadline = monotonic() + callback_timeout
 			if not browser_open(request.authorization_url):

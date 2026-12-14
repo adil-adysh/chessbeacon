@@ -25,6 +25,7 @@ class PuzzleSession:
 		self._failed = False
 		self._assisted = False
 		self._completed = False
+		self._incorrect_moves: list[tuple[str, str]] = []
 		self.last_move_correct: bool | None = None
 		self.submission_state = "notSubmitted"
 		self.state = PuzzleState.SOLVING
@@ -52,6 +53,11 @@ class PuzzleSession:
 			self.submission_state,
 		)
 
+	@property
+	def incorrect_moves(self) -> tuple[tuple[str, str], ...]:
+		"""Return legal rejected moves as (position FEN, UCI) review branches."""
+		return tuple(self._incorrect_moves)
+
 	def play(self, uci: str) -> tuple[str, ...]:
 		if self.state is not PuzzleState.SOLVING:
 			raise RuntimeError("Puzzle is not accepting moves")
@@ -61,6 +67,7 @@ class PuzzleSession:
 			raise ValueError("Invalid UCI move") from error
 		if move not in self.board.legal_moves:
 			raise ValueError("Illegal chess move")
+		position_fen = self.board.fen()
 		alternative_mate = False
 		expected = chess.Move.from_uci(self.puzzle.solution[self._solution_index])
 		if len(self.puzzle.solution) == 1 and move != expected:
@@ -70,6 +77,7 @@ class PuzzleSession:
 		if move != expected and not alternative_mate:
 			self._failed = True
 			self.last_move_correct = False
+			self._incorrect_moves.append((position_fen, move.uci()))
 			return ()
 		self.last_move_correct = True
 		self.board.push(move)
@@ -104,6 +112,17 @@ class PuzzleSession:
 			raise RuntimeError("Puzzle session is closed")
 		self.state = PuzzleState.REVEALED
 		return self.puzzle.solution if self._solution_index >= len(self.puzzle.solution) else self.puzzle.solution[self._solution_index:]
+
+	def retry_as_practice(self) -> None:
+		"""Restart this puzzle locally without creating another rated outcome."""
+		if self.state is PuzzleState.CLOSED:
+			raise RuntimeError("Puzzle session is closed")
+		self.mode = PuzzleTrainingMode.PRACTICE
+		self.board = chess.Board(self.puzzle.fen)
+		self._solution_index = 0
+		self._completed = False
+		self.last_move_correct = None
+		self.state = PuzzleState.SOLVING
 
 	def close(self) -> None:
 		self.state = PuzzleState.CLOSED

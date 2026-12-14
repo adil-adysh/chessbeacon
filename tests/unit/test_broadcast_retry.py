@@ -4179,7 +4179,7 @@ def test_settings_escape_returns_to_menu_without_acting_on_a_retained_preview(mo
 	dlg = SimpleNamespace(
 		_activity=workspace_dialog.Activity.SETTINGS,
 		_variation_navigator=object(),
-		_on_menu=lambda: calls.append("menu"),
+		_handle_menu_action=lambda: calls.append("menu"),
 		_execute_semantic_action=calls.append,
 		command_input=object(),
 		square_buttons={},

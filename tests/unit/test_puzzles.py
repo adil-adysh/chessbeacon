@@ -64,6 +64,7 @@ def test_wrong_legal_move_marks_failure_but_illegal_move_does_not() -> None:
 	assert session.play("d2d4") == ()
 	assert session.attempt.failed
 	assert session.position_fen == chess.STARTING_FEN
+	assert session.incorrect_moves == ((chess.STARTING_FEN, "d2d4"),)
 
 
 def test_assistance_transitions_to_practice_and_reveal_is_nonrated() -> None:
@@ -73,6 +74,22 @@ def test_assistance_transitions_to_practice_and_reveal_is_nonrated() -> None:
 	assert session.attempt.assisted
 	assert session.attempt.mode is PuzzleTrainingMode.PRACTICE
 	assert session.attempt.submission_state == "notSubmitted"
+
+
+def test_retry_restarts_as_practice_and_preserves_failed_move_for_review() -> None:
+	puzzle = Puzzle("p1", None, chess.STARTING_FEN, ("e2e4",))
+	session = PuzzleSession(puzzle)
+	session.play("d2d4")
+	session.submission_state = "confirmed"
+	session.retry_as_practice()
+	assert session.mode is PuzzleTrainingMode.PRACTICE
+	assert session.state is PuzzleState.SOLVING
+	assert session.position_fen == chess.STARTING_FEN
+	assert session.incorrect_moves == ((chess.STARTING_FEN, "d2d4"),)
+	assert session.attempt.failed
+	assert session.attempt.submission_state == "confirmed"
+	session.play("e2e4")
+	assert session.attempt.completed
 
 
 def test_pgn_reconstruction_uses_initial_ply_when_fen_omitted() -> None:

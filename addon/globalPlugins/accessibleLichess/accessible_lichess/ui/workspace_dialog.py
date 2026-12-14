@@ -472,6 +472,7 @@ class ChessDialog(wx.Dialog):
 		self._selection_before_variation = self.controller.focused_square
 		self._on_destroy = on_destroy
 		self._on_menu = on_menu
+		self._menu_action_override: Callable[[], None] | None = None
 		self._on_help = on_help
 		self._activity = Activity.REVIEW_ANALYZE if review_only else Activity.OFFLINE
 		self._focus_policy = FocusPolicy()
@@ -592,8 +593,9 @@ class ChessDialog(wx.Dialog):
 		instructions.Wrap(720)
 		board_layout.Add(instructions, 0, wx.ALL | wx.EXPAND, 8)
 		menu_button = wx.Button(board_container, label="Main menu")
+		self._menu_button = menu_button
 		menu_button.SetName("Return to the ChessBeacon main menu without ending the game")
-		menu_button.Bind(wx.EVT_BUTTON, lambda _event: self._on_menu())
+		menu_button.Bind(wx.EVT_BUTTON, lambda _event: self._handle_menu_action())
 		board_layout.Add(menu_button, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
 		board_layout.Add(wx.StaticText(board_container, label="Current position"), 0, wx.LEFT | wx.RIGHT | wx.TOP, 8)
 		self.position = wx.TextCtrl(board_container, style=wx.TE_MULTILINE | wx.TE_READONLY | wx.TE_RICH2)
@@ -659,7 +661,7 @@ class ChessDialog(wx.Dialog):
 				preview_sound=self._preview_chess_sound,
 				clear_cache=self._clear_downloaded_cache,
 				cache_available=self._platform_for_cache is not None,
-				return_to_menu=self._on_menu,
+				return_to_menu=self._handle_menu_action,
 			)
 			self.settings_panel.SetSizer(settings_layout)
 			self.settings_panel.FitInside()
@@ -1328,6 +1330,20 @@ class ChessDialog(wx.Dialog):
 		elif activity in {Activity.OFFLINE, Activity.REVIEW_ANALYZE}:
 			self._refresh_engine_controls_from_store()
 
+	def set_temporary_return_action(self, callback: Callable[[], None] | None) -> None:
+		"""Temporarily route the workspace's exit action to an owning activity."""
+		self._menu_action_override = callback
+		if callback is None:
+			self._menu_button.SetLabel("Main menu")
+			self._menu_button.SetName("Return to the ChessBeacon main menu without ending the game")
+		else:
+			self._menu_button.SetLabel("Return to puzzle")
+			self._menu_button.SetName("Return to the active puzzle")
+
+	def _handle_menu_action(self) -> None:
+		callback = self._menu_action_override or self._on_menu
+		callback()
+
 	def show_challenge_for(self, username: str) -> None:
 		"""Open Play Online with the direct challenge editor prefilled for a known player."""
 		username = (username or "").strip()
@@ -1446,7 +1462,7 @@ class ChessDialog(wx.Dialog):
 				analysis_branch_active=getattr(self, "_analysis_branch", None) is not None,
 			)
 			if escape is EscapeAction.LEAVE_ACTIVITY:
-				self._on_menu()
+				self._handle_menu_action()
 			else:
 				self._execute_semantic_action(escape.value)
 			return
@@ -1499,7 +1515,7 @@ class ChessDialog(wx.Dialog):
 					self.view.update_squares({origin: self._square_accessible_name(origin)})
 				self._announce("Selection cancelled.", kind=FeedbackKind.USER_QUERY)
 			elif action.name == "escape":
-				self._on_menu()
+				self._handle_menu_action()
 			elif action.name == "move_focus" and action.argument == "up":
 				self._move_square(0, 1)
 			elif action.name == "move_focus" and action.argument == "down":

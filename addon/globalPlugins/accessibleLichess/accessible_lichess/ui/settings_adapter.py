@@ -4,6 +4,7 @@ import config
 
 from ..application.broadcast_preferences import BroadcastPreferences
 from ..application.notifications import NotificationPreferencesStore
+from ..application.puzzle_preferences import PuzzleTrainingPreferencesStore
 from ..application.sound_preferences import SoundPreferencesStore
 from ..engine.settings import EngineSettingsStore
 
@@ -12,6 +13,7 @@ GAME_CONFIG_SECTION = "chessbeaconOfflineGame"
 BROADCAST_CONFIG_SECTION = "chessbeaconBroadcast"
 SOUND_CONFIG_SECTION = "chessbeaconSounds"
 NOTIFICATION_CONFIG_SECTION = "chessbeaconNotifications"
+PUZZLE_CONFIG_SECTION = "chessbeaconPuzzles"
 
 
 def create_engine_settings_store() -> EngineSettingsStore:
@@ -70,6 +72,19 @@ def register_broadcast_config() -> None:
 def create_broadcast_preferences() -> BroadcastPreferences:
 	"""Bind recent broadcast history to the user's existing NVDA preferences."""
 	return BroadcastPreferences(config.conf[BROADCAST_CONFIG_SECTION])
+
+
+def register_puzzle_config() -> None:
+	config.conf.spec[PUZZLE_CONFIG_SECTION] = {
+		"theme": 'string(default="mix")',
+		"difficulty": 'option("easiest", "easier", "normal", "harder", "hardest", default="normal")',
+		"recentThemes": 'string(default="")',
+		"offlineDatabasePath": 'string(default="")',
+	}
+
+
+def create_puzzle_training_preferences() -> PuzzleTrainingPreferencesStore:
+	return PuzzleTrainingPreferencesStore(config.conf[PUZZLE_CONFIG_SECTION])
 
 
 def register_notification_config() -> None:

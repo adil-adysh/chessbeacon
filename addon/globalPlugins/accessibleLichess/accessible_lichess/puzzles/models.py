@@ -34,6 +34,9 @@ class Puzzle:
 	game_pgn: str | None = None
 	mode: PuzzleSource = PuzzleSource.TRAINING
 	angle: str | None = None
+	popularity: int | None = None
+	opening_tags: tuple[str, ...] = ()
+	daily_date: str | None = None
 
 @dataclass(frozen=True)
 class PuzzleAttempt:
@@ -45,3 +48,11 @@ class PuzzleAttempt:
 	failed: bool = False
 	completed: bool = False
 	submission_state: str = "notSubmitted"
+
+
+@dataclass(frozen=True)
+class PuzzleReviewRequest:
+	"""A reviewed puzzle position transferred to the shared analysis workspace."""
+
+	puzzle_id: str
+	pgn: str

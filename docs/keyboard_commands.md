@@ -5,14 +5,36 @@ While a ChessBeacon modal dialog is open, the shortcut brings that dialog forwar
 
 ## Puzzles
 
-Choose **Puzzles** from the main menu. Use the Daily puzzle, Next training
+Choose **Puzzles** from the main menu. Use the Daily puzzle, Continue training
 puzzle, or Open ID controls. Set a Lichess theme/angle and relative difficulty
-before requesting the next training puzzle. The puzzle board uses labeled square buttons:
+before requesting the next training puzzle. Theme and difficulty choices are
+saved for the next visit. The puzzle board uses labeled square buttons:
 arrow keys move between adjacent squares, Space/Enter selects a piece and
 destination, and the move field accepts UCI notation such as `e2e4` or `a7a8n`
-for an underpromotion. `F1` reads puzzle help; `Escape` returns to the main
-menu. Hint and Show solution move the active attempt into practice. Current
+for an underpromotion. `F1` reads puzzle help; `Escape` from an unfinished
+independent attempt asks before returning to puzzle selection, and Escape from
+the picker returns to the main menu. Hint and Show solution move the active attempt into practice. Current
 limits are listed in [puzzle training](puzzle_training.md).
+Press **I** to open the shared View-mode command input: it accepts board,
+piece, rank/file, status, context, last-move, move-history, deterministic
+inspection and SAN/UCI move commands. Engine commands are unavailable in
+puzzle training. Move descriptions use the shared speech verbosity. **Shift+M**
+reads legal captures from the focused square. After solving, assistance, or
+solution reveal, choose **Review and analyze** to open the solution and legal
+failed attempts in the shared analysis workspace; **Return to puzzle** resumes
+the same training session.
+While the puzzle board has focus, **Ctrl+F** reads the current FEN. Context
+buttons copy the FEN or puzzle URL, open the puzzle on Lichess, and open its
+original game when the source game ID is available.
+
+The puzzle picker also offers **Import offline CSV**, **Offline practice**, and
+**Local performance and mistakes**. Import a decompressed Lichess puzzle CSV,
+then choose a rating range for offline practice; the selected theme is shared
+with online training. Local results remain on this device and do not change a
+Lichess rating. The offline dataset is selected and browsed in background
+workers; no puzzle database scan runs on the NVDA UI thread. **Open Puzzle
+Racer on Lichess** is a clearly labeled website handoff because the documented
+API does not expose native race solving or timing.
 
 ## Open and navigate the board
 

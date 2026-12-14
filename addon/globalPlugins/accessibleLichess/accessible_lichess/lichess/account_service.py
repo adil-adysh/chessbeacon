@@ -764,6 +764,7 @@ class LichessAccountService:
 		browser_open=None,
 		callback_timeout: float = 180.0,
 		force_reauthorization: bool = False,
+		scopes: tuple[str, ...] | None = None,
 	) -> bool:
 		"""Start single-flight browser OAuth sign-in off the UI thread.
 
@@ -839,6 +840,8 @@ class LichessAccountService:
 					"callback_timeout": callback_timeout,
 					"cancel_event": cancel_event,
 				}
+				if scopes is not None:
+					kwargs["scopes"] = scopes
 				if browser_open is not None:
 					kwargs["browser_open"] = browser_open
 				validated = self._oauth.authorize_validated(**kwargs)  # type: ignore[arg-type]
@@ -966,6 +969,7 @@ class LichessAccountService:
 		on_failure: Callable[[str], None] | None = None,
 		browser_open=None,
 		callback_timeout: float = 180.0,
+		scopes: tuple[str, ...] | None = None,
 	) -> bool:
 		"""Ask Lichess for consent again so an older token gains newer scopes.
 
@@ -985,6 +989,7 @@ class LichessAccountService:
 			browser_open=browser_open,
 			callback_timeout=callback_timeout,
 			force_reauthorization=True,
+			scopes=scopes,
 		)
 
 	# --- Operation-Level Authorization & Continuation ---

@@ -1,29 +1,118 @@
 from __future__ import annotations
 
 import threading
+import webbrowser
 from collections.abc import Callable
+from datetime import datetime
+from time import monotonic
+from time import time as epoch_time
+from uuid import uuid4
 
 import chess
 import wx
 
+from ..application.commands import BoardCommand, CommandKind, CommandResult
+from ..application.puzzle_actions import PuzzleAction, puzzle_action_availability
+from ..application.puzzle_navigation import (
+	execute_puzzle_navigation_command,
+	resolve_puzzle_move_command,
+)
+from ..application.puzzle_preferences import (
+	PuzzleTrainingPreferencesStore,
+	validate_puzzle_training_filter,
+)
+from ..application.text_document import ReadOnlyTextDocument
+from ..chess_core.board import BoardState
+from ..chess_core.move_line import describe_uci_line
+from ..lichess.client import LichessAPIError
+from ..lichess.streaming.rate_limit import rate_limit_cooldown
+from ..presentation.announcements import format_legal_move_list
+from ..presentation.inspection import inspect_position
+from ..presentation.move_speech import Verbosity, describe_move, verbosity_from_setting
+from ..presentation.puzzle_feedback import (
+	describe_puzzle_completion,
+	describe_puzzle_previous_move,
+	first_solver_square,
+	puzzle_links,
+)
+from ..presentation.puzzle_insights import format_puzzle_insights, format_puzzle_storm_dashboard
+from ..presentation.puzzle_navigation import adjacent_visual_square, cycle_puzzle_piece
+from ..presentation.speech import FeedbackKind, SpeechCoordinator
 from ..puzzles.api import PuzzleApi
-from ..puzzles.models import Puzzle, PuzzleSource, PuzzleTrainingMode
+from ..puzzles.models import Puzzle, PuzzleReviewRequest, PuzzleSource, PuzzleTrainingMode
+from ..puzzles.offline_database import (
+	OfflinePuzzleDatabase,
+	OfflinePuzzleHistory,
+	PuzzleDatabaseError,
+)
+from ..puzzles.prefetch import PuzzlePrefetchQueue, PuzzleQueueKey
+from ..puzzles.review import build_puzzle_review_pgn
 from ..puzzles.session import PuzzleSession, PuzzleState
+from ..puzzles.theme_catalog import THEMES
 from .accessibility import name_field
 from .board_grid import BoardGrid
+from .command_field import CommandField
+from .command_result_presenter import present_command_result
+from .line_document_view import present_move_document, present_text_document
 
-_THEME_OPTIONS = (
-	"Mix (mix)", "Fork (fork)", "Pin (pin)", "Skewer (skewer)", "Attraction (attraction)",
-	"Deflection (deflection)", "Discovered attack (discoveredAttack)", "Double check (doubleCheck)",
-	"Interference (interference)", "Intermezzo (intermezzo)", "Sacrifice (sacrifice)",
-	"Trapped piece (trappedPiece)", "Hanging piece (hangingPiece)", "Quiet move (quietMove)",
-	"Mate in 1 (mateIn1)", "Mate in 2 (mateIn2)", "Mate in 3 (mateIn3)", "Mate in 4 (mateIn4)",
-	"Mate in 5 (mateIn5)", "Opening (opening)", "Middlegame (middlegame)", "Endgame (endgame)",
-	"Pawn endgame (pawnEndgame)", "Rook endgame (rookEndgame)", "Bishop endgame (bishopEndgame)",
-	"Knight endgame (knightEndgame)", "Queen endgame (queenEndgame)", "Defensive move (defensiveMove)",
-	"Winning advantage (advantage)", "Equality (equality)", "Crushing (crushing)",
+_TACTICAL_THEMES = frozenset({
+	"attraction", "clearance", "deflection", "discoveredAttack", "discoveredCheck", "doubleCheck",
+	"enPassant", "fork", "hangingPiece", "interference", "intermezzo", "pin", "sacrifice", "skewer",
+	"trappedPiece", "xRayAttack", "zugzwang", "advancedPawn", "promotion", "underPromotion", "castling",
+})
+_OBJECTIVES = frozenset({"advantage", "crushing", "defensiveMove", "equality"})
+_HISTORY_PERIODS = (7, 30, 90, 365)
+_THEME_CATEGORY_ORDER = {
+	"Training": 0,
+	"Tactical motifs": 1,
+	"Checkmates": 2,
+	"Endgames": 3,
+	"Game phases": 4,
+	"Strategic objectives": 5,
+	"Other themes": 6,
+}
+
+
+def _theme_category(slug: str) -> str:
+	if slug == "mix":
+		return "Training"
+	if slug.endswith("Endgame") or slug == "endgame":
+		return "Endgames"
+	if slug.startswith("mate") or slug.endswith("Mate"):
+		return "Checkmates"
+	if slug in {"opening", "middlegame"}:
+		return "Game phases"
+	if slug in _OBJECTIVES:
+		return "Strategic objectives"
+	if slug in _TACTICAL_THEMES:
+		return "Tactical motifs"
+	return "Other themes"
+
+
+_THEME_OPTIONS = tuple(
+	f"{_theme_category(theme['slug'])} — {theme['label']} ({theme['slug']})"
+	for theme in sorted(
+		THEMES,
+		key=lambda item: (
+			_THEME_CATEGORY_ORDER[_theme_category(item["slug"])],
+			item["label"].casefold(),
+		),
+	)
 )
 _DIFFICULTIES = ("Easiest", "Easier", "Normal", "Harder", "Hardest")
+
+
+def _theme_options(recent: tuple[str, ...] = ()) -> tuple[str, ...]:
+	labels = {item["slug"]: item["label"] for item in THEMES}
+	recent_options = tuple(
+		f"Recent — {labels.get(slug, slug)} ({slug})"
+		for slug in recent
+	)
+	return (*recent_options, *(option for option in _THEME_OPTIONS if _option_theme_slug(option) not in recent))
+
+
+def _option_theme_slug(option: str) -> str:
+	return option.rsplit("(", 1)[1][:-1] if "(" in option and option.endswith(")") else option
 
 
 class PuzzlesDialog(wx.Dialog):
@@ -36,26 +125,64 @@ class PuzzlesDialog(wx.Dialog):
 		announce: Callable[[str], None],
 		*,
 		account_context: Callable[[], tuple[str | None, int]] | None = None,
+		preferences: PuzzleTrainingPreferencesStore | None = None,
+		verbosity: Callable[[], Verbosity] | None = None,
+		speech: SpeechCoordinator | None = None,
+		announce_feedback: Callable[[str, FeedbackKind, str], None] | None = None,
+		offline_history: OfflinePuzzleHistory | None = None,
 	):
 		super().__init__(parent, title="ChessBeacon — Puzzles", size=(650, 720))
 		self._api = api
 		self._announce = announce
 		self._account_context = account_context or (lambda: (None, 0))
+		self._preferences = preferences
+		self._verbosity = verbosity or (lambda: Verbosity.STANDARD)
+		self._speech = speech
+		self._speech_session_id = f"puzzle-{uuid4().hex}"
+		self._announce_feedback = announce_feedback
+		self._offline_history = offline_history
+		stored_preferences = preferences.current() if preferences is not None else None
+		stored_database_path = preferences.offline_database_path if preferences is not None else None
+		self._offline_database = OfflinePuzzleDatabase(stored_database_path) if stored_database_path else None
+		self._offline_filters = ("mix", 0, 4000)
+		self._offline_mistake_ids: tuple[str, ...] = ()
+		self._offline_mistake_index = -1
+		self._pending_offline_mistake_index: int | None = None
+		self._offline_attempt_id = uuid4().hex
+		self._offline_attempt_recorded = False
+		self._offline_cancel: threading.Event | None = None
 		self._session_account_context: tuple[str | None, int] | None = None
 		self._session: PuzzleSession | None = None
 		self._selection: int | None = None
+		self._white_at_bottom = True
+		self._command_origin_square: str | None = None
+		self._command_focus_target: str | None = None
 		self._generation = 0
+		self._racer_generation = 0
+		self._prefetch = PuzzlePrefetchQueue(capacity=3)
+		self._prefetch_worker_count = 0
+		self._prefetch_worker_lock = threading.Lock()
 		self._submission_sent = False
 		self._hint_step = 0
+		self._source = PuzzleSource.TRAINING
+		self._replay_ids: tuple[str, ...] = ()
+		self._replay_index = 0
+		self._replay_solved = 0
+		self._replay_assisted = 0
+		self._replay_current_recorded = False
 		self._closed = False
 		self._loading = False
+		self._storm_loading = False
+		self._storm_cooldown_until = 0.0
+		self._review_request: PuzzleReviewRequest | None = None
 		panel = wx.Panel(self)
+		self._root_panel = panel
 		layout = wx.BoxSizer(wx.VERTICAL)
 		self._status = wx.StaticText(panel, label="Choose a puzzle source. Daily puzzles are public.")
 		layout.Add(self._status, 0, wx.ALL | wx.EXPAND, 8)
 		actions = wx.BoxSizer(wx.HORIZONTAL)
 		self._daily_button: wx.Button | None = None
-		for label, action in (("Daily puzzle", self._daily), ("Next training puzzle", self._next)):
+		for label, action in (("Daily puzzle", self._daily), ("Continue training", self._next)):
 			button = wx.Button(panel, label=label)
 			button.Bind(wx.EVT_BUTTON, lambda _event, callback=action: callback())
 			actions.Add(button, 0, wx.RIGHT, 8)
@@ -72,16 +199,71 @@ class PuzzlesDialog(wx.Dialog):
 		layout.Add(actions, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 8)
 		training = wx.BoxSizer(wx.HORIZONTAL)
 		training.Add(wx.StaticText(panel, label="Theme"), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
-		self._theme = wx.ComboBox(panel, choices=_THEME_OPTIONS, style=wx.CB_DROPDOWN | wx.TE_PROCESS_ENTER)
-		self._theme.SetValue(_THEME_OPTIONS[0])
+		theme_options = _theme_options(stored_preferences.recent_themes if stored_preferences else ())
+		self._theme = wx.ComboBox(panel, choices=theme_options, style=wx.CB_DROPDOWN | wx.TE_PROCESS_ENTER)
+		stored_theme = stored_preferences.theme if stored_preferences else "mix"
+		self._theme.SetValue(next((option for option in theme_options if _option_theme_slug(option) == stored_theme), "Training — Mix (mix)"))
 		self._theme.SetName("Lichess puzzle theme or angle")
 		training.Add(self._theme, 1, wx.RIGHT, 10)
+		theme_info = wx.Button(panel, label="Theme info")
+		theme_info.Bind(wx.EVT_BUTTON, lambda _event: self._read_theme_info())
+		training.Add(theme_info, 0, wx.RIGHT, 10)
 		training.Add(wx.StaticText(panel, label="Difficulty"), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
 		self._difficulty = wx.Choice(panel, choices=_DIFFICULTIES)
-		self._difficulty.SetSelection(2)
+		self._difficulty.SetSelection(
+			_DIFFICULTIES.index(stored_preferences.difficulty.title()) if stored_preferences else 2
+		)
 		self._difficulty.SetName("Lichess relative puzzle difficulty")
 		training.Add(self._difficulty, 0)
 		layout.Add(training, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 8)
+		secondary = wx.BoxSizer(wx.HORIZONTAL)
+		replay = wx.Button(panel, label="Replay mistakes")
+		replay.Bind(wx.EVT_BUTTON, lambda _event: self._start_replay())
+		secondary.Add(replay, 0, wx.RIGHT, 8)
+		insights = wx.Button(panel, label="History and performance")
+		insights.Bind(wx.EVT_BUTTON, lambda _event: self._load_insights())
+		secondary.Add(insights, 0)
+		storm = wx.Button(panel, label="Puzzle Storm stats")
+		self._storm_button = storm
+		storm.SetName("Read public Lichess Puzzle Storm statistics")
+		storm.Bind(wx.EVT_BUTTON, lambda _event: self._load_storm_stats())
+		secondary.Add(storm, 0, wx.LEFT, 8)
+		layout.Add(secondary, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
+		period_row = wx.BoxSizer(wx.HORIZONTAL)
+		period_row.Add(wx.StaticText(panel, label="History and replay period"), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 8)
+		self._period_choice = wx.Choice(panel, choices=[f"Last {days} days" for days in _HISTORY_PERIODS])
+		self._period_choice.SetSelection(_HISTORY_PERIODS.index(30))
+		self._period_choice.SetName("Lichess puzzle history and mistake replay date range")
+		period_row.Add(self._period_choice, 0)
+		layout.Add(period_row, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
+		offline_actions = wx.BoxSizer(wx.HORIZONTAL)
+		self._offline_controls: list[wx.Window] = []
+		import_button = wx.Button(panel, label="Import offline CSV")
+		import_button.SetName("Import a decompressed Lichess puzzle database CSV")
+		import_button.Bind(wx.EVT_BUTTON, lambda _event: self._import_offline_database())
+		offline_actions.Add(import_button, 0, wx.RIGHT, 8)
+		self._offline_controls.append(import_button)
+		offline_button = wx.Button(panel, label="Offline practice")
+		offline_button.SetName("Solve a puzzle from the imported local database")
+		offline_button.Bind(wx.EVT_BUTTON, lambda _event: self._start_offline_practice())
+		offline_actions.Add(offline_button, 0, wx.RIGHT, 8)
+		self._offline_controls.append(offline_button)
+		offline_stats = wx.Button(panel, label="Local performance and mistakes")
+		offline_stats.SetName("Read local offline puzzle statistics or retry mistakes")
+		offline_stats.Bind(wx.EVT_BUTTON, lambda _event: self._show_offline_history())
+		offline_actions.Add(offline_stats)
+		self._offline_controls.append(offline_stats)
+		layout.Add(offline_actions, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
+		self._racer_button = wx.Button(panel, label="Create Puzzle Racer")
+		self._racer_button.SetName("Create a Lichess puzzle race, then open Lichess to join and start it")
+		self._racer_button.Bind(wx.EVT_BUTTON, lambda _event: self._request_puzzle_racer())
+		self._offline_controls.append(self._racer_button)
+		layout.Add(self._racer_button, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
+		racer_site = wx.Button(panel, label="Open Puzzle Racer website")
+		racer_site.SetName("Open the official Lichess Puzzle Racer website")
+		racer_site.Bind(wx.EVT_BUTTON, lambda _event: self._open_puzzle_racer_website())
+		self._offline_controls.append(racer_site)
+		layout.Add(racer_site, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
 		self._board_panel = wx.Panel(panel)
 		self._board = BoardGrid(
 			self._board_panel,
@@ -107,14 +289,63 @@ class PuzzlesDialog(wx.Dialog):
 		layout.Add(move_row, 0, wx.ALL | wx.EXPAND, 8)
 		self._move.Hide()
 		move_button.Hide()
-		controls = wx.BoxSizer(wx.HORIZONTAL)
-		self._solve_actions: list[wx.Window] = []
-		for label, action in (("Hint", self._hint), ("Show solution", self._reveal), ("Next", self._next)):
+		self._command_input = wx.TextCtrl(panel, style=wx.TE_PROCESS_ENTER)
+		self._command_field = CommandField(
+			self._command_input,
+			self._dispatch_puzzle_command,
+			self._focus_command_board_square,
+			self._present_puzzle_command,
+			generic_error_message=(
+				"Use b [square], p [piece], s [rank or file], status, context, last, readmoves, "
+				"a SAN/UCI move, or a deterministic inspection command. Type help for details."
+			),
+		)
+		self._command_input.SetName("Command input")
+		self._command_input.SetHint(
+			"Enter a View mode board command, such as b e4, p N, s 1, value e4, or a SAN/UCI move. "
+			"Engine commands are unavailable in puzzle training."
+		)
+		layout.Add(self._command_input, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 8)
+		self._command_input.Hide()
+		context_controls = wx.BoxSizer(wx.HORIZONTAL)
+		self._context_buttons: dict[str, wx.Button] = {}
+		for key, label, name, callback in (
+			("open_puzzle", "Open puzzle on Lichess", "Open this puzzle on the Lichess website", self._open_puzzle_page),
+			("copy_puzzle", "Copy puzzle URL", "Copy the Lichess training URL for this puzzle", self._copy_puzzle_url),
+			("copy_fen", "Copy FEN", "Copy the currently displayed puzzle position as FEN", self._copy_fen),
+			("open_game", "Open original game", "Open the source game on Lichess", self._open_original_game),
+		):
 			button = wx.Button(panel, label=label)
-			button.Bind(wx.EVT_BUTTON, lambda _event, callback=action: callback())
-			controls.Add(button, 0, wx.RIGHT, 8)
-			self._solve_actions.append(button)
+			button.SetName(name)
+			button.Bind(wx.EVT_BUTTON, lambda _event, callback=callback: callback())
+			context_controls.Add(button, 0, wx.RIGHT, 8)
+			self._context_buttons[key] = button
 			button.Hide()
+		layout.Add(context_controls, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
+		controls = wx.BoxSizer(wx.HORIZONTAL)
+		self._action_buttons: dict[PuzzleAction, wx.Button] = {}
+		for label, action, callback in (
+			("Hint", PuzzleAction.HINT, self._hint),
+			("Show solution", PuzzleAction.REVEAL, self._reveal),
+			("Retry", PuzzleAction.RETRY, self._retry_current),
+			("Next", PuzzleAction.NEXT, self._next),
+		):
+			button = wx.Button(panel, label=label)
+			button.SetName({
+				PuzzleAction.HINT: "Request a progressive puzzle hint",
+				PuzzleAction.REVEAL: "Reveal the remaining puzzle solution",
+				PuzzleAction.RETRY: "Restart this puzzle as local practice",
+				PuzzleAction.NEXT: "Load the next puzzle",
+			}[action])
+			button.Bind(wx.EVT_BUTTON, lambda _event, callback=callback: callback())
+			controls.Add(button, 0, wx.RIGHT, 8)
+			self._action_buttons[action] = button
+			button.Hide()
+		self._review_button = wx.Button(panel, label="Review and analyze")
+		self._review_button.SetName("Analyze this completed or assisted puzzle")
+		self._review_button.Bind(wx.EVT_BUTTON, lambda _event: self._request_review())
+		self._review_button.Hide()
+		controls.Add(self._review_button, 0, wx.RIGHT, 8)
 		authorize = wx.Button(panel, label="Authorize puzzle permissions")
 		authorize.SetName("Authorize the optional Lichess puzzle permissions")
 		authorize.Bind(wx.EVT_BUTTON, lambda _event: self._authorize())
@@ -126,23 +357,693 @@ class PuzzlesDialog(wx.Dialog):
 		controls.Add(back)
 		layout.Add(controls, 0, wx.ALL | wx.ALIGN_RIGHT, 8)
 		panel.SetSizer(layout)
+		dialog_layout = wx.BoxSizer(wx.VERTICAL)
+		dialog_layout.Add(panel, 1, wx.EXPAND)
+		self.SetSizer(dialog_layout)
 		self.Bind(wx.EVT_CHAR_HOOK, self._on_key)
 		self.Bind(wx.EVT_CLOSE, self._on_close)
 		self.CentreOnParent()
 
-	def start(self) -> None:
-		self.ShowModal()
-		self.Destroy()
+	def start(self) -> PuzzleReviewRequest | None:
+		self._review_request = None
+		previous_session = self._speech.foreground_session if self._speech is not None else None
+		if self._speech is not None:
+			self._speech.set_foreground_session(self._speech_session_id)
+		try:
+			if self._daily_button is not None:
+				wx.CallAfter(self._daily_button.SetFocus)
+			self.ShowModal()
+		finally:
+			if self._speech is not None and self._speech.foreground_session == self._speech_session_id:
+				self._speech.set_foreground_session(previous_session)
+		return self._review_request
 
 	def _daily(self) -> None:
 		self._load(self._api.daily, PuzzleSource.DAILY)
 
 	def _next(self) -> None:
+		if self._session is not None and not self._action_available(PuzzleAction.NEXT):
+			return
+		if self._source is PuzzleSource.OFFLINE and self._board_panel.IsShown():
+			self._next_offline()
+			return
+		if self._rate_limit_waiting():
+			return
+		if self._wait_for_prefetch_worker():
+			return
+		if self._loading or self._storm_loading:
+			self._say("A puzzle is already loading.")
+			return
+		if self._board_panel.IsShown() and not self._confirm_abandon_current():
+			return
+		if self._source is PuzzleSource.REPLAY and self._board_panel.IsShown():
+			self._next_replay()
+			return
+		theme = self._selected_theme()
+		difficulty = _DIFFICULTIES[self._difficulty.GetSelection()].casefold()
+		if not self._remember_training_filter(theme, difficulty):
+			self._say("Enter a valid Lichess theme slug and difficulty.")
+			return
+		context = self._account_context()
+		key = self._training_queue_key(context, theme, difficulty)
+		if key is not None:
+			puzzle = self._prefetch.take(key)
+			if puzzle is not None:
+				self._generation += 1
+				self._loading = False
+				self._loaded(self._generation, context, PuzzleSource.TRAINING, puzzle, None, key)
+				return
+		self._load(
+			lambda: self._api.next(angle=theme, difficulty=difficulty),
+			PuzzleSource.TRAINING,
+			prefetch_key=key,
+			confirm_abandon=False,
+		)
+
+	def _import_offline_database(self) -> None:
+		if self._loading or self._storm_loading:
+			self._say("Wait for the current puzzle operation to finish before importing a database.")
+			return
+		if self._board_panel.IsShown() and not self._return_to_picker(confirm_abandon=True):
+			return
+		picker = wx.FileDialog(
+			self,
+			message="Choose the uncompressed Lichess puzzle database CSV",
+			wildcard="CSV files (*.csv)|*.csv",
+			style=wx.FD_OPEN | wx.FD_FILE_MUST_EXIST,
+		)
+		try:
+			if picker.ShowModal() != wx.ID_OK:
+				return
+			path = picker.GetPath()
+		finally:
+			picker.Destroy()
+		self._loading = True
+		self._generation += 1
+		generation = self._generation
+		cancel_event = threading.Event()
+		self._offline_cancel = cancel_event
+		self._status.SetLabel("Scanning the selected puzzle database…")
+		self._say("Scanning the selected puzzle database in the background.")
+
+		def worker() -> None:
+			try:
+				info = OfflinePuzzleDatabase.inspect(path, cancel_event=cancel_event)
+				error = None
+			except (OSError, UnicodeError, ValueError, RuntimeError) as caught:
+				info, error = None, caught
+			wx.CallAfter(self._offline_database_imported, generation, info, error)
+
+		threading.Thread(target=worker, name="ChessBeaconPuzzleDatabaseImport", daemon=True).start()
+
+	def _offline_database_imported(self, generation: int, info, error: Exception | None) -> None:
+		if self._closed or generation != self._generation:
+			return
+		self._loading = False
+		if error is not None or info is None:
+			self._status.SetLabel("Offline puzzle database was not imported.")
+			self._say(str(error) if isinstance(error, PuzzleDatabaseError) else "Could not import that puzzle database.")
+			return
+		self._offline_database = OfflinePuzzleDatabase(info.path)
+		if self._preferences is not None:
+			try:
+				self._preferences.set_offline_database_path(str(info.path))
+			except ValueError:
+				self._say("The database is available for this session but its path could not be saved.")
+		self._status.SetLabel(f"Offline puzzle CSV ready. {info.rows} rows with required fields found.")
+		self._say(f"Offline puzzle CSV ready. {info.rows} rows with required fields found.")
+
+	def _start_offline_practice(self) -> None:
+		if self._offline_database is None:
+			self._say("Import an uncompressed Lichess puzzle CSV before starting offline practice.")
+			return
+		if self._loading or self._storm_loading:
+			self._say("A puzzle operation is already loading.")
+			return
+		rating_dialog = wx.TextEntryDialog(
+			self,
+			"Enter a minimum and maximum puzzle rating separated by a hyphen. Use 0-4000 for all ratings.",
+			"Offline puzzle rating range",
+			"0-4000",
+		)
+		rating_dialog.GetTextCtrl().SetName("Minimum and maximum local puzzle rating")
+		try:
+			if rating_dialog.ShowModal() != wx.ID_OK:
+				return
+			value = rating_dialog.GetValue().strip()
+		finally:
+			rating_dialog.Destroy()
+		try:
+			minimum, maximum = (int(part.strip()) for part in value.split("-", 1))
+			if not 0 <= minimum <= maximum <= 4000:
+				raise ValueError
+		except ValueError:
+			self._say("Enter a rating range such as 1000-1800, within 0 to 4000.")
+			return
+		theme = self._selected_theme()
+		self._offline_filters = (theme, minimum, maximum)
+		if self._board_panel.IsShown() and not self._confirm_abandon_current():
+			return
+		database = self._offline_database
+		cancel_event = threading.Event()
+		self._offline_cancel = cancel_event
+		self._load(
+			lambda: database.random_puzzle(
+				theme=theme, minimum_rating=minimum, maximum_rating=maximum, cancel_event=cancel_event
+			),
+			PuzzleSource.OFFLINE,
+			confirm_abandon=False,
+		)
+
+	def _next_offline(self) -> None:
+		if self._loading:
+			self._say("An offline puzzle is already loading.")
+			return
+		if not self._confirm_abandon_current():
+			return
+		if self._offline_mistake_ids:
+			next_index = self._offline_mistake_index + 1
+			if next_index >= len(self._offline_mistake_ids):
+				self._offline_mistake_ids = ()
+				self._offline_mistake_index = -1
+				self._pending_offline_mistake_index = None
+				self._say("Offline mistake replay complete.")
+				self._return_to_picker()
+				return
+			self._pending_offline_mistake_index = next_index
+			puzzle_id = self._offline_mistake_ids[next_index]
+			database = self._offline_database
+			if database is not None:
+				cancel_event = threading.Event()
+				self._offline_cancel = cancel_event
+				self._load(
+					lambda: database.by_id(puzzle_id, cancel_event=cancel_event),
+					PuzzleSource.OFFLINE,
+					confirm_abandon=False,
+				)
+			return
+		if self._offline_database is None:
+			self._say("The imported offline puzzle database is unavailable. Import it again.")
+			return
+		theme, minimum, maximum = self._offline_filters
+		database = self._offline_database
+		cancel_event = threading.Event()
+		self._offline_cancel = cancel_event
+		self._load(
+			lambda: database.random_puzzle(
+				theme=theme, minimum_rating=minimum, maximum_rating=maximum, cancel_event=cancel_event
+			),
+			PuzzleSource.OFFLINE,
+			confirm_abandon=False,
+		)
+
+	def _show_offline_history(self) -> None:
+		if self._offline_history is None or self._loading:
+			self._say("Local offline puzzle history is unavailable.")
+			return
+		self._loading = True
+		self._generation += 1
+		generation = self._generation
+		self._say("Reading local puzzle history.")
+
+		def worker() -> None:
+			try:
+				stats = self._offline_history.summary()
+				mistakes = self._offline_history.mistake_ids()
+				error = None
+			except (OSError, ValueError, RuntimeError) as caught:
+				stats, mistakes, error = None, (), caught
+			wx.CallAfter(self._offline_history_loaded, generation, stats, mistakes, error)
+
+		threading.Thread(target=worker, name="ChessBeaconOfflinePuzzleHistory", daemon=True).start()
+
+	def _offline_history_loaded(self, generation: int, stats, mistakes, error: Exception | None) -> None:
+		if self._closed or generation != self._generation:
+			return
+		self._loading = False
+		if error is not None or stats is None:
+			self._say("Could not read local offline puzzle history.")
+			return
+		text = (
+			f"Local offline practice. {stats.attempts} attempts. {stats.solved} solved. "
+			f"{stats.assisted} assisted. {stats.failed} included an incorrect move or an incomplete attempt."
+		)
+		if stats.by_theme:
+			text += " Theme counts: " + "; ".join(
+				f"{theme}: {attempts} attempts, {solved} solved" for theme, attempts, solved in stats.by_theme[:8]
+			) + "."
+		if not mistakes:
+			wx.MessageBox(text + " No local mistakes need replay.", "Offline puzzle history", wx.OK | wx.ICON_INFORMATION, self)
+			return
+		choice = wx.MessageDialog(
+			self,
+			text + f" {len(mistakes)} puzzles need retry.",
+			"Offline puzzle history",
+			wx.YES_NO | wx.NO_DEFAULT | wx.ICON_INFORMATION,
+		)
+		choice.SetYesNoLabels("Retry mistakes", "Close")
+		try:
+			retry = choice.ShowModal() == wx.ID_YES
+		finally:
+			choice.Destroy()
+		if retry and self._offline_database is None:
+			self._say("Import the offline puzzle CSV before retrying local mistakes.")
+		elif retry and self._offline_database is not None:
+			self._offline_mistake_ids = mistakes
+			self._offline_mistake_index = -1
+			self._pending_offline_mistake_index = 0
+			puzzle_id = mistakes[0]
+			database = self._offline_database
+			cancel_event = threading.Event()
+			self._offline_cancel = cancel_event
+			self._load(
+				lambda: database.by_id(puzzle_id, cancel_event=cancel_event),
+				PuzzleSource.OFFLINE,
+				confirm_abandon=False,
+			)
+
+	def _start_replay(self) -> None:
+		if self._rate_limit_waiting():
+			return
+		if self._wait_for_prefetch_worker():
+			return
+		if self._loading or self._storm_loading:
+			self._say("A puzzle is already loading.")
+			return
+		days = self._selected_period_days()
+		theme = self._selected_theme()
+		difficulty = _DIFFICULTIES[self._difficulty.GetSelection()].casefold()
+		try:
+			validate_puzzle_training_filter(theme, difficulty)
+		except ValueError:
+			self._say("Enter a valid Lichess theme slug and difficulty.")
+			return
+		if self._board_panel.IsShown() and not self._return_to_picker(confirm_abandon=True):
+			return
+		self._replay_ids = ()
+		self._replay_index = 0
+		self._replay_current_recorded = False
+		self._source = PuzzleSource.TRAINING
+		if not self._remember_training_filter(theme, difficulty):
+			self._say("Enter a valid Lichess theme slug and difficulty.")
+			return
+		self._status.SetLabel("Loading replay mistakes…")
+		self._loading = True
+		self._generation += 1
+		generation = self._generation
+		account_context = self._account_context()
+
+		def worker() -> None:
+			try:
+				ids = self._api.replay_ids(days=days, theme=theme)
+				error = None
+			except (OSError, TimeoutError, PermissionError, ValueError, RuntimeError) as caught:
+				if getattr(caught, "status_code", None) == 404:
+					ids, error = (), None
+				else:
+					ids, error = (), caught
+			wx.CallAfter(self._replay_loaded, generation, account_context, theme, ids, error)
+
+		threading.Thread(target=worker, name="ChessBeaconPuzzleReplay", daemon=True).start()
+
+	def _replay_loaded(self, generation, account_context, theme, ids, error) -> None:
+		if self._closed or generation != self._generation:
+			return
+		self._loading = False
+		if account_context != self._account_context():
+			self._return_to_picker()
+			self._say("Lichess account changed. Load replay again.")
+			return
+		if error is not None:
+			self._status.SetLabel("Unable to load replay mistakes.")
+			self._say("Unable to load replay mistakes. Check Lichess puzzle permissions or try again.")
+			return
+		if not ids:
+			self._source = PuzzleSource.TRAINING
+			self._status.SetLabel("No replay mistakes are available for this period and theme.")
+			self._say("No replay mistakes are available for this period and theme.")
+			return
+		self._replay_ids = ids
+		self._replay_index = 0
+		self._replay_solved = 0
+		self._replay_assisted = 0
+		self._replay_current_recorded = False
+		self._source = PuzzleSource.REPLAY
+		self._say(f"Replay mistakes. Puzzle 1 of {len(ids)}.")
+		self._load(lambda: self._api.by_id(ids[0]), PuzzleSource.REPLAY)
+
+	def _next_replay(self) -> None:
+		if self._loading:
+			self._say("A replay puzzle is already loading.")
+			return
+		self._record_replay_attempt()
+		if self._replay_index + 1 >= len(self._replay_ids):
+			self._say(f"Replay complete. {self._replay_solved} solved independently. {self._replay_assisted} needed assistance or retry.")
+			self._replay_ids = ()
+			self._source = PuzzleSource.TRAINING
+			self._return_to_picker()
+			return
+		self._replay_index += 1
+		index = self._replay_index
+		self._say(f"Replay mistakes. Puzzle {index + 1} of {len(self._replay_ids)}.")
+		puzzle_id = self._replay_ids[index]
+		self._load(lambda: self._api.by_id(puzzle_id), PuzzleSource.REPLAY, confirm_abandon=False)
+
+	def _record_replay_attempt(self) -> None:
+		if (
+			self._source is not PuzzleSource.REPLAY
+			or self._session is None
+			or self._replay_current_recorded
+		):
+			return
+		attempt = self._session.attempt
+		if attempt.completed and not attempt.assisted and not attempt.failed:
+			self._replay_solved += 1
+		else:
+			self._replay_assisted += 1
+		self._replay_current_recorded = True
+
+	def _load_insights(
+		self,
+		*,
+		before: int | None = None,
+		since: int | None = None,
+		period_days: int | None = None,
+		selected_theme: str | None = None,
+	) -> None:
+		if self._rate_limit_waiting():
+			return
+		if self._wait_for_prefetch_worker():
+			return
+		if self._loading or self._storm_loading:
+			self._say("A puzzle operation is already loading.")
+			return
+		period_days = period_days or self._selected_period_days()
+		selected_theme = selected_theme or self._selected_theme()
+		if since is None:
+			since = int((epoch_time() - period_days * 86_400) * 1000)
+		self._loading = True
+		self._status.SetLabel("Loading Lichess puzzle history and performance…")
+		self._generation += 1
+		generation = self._generation
+		account_context = self._account_context()
+
+		def worker() -> None:
+			try:
+				dashboard = self._api.dashboard(period_days)
+				activity = self._api.activity(maximum=30, before=before, since=since)
+				page_label = "Recent activity" if before is None else "Older activity page"
+				text = format_puzzle_insights(
+					dashboard,
+					activity,
+					activity_page_label=page_label,
+					selected_theme=selected_theme,
+				)
+				error = None
+			except (OSError, TimeoutError, PermissionError, ValueError, RuntimeError) as caught:
+				text, activity, error = "", (), caught
+			wx.CallAfter(
+				self._insights_loaded,
+				generation,
+				account_context,
+				text,
+				activity,
+				error,
+				before,
+				since,
+				period_days,
+				selected_theme,
+			)
+
+		threading.Thread(target=worker, name="ChessBeaconPuzzleInsights", daemon=True).start()
+
+	def _load_storm_stats(self) -> None:
+		if self._rate_limit_waiting():
+			return
+		if self._wait_for_prefetch_worker():
+			return
+		if self._loading or self._storm_loading or self._board_panel.IsShown():
+			self._say("Puzzle Storm statistics are available from puzzle selection when no request is running.")
+			return
+		default_username = self._account_context()[0] or ""
+		prompt = wx.TextEntryDialog(
+			self,
+			"Enter a Lichess username. Public Puzzle Storm statistics do not require sign-in.",
+			"Puzzle Storm statistics",
+			default_username,
+		)
+		prompt.GetTextCtrl().SetName("Lichess username")
+		try:
+			if prompt.ShowModal() != wx.ID_OK:
+				return
+			username = prompt.GetValue().strip()
+		finally:
+			prompt.Destroy()
+		if not username:
+			self._say("Enter a Lichess username to read Puzzle Storm statistics.")
+			return
+		generation = self._generation
+		self._storm_loading = True
+		self._storm_button.Disable()
+		self._say(f"Loading Puzzle Storm statistics for {username}.")
+		api = self._api
+
+		def worker() -> None:
+			try:
+				dashboard = api.storm_dashboard(username, days=30)
+				error = None
+			except Exception as caught:  # noqa: BLE001 - async completion must release the request gate.
+				dashboard, error = None, caught
+			wx.CallAfter(self._storm_stats_loaded, generation, username, dashboard, error)
+
+		threading.Thread(target=worker, name="ChessBeaconPuzzleStorm", daemon=True).start()
+
+	def _storm_stats_loaded(self, generation: int, username: str, dashboard: dict | None, error: Exception | None) -> None:
+		if self._closed:
+			return
+		self._storm_loading = False
+		self._storm_button.Enable()
+		if generation != self._generation:
+			return
+		if error is not None or dashboard is None:
+			if getattr(error, "status_code", None) == 429:
+				cooldown = rate_limit_cooldown(getattr(error, "retry_after", None))
+				self._storm_cooldown_until = max(self._storm_cooldown_until, monotonic() + cooldown)
+				self._say(f"Lichess rate limited Puzzle Storm statistics. Wait {int(cooldown + 0.999)} seconds.")
+			else:
+				self._say(f"Unable to load Puzzle Storm statistics for {username}.")
+			return
+		self._say(format_puzzle_storm_dashboard(username, dashboard))
+
+	def _request_puzzle_racer(self) -> None:
+		callback = getattr(self, "_racer_callback", None)
+		if callback is None:
+			self._say("Puzzle race creation is unavailable. Open the official Puzzle Racer website instead.")
+			return
+		callback()
+
+	def create_puzzle_racer(self, api: PuzzleApi) -> None:
+		"""Create the race on a worker, then open its documented URL."""
+		if self._closed or getattr(self, "_racer_loading", False):
+			return
+		self._racer_loading = True
+		self._racer_button.Disable()
+		self._status.SetLabel("Creating a Lichess Puzzle Racer…")
+		self._racer_generation += 1
+		racer_generation = self._racer_generation
+		account_context = self._account_context()
+
+		def worker() -> None:
+			url = None
+			error = None
+			opened = False
+			try:
+				url = api.racer_create()["url"]
+			except (LichessAPIError, OSError, TimeoutError, PermissionError, ValueError) as caught:
+				error = caught
+			else:
+				try:
+					opened = webbrowser.open(url)
+				except (OSError, webbrowser.Error):
+					opened = False
+			wx.CallAfter(self._puzzle_racer_created, racer_generation, account_context, url, opened, error)
+
+		threading.Thread(target=worker, name="ChessBeaconPuzzleRacer", daemon=True).start()
+
+	def _puzzle_racer_created(
+		self,
+		racer_generation: int,
+		account_context,
+		url: str | None,
+		opened: bool,
+		error: Exception | None,
+	) -> None:
+		if self._closed:
+			return
+		self._racer_loading = False
+		self._racer_button.Enable()
+		if racer_generation != self._racer_generation or account_context != self._account_context():
+			return
+		if error is not None or url is None:
+			self._status.SetLabel("Unable to create a Lichess Puzzle Racer.")
+			if getattr(error, "status_code", None) == 429:
+				cooldown = rate_limit_cooldown(getattr(error, "retry_after", None))
+				self._say(f"Lichess rate limited Puzzle Racer. Wait {int(cooldown + 0.999)} seconds, then retry.")
+			else:
+				self._say("Unable to create a Lichess Puzzle Racer. Check racer permission or open the Racer website.")
+			return
+		if opened:
+			self._status.SetLabel("Puzzle race created. Join the race page and start it when ready.")
+			self._say("Puzzle race created. Lichess is open; join the race and start it there when ready.")
+		else:
+			self._status.SetLabel("Puzzle race created. Open its Lichess race page to join and start it.")
+			self._say("Puzzle race created. Open this Lichess race page to join and start: " + url)
+
+	def _open_puzzle_racer_website(self) -> None:
+		try:
+			opened = webbrowser.open("https://lichess.org/racer")
+		except OSError:
+			opened = False
+		if opened:
+			self._say("Puzzle Racer opened on the Lichess website. Join a race and start it there.")
+		else:
+			self._say("Could not open the Lichess Puzzle Racer website. Visit lichess.org/racer in your browser.")
+
+	def _insights_loaded(
+		self,
+		generation,
+		account_context,
+		report,
+		activity,
+		error,
+		before=None,
+		since=None,
+		period_days=None,
+		selected_theme=None,
+	) -> None:
+		if self._closed or generation != self._generation:
+			return
+		self._loading = False
+		if account_context != self._account_context():
+			self._say("Lichess account changed. Reload puzzle history.")
+			return
+		if error is not None:
+			self._status.SetLabel("Unable to load puzzle history and performance.")
+			self._say("Unable to load puzzle history and performance. Check puzzle permissions or try again.")
+			return
+		self._status.SetLabel("Lichess puzzle history and performance loaded.")
+		ids = []
+		labels = []
+		timestamps = []
+		for row in activity:
+			puzzle = row.get("puzzle") if isinstance(row, dict) else None
+			puzzle_id = puzzle.get("id") if isinstance(puzzle, dict) else None
+			if not isinstance(puzzle_id, str):
+				continue
+			ids.append(puzzle_id)
+			result = "solved" if row.get("win") is True else "not solved"
+			date = row.get("date")
+			if isinstance(date, int) and not isinstance(date, bool) and date >= 1_356_998_400_070:
+				try:
+					date_label = datetime.fromtimestamp(date / 1000).strftime("%Y-%m-%d %H:%M")
+				except (OverflowError, OSError, ValueError):
+					date_label = f"Timestamp {date}"
+				else:
+					timestamps.append(date)
+				labels.append(f"{date_label} — {puzzle_id} — {result}")
+			else:
+				labels.append(f"{puzzle_id} — {result}")
+		message = wx.Dialog(self, title=f"Puzzle history and performance — last {period_days or 30} days", size=(560, 520))
+		panel = wx.Panel(message)
+		layout = wx.BoxSizer(wx.VERTICAL)
+		summary = wx.StaticText(panel, label=report)
+		summary.Wrap(520)
+		layout.Add(summary, 0, wx.ALL | wx.EXPAND, 10)
+		history_list = wx.ListBox(panel, choices=labels, style=wx.LB_SINGLE)
+		history_list.SetName("Recent Lichess puzzle attempts")
+		history_list.SetSelection(0 if labels else wx.NOT_FOUND)
+		layout.Add(history_list, 1, wx.LEFT | wx.RIGHT | wx.EXPAND, 10)
+		buttons = wx.BoxSizer(wx.HORIZONTAL)
+		open_button = wx.Button(panel, label="Open selected puzzle")
+		open_button.Enable(bool(labels))
+		open_button.Bind(wx.EVT_BUTTON, lambda _event: message.EndModal(wx.ID_OK))
+		buttons.Add(open_button, 0, wx.RIGHT, 8)
+		# Lichess treats `before` as an exclusive millisecond timestamp. Using
+		# the oldest visible timestamp avoids skipping the preceding millisecond.
+		older_cursor = min(timestamps) if len(activity) >= 30 and timestamps else None
+		if older_cursor is not None and older_cursor >= 1_356_998_400_070:
+			older_button = wx.Button(panel, label="Older entries")
+			older_button.SetName("Load older puzzle history entries")
+			older_button.Bind(wx.EVT_BUTTON, lambda _event: message.EndModal(older_button.GetId()))
+			buttons.Add(older_button, 0, wx.RIGHT, 8)
+			older_button_id = older_button.GetId()
+		else:
+			older_button_id = wx.ID_ANY
+		close_button = wx.Button(panel, wx.ID_CANCEL, label="Close")
+		buttons.Add(close_button)
+		layout.Add(buttons, 0, wx.ALL | wx.ALIGN_RIGHT, 10)
+		panel.SetSizer(layout)
+		outer = wx.BoxSizer(wx.VERTICAL)
+		outer.Add(panel, 1, wx.EXPAND)
+		message.SetSizer(outer)
+		try:
+			result = message.ShowModal()
+			index = history_list.GetSelection() if result == wx.ID_OK else wx.NOT_FOUND
+		finally:
+			message.Destroy()
+		if result == older_button_id and older_cursor is not None:
+			if not self._closed and generation == self._generation and account_context == self._account_context():
+				self._load_insights(
+					before=older_cursor,
+					since=since,
+					period_days=period_days,
+					selected_theme=selected_theme,
+				)
+			return
+		if index == wx.NOT_FOUND or not 0 <= index < len(ids):
+			return
+		# The account can change outside this modal while it is open. Recheck the
+		# captured identity before starting a public puzzle fetch from its history.
+		if self._closed or generation != self._generation:
+			return
+		if account_context != self._account_context():
+			self._say("Lichess account changed. Reload puzzle history.")
+			return
+		self._load(lambda: self._api.by_id(ids[index]), PuzzleSource.ID)
+
+	def _selected_theme(self) -> str:
 		theme = self._theme.GetValue().strip()
 		if "(" in theme and theme.endswith(")"):
 			theme = theme.rsplit("(", 1)[1][:-1].strip()
-		difficulty = _DIFFICULTIES[self._difficulty.GetSelection()].casefold()
-		self._load(lambda: self._api.next(angle=theme, difficulty=difficulty), PuzzleSource.TRAINING)
+		return theme
+
+	def _selected_period_days(self) -> int:
+		selection = self._period_choice.GetSelection()
+		if 0 <= selection < len(_HISTORY_PERIODS):
+			return _HISTORY_PERIODS[selection]
+		return 30
+
+	def _remember_training_filter(self, theme: str, difficulty: str) -> bool:
+		if self._preferences is None:
+			return True
+		try:
+			preferences = self._preferences.record_selection(theme, difficulty)
+		except ValueError:
+			return False
+		options = _theme_options(preferences.recent_themes)
+		self._theme.SetItems(options)
+		self._theme.SetValue(next(option for option in options if _option_theme_slug(option) == preferences.theme))
+		return True
+
+	def _read_theme_info(self) -> None:
+		slug = self._selected_theme()
+		theme = next((item for item in THEMES if item["slug"] == slug), None)
+		if theme is None:
+			self._say("No official description is available for that theme slug.")
+		elif theme["description"]:
+			self._say(f"{theme['label']}. {theme['description']}")
+		else:
+			self._say(theme["label"])
 
 	def _open_id(self) -> None:
 		puzzle_id = self._id.GetValue().strip()
@@ -151,15 +1052,32 @@ class PuzzlesDialog(wx.Dialog):
 			return
 		self._load(lambda: self._api.by_id(puzzle_id), PuzzleSource.ID)
 
-	def _load(self, load: Callable[[], Puzzle], source: PuzzleSource) -> None:
+	def _load(
+		self,
+		load: Callable[[], Puzzle],
+		source: PuzzleSource,
+		*,
+		prefetch_key: PuzzleQueueKey | None = None,
+		confirm_abandon: bool = True,
+	) -> None:
+		if source is not PuzzleSource.OFFLINE and self._rate_limit_waiting():
+			return
+		if source is not PuzzleSource.OFFLINE and self._wait_for_prefetch_worker():
+			return
 		if self._loading:
 			self._say("A puzzle is already loading.")
+			return
+		if self._storm_loading:
+			self._say("Wait for Puzzle Storm statistics to finish loading.")
+			return
+		if confirm_abandon and self._board_panel.IsShown() and not self._confirm_abandon_current():
 			return
 		self._generation += 1
 		generation = self._generation
 		self._loading = True
 		account_context = self._account_context()
 		self._status.SetLabel("Loading puzzle…")
+		self._layout_puzzle_panel()
 		self._announce("Loading puzzle.")
 
 		def worker() -> None:
@@ -168,9 +1086,24 @@ class PuzzlesDialog(wx.Dialog):
 				error = None
 			except (OSError, TimeoutError, PermissionError, ValueError, RuntimeError) as caught:
 				puzzle, error = None, caught
-			wx.CallAfter(self._loaded, generation, account_context, source, puzzle, error)
+			wx.CallAfter(self._loaded, generation, account_context, source, puzzle, error, prefetch_key)
 
 		threading.Thread(target=worker, name="ChessBeaconPuzzleLoad", daemon=True).start()
+
+	def _rate_limit_waiting(self) -> bool:
+		remaining = self._storm_cooldown_until - monotonic()
+		if remaining <= 0:
+			return False
+		self._say(f"Lichess rate limit cooldown. Wait {int(remaining + 0.999)} seconds before retrying.")
+		return True
+
+	def _wait_for_prefetch_worker(self) -> bool:
+		with self._prefetch_worker_lock:
+			active = self._prefetch_worker_count > 0
+		if not active:
+			return False
+		self._say("Wait for the personalized puzzle batch to finish loading.")
+		return True
 
 	def _loaded(
 		self,
@@ -179,11 +1112,14 @@ class PuzzlesDialog(wx.Dialog):
 		source: PuzzleSource,
 		puzzle: Puzzle | None,
 		error: Exception | None,
+		prefetch_key: PuzzleQueueKey | None = None,
 	) -> None:
 		if self._closed or generation != self._generation:
 			return
-		if account_context != self._account_context():
+		if source is not PuzzleSource.OFFLINE and account_context != self._account_context():
 			self._loading = False
+			self._prefetch.invalidate()
+			self._record_offline_attempt()
 			if self._session is not None:
 				self._session.close()
 			self._session = None
@@ -194,6 +1130,13 @@ class PuzzlesDialog(wx.Dialog):
 			return
 		if error is not None or puzzle is None:
 			self._loading = False
+			self._layout_puzzle_panel()
+			if source is PuzzleSource.OFFLINE:
+				self._pending_offline_mistake_index = None
+			if source is PuzzleSource.REPLAY and self._session is not None and self._replay_ids:
+				current_id = self._session.puzzle.id
+				if self._replay_index > 0 and current_id == self._replay_ids[self._replay_index - 1]:
+					self._replay_index -= 1
 			self._status.SetLabel("Puzzle could not be loaded. Choose another source or try again.")
 			if isinstance(error, PermissionError):
 				self._say(str(error))
@@ -202,29 +1145,85 @@ class PuzzlesDialog(wx.Dialog):
 			else:
 				self._say("Unable to load that puzzle. Try again.")
 			return
+		self._record_offline_attempt()
+		if source is PuzzleSource.OFFLINE and self._pending_offline_mistake_index is not None:
+			self._offline_mistake_index = self._pending_offline_mistake_index
+			self._pending_offline_mistake_index = None
 		if self._session is not None:
 			self._session.close()
-		self._session = PuzzleSession(puzzle, PuzzleTrainingMode.INDEPENDENT)
-		self._session_account_context = account_context
+		self._session = PuzzleSession(
+			puzzle,
+			PuzzleTrainingMode.PRACTICE if puzzle.mode is PuzzleSource.OFFLINE else PuzzleTrainingMode.INDEPENDENT,
+		)
+		self._offline_attempt_id = uuid4().hex
+		self._offline_attempt_recorded = False
+		self._review_request = None
+		self._source = source
+		if source is PuzzleSource.REPLAY:
+			self._replay_current_recorded = False
+		self._session_account_context = None if source is PuzzleSource.OFFLINE else account_context
 		self._loading = False
 		self._submission_sent = False
 		self._hint_step = 0
 		self._selection = None
 		self._board_panel.Show()
+		self._review_button.Hide()
+		self._storm_button.Hide()
+		for control in self._offline_controls:
+			control.Hide()
 		self._back_button.SetLabel("Puzzle selection")
 		self._back_button.SetName("Return to puzzle selection")
 		self._move.Show()
 		self._move_button.Show()
-		for action in self._solve_actions:
-			action.Show()
-		self.Layout()
+		self._command_input.Show()
+		self._layout_puzzle_panel()
 		self._render_board()
 		color = "White" if self._session.solving_color else "Black"
-		self._status.SetLabel(f"Puzzle {puzzle.id}. {color} to move.")
-		previous = f"{('Black' if self._session.solving_color else 'White')} played {self._uci_words(puzzle.last_move)}. " if puzzle.last_move else ""
-		self._say(f"{color} to move. {previous}Find the best move.")
-		first = next((sq for sq in range(64) if self._session.board.piece_at(sq)), chess.E4)
-		self._board.buttons[chess.square_name(first)].SetFocus()
+		puzzle_id = puzzle.id.removeprefix("local:") if puzzle.mode is PuzzleSource.OFFLINE else puzzle.id
+		self._status.SetLabel(f"Puzzle {puzzle_id}. {color} to move.")
+		previous_move = describe_puzzle_previous_move(puzzle, self._current_verbosity())
+		previous = f"Last move: {previous_move}. " if previous_move else ""
+		self._board.buttons[first_solver_square(self._session.board)].SetFocus()
+		prefix = "Offline practice. " if puzzle.mode is PuzzleSource.OFFLINE else ""
+		if self._offline_mistake_ids and puzzle.mode is PuzzleSource.OFFLINE:
+			prefix += f"Retry mistake {self._offline_mistake_index + 1} of {len(self._offline_mistake_ids)}. "
+		self._say(f"{prefix}{color} to move. {previous}Find the best move.", kind=FeedbackKind.STATE_CHANGE)
+		if prefetch_key is not None:
+			self._start_training_prefetch(prefetch_key)
+
+	@staticmethod
+	def _training_queue_key(
+		account_context: tuple[str | None, int], angle: str, difficulty: str
+	) -> PuzzleQueueKey | None:
+		account_id, generation = account_context
+		if not account_id:
+			return None
+		return PuzzleQueueKey(account_id, generation, angle, difficulty)
+
+	def _start_training_prefetch(self, key: PuzzleQueueKey) -> None:
+		ticket = self._prefetch.begin_prefetch(key)
+		if ticket is None:
+			return
+		with self._prefetch_worker_lock:
+			self._prefetch_worker_count += 1
+		# Keep the request bound to the account client that owns this key even if
+		# OAuth replaces the dialog's client before the worker gets scheduled.
+		api = self._api
+
+		def worker() -> None:
+			try:
+				puzzles = api.batch(angle=key.angle, count=3, difficulty=key.difficulty)
+			except Exception:  # noqa: BLE001 - speculative worker failures must release the queue ticket.
+				# A failed speculative request must release its ticket so a later
+				# training action can refill the queue.
+				self._prefetch.fail(key, ticket)
+			else:
+				self._prefetch.complete(key, ticket, puzzles)
+			finally:
+				with self._prefetch_worker_lock:
+					self._prefetch_worker_count -= 1
+
+		threading.Thread(target=worker, name="ChessBeaconPuzzlePrefetch", daemon=True).start()
 
 	def _on_square(self, name: str) -> None:
 		if self._loading or self._session is None or self._session.state is not PuzzleState.SOLVING:
@@ -250,28 +1249,46 @@ class PuzzlesDialog(wx.Dialog):
 		if move:
 			self._play(move)
 
-	def _play(self, uci: str) -> None:
+	def _play(self, uci: str) -> bool:
 		if self._loading or self._session is None:
 			self._say("Load a puzzle first.")
-			return
+			return False
+		position_fen = self._session.position_fen
 		try:
 			replies = self._session.play(uci)
 		except ValueError:
 			self._say("Illegal move. The position has not changed.")
-			return
+			return False
 		if self._session.last_move_correct is False:
 			self._submit_result(won=False)
-			self._say("Incorrect. Try again.")
-			return
+			self._layout_puzzle_panel()
+			move = describe_uci_line(position_fen, (uci,))[0]
+			self._say(
+				f"Incorrect. Try again. {describe_move(move, self._current_verbosity())}.",
+				kind=FeedbackKind.MOVE_EVENT,
+			)
+			return True
+		moves = describe_uci_line(position_fen, (uci, *replies))
+		player_move = describe_move(moves[0], self._current_verbosity())
 		self._render_board()
 		if self._session.state is PuzzleState.SOLVED:
+			self._review_button.Show()
+			self._layout_puzzle_panel()
 			self._status.SetLabel("Puzzle solved.")
-			self._say("Correct. Puzzle solved.")
+			solver_moves = (len(self._session.puzzle.solution) + 1) // 2
+			completion = describe_puzzle_completion(self._session.puzzle, solver_moves)
+			self._say(f"Correct. {player_move}. {completion}", kind=FeedbackKind.MOVE_EVENT)
+			self._record_offline_attempt()
 			self._submit_result(won=True)
 		elif replies:
-			self._say("Correct. Opponent plays " + ", ".join(self._uci_words(move) for move in replies) + ". Your move.")
+			opponent_moves = ", ".join(describe_move(move, self._current_verbosity()) for move in moves[1:])
+			self._say(
+				f"Correct. {player_move}. Opponent plays {opponent_moves}. Your move.",
+				kind=FeedbackKind.MOVE_EVENT,
+			)
 		else:
-			self._say("Correct. Your move.")
+			self._say(f"Correct. {player_move}. Your move.", kind=FeedbackKind.MOVE_EVENT)
+		return True
 
 	def _submit_result(self, *, won: bool) -> None:
 		session = self._session
@@ -340,7 +1357,7 @@ class PuzzlesDialog(wx.Dialog):
 			self._say("Lichess confirmed the puzzle result.")
 
 	def _hint(self) -> None:
-		if self._loading or self._session is None or self._session.state is not PuzzleState.SOLVING:
+		if not self._action_available(PuzzleAction.HINT):
 			return
 		if not self._session.attempt.assisted:
 			confirmation = wx.MessageDialog(
@@ -355,6 +1372,8 @@ class PuzzlesDialog(wx.Dialog):
 			finally:
 				confirmation.Destroy()
 		self._session.mark_assisted()
+		self._review_button.Show()
+		self._layout_puzzle_panel()
 		move = chess.Move.from_uci(self._session.puzzle.solution[self._session.solution_progress])
 		self._hint_step += 1
 		if self._hint_step == 1 and self._session.puzzle.themes:
@@ -373,7 +1392,7 @@ class PuzzlesDialog(wx.Dialog):
 		self._say(message)
 
 	def _reveal(self) -> None:
-		if self._loading or self._session is None:
+		if not self._action_available(PuzzleAction.REVEAL):
 			return
 		if self._session.state is PuzzleState.SOLVING and not self._session.attempt.assisted:
 			confirmation = wx.MessageDialog(
@@ -388,8 +1407,74 @@ class PuzzlesDialog(wx.Dialog):
 			finally:
 				confirmation.Destroy()
 		moves = self._session.reveal_solution()
+		self._review_button.Show()
+		self._layout_puzzle_panel()
 		self._status.SetLabel("Solution revealed. This attempt is practice.")
 		self._say("Solution: " + ", ".join(self._uci_words(move) for move in moves))
+		self._record_offline_attempt()
+
+	def _retry_current(self) -> None:
+		if not self._action_available(PuzzleAction.RETRY) or self._session is None:
+			return
+		if self._session.mode is PuzzleTrainingMode.INDEPENDENT:
+			confirmation = wx.MessageDialog(
+				self,
+				"Retrying restarts this puzzle as local practice. Any Lichess result already sent remains unchanged. Continue?",
+				"Retry this puzzle?",
+				wx.YES_NO | wx.NO_DEFAULT | wx.ICON_QUESTION,
+			)
+			try:
+				if confirmation.ShowModal() != wx.ID_YES:
+					return
+			finally:
+				confirmation.Destroy()
+		self._record_offline_attempt()
+		self._session.retry_as_practice()
+		if self._session.puzzle.mode is PuzzleSource.OFFLINE:
+			self._offline_attempt_id = uuid4().hex
+			self._offline_attempt_recorded = False
+		self._hint_step = 0
+		self._selection = None
+		self._render_board()
+		self._layout_puzzle_panel()
+		self._status.SetLabel("Puzzle restarted as local practice.")
+		self._board.buttons[first_solver_square(self._session.board)].SetFocus()
+		color = "White" if self._session.solving_color else "Black"
+		self._say(f"Retrying as practice. {color} to move. Find the best move.")
+
+	def _action_available(self, action: PuzzleAction) -> bool:
+		return puzzle_action_availability(self._session, loading=self._loading).allows(action)
+
+	def _record_offline_attempt(self) -> None:
+		session = self._session
+		if (
+			self._offline_attempt_recorded
+			or self._offline_history is None
+			or session is None
+			or session.puzzle.mode is not PuzzleSource.OFFLINE
+		):
+			return
+		self._offline_attempt_recorded = True
+		attempt = session.attempt
+		history = self._offline_history
+		puzzle = session.puzzle
+		attempt_id = self._offline_attempt_id
+		def worker() -> None:
+			try:
+				history.record(
+					puzzle,
+					attempt_id=attempt_id,
+					solved=attempt.completed,
+					assisted=attempt.assisted,
+					failed=attempt.failed or not attempt.completed,
+				)
+			except (OSError, ValueError, RuntimeError):
+				wx.CallAfter(self._offline_history_save_failed, attempt_id)
+		threading.Thread(target=worker, name="ChessBeaconOfflinePuzzleAttempt", daemon=True).start()
+
+	def _offline_history_save_failed(self, attempt_id: str) -> None:
+		if not self._closed and self._offline_attempt_id == attempt_id:
+			self._say("Could not save this offline puzzle attempt to local history.")
 
 	def _render_board(self) -> None:
 		if self._session is None:
@@ -398,29 +1483,164 @@ class PuzzlesDialog(wx.Dialog):
 			name = chess.square_name(square)
 			piece = self._session.board.piece_at(square)
 			self._board.buttons[name].SetLabel(piece.symbol() if piece else name.upper())
-			self._board.buttons[name].SetName(self._square_name(name, piece))
+			accessible_name = self._square_name(name, piece)
+			self._board.buttons[name].SetName(accessible_name)
+			if hasattr(self._board.buttons[name], "SetAccessibleName"):
+				self._board.buttons[name].SetAccessibleName(accessible_name)
+			elif name in self._board.accessibility:
+				self._board.accessibility[name].name = accessible_name
 		self._board.panel.Layout()
 
-	@staticmethod
-	def _square_name(name: str, piece: chess.Piece | None = None) -> str:
+	def _layout_puzzle_panel(self) -> None:
+		"""Relayout the panel that owns the controls after visibility changes."""
+		availability = puzzle_action_availability(self._session, loading=self._loading)
+		board_is_active = self._board_panel.IsShown()
+		for action, button in self._action_buttons.items():
+			button.Show(board_is_active and action in availability.visible)
+			button.Enable(action in availability.enabled)
+		self._review_button.Show(board_is_active and PuzzleAction.REVIEW in availability.visible)
+		self._review_button.Enable(PuzzleAction.REVIEW in availability.enabled)
+		puzzle = self._session.puzzle if self._session is not None else None
+		for name, button in self._context_buttons.items():
+			button.Show(board_is_active and puzzle is not None and (name != "open_game" or puzzle.game_id is not None))
+		self.Layout()
+		self._root_panel.Layout()
+		self._board_panel.Layout()
+		self._board.panel.Layout()
+
+	def _square_name(self, name: str, piece: chess.Piece | None = None) -> str:
 		if piece is None:
-			return f"{name}, empty"
-		color = "White" if piece.color else "Black"
-		return f"{color} {chess.piece_name(piece.piece_type)}, {name}"
+			return f"{name.upper()}, empty"
+		color = "white" if piece.color else "black"
+		return f"{name.upper()}, {color} {chess.piece_name(piece.piece_type)}"
+
+	def _copy_to_clipboard(self, value: str, description: str) -> None:
+		clipboard = wx.TheClipboard
+		try:
+			if clipboard.Open():
+				try:
+					copied = clipboard.SetData(wx.TextDataObject(value))
+				finally:
+					clipboard.Close()
+			else:
+				copied = False
+		except (OSError, RuntimeError):
+			copied = False
+		self._say(f"{description} copied to clipboard." if copied else "Could not open clipboard.")
+
+	def _copy_fen(self) -> None:
+		if self._session is None:
+			return
+		self._copy_to_clipboard(self._session.board.fen(), "Puzzle FEN")
+
+	def _copy_puzzle_url(self) -> None:
+		if self._session is None:
+			return
+		training_url, _ = puzzle_links(self._session.puzzle)
+		self._copy_to_clipboard(training_url, "Puzzle URL")
+
+	def _open_puzzle_page(self) -> None:
+		if self._session is None:
+			return
+		training_url, _ = puzzle_links(self._session.puzzle)
+		self._open_external_url(training_url, self._session.puzzle.id, "puzzle")
+
+	def _open_original_game(self) -> None:
+		if self._session is None or self._session.puzzle.game_id is None:
+			return
+		_, game_url = puzzle_links(self._session.puzzle)
+		if game_url is not None:
+			self._open_external_url(game_url, self._session.puzzle.id, "original game")
+
+	def _open_external_url(self, url: str, puzzle_id: str, description: str) -> None:
+		generation = self._generation
+
+		def worker() -> None:
+			try:
+				opened = webbrowser.open(url)
+			except (OSError, webbrowser.Error):
+				opened = False
+			wx.CallAfter(self._external_url_opened, generation, puzzle_id, description, opened)
+
+		threading.Thread(target=worker, name="ChessBeaconPuzzleLink", daemon=True).start()
+
+	def _external_url_opened(self, generation: int, puzzle_id: str, description: str, opened: bool) -> None:
+		if self._closed or generation != self._generation or self._session is None or self._session.puzzle.id != puzzle_id:
+			return
+		if opened:
+			self._say(f"Opened the {description} on Lichess.")
+		else:
+			self._say(f"Could not open the {description}. Copy its URL or open it in your browser.")
+
+	def _current_verbosity(self) -> Verbosity:
+		return verbosity_from_setting(self._verbosity())
 
 	@staticmethod
 	def _uci_words(uci: str) -> str:
 		move = chess.Move.from_uci(uci)
 		return f"{chess.square_name(move.from_square)} to {chess.square_name(move.to_square)}"
 
-	def _say(self, text: str) -> None:
-		self._announce(text)
+	def _say(self, text: str, *, kind: FeedbackKind = FeedbackKind.USER_QUERY) -> None:
+		if self._announce_feedback is not None:
+			self._announce_feedback(text, kind, self._speech_session_id)
+		else:
+			self._announce(text)
+
+	def _read_context_help(self) -> None:
+		focused = self.FindFocus()
+		if focused is self._command_input:
+			message = (
+				"Puzzle command input. Enter a SAN or UCI move, or use View commands such as board, pieces, "
+				"rank or file, status, context, last, readmoves, or deterministic inspections. "
+				"Escape returns to the board; Alt+Up or Alt+Down recalls a command. Engine commands are unavailable."
+			)
+		elif focused in self._board.buttons.values():
+			message = (
+				"Puzzle board. Arrow keys explore squares; Space or Enter selects a move. F flips orientation. "
+				"O reads the square, L the last move, C the last capture, M legal moves, and Shift+M legal captures. "
+				"K, Q, R, B, N, or P cycles through that piece type. I opens View commands; Ctrl+F reads the FEN. "
+				"Type UCI in the move field and press Enter or use Enter move. Tab reaches hints, solution, retry, "
+				"next, review, permission authorization, puzzle context actions to open or copy the puzzle URL, copy "
+				"FEN or open its source game when available, and puzzle selection."
+			)
+		elif focused is self._move:
+			message = (
+				"Puzzle move entry. Type a UCI move such as e2e4 or a promotion such as a7a8n, then press Enter, "
+				"or Tab to the Enter move button and press Enter. To use SAN or View commands, return to the board "
+				"and open the command input with I."
+			)
+		elif self._board_panel.IsShown():
+			message = (
+				"Puzzle actions. Tab moves between the available hint, solution, retry, next, review, and context "
+				"buttons, move entry, permission authorization, and puzzle selection."
+			)
+		else:
+			message = (
+				"Puzzle selection. Choose Daily puzzle or Continue training, open a puzzle ID or URL, choose a theme "
+				"and difficulty, or read Theme info. Choose a history and replay period, replay mistakes, or open "
+				"History and performance. Offline actions import a CSV, start practice, or read local stats. "
+				"Authorize puzzle permissions to enable Lichess puzzle features. Create Puzzle Racer to make a race, or "
+				"open its website to browse existing races. "
+				"Tab moves through the controls; Escape returns to the main menu."
+			)
+		self._say(message)
 
 	def _on_key(self, event: wx.KeyEvent) -> None:
 		key = event.GetKeyCode()
+		focused = self.FindFocus()
+		if focused is self._command_input:
+			if key == wx.WXK_F1:
+				self._read_context_help()
+				return
+			self._command_field.on_key(event)
+			return
 		if key == wx.WXK_F1:
-			self._say("Puzzles help. Arrow keys explore squares. Space or Enter selects squares. Type a UCI move to enter it. Choose a Lichess theme and relative difficulty for the next personalized puzzle. Lichess compares difficulty with your puzzle rating, or rating 1500 when signed out. Hints and solution reveal switch to practice.")
+			self._read_context_help()
 		elif key == wx.WXK_ESCAPE:
+			if self._selection is not None:
+				self._selection = None
+				self._say("Piece selection canceled.")
+				return
 			self._exit_or_return()
 		elif key in (wx.WXK_LEFT, wx.WXK_RIGHT, wx.WXK_UP, wx.WXK_DOWN):
 			focused = self.FindFocus()
@@ -428,18 +1648,212 @@ class PuzzlesDialog(wx.Dialog):
 			if current is None:
 				event.Skip()
 				return
-			square = chess.parse_square(current)
-			file_index, rank_index = chess.square_file(square), chess.square_rank(square)
-			file_index += -1 if key == wx.WXK_LEFT else 1 if key == wx.WXK_RIGHT else 0
-			rank_index += 1 if key == wx.WXK_UP else -1 if key == wx.WXK_DOWN else 0
-			if 0 <= file_index < 8 and 0 <= rank_index < 8:
-				self._board.buttons[chess.square_name(chess.square(file_index, rank_index))].SetFocus()
+			direction = {
+				wx.WXK_LEFT: "left",
+				wx.WXK_RIGHT: "right",
+				wx.WXK_UP: "up",
+				wx.WXK_DOWN: "down",
+			}[key]
+			target = adjacent_visual_square(current, direction, white_at_bottom=self._white_at_bottom)
+			if target is not None:
+				self._board.buttons[target].SetFocus()
+		elif focused in self._board.buttons.values() and event.ControlDown() and not event.AltDown() and key in (ord("f"), ord("F")):
+			if self._session is not None:
+				self._say("FEN: " + self._session.board.fen())
+		elif focused in self._board.buttons.values() and not (event.ControlDown() or event.AltDown()):
+			character = chr(key).lower() if 0 <= key < 128 else ""
+			if character == "i" and not event.ShiftDown():
+				self._command_origin_square = self._focused_square() or first_solver_square(self._session.board)
+				self._command_input.Show()
+				self._layout_puzzle_panel()
+				self._command_input.SetFocus()
+				return
+			if character and character in "kqrbnp" and self._session is not None:
+				self._cycle_puzzle_piece(character, reverse=event.ShiftDown())
+				return
+			if character == "f" and not event.ShiftDown():
+				self._flip_board()
+				return
+			if self._session is not None and character == "m":
+				self._announce_board_shortcut(character, captures_only=event.ShiftDown())
+				return
+			if self._session is not None and not event.ShiftDown() and character in {"o", "l", "c"}:
+				self._announce_board_shortcut(character)
+				return
 		else:
 			event.Skip()
 
+	def _focused_square(self) -> str | None:
+		focused = self.FindFocus()
+		return next((square for square, button in self._board.buttons.items() if button is focused), None)
+
+	def _focus_command_board_square(self) -> None:
+		square = self._command_focus_target or self._command_origin_square
+		if square not in self._board.buttons:
+			square = first_solver_square(self._session.board) if self._session is not None else "e4"
+		self._command_focus_target = None
+		self._board.buttons[square].SetFocus()
+
+	def _dispatch_puzzle_command(self, command: BoardCommand) -> bool | CommandResult:
+		if self._session is None or self._session.state is PuzzleState.CLOSED:
+			return CommandResult(False, False, "Load a puzzle before using board commands.")
+		board = self._session.board
+		if command.kind is CommandKind.MOVE:
+			try:
+				move_uci, focus_square = resolve_puzzle_move_command(board, command.argument or "")
+			except ValueError as error:
+				self._say(str(error))
+				return CommandResult(False, False)
+			self._command_focus_target = focus_square
+			accepted = self._play(move_uci)
+			return CommandResult(accepted, accepted, focus_target="board" if accepted else None)
+		if command.inspection is not None or command.spatial_query is not None:
+			try:
+				inspection = inspect_position(board.fen(), command.spatial_query or command.inspection)
+			except ValueError as error:
+				return CommandResult(False, False, str(error))
+			if command.details or inspection.open_viewer:
+				return CommandResult(True, True, report=inspection.to_report())
+			return CommandResult(True, True, inspection.summary)
+		if command.kind is CommandKind.READ_MOVES:
+			return CommandResult(True, True, report=self._puzzle_move_history())
+		if command.kind in {
+			CommandKind.ANNOUNCE_CLOCK,
+			CommandKind.ANNOUNCE_LIVE_CLOCK,
+			CommandKind.ANNOUNCE_HISTORICAL_CLOCK,
+			CommandKind.ANNOUNCE_CLOCK_STATUS,
+		}:
+			return CommandResult(True, True, "Puzzle training does not use a game clock.")
+		if command.kind is CommandKind.ANNOUNCE_OPPONENT:
+			return CommandResult(True, True, "Opponent profile information is unavailable for this puzzle.")
+		if command.kind is CommandKind.BOARD:
+			self._command_focus_target = command.argument or self._command_origin_square
+		last_move = board.peek().uci() if board.move_stack else self._session.puzzle.last_move
+		return execute_puzzle_navigation_command(
+			command,
+			puzzle_id=self._session.puzzle.id,
+			turn_white=board.turn,
+			last_move=last_move,
+			board=board,
+			white_at_bottom=self._white_at_bottom,
+		)
+
+	def _puzzle_move_history(self) -> ReadOnlyTextDocument:
+		if self._session is None:
+			return ReadOnlyTextDocument("Puzzle move history", "No puzzle is loaded.")
+		board = self._session.board.root()
+		lines: list[str] = []
+		records = describe_uci_line(board.fen(), (move.uci() for move in self._session.board.move_stack))
+		for move in self._session.board.move_stack:
+			record = records[len(lines)]
+			lines.append(describe_move(record, self._current_verbosity()))
+			board.push(move)
+		if self._session.incorrect_moves:
+			lines.append("Legal failed attempts:")
+			for position_fen, uci in self._session.incorrect_moves:
+				record = describe_uci_line(position_fen, (uci,))[0]
+				lines.append(describe_move(record, self._current_verbosity()))
+		if not lines:
+			lines.append("No moves have been made in this puzzle.")
+		return ReadOnlyTextDocument("Puzzle move history", "\n".join(lines))
+
+	def _present_puzzle_command(self, result: CommandResult) -> None:
+		present_command_result(
+			result,
+			self._say,
+			lambda document: present_move_document(document, self._say, parent=self),
+			lambda report: present_text_document(report, self._say, parent=self),
+			verbosity=self._current_verbosity(),
+		)
+
+	def _last_move_message(self) -> str:
+		if self._session is None:
+			return "No puzzle is loaded."
+		board = self._session.board
+		if board.move_stack:
+			records = describe_uci_line(board.root().fen(), (move.uci() for move in board.move_stack))
+			return "Last move: " + describe_move(records[-1], self._current_verbosity()) + "."
+		previous = describe_puzzle_previous_move(self._session.puzzle, self._current_verbosity())
+		if previous:
+			return f"Last move: {previous}."
+		if self._session.puzzle.last_move:
+			return "Last move: " + self._uci_words(self._session.puzzle.last_move) + "."
+		return "No moves have been made."
+
+	def _capture_message(self) -> str:
+		if self._session is None:
+			return "No puzzle is loaded."
+		board = self._session.board
+		if not board.move_stack:
+			return "Capture details for the preceding game move are unavailable." if self._session.puzzle.last_move else "No captures have been made."
+		position = board.copy()
+		move = position.pop()
+		captured_square = move.to_square
+		if position.is_en_passant(move):
+			captured_square += -8 if position.turn else 8
+		captured = position.piece_at(captured_square)
+		return f"Captured {chess.COLOR_NAMES[captured.color]} {chess.piece_name(captured.piece_type)}." if captured else "No piece was captured on the last move."
+
+	def _announce_board_shortcut(self, key: str, *, captures_only: bool = False) -> None:
+		if self._session is None:
+			return
+		square = self._focused_square()
+		if key == "o" and square is not None:
+			self._say(self._square_name(square, self._session.board.piece_at(chess.parse_square(square))))
+		elif key == "l":
+			self._say(self._last_move_message())
+		elif key == "c":
+			self._say(self._capture_message())
+		elif key == "m" and square is not None:
+			self._say(
+				format_legal_move_list(
+					BoardState(self._session.board), square, captures_only=captures_only,
+					verbosity=self._current_verbosity(),
+				)
+			)
+
+	def _flip_board(self) -> None:
+		self._white_at_bottom = not self._white_at_bottom
+		files = "abcdefgh" if self._white_at_bottom else "hgfedcba"
+		ranks = "87654321" if self._white_at_bottom else "12345678"
+		self._board.reorder(f"{file}{rank}" for rank in ranks for file in files)
+		self._say(f"{'White' if self._white_at_bottom else 'Black'} at bottom.")
+
+	def _cycle_puzzle_piece(self, piece_symbol: str, *, reverse: bool) -> None:
+		if self._session is None:
+			return
+		current = self._focused_square() or first_solver_square(self._session.board)
+		target = cycle_puzzle_piece(
+			self._session.board,
+			current,
+			piece_symbol,
+			reverse=reverse,
+			white_at_bottom=self._white_at_bottom,
+		)
+		if target is None:
+			self._say(f"No {chess.piece_name(chess.PIECE_SYMBOLS.index(piece_symbol.lower()))}s on the board.")
+			return
+		if target == current:
+			piece = self._session.board.piece_at(chess.parse_square(target))
+			if piece is not None:
+				color = "White" if piece.color else "Black"
+				self._say(f"Only one {color} {chess.piece_name(piece.piece_type)} on the board: {target.upper()}.")
+			return
+		self._board.buttons[target].SetFocus()
+
 	def _on_close(self, event: wx.CloseEvent) -> None:
+		if self._board_panel.IsShown() and not self._confirm_abandon_current():
+			if event.CanVeto():
+				event.Veto()
+			else:
+				event.Skip()
+			return
+		self._record_offline_attempt()
 		self._closed = True
+		if self._offline_cancel is not None:
+			self._offline_cancel.set()
 		self._generation += 1
+		self._prefetch.invalidate()
 		if self._session is not None:
 			self._session.close()
 		if event.CanVeto():
@@ -449,8 +1863,14 @@ class PuzzlesDialog(wx.Dialog):
 			event.Skip()
 
 	def Destroy(self) -> bool:
+		self._record_offline_attempt()
 		self._closed = True
+		if self._offline_cancel is not None:
+			self._offline_cancel.set()
+		if self._speech is not None:
+			self._speech.invalidate_session(self._speech_session_id)
 		self._generation += 1
+		self._prefetch.invalidate()
 		if self._session is not None:
 			self._session.close()
 		return super().Destroy()
@@ -466,9 +1886,17 @@ class PuzzlesDialog(wx.Dialog):
 	def set_authorize_callback(self, callback: Callable[[], None]) -> None:
 		self._authorize_callback = callback
 
+	def set_racer_callback(self, callback: Callable[[], None]) -> None:
+		"""Install the composition-root callback for racer scope and account handling."""
+		self._racer_callback = callback
+
 	def set_api(self, api: PuzzleApi, missing_scopes: tuple[str, ...] = ()) -> None:
 		self._api = api
-		if self._session is not None and self._session_account_context != self._account_context():
+		if (
+			self._session is not None
+			and self._session.puzzle.mode is not PuzzleSource.OFFLINE
+			and self._session_account_context != self._account_context()
+		):
 			self._session.close()
 			self._session = None
 			self._session_account_context = None
@@ -480,40 +1908,61 @@ class PuzzlesDialog(wx.Dialog):
 			self._say("Lichess puzzle permissions are ready. Try the next training puzzle.")
 
 	def _return_to_picker(self, *, confirm_abandon: bool = False) -> bool:
-		if (
-			confirm_abandon
-			and self._session is not None
-			and self._session.state is PuzzleState.SOLVING
-			and not self._session.attempt.assisted
-		):
-			confirmation = wx.MessageDialog(
-				self,
-				"Leaving this puzzle ends the current independent attempt. Return to puzzle selection?",
-				"Leave puzzle?",
-				wx.YES_NO | wx.NO_DEFAULT | wx.ICON_QUESTION,
-			)
-			try:
-				if confirmation.ShowModal() != wx.ID_YES:
-					return False
-			finally:
-				confirmation.Destroy()
+		if confirm_abandon and not self._confirm_abandon_current():
+			return False
+		self._record_offline_attempt()
+		if self._offline_cancel is not None:
+			self._offline_cancel.set()
 		if self._session is not None:
 			self._session.close()
 			self._session = None
+		# Fence a pending puzzle/replay fetch before hiding its destination board.
+		self._generation += 1
+		self._loading = False
+		self._prefetch.invalidate()
 		self._session_account_context = None
 		self._selection = None
+		self._replay_ids = ()
+		self._replay_index = 0
+		self._replay_current_recorded = False
+		self._offline_mistake_ids = ()
+		self._offline_mistake_index = -1
+		self._pending_offline_mistake_index = None
+		self._source = PuzzleSource.TRAINING
 		self._board_panel.Hide()
+		self._review_button.Hide()
+		self._review_request = None
+		self._storm_button.Show()
+		for control in self._offline_controls:
+			control.Show()
 		self._move.Hide()
 		self._move_button.Hide()
-		for action in self._solve_actions:
-			action.Hide()
+		self._command_input.Hide()
 		self._status.SetLabel("Choose a puzzle source. Daily puzzles are public.")
 		self._back_button.SetLabel("Main menu")
 		self._back_button.SetName("Return to the ChessBeacon main menu")
-		self.Layout()
+		self._layout_puzzle_panel()
 		if self._daily_button is not None and self._daily_button.IsShown():
 			self._daily_button.SetFocus()
 		return True
+
+	def _confirm_abandon_current(self) -> bool:
+		if (
+			self._session is None
+			or self._session.state is not PuzzleState.SOLVING
+			or self._session.attempt.assisted
+		):
+			return True
+		confirmation = wx.MessageDialog(
+			self,
+			"Leaving this puzzle ends the current independent attempt. Continue?",
+			"Leave puzzle?",
+			wx.YES_NO | wx.NO_DEFAULT | wx.ICON_QUESTION,
+		)
+		try:
+			return confirmation.ShowModal() == wx.ID_YES
+		finally:
+			confirmation.Destroy()
 
 	def _exit_or_return(self) -> None:
 		if self._session is not None and self._board_panel.IsShown():
@@ -521,3 +1970,15 @@ class PuzzlesDialog(wx.Dialog):
 				self._say("Returned to puzzle selection.")
 			return
 		self.EndModal(wx.ID_CANCEL)
+
+	def _request_review(self) -> None:
+		if not self._action_available(PuzzleAction.REVIEW) or self._session is None:
+			return
+		try:
+			pgn = build_puzzle_review_pgn(self._session.puzzle, self._session.incorrect_moves)
+		except (ValueError, AssertionError):
+			self._say("Could not prepare this puzzle for review. The puzzle position remains available.")
+			return
+		self._review_request = PuzzleReviewRequest(self._session.puzzle.id, pgn)
+		self._record_offline_attempt()
+		self.EndModal(wx.ID_OK)

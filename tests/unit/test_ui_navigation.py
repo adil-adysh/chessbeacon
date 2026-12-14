@@ -38,6 +38,7 @@ def test_navigation_can_open_each_menu_activity() -> None:
 		Activity.OFFLINE,
 		Activity.ONLINE,
 		Activity.REVIEW_ANALYZE,
+		Activity.PUZZLE_ANALYSIS,
 		Activity.SETTINGS,
 		Activity.HELP,
 		Activity.WATCH_LIVE,

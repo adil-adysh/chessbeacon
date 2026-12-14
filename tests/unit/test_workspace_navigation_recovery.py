@@ -107,6 +107,7 @@ def _plugin(nvda_integration, *, coordinator, workspace=None, review_workspace=N
 		{
 			plugin._WORKSPACE_MAIN: lambda: _FakeWorkspace(None, plugin._on_dialog_destroy),
 			plugin._WORKSPACE_REVIEW: lambda: _FakeWorkspace(None, plugin._on_dialog_destroy),
+			plugin._WORKSPACE_PUZZLE_REVIEW: lambda: _FakeWorkspace(None, plugin._on_dialog_destroy),
 			plugin._WORKSPACE_OFFLINE: lambda: _FakeWorkspace(None, plugin._on_dialog_destroy),
 		},
 		dispose=lambda workspace: workspace.Destroy(),
@@ -230,3 +231,17 @@ def test_activities_share_or_separate_workspaces_by_slot(monkeypatch) -> None:
 
 	assert len(set(plugin._workspaces())) == 3
 	assert coordinator.workspace is review
+
+
+def test_puzzle_analysis_uses_its_own_cached_review_workspace(monkeypatch) -> None:
+	nvda_integration = _import_plugin(monkeypatch)
+	_FakeWorkspace.created = []
+	from globalPlugins.accessibleLichess.accessible_lichess.ui.navigation import Activity
+
+	plugin = _plugin(nvda_integration, coordinator=_Coordinator(fail=False))
+
+	assert plugin._show_workspace(Activity.PUZZLE_ANALYSIS, setup_new_game=False) is True
+	puzzle_review = plugin._workspace(plugin._WORKSPACE_PUZZLE_REVIEW)
+	assert puzzle_review is not None
+	assert plugin._workspace(plugin._WORKSPACE_REVIEW) is None
+	assert plugin._workspace_registry.slot_of(puzzle_review) == plugin._WORKSPACE_PUZZLE_REVIEW

@@ -29,6 +29,7 @@ class Activity(str, Enum):
 	WATCH_LIVE = "watchLive"
 	OFFICIAL_BROADCASTS = "officialBroadcasts"
 	PUZZLES = "puzzles"
+	PUZZLE_ANALYSIS = "puzzleAnalysis"
 
 
 class MenuKeyAction(str, Enum):
@@ -300,6 +301,11 @@ def context_help_text(activity: Activity) -> str:
 			"The board accepts square selection and typed UCI moves. Incorrect legal moves leave the position unchanged; "
 			"illegal moves do not count as failures. Hints and solution reveal switch the attempt to practice."
 		),
+		Activity.PUZZLE_ANALYSIS: (
+			"Puzzle analysis: review the puzzle position, solution and recorded legal failed attempts with the shared "
+			"Review & Analyze board. Engine analysis is available in this post-attempt workspace. Use Return to puzzle "
+			"to resume the same puzzle session."
+		),
 	}
 	return help_text[activity]
 
@@ -399,6 +405,16 @@ _CONTEXT_HELP_DETAILS: dict[Activity, tuple[str, tuple[str, ...], tuple[str, ...
 		),
 		("e2e4",),
 	),
+	Activity.PUZZLE_ANALYSIS: (
+		"ChessBeacon Help — Puzzle analysis",
+		(
+			"Use the shared Review & Analyze board to review the puzzle line and any legal failed attempts",
+			"Use the configured local engine after the puzzle attempt has ended or assistance has been used",
+			"Return to puzzle resumes the retained training session",
+			"F1: open this help",
+		),
+		("context", "readmoves", "help"),
+	),
 }
 
 
@@ -445,6 +461,7 @@ def workspace_page_for(activity: Activity) -> WorkspacePage:
 		Activity.OFFLINE: WorkspacePage.OFFLINE,
 		Activity.ONLINE: WorkspacePage.ONLINE,
 		Activity.REVIEW_ANALYZE: WorkspacePage.REVIEW_ANALYZE,
+		Activity.PUZZLE_ANALYSIS: WorkspacePage.REVIEW_ANALYZE,
 		Activity.SETTINGS: WorkspacePage.SETTINGS,
 	}
 	try:

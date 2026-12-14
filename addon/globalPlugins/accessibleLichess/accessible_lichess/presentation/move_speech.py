@@ -55,7 +55,7 @@ def describe_move_facts(
 	piece: str,
 	from_square: str | None,
 	to_square: str,
-	capture: bool,
+	capture: bool | None,
 	captured_piece: str | None,
 	castling: str | None = None,
 	promotion: str | None = None,
@@ -69,10 +69,12 @@ def describe_move_facts(
 	verbosity = verbosity_from_setting(verbosity)
 	side = _named(color)
 	piece = piece or "piece"
+	subject = f"{side} {piece}"
 	if castling is not None:
 		text = f"{side} castles {_castling_side(castling)}"
+	elif capture is None:
+		text = f"{subject} moved from {from_square} to {to_square}"
 	else:
-		subject = f"{side} {piece}"
 		if capture:
 			target = f"the {captured_piece}" if captured_piece else "a piece"
 			origin = (
