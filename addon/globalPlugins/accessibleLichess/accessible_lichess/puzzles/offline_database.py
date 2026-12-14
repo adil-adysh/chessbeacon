@@ -12,6 +12,7 @@ import threading
 import time
 from collections.abc import Iterable
 from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -38,6 +39,16 @@ class CompressedPuzzleDatabaseError(PuzzleDatabaseError):
 	"""A compressed CSV needs to be decompressed before import."""
 
 
+class OfflinePuzzleOutcome(str, Enum):
+	UNATTEMPTED = "unattempted"
+	SKIPPED = "skipped"
+	SOLVED = "solved"
+	COMPLETED_AFTER_MISTAKE = "completedAfterMistake"
+	ASSISTED = "assisted"
+	FAILED = "failed"
+	LEGACY_UNCLASSIFIED = "legacyUnclassified"
+
+
 @dataclass(frozen=True)
 class PuzzleDatabaseInfo:
 	path: Path
@@ -51,6 +62,10 @@ class OfflinePuzzleStats:
 	assisted: int
 	failed: int
 	by_theme: tuple[tuple[str, int, int], ...]
+	skipped: int = 0
+	unattempted: int = 0
+	completed_after_mistake: int = 0
+	legacy_unclassified: int = 0
 
 
 class OfflinePuzzleDatabase:
@@ -211,6 +226,7 @@ class OfflinePuzzleHistory:
 		solved: bool,
 		assisted: bool,
 		failed: bool,
+		outcome: OfflinePuzzleOutcome | None = None,
 	) -> bool:
 		if puzzle.mode is not PuzzleSource.OFFLINE:
 			raise ValueError("Only offline puzzle attempts belong in local history")
@@ -218,6 +234,13 @@ class OfflinePuzzleHistory:
 			raise ValueError("Offline attempt ID is invalid")
 		if len(puzzle.themes) > 64 or any(len(theme) > 100 for theme in puzzle.themes):
 			raise ValueError("Offline puzzle metadata exceeds the local history limit")
+		if outcome is None:
+			outcome = _outcome_from_flags(solved=solved, assisted=assisted, failed=failed)
+		if not isinstance(outcome, OfflinePuzzleOutcome):
+			try:
+				outcome = OfflinePuzzleOutcome(outcome)
+			except ValueError as error:
+				raise ValueError("Offline puzzle outcome is invalid") from error
 		with self._lock:
 			rows = list(self._read())
 			if any(row.get("attemptId") == attempt_id for row in rows):
@@ -230,6 +253,7 @@ class OfflinePuzzleHistory:
 				"solved": bool(solved),
 				"assisted": bool(assisted),
 				"failed": bool(failed),
+				"outcome": outcome.value,
 				"recordedAt": int(time.time() * 1000),
 			})
 			self._write(rows[-_MAX_HISTORY:])
@@ -238,19 +262,32 @@ class OfflinePuzzleHistory:
 	def summary(self) -> OfflinePuzzleStats:
 		with self._lock:
 			rows = tuple(self._read())
+		outcomes = tuple(_history_outcome(row) for row in rows)
 		solved = sum(row["solved"] for row in rows)
 		assisted = sum(row["assisted"] for row in rows)
-		failed = sum(row["failed"] for row in rows)
+		failed = sum(
+			row["failed"] and outcome is not OfflinePuzzleOutcome.LEGACY_UNCLASSIFIED
+			for row, outcome in zip(rows, outcomes, strict=True)
+		)
+		attempts = sum(outcome is not OfflinePuzzleOutcome.UNATTEMPTED for outcome in outcomes)
+		skipped = sum(outcome is OfflinePuzzleOutcome.SKIPPED for outcome in outcomes)
+		unattempted = sum(outcome is OfflinePuzzleOutcome.UNATTEMPTED for outcome in outcomes)
+		completed_after_mistake = sum(
+			outcome is OfflinePuzzleOutcome.COMPLETED_AFTER_MISTAKE for outcome in outcomes
+		)
+		legacy_unclassified = sum(outcome is OfflinePuzzleOutcome.LEGACY_UNCLASSIFIED for outcome in outcomes)
 		themes: dict[str, list[int]] = {}
-		for row in rows:
+		for row, outcome in zip(rows, outcomes, strict=True):
+			if outcome is OfflinePuzzleOutcome.UNATTEMPTED:
+				continue
 			for theme in row["themes"]:
 				values = themes.setdefault(theme, [0, 0])
 				values[0] += 1
-				values[1] += int(row["solved"] and not row["assisted"])
-		return OfflinePuzzleStats(len(rows), solved, assisted, failed, tuple(
+				values[1] += int(row["solved"] and not row["assisted"] and not row["failed"])
+		return OfflinePuzzleStats(attempts, solved, assisted, failed, tuple(
 			(sorted_theme, values[0], values[1])
 			for sorted_theme, values in sorted(themes.items(), key=lambda item: item[0].casefold())
-		))
+		), skipped, unattempted, completed_after_mistake, legacy_unclassified)
 
 	def mistake_ids(self) -> tuple[str, ...]:
 		with self._lock:
@@ -261,8 +298,15 @@ class OfflinePuzzleHistory:
 				puzzle_id = row["puzzleId"]
 				if puzzle_id in seen:
 					continue
+				outcome = _history_outcome(row)
+				if outcome in {OfflinePuzzleOutcome.UNATTEMPTED, OfflinePuzzleOutcome.SKIPPED}:
+					continue
 				seen.add(puzzle_id)
-				if row["failed"] or row["assisted"] or not row["solved"]:
+				if outcome in {
+					OfflinePuzzleOutcome.FAILED,
+					OfflinePuzzleOutcome.COMPLETED_AFTER_MISTAKE,
+					OfflinePuzzleOutcome.ASSISTED,
+				}:
 					result.append(puzzle_id)
 		return tuple(result)
 
@@ -279,7 +323,17 @@ class OfflinePuzzleHistory:
 			raise PuzzleDatabaseError("Local puzzle history could not be read.") from error
 		if not isinstance(data, list):
 			raise PuzzleDatabaseError("Local puzzle history has an invalid format.")
-		return tuple(row for row in data[-_MAX_HISTORY:] if _valid_history_row(row))
+		rows: list[dict] = []
+		for row in data[-_MAX_HISTORY:]:
+			if not _valid_history_row(row):
+				continue
+			if "outcome" not in row:
+				row = dict(row)
+				row["outcome"] = _legacy_outcome_from_flags(
+					solved=row["solved"], assisted=row["assisted"], failed=row["failed"]
+				).value
+			rows.append(row)
+		return tuple(rows)
 
 	def _write(self, rows: list[dict]) -> None:
 		encoded = json.dumps(rows, ensure_ascii=False, separators=(",", ":"))
@@ -380,4 +434,58 @@ def _valid_history_row(row: object) -> bool:
 		and isinstance(row.get("assisted"), bool)
 		and isinstance(row.get("failed"), bool)
 		and isinstance(row.get("recordedAt"), int)
+		and (
+			"outcome" not in row
+			or isinstance(row.get("outcome"), str)
+			and row["outcome"] in {outcome.value for outcome in OfflinePuzzleOutcome}
+		)
 	)
+
+
+def _outcome_from_flags(*, solved: bool, assisted: bool, failed: bool) -> OfflinePuzzleOutcome:
+	if assisted:
+		return OfflinePuzzleOutcome.ASSISTED
+	if solved and failed:
+		return OfflinePuzzleOutcome.COMPLETED_AFTER_MISTAKE
+	if solved:
+		return OfflinePuzzleOutcome.SOLVED
+	if failed:
+		return OfflinePuzzleOutcome.FAILED
+	return OfflinePuzzleOutcome.UNATTEMPTED
+
+
+def classify_offline_outcome(
+	*, solved: bool, assisted: bool, failed: bool, interacted: bool
+) -> OfflinePuzzleOutcome:
+	"""Classify one local attempt without turning an opened puzzle into a failure."""
+	if assisted:
+		return OfflinePuzzleOutcome.ASSISTED
+	if solved and failed:
+		return OfflinePuzzleOutcome.COMPLETED_AFTER_MISTAKE
+	if solved:
+		return OfflinePuzzleOutcome.SOLVED
+	if failed:
+		return OfflinePuzzleOutcome.FAILED
+	return OfflinePuzzleOutcome.SKIPPED if interacted else OfflinePuzzleOutcome.UNATTEMPTED
+
+
+def _history_outcome(row: dict) -> OfflinePuzzleOutcome:
+	try:
+		return OfflinePuzzleOutcome(row.get("outcome"))
+	except ValueError:
+		return _legacy_outcome_from_flags(
+			solved=row["solved"], assisted=row["assisted"], failed=row["failed"]
+		)
+
+
+def _legacy_outcome_from_flags(*, solved: bool, assisted: bool, failed: bool) -> OfflinePuzzleOutcome:
+	if assisted:
+		return OfflinePuzzleOutcome.ASSISTED
+	if solved and failed:
+		return OfflinePuzzleOutcome.COMPLETED_AFTER_MISTAKE
+	if solved:
+		return OfflinePuzzleOutcome.SOLVED
+	if failed:
+		# Earlier builds marked every unfinished exit failed, including untouched opens.
+		return OfflinePuzzleOutcome.LEGACY_UNCLASSIFIED
+	return OfflinePuzzleOutcome.UNATTEMPTED

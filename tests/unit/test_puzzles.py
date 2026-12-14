@@ -74,7 +74,26 @@ def test_assistance_transitions_to_practice_and_reveal_is_nonrated() -> None:
 	assert session.attempt.assisted
 	assert session.attempt.mode is PuzzleTrainingMode.PRACTICE
 	assert session.attempt.submission_state == "notSubmitted"
+	assert session.original_attempt is not None
+	assert session.original_attempt.mode is PuzzleTrainingMode.INDEPENDENT
+	assert not session.original_attempt.assisted
 	assert session.solution_review_cursor == 0
+
+
+def test_assisting_after_a_pending_independent_result_keeps_status_on_original_only() -> None:
+	session = PuzzleSession(Puzzle("p1", None, chess.STARTING_FEN, ("e2e4",)))
+	session.play("d2d4")
+	session.set_submission_state("pending")
+	session.mark_assisted()
+
+	assert session.attempt.assisted
+	assert session.attempt.submission_state == "notSubmitted"
+	assert session.original_attempt is not None
+	assert session.original_attempt.failed
+	assert session.original_attempt.submission_state == "pending"
+	session.set_submission_state("confirmed")
+	assert session.attempt.submission_state == "notSubmitted"
+	assert session.original_attempt.submission_state == "confirmed"
 
 
 def test_revealed_solution_supports_forward_backward_home_and_end_review() -> None:
@@ -108,10 +127,21 @@ def test_retry_restarts_as_practice_and_preserves_failed_move_for_review() -> No
 	assert session.state is PuzzleState.SOLVING
 	assert session.position_fen == chess.STARTING_FEN
 	assert session.incorrect_moves == ((chess.STARTING_FEN, "d2d4"),)
-	assert session.attempt.failed
-	assert session.attempt.submission_state == "confirmed"
+	assert not session.attempt.failed
+	assert not session.attempt.assisted
+	assert not session.attempt.completed
+	assert session.attempt.submission_state == "notSubmitted"
+	assert session.original_attempt is not None
+	assert session.original_attempt.failed
+	assert session.original_attempt.mode is PuzzleTrainingMode.INDEPENDENT
+	assert session.original_attempt.submission_state == "confirmed"
 	session.play("e2e4")
 	assert session.attempt.completed
+	assert not session.attempt.failed
+	assert session.original_attempt is not None and session.original_attempt.failed
+	session.set_submission_state("outcomeUnknown")
+	assert session.attempt.submission_state == "notSubmitted"
+	assert session.original_attempt.submission_state == "outcomeUnknown"
 
 
 def test_pgn_reconstruction_uses_initial_ply_when_fen_omitted() -> None:

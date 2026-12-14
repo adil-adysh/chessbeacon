@@ -10,13 +10,34 @@ from globalPlugins.accessibleLichess.accessible_lichess.puzzles.offline_database
 	CompressedPuzzleDatabaseError,
 	OfflinePuzzleDatabase,
 	OfflinePuzzleHistory,
+	OfflinePuzzleOutcome,
 	PuzzleDatabaseError,
+	classify_offline_outcome,
 )
 
 FIELDS = (
 	"PuzzleId", "FEN", "Moves", "Rating", "RatingDeviation", "Popularity", "NbPlays",
 	"Themes", "GameUrl", "OpeningTags", "DailyDate",
 )
+
+
+@pytest.mark.parametrize(
+	("solved", "assisted", "failed", "interacted", "expected"),
+	[
+		(False, False, False, False, OfflinePuzzleOutcome.UNATTEMPTED),
+		(False, False, False, True, OfflinePuzzleOutcome.SKIPPED),
+		(False, False, True, True, OfflinePuzzleOutcome.FAILED),
+		(True, False, False, True, OfflinePuzzleOutcome.SOLVED),
+		(True, False, True, True, OfflinePuzzleOutcome.COMPLETED_AFTER_MISTAKE),
+		(True, True, True, True, OfflinePuzzleOutcome.ASSISTED),
+	],
+)
+def test_offline_outcome_classification(
+	solved: bool, assisted: bool, failed: bool, interacted: bool, expected: OfflinePuzzleOutcome
+) -> None:
+	assert classify_offline_outcome(
+		solved=solved, assisted=assisted, failed=failed, interacted=interacted
+	) is expected
 
 
 def _write_database(path, rows) -> None:
@@ -113,8 +134,51 @@ def test_offline_history_keeps_stats_and_mistake_ids_separate(tmp_path) -> None:
 
 	stats = history.summary()
 	assert (stats.attempts, stats.solved, stats.assisted, stats.failed) == (2, 1, 1, 2)
+	assert stats.completed_after_mistake == 1
 	assert history.mistake_ids() == ("local:p2", "local:p1")
 	assert OfflinePuzzleHistory(path).summary() == stats
+
+
+def test_offline_history_distinguishes_unattempted_skipped_and_failed(tmp_path) -> None:
+	database = tmp_path / "puzzles.csv"
+	_write_database(database, [_row("untouched"), _row("explored"), _row("wrong")])
+	puzzles = OfflinePuzzleDatabase(database)
+	history = OfflinePuzzleHistory(tmp_path / "history.json")
+	history.record(
+		puzzles.by_id("untouched"), attempt_id="untouched", solved=False, assisted=False, failed=False,
+		outcome=OfflinePuzzleOutcome.UNATTEMPTED,
+	)
+	history.record(
+		puzzles.by_id("explored"), attempt_id="explored", solved=False, assisted=False, failed=False,
+		outcome=OfflinePuzzleOutcome.SKIPPED,
+	)
+	history.record(
+		puzzles.by_id("wrong"), attempt_id="wrong", solved=False, assisted=False, failed=True,
+		outcome=OfflinePuzzleOutcome.FAILED,
+	)
+	history.record(
+		puzzles.by_id("wrong"), attempt_id="skip-after-wrong", solved=False, assisted=False, failed=False,
+		outcome=OfflinePuzzleOutcome.SKIPPED,
+	)
+
+	stats = history.summary()
+	assert (stats.attempts, stats.skipped, stats.unattempted, stats.failed) == (3, 2, 1, 1)
+	assert history.mistake_ids() == ("local:wrong",)
+
+
+def test_legacy_incomplete_history_is_unclassified_instead_of_a_verified_mistake(tmp_path) -> None:
+	path = tmp_path / "history.json"
+	path.write_text(
+		'[{"attemptId":"old","puzzleId":"local:opened","themes":["fork"],"rating":1500,'
+		'"solved":false,"assisted":false,"failed":true,"recordedAt":1}]',
+		encoding="utf-8",
+	)
+
+	stats = OfflinePuzzleHistory(path).summary()
+	assert stats.attempts == 1
+	assert stats.legacy_unclassified == 1
+	assert stats.failed == 0
+	assert OfflinePuzzleHistory(path).mistake_ids() == ()
 
 
 def test_offline_history_rejects_unbounded_corrupt_file(tmp_path) -> None:

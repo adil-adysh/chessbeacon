@@ -103,7 +103,7 @@ def describe_puzzle_outcome(attempt: PuzzleAttempt) -> str:
 	if attempt.assisted:
 		return "Completed with assistance."
 	if attempt.mode is PuzzleTrainingMode.PRACTICE:
-		return "Practice puzzle solved."
+		return "Practice puzzle completed after a mistake." if attempt.failed else "Practice puzzle solved."
 	if attempt.failed:
 		return "Completed after a mistake."
 	return "Puzzle solved."

@@ -419,6 +419,7 @@ def test_shared_command_field_clears_input_after_execution_or_failure(monkeypatc
 		field = Field()
 		commands = []
 		messages = []
+		submitted_text = []
 
 		def dispatch(command):
 			commands.append(command.name)
@@ -426,7 +427,9 @@ def test_shared_command_field_clears_input_after_execution_or_failure(monkeypatc
 				raise RuntimeError("boom")
 			return module.CommandResult(command.name == "move", False, "Command result")
 
-		adapter = module.CommandField(field, dispatch, lambda: None, messages.append)
+		adapter = module.CommandField(
+			field, dispatch, lambda: None, messages.append, on_submit_text=submitted_text.append
+		)
 		event = SimpleNamespace(StopPropagation=lambda: None)
 		for value in ("e4", "definitely unknown"):
 			field.value = value
@@ -443,6 +446,7 @@ def test_shared_command_field_clears_input_after_execution_or_failure(monkeypatc
 		assert field.value == "" and field.focused
 
 		assert commands == ["move", "analysis_eval"]
+		assert submitted_text == ["e4", "definitely unknown", "eval"]
 		assert len(messages) == 2
 		assert adapter._history.recall("", previous=True) == "e4"
 		assert field.name == "Command input"

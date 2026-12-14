@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from enum import Enum
 
 import chess
@@ -29,6 +30,7 @@ class PuzzleSession:
 		self._solution_review_cursor: int | None = None
 		self.last_move_correct: bool | None = None
 		self.submission_state = "notSubmitted"
+		self._original_attempt: PuzzleAttempt | None = None
 		self.state = PuzzleState.SOLVING
 
 	@property
@@ -53,6 +55,17 @@ class PuzzleSession:
 			self._completed,
 			self.submission_state,
 		)
+
+	@property
+	def original_attempt(self) -> PuzzleAttempt | None:
+		"""Independent attempt facts retained when this session is retried as practice."""
+		return self._original_attempt
+
+	def set_submission_state(self, state: str) -> None:
+		if self.mode is PuzzleTrainingMode.INDEPENDENT:
+			self.submission_state = state
+		elif self._original_attempt is not None:
+			self._original_attempt = replace(self._original_attempt, submission_state=state)
 
 	@property
 	def incorrect_moves(self) -> tuple[tuple[str, str], ...]:
@@ -107,8 +120,11 @@ class PuzzleSession:
 	def mark_assisted(self) -> None:
 		if self.state is not PuzzleState.SOLVING:
 			raise RuntimeError("Assistance is only available while solving")
+		if self.mode is PuzzleTrainingMode.INDEPENDENT and self._original_attempt is None:
+			self._original_attempt = self.attempt
 		self._assisted = True
 		self.mode = PuzzleTrainingMode.PRACTICE
+		self.submission_state = "notSubmitted"
 
 	def reveal_solution(self) -> tuple[str, ...]:
 		if self.state is PuzzleState.SOLVING:
@@ -157,11 +173,16 @@ class PuzzleSession:
 		"""Restart this puzzle locally without creating another rated outcome."""
 		if self.state is PuzzleState.CLOSED:
 			raise RuntimeError("Puzzle session is closed")
+		if self.mode is PuzzleTrainingMode.INDEPENDENT and self._original_attempt is None:
+			self._original_attempt = self.attempt
 		self.mode = PuzzleTrainingMode.PRACTICE
 		self.board = chess.Board(self.puzzle.fen)
 		self._solution_index = 0
 		self._solution_review_cursor = None
+		self._failed = False
+		self._assisted = False
 		self._completed = False
+		self.submission_state = "notSubmitted"
 		self.last_move_correct = None
 		self.state = PuzzleState.SOLVING
 

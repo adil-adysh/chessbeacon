@@ -44,6 +44,14 @@ Lichess rating. The offline dataset is selected and browsed in background
 workers; no puzzle database scan runs on the NVDA UI thread. **Open Puzzle
 Racer on Lichess** is a clearly labeled website handoff because the documented
 API does not expose native race solving or timing.
+Local history distinguishes untouched openings, explored skips, independent
+solves, completions after an incorrect legal move, and assisted solves.
+Untouched openings are excluded from attempt and accuracy totals. Skipping a
+puzzle does not erase an earlier mistake that is still eligible for replay.
+Retry starts a fresh practice attempt while retaining the original independent
+result and legal incorrect moves for review.
+Older local history cannot distinguish a legal error from an unfinished exit;
+those entries are reported as unknown and are not replayed as verified mistakes.
 
 ## Open and navigate the board
 

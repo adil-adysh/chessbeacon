@@ -137,6 +137,7 @@ def test_puzzle_hint_announces_only_one_available_tactical_idea() -> None:
 		(PuzzleAttempt("p1", PuzzleTrainingMode.INDEPENDENT, failed=True), "Completed after a mistake."),
 		(PuzzleAttempt("p1", PuzzleTrainingMode.PRACTICE, assisted=True), "Completed with assistance."),
 		(PuzzleAttempt("p1", PuzzleTrainingMode.PRACTICE), "Practice puzzle solved."),
+		(PuzzleAttempt("p1", PuzzleTrainingMode.PRACTICE, failed=True), "Practice puzzle completed after a mistake."),
 	],
 )
 def test_puzzle_outcome_speech_distinguishes_independent_mistake_assistance_and_practice(

@@ -45,6 +45,7 @@ from ..puzzles.offline_database import (
 	OfflinePuzzleDatabase,
 	OfflinePuzzleHistory,
 	PuzzleDatabaseError,
+	classify_offline_outcome,
 )
 from ..puzzles.prefetch import PuzzlePrefetchQueue, PuzzleQueueKey
 from ..puzzles.review import build_puzzle_review_pgn
@@ -152,6 +153,7 @@ class PuzzlesDialog(wx.Dialog):
 		self._pending_offline_mistake_index: int | None = None
 		self._offline_attempt_id = uuid4().hex
 		self._offline_attempt_recorded = False
+		self._offline_attempt_interacted = False
 		self._offline_cancel: threading.Event | None = None
 		self._session_account_context: tuple[str | None, int] | None = None
 		self._session: PuzzleSession | None = None
@@ -371,6 +373,7 @@ class PuzzlesDialog(wx.Dialog):
 				"Use b [square], p [piece], s [rank or file], status, context, last, readmoves, "
 				"a SAN/UCI move, or a deterministic inspection command. Type help for details."
 			),
+			on_submit_text=lambda _text: self._mark_offline_interaction(),
 		)
 		self._command_input.SetName("Puzzle move or command")
 		self._command_input.SetHint(
@@ -693,7 +696,10 @@ class PuzzlesDialog(wx.Dialog):
 			return
 		text = (
 			f"Local offline practice. {stats.attempts} attempts. {stats.solved} solved. "
-			f"{stats.assisted} assisted. {stats.failed} included an incorrect move or an incomplete attempt."
+			f"{stats.assisted} assisted. {stats.failed} had an incorrect legal move. "
+			f"{stats.completed_after_mistake} were completed after a mistake. "
+			f"{stats.skipped} skipped after exploration. {stats.unattempted} opened and left without a move. "
+			f"{stats.legacy_unclassified} older attempts have an unknown outcome."
 		)
 		if stats.by_theme:
 			text += " Theme counts: " + "; ".join(
@@ -1265,6 +1271,7 @@ class PuzzlesDialog(wx.Dialog):
 		)
 		self._offline_attempt_id = uuid4().hex
 		self._offline_attempt_recorded = False
+		self._offline_attempt_interacted = False
 		self._review_request = None
 		self._source = source
 		if source is PuzzleSource.REPLAY:
@@ -1333,6 +1340,7 @@ class PuzzlesDialog(wx.Dialog):
 	def _on_square(self, name: str) -> None:
 		if not self._action_available(PuzzleAction.SELECT_SQUARE):
 			return
+		self._mark_offline_interaction()
 		square = chess.parse_square(name)
 		if self._selection is None:
 			piece = self._session.board.piece_at(square)
@@ -1392,6 +1400,7 @@ class PuzzlesDialog(wx.Dialog):
 		except ValueError:
 			self._say("Illegal move. The position has not changed.")
 			return False
+		self._mark_offline_interaction()
 		if self._session.last_move_correct is False:
 			self._submit_result(won=False)
 			self._layout_puzzle_panel()
@@ -1437,11 +1446,11 @@ class PuzzlesDialog(wx.Dialog):
 		):
 			return
 		if self._session_account_context != self._account_context():
-			session.submission_state = "accountChanged"
+			session.set_submission_state("accountChanged")
 			self._say("Account changed. This puzzle result was not submitted.")
 			return
 		self._submission_sent = True
-		session.submission_state = "pending"
+		session.set_submission_state("pending")
 		puzzle_id = session.puzzle.id
 		angle = session.puzzle.angle
 		session_generation = self._generation
@@ -1471,15 +1480,16 @@ class PuzzlesDialog(wx.Dialog):
 		if account_context != self._account_context() or account_context != self._session_account_context:
 			return
 		if error is not None or response is None:
-			self._session.submission_state = "outcomeUnknown"
-			if self._session.attempt.completed:
+			self._session.set_submission_state("outcomeUnknown")
+			original = self._session.original_attempt
+			if (original or self._session.attempt).completed:
 				self._status.SetLabel("Puzzle solved locally. Lichess could not confirm the rating update.")
 				self._say("Puzzle solved locally. The rating update could not be confirmed.")
 			else:
 				self._status.SetLabel("Lichess could not confirm the recorded puzzle attempt.")
 				self._say("Lichess could not confirm the recorded puzzle attempt.")
 			return
-		self._session.submission_state = "confirmed"
+		self._session.set_submission_state("confirmed")
 		rounds = response.get("rounds")
 		if isinstance(rounds, list):
 			confirmed = next((row for row in rounds if isinstance(row, dict) and row.get("id") == puzzle_id), None)
@@ -1494,7 +1504,7 @@ class PuzzlesDialog(wx.Dialog):
 	def _hint(self) -> None:
 		if not self._action_available(PuzzleAction.HINT):
 			return
-		if not self._session.attempt.assisted:
+		if self._rated_independent_attempt_can_be_affected():
 			confirmation = wx.MessageDialog(
 				self,
 				"Using a hint ends independent solving. This puzzle will continue as practice and will not be submitted as an independent solve. Continue?",
@@ -1537,7 +1547,7 @@ class PuzzlesDialog(wx.Dialog):
 	def _reveal(self) -> None:
 		if not self._action_available(PuzzleAction.REVEAL):
 			return
-		if self._session.state is PuzzleState.SOLVING and not self._session.attempt.assisted:
+		if self._session.state is PuzzleState.SOLVING and self._rated_independent_attempt_can_be_affected():
 			confirmation = wx.MessageDialog(
 				self,
 				"Revealing the solution ends independent solving and changes this puzzle to practice. Continue?",
@@ -1565,7 +1575,7 @@ class PuzzlesDialog(wx.Dialog):
 	def _retry_current(self) -> None:
 		if not self._action_available(PuzzleAction.RETRY) or self._session is None:
 			return
-		if self._session.mode is PuzzleTrainingMode.INDEPENDENT:
+		if self._rated_independent_attempt_can_be_affected():
 			confirmation = wx.MessageDialog(
 				self,
 				"Retrying restarts this puzzle as local practice. Any Lichess result already sent remains unchanged. Continue?",
@@ -1582,6 +1592,7 @@ class PuzzlesDialog(wx.Dialog):
 		if self._session.puzzle.mode is PuzzleSource.OFFLINE:
 			self._offline_attempt_id = uuid4().hex
 			self._offline_attempt_recorded = False
+			self._offline_attempt_interacted = False
 		self._hint_step = 0
 		self._hint_theme_given = False
 		self._selection = None
@@ -1609,6 +1620,12 @@ class PuzzlesDialog(wx.Dialog):
 		history = self._offline_history
 		puzzle = session.puzzle
 		attempt_id = self._offline_attempt_id
+		outcome = classify_offline_outcome(
+			solved=attempt.completed,
+			assisted=attempt.assisted,
+			failed=attempt.failed,
+			interacted=self._offline_attempt_interacted,
+		)
 		def worker() -> None:
 			try:
 				history.record(
@@ -1616,11 +1633,29 @@ class PuzzlesDialog(wx.Dialog):
 					attempt_id=attempt_id,
 					solved=attempt.completed,
 					assisted=attempt.assisted,
-					failed=attempt.failed or not attempt.completed,
+					failed=attempt.failed,
+					outcome=outcome,
 				)
 			except (OSError, ValueError, RuntimeError):
 				wx.CallAfter(self._offline_history_save_failed, attempt_id)
 		threading.Thread(target=worker, name="ChessBeaconOfflinePuzzleAttempt", daemon=True).start()
+
+	def _mark_offline_interaction(self) -> None:
+		if self._session is not None and self._session.puzzle.mode is PuzzleSource.OFFLINE:
+			self._offline_attempt_interacted = True
+
+	def _rated_independent_attempt_can_be_affected(self) -> bool:
+		session = self._session
+		return bool(
+			session is not None
+			and session.state is PuzzleState.SOLVING
+			and session.mode is PuzzleTrainingMode.INDEPENDENT
+			and session.puzzle.mode is PuzzleSource.TRAINING
+			and session.puzzle.angle is not None
+			and not session.attempt.failed
+			and not session.attempt.assisted
+			and not session.attempt.completed
+		)
 
 	def _offline_history_save_failed(self, attempt_id: str) -> None:
 		if not self._closed and self._offline_attempt_id == attempt_id:
@@ -1848,6 +1883,7 @@ class PuzzlesDialog(wx.Dialog):
 				wx.WXK_UP: "up",
 				wx.WXK_DOWN: "down",
 			}[key]
+			self._mark_offline_interaction()
 			target = adjacent_visual_square(current, direction, white_at_bottom=self._white_at_bottom)
 			if target is not None:
 				self._board.buttons[target].SetFocus()
@@ -1900,9 +1936,11 @@ class PuzzlesDialog(wx.Dialog):
 				self._command_input.SetFocus()
 				return
 			if character and character in "kqrbnp" and self._session is not None:
+				self._mark_offline_interaction()
 				self._cycle_puzzle_piece(character, reverse=event.ShiftDown())
 				return
 			if character == "f" and not event.ShiftDown():
+				self._mark_offline_interaction()
 				self._flip_board()
 				return
 			if character == "h" and self._session is not None:
@@ -1912,9 +1950,11 @@ class PuzzlesDialog(wx.Dialog):
 					self._hint()
 				return
 			if self._session is not None and character == "m":
+				self._mark_offline_interaction()
 				self._announce_board_shortcut(character, captures_only=event.ShiftDown())
 				return
 			if self._session is not None and not event.ShiftDown() and character in {"o", "l", "c"}:
+				self._mark_offline_interaction()
 				self._announce_board_shortcut(character)
 				return
 		event.Skip()
@@ -2000,9 +2040,12 @@ class PuzzlesDialog(wx.Dialog):
 			except ValueError as error:
 				return CommandResult(False, False, str(error))
 			if command.details or inspection.open_viewer:
+				self._mark_offline_interaction()
 				return CommandResult(True, True, report=inspection.to_report())
+			self._mark_offline_interaction()
 			return CommandResult(True, True, inspection.summary)
 		if command.kind is CommandKind.READ_MOVES:
+			self._mark_offline_interaction()
 			return CommandResult(True, True, report=self._puzzle_move_history())
 		if command.kind in {
 			CommandKind.ANNOUNCE_CLOCK,
@@ -2016,7 +2059,7 @@ class PuzzlesDialog(wx.Dialog):
 		if command.kind is CommandKind.BOARD:
 			self._command_focus_target = command.argument or self._command_origin_square
 		last_move = board.peek().uci() if board.move_stack else self._session.puzzle.last_move
-		return execute_puzzle_navigation_command(
+		result = execute_puzzle_navigation_command(
 			command,
 			puzzle_id=self._session.puzzle.id,
 			turn_white=board.turn,
@@ -2024,6 +2067,9 @@ class PuzzlesDialog(wx.Dialog):
 			board=board,
 			white_at_bottom=self._white_at_bottom,
 		)
+		if result.accepted:
+			self._mark_offline_interaction()
+		return result
 
 	def _puzzle_move_history(self) -> ReadOnlyTextDocument:
 		if self._session is None:
@@ -2245,11 +2291,7 @@ class PuzzlesDialog(wx.Dialog):
 		return True
 
 	def _confirm_abandon_current(self) -> bool:
-		if (
-			self._session is None
-			or self._session.state is not PuzzleState.SOLVING
-			or self._session.attempt.assisted
-		):
+		if not self._rated_independent_attempt_can_be_affected():
 			return True
 		confirmation = wx.MessageDialog(
 			self,
