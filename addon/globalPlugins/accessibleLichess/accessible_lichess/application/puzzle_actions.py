@@ -9,6 +9,8 @@ from ..puzzles.session import PuzzleSession, PuzzleState
 
 
 class PuzzleAction(str, Enum):
+	SUBMIT_MOVE = "submitMove"
+	SELECT_SQUARE = "selectSquare"
 	HINT = "hint"
 	REVEAL = "reveal"
 	RETRY = "retry"
@@ -35,7 +37,12 @@ def puzzle_action_availability(
 		return PuzzleActionAvailability(frozenset(), frozenset())
 	visible = {PuzzleAction.RETRY, PuzzleAction.NEXT}
 	if session.state is PuzzleState.SOLVING:
-		visible.update((PuzzleAction.HINT, PuzzleAction.REVEAL))
+		visible.update((
+			PuzzleAction.SUBMIT_MOVE,
+			PuzzleAction.SELECT_SQUARE,
+			PuzzleAction.HINT,
+			PuzzleAction.REVEAL,
+		))
 	if (
 		session.state in (PuzzleState.SOLVED, PuzzleState.REVEALED)
 		or session.attempt.assisted

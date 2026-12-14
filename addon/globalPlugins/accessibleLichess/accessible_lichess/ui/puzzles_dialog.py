@@ -53,6 +53,7 @@ from .accessibility import name_field
 from .board_grid import BoardGrid
 from .command_field import CommandField
 from .command_result_presenter import present_command_result
+from .keyboard_adapter import is_unmodified_f1
 from .line_document_view import present_move_document, present_text_document
 
 _TACTICAL_THEMES = frozenset({
@@ -1226,7 +1227,7 @@ class PuzzlesDialog(wx.Dialog):
 		threading.Thread(target=worker, name="ChessBeaconPuzzlePrefetch", daemon=True).start()
 
 	def _on_square(self, name: str) -> None:
-		if self._loading or self._session is None or self._session.state is not PuzzleState.SOLVING:
+		if not self._action_available(PuzzleAction.SELECT_SQUARE):
 			return
 		square = chess.parse_square(name)
 		if self._selection is None:
@@ -1237,9 +1238,14 @@ class PuzzlesDialog(wx.Dialog):
 			self._selection = square
 			self._say(f"Selected {name}.")
 			return
+		origin_piece = self._session.board.piece_at(self._selection)
+		if origin_piece is None or origin_piece.color != self._session.board.turn:
+			self._selection = None
+			self._say("That piece selection is no longer valid. Choose a piece to move.")
+			return
 		move = chess.Move(self._selection, square)
 		self._selection = None
-		if move.promotion is None and self._session.board.piece_at(move.from_square).piece_type == chess.PAWN and chess.square_rank(square) in (0, 7):
+		if move.promotion is None and origin_piece.piece_type == chess.PAWN and chess.square_rank(square) in (0, 7):
 			move.promotion = chess.QUEEN
 		self._play(move.uci())
 
@@ -1250,8 +1256,17 @@ class PuzzlesDialog(wx.Dialog):
 			self._play(move)
 
 	def _play(self, uci: str) -> bool:
+		self._selection = None
 		if self._loading or self._session is None:
 			self._say("Load a puzzle first.")
+			return False
+		if not self._action_available(PuzzleAction.SUBMIT_MOVE):
+			if self._session.state is PuzzleState.SOLVED:
+				self._say("Puzzle complete. Use Review and analyze to explore alternative moves.")
+			elif self._session.state is PuzzleState.REVEALED:
+				self._say("Solution revealed. Use Review and analyze to explore alternative moves.")
+			else:
+				self._say("This puzzle is not accepting moves.")
 			return False
 		position_fen = self._session.position_fen
 		try:
@@ -1629,21 +1644,34 @@ class PuzzlesDialog(wx.Dialog):
 		key = event.GetKeyCode()
 		focused = self.FindFocus()
 		if focused is self._command_input:
-			if key == wx.WXK_F1:
+			if is_unmodified_f1(event, wx):
 				self._read_context_help()
 				return
 			self._command_field.on_key(event)
 			return
-		if key == wx.WXK_F1:
+		board_focused = focused in self._board.buttons.values()
+		if is_unmodified_f1(event, wx):
 			self._read_context_help()
-		elif key == wx.WXK_ESCAPE:
+			return
+		if key == wx.WXK_ESCAPE and not (event.ShiftDown() or event.ControlDown() or event.AltDown()):
 			if self._selection is not None:
 				self._selection = None
 				self._say("Piece selection canceled.")
 				return
 			self._exit_or_return()
-		elif key in (wx.WXK_LEFT, wx.WXK_RIGHT, wx.WXK_UP, wx.WXK_DOWN):
-			focused = self.FindFocus()
+			return
+		if (
+			board_focused
+			and key in (getattr(wx, "WXK_SPACE", -1), wx.WXK_RETURN, getattr(wx, "WXK_NUMPAD_ENTER", -2))
+			and not (event.ShiftDown() or event.ControlDown() or event.AltDown())
+		):
+			square = self._focused_square()
+			if square is not None:
+				self._on_square(square)
+				return
+		if board_focused and key in (wx.WXK_LEFT, wx.WXK_RIGHT, wx.WXK_UP, wx.WXK_DOWN) and not (
+			event.ShiftDown() or event.ControlDown() or event.AltDown()
+		):
 			current = next((sq for sq, button in self._board.buttons.items() if button is focused), None)
 			if current is None:
 				event.Skip()
@@ -1657,10 +1685,12 @@ class PuzzlesDialog(wx.Dialog):
 			target = adjacent_visual_square(current, direction, white_at_bottom=self._white_at_bottom)
 			if target is not None:
 				self._board.buttons[target].SetFocus()
-		elif focused in self._board.buttons.values() and event.ControlDown() and not event.AltDown() and key in (ord("f"), ord("F")):
+			return
+		if board_focused and event.ControlDown() and not event.AltDown() and key in (ord("f"), ord("F")):
 			if self._session is not None:
 				self._say("FEN: " + self._session.board.fen())
-		elif focused in self._board.buttons.values() and not (event.ControlDown() or event.AltDown()):
+			return
+		if board_focused and not (event.ControlDown() or event.AltDown()):
 			character = chr(key).lower() if 0 <= key < 128 else ""
 			if character == "i" and not event.ShiftDown():
 				self._command_origin_square = self._focused_square() or first_solver_square(self._session.board)
@@ -1680,8 +1710,7 @@ class PuzzlesDialog(wx.Dialog):
 			if self._session is not None and not event.ShiftDown() and character in {"o", "l", "c"}:
 				self._announce_board_shortcut(character)
 				return
-		else:
-			event.Skip()
+		event.Skip()
 
 	def _focused_square(self) -> str | None:
 		focused = self.FindFocus()
