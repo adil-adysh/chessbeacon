@@ -145,6 +145,50 @@ def test_escape_closes_picker_dropdown_before_navigating_back(puzzle_dialog_modu
 	assert page_changes == [("menu", None)]
 
 
+def test_puzzle_background_work_uses_application_lifecycle(puzzle_dialog_module, monkeypatch) -> None:
+	module, dialog = _dialog(puzzle_dialog_module)
+	dialog._closed = False
+	started = []
+	worker = lambda: None
+	monkeypatch.setattr(
+		module.lifecycle,
+		"start",
+		lambda callback, **kwargs: started.append((callback, kwargs)),
+	)
+
+	dialog._start_worker(worker, name="ChessBeaconPuzzleLoad")
+
+	assert started == [(worker, {"name": "ChessBeaconPuzzleLoad", "owner": "ui.puzzles_dialog"})]
+
+
+def test_puzzle_background_work_is_not_started_after_close(puzzle_dialog_module, monkeypatch) -> None:
+	module, dialog = _dialog(puzzle_dialog_module)
+	dialog._closed = True
+	monkeypatch.setattr(
+		module.lifecycle,
+		"start",
+		lambda *args, **kwargs: pytest.fail("closed puzzle dialog must not start work"),
+	)
+
+	dialog._start_worker(lambda: None, name="ChessBeaconPuzzleLoad")
+
+
+def test_puzzle_background_work_handles_lifecycle_shutdown(puzzle_dialog_module, monkeypatch) -> None:
+	module, dialog = _dialog(puzzle_dialog_module)
+	dialog._closed = False
+	spoken = []
+	dialog._say = spoken.append
+
+	def reject(*args, **kwargs):
+		raise module.lifecycle.LifecycleClosed("shutdown")
+
+	monkeypatch.setattr(module.lifecycle, "start", reject)
+
+	dialog._start_worker(lambda: None, name="ChessBeaconPuzzleLoad")
+
+	assert spoken == ["ChessBeacon is shutting down. Try again after restarting NVDA."]
+
+
 def test_direct_puzzle_shortcuts_dispatch_only_from_the_board(puzzle_dialog_module) -> None:
 	module, dialog = _dialog(puzzle_dialog_module)
 	button = object()

@@ -11,10 +11,10 @@ from uuid import uuid4
 import chess
 import wx
 
+from ..application import lifecycle
 from ..application.commands import BoardCommand, CommandKind, CommandResult
 from ..application.puzzle_actions import PuzzleAction, puzzle_action_availability
 from ..application.puzzle_navigation import (
-	execute_puzzle_navigation_command,
 	resolve_puzzle_move_command,
 )
 from ..application.puzzle_preferences import (
@@ -37,7 +37,11 @@ from ..presentation.puzzle_feedback import (
 	puzzle_links,
 )
 from ..presentation.puzzle_insights import format_puzzle_insights, format_puzzle_storm_dashboard
-from ..presentation.puzzle_navigation import adjacent_visual_square, cycle_puzzle_piece
+from ..presentation.puzzle_navigation import (
+	adjacent_visual_square,
+	cycle_puzzle_piece,
+	execute_puzzle_navigation_command,
+)
 from ..presentation.speech import FeedbackKind, SpeechCoordinator
 from ..puzzles.api import PuzzleApi
 from ..puzzles.models import Puzzle, PuzzleReviewRequest, PuzzleSource, PuzzleTrainingMode
@@ -636,7 +640,7 @@ class PuzzlesDialog(wx.Dialog):
 				info, error = None, caught
 			wx.CallAfter(self._offline_database_imported, generation, info, error)
 
-		threading.Thread(target=worker, name="ChessBeaconPuzzleDatabaseImport", daemon=True).start()
+		self._start_worker(worker, name="ChessBeaconPuzzleDatabaseImport")
 
 	def _offline_database_imported(self, generation: int, info, error: Exception | None) -> None:
 		if self._closed or generation != self._generation:
@@ -757,7 +761,7 @@ class PuzzlesDialog(wx.Dialog):
 				stats, mistakes, error = None, (), caught
 			wx.CallAfter(self._offline_history_loaded, generation, stats, mistakes, error)
 
-		threading.Thread(target=worker, name="ChessBeaconOfflinePuzzleHistory", daemon=True).start()
+		self._start_worker(worker, name="ChessBeaconOfflinePuzzleHistory")
 
 	def _offline_history_loaded(self, generation: int, stats, mistakes, error: Exception | None) -> None:
 		if self._closed or generation != self._generation:
@@ -849,7 +853,7 @@ class PuzzlesDialog(wx.Dialog):
 					ids, error = (), caught
 			wx.CallAfter(self._replay_loaded, generation, account_context, theme, ids, error)
 
-		threading.Thread(target=worker, name="ChessBeaconPuzzleReplay", daemon=True).start()
+		self._start_worker(worker, name="ChessBeaconPuzzleReplay")
 
 	def _replay_loaded(self, generation, account_context, theme, ids, error) -> None:
 		if self._closed or generation != self._generation:
@@ -960,7 +964,7 @@ class PuzzlesDialog(wx.Dialog):
 				selected_theme,
 			)
 
-		threading.Thread(target=worker, name="ChessBeaconPuzzleInsights", daemon=True).start()
+		self._start_worker(worker, name="ChessBeaconPuzzleInsights")
 
 	def _load_storm_stats(self) -> None:
 		if self._rate_limit_waiting():
@@ -1001,7 +1005,7 @@ class PuzzlesDialog(wx.Dialog):
 				dashboard, error = None, caught
 			wx.CallAfter(self._storm_stats_loaded, generation, username, dashboard, error)
 
-		threading.Thread(target=worker, name="ChessBeaconPuzzleStorm", daemon=True).start()
+		self._start_worker(worker, name="ChessBeaconPuzzleStorm")
 
 	def _storm_stats_loaded(self, generation: int, username: str, dashboard: dict | None, error: Exception | None) -> None:
 		if self._closed:
@@ -1053,7 +1057,7 @@ class PuzzlesDialog(wx.Dialog):
 					opened = False
 			wx.CallAfter(self._puzzle_racer_created, racer_generation, account_context, url, opened, error)
 
-		threading.Thread(target=worker, name="ChessBeaconPuzzleRacer", daemon=True).start()
+		self._start_worker(worker, name="ChessBeaconPuzzleRacer")
 
 	def _puzzle_racer_created(
 		self,
@@ -1281,7 +1285,7 @@ class PuzzlesDialog(wx.Dialog):
 				puzzle, error = None, caught
 			wx.CallAfter(self._loaded, generation, account_context, source, puzzle, error, prefetch_key)
 
-		threading.Thread(target=worker, name="ChessBeaconPuzzleLoad", daemon=True).start()
+		self._start_worker(worker, name="ChessBeaconPuzzleLoad")
 
 	def _rate_limit_waiting(self) -> bool:
 		remaining = self._storm_cooldown_until - monotonic()
@@ -1416,7 +1420,7 @@ class PuzzlesDialog(wx.Dialog):
 				self._finish_prefetch_worker(key)
 				wx.CallAfter(self._prefetch_next_ready, key)
 
-		threading.Thread(target=worker, name="ChessBeaconPuzzlePrefetch", daemon=True).start()
+		self._start_worker(worker, name="ChessBeaconPuzzlePrefetch")
 
 	def _on_square(self, name: str) -> None:
 		if not self._action_available(PuzzleAction.SELECT_SQUARE):
@@ -1549,7 +1553,7 @@ class PuzzlesDialog(wx.Dialog):
 				response, error = None, caught
 			wx.CallAfter(self._submission_complete, session_generation, account_context, puzzle_id, response, error)
 
-		threading.Thread(target=worker, name="ChessBeaconPuzzleResult", daemon=True).start()
+		self._start_worker(worker, name="ChessBeaconPuzzleResult")
 
 	def _submission_complete(
 		self,
@@ -1743,7 +1747,7 @@ class PuzzlesDialog(wx.Dialog):
 				)
 			except (OSError, ValueError, RuntimeError):
 				wx.CallAfter(self._offline_history_save_failed, attempt_id)
-		threading.Thread(target=worker, name="ChessBeaconOfflinePuzzleAttempt", daemon=True).start()
+		self._start_worker(worker, name="ChessBeaconOfflinePuzzleAttempt")
 
 	def _mark_offline_interaction(self) -> None:
 		if self._session is not None and self._session.puzzle.mode is PuzzleSource.OFFLINE:
@@ -1856,7 +1860,7 @@ class PuzzlesDialog(wx.Dialog):
 				opened = False
 			wx.CallAfter(self._external_url_opened, generation, puzzle_id, description, opened)
 
-		threading.Thread(target=worker, name="ChessBeaconPuzzleLink", daemon=True).start()
+		self._start_worker(worker, name="ChessBeaconPuzzleLink")
 
 	def _external_url_opened(self, generation: int, puzzle_id: str, description: str, opened: bool) -> None:
 		if self._closed or generation != self._generation or self._session is None or self._session.puzzle.id != puzzle_id:
@@ -2175,6 +2179,15 @@ class PuzzlesDialog(wx.Dialog):
 		if result.accepted:
 			self._mark_offline_interaction()
 		return result
+
+	def _start_worker(self, worker: Callable[[], None], *, name: str) -> None:
+		if self._closed:
+			return
+		try:
+			lifecycle.start(worker, name=name, owner="ui.puzzles_dialog")
+		except lifecycle.LifecycleClosed:
+			if not self._closed:
+				self._say("ChessBeacon is shutting down. Try again after restarting NVDA.")
 
 	def _puzzle_move_history(self) -> ReadOnlyTextDocument:
 		if self._session is None:
