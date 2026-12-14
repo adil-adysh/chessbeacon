@@ -1049,6 +1049,6 @@ class BoardWorkspaceSession:
 		accepted = bool(result)
 		return CommandResult(accepted, accepted)
 
-	def _publish(self, event: WorkspaceEvent) -> None:
+	def _publish(self, event: WorkspaceLifecycleEvent) -> None:
 		for listener in tuple(self._listeners):
 			listener(event)
