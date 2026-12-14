@@ -14,7 +14,7 @@ from globalPlugins.accessibleLichess.accessible_lichess.puzzles.theme_catalog im
 
 PUZZLE = {
 	"game": {"id": "g", "pgn": "1. e4 e5"},
-	"puzzle": {"id": "p", "initialPly": 2, "solution": ["g1f3"], "themes": []},
+	"puzzle": {"id": "p", "initialPly": 1, "solution": ["g1f3"], "themes": []},
 }
 
 

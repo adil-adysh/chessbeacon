@@ -48,6 +48,8 @@ squares in the displayed orientation; **F** flips orientation; **O** reads the
 focused square; **L** reads the last move; **C** reports the last capture; **M**
 reads legal moves and **Shift+M** legal captures from the focused square; and
 **K/Q/R/B/N/P** cycle focus through that piece type (Shift reverses direction).
+At puzzle launch, **L** identifies the preceding game move and its actual moving
+color from the puzzle's zero-based `initialPly`.
 Press **I** for the shared command input and View-mode grammar. It accepts
 `b [square]`, `p [piece]`, `s [rank or file]`, `last`, `status`, `context`,
 `readmoves`, deterministic board inspections such as `value`, `threats`,

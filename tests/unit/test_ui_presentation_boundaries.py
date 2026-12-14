@@ -350,7 +350,7 @@ def test_review_only_dialog_skips_account_initialization_and_online_controls() -
 		assert any(calls <= set(ast.walk(branch)) for branch in online_branches)
 
 
-def test_local_workspaces_do_not_initialize_the_shared_online_account_policy():
+def test_all_workspaces_share_the_account_wide_engine_policy():
 	path = UI.parents[1] / "nvda_integration.py"
 	tree = ast.parse(path.read_text(encoding="utf-8"))
 	constructors = [
@@ -360,7 +360,7 @@ def test_local_workspaces_do_not_initialize_the_shared_online_account_policy():
 	assert len(constructors) == 1
 	for call in constructors:
 		policy = next(keyword.value for keyword in call.keywords if keyword.arg == "policy_service")
-		assert ast.unparse(policy) == "None if review_only or offline_only else self._account_policy()"
+		assert ast.unparse(policy) == "self._account_policy()"
 
 
 def test_workspace_stop_uses_the_existing_engine_stop_handler():

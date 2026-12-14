@@ -387,7 +387,7 @@ class ChessDialog(wx.Dialog):
 		# list can be collected while the native control still holds the pointer.
 		self._named_accessibles: list[wx.Accessible] = []
 		effective_policy = policy_service or (
-			lichess_platform.policy_service if (account_enabled and lichess_platform is not None) else PolicyService(diagnostic_sink=diagnostic_sink)
+			lichess_platform.policy_service if lichess_platform is not None else PolicyService(diagnostic_sink=diagnostic_sink)
 		)
 		self.controller = ChessController(
 			policy_service=effective_policy,

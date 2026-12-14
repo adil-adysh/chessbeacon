@@ -193,7 +193,7 @@ def test_protected_account_marker_rejects_empty_id_segments() -> None:
 		decode_protected_account_marker("game-a,,game-b")
 
 
-def test_engine_account_checks_are_scoped_to_online_playing_sources() -> None:
+def test_engine_account_checks_apply_to_every_analysis_source() -> None:
 	service = PolicyService()
 	service.reconcile_active_competitive_games({"correspondence-1"})
 
@@ -201,9 +201,11 @@ def test_engine_account_checks_are_scoped_to_online_playing_sources() -> None:
 		GameContext.OFFLINE_ANALYSIS,
 		GameContext.COMPLETED_GAME_REVIEW,
 		GameContext.LIVE_SPECTATOR,
+		GameContext.TRAINING,
 	):
 		decision = service.evaluate(request(context=context))
-		assert decision.allowed
+		assert not decision.allowed
+		assert decision.reason_code is PolicyReasonCode.ACCOUNT_ACTIVE_COMPETITIVE_GAME
 
 	competitive = service.evaluate(request(context=GameContext.ACTIVE_COMPETITIVE_GAME))
 	assert not competitive.allowed
@@ -289,16 +291,19 @@ def test_require_preserves_reason_code_on_policy_error() -> None:
 	assert error.value.reason_code is PolicyReasonCode.ACCOUNT_ACTIVE_COMPETITIVE_GAME
 
 
-def test_shared_account_state_does_not_block_independent_workspaces() -> None:
+def test_shared_account_state_blocks_engine_use_in_independent_workspaces() -> None:
 	service = PolicyService()
 	offline = ChessController(policy_service=service)
 	pgn = ChessController(policy_service=service)
 	service.mark_account_activity_unknown()
-	offline.require_capability(Capability.ENGINE_RECOMMENDATIONS)
+	with pytest.raises(PolicyError):
+		offline.require_capability(Capability.ENGINE_RECOMMENDATIONS)
 	service.register_active_competitive_game("saved-correspondence-game")
 	pgn.load_pgn('[Event "Review"]\n\n1. e4 *')
-	offline.require_capability(Capability.ENGINE_RECOMMENDATIONS)
-	pgn.require_capability(Capability.ENGINE_RECOMMENDATIONS)
+	for controller in (offline, pgn):
+		with pytest.raises(PolicyError) as error:
+			controller.require_capability(Capability.ENGINE_RECOMMENDATIONS)
+		assert error.value.reason_code is PolicyReasonCode.ACCOUNT_ACTIVE_COMPETITIVE_GAME
 
 
 def test_branch_and_preview_engine_actions_share_engine_analysis_rule() -> None:

@@ -607,7 +607,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			self._show_context_help,
 			self._speech,
 			diagnostic_sink=self._diagnostics,
-			policy_service=None if review_only or offline_only else self._account_policy(),
+			policy_service=self._account_policy(),
 			review_only=review_only,
 			offline_only=offline_only,
 			sound_feedback=self._sound_feedback,

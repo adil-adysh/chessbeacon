@@ -45,11 +45,9 @@ def puzzle_from_payload(payload: Any, *, source: PuzzleSource = PuzzleSource.TRA
 				raise InvalidPuzzle("Puzzle game history is malformed")
 			board = parsed.board()
 			moves = tuple(parsed.mainline_moves())
-			if len(moves) < initial_ply:
+			if len(moves) <= initial_ply:
 				raise InvalidPuzzle("Puzzle game history ends before its starting ply")
-			for index, move in enumerate(moves):
-				if index >= initial_ply:
-					break
+			for move in moves[: initial_ply + 1]:
 				board.push(move)
 			fen = board.fen()
 		except (ValueError, AssertionError) as error:

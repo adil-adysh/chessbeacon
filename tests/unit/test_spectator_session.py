@@ -411,10 +411,12 @@ def test_spectator_analysis_checks_ownership_and_tracks_only_viewed_position() -
 	cursor.update_live(_snapshot(AFTER_E5, 2, revision=3))
 	assert fired == []
 	guard.policy_service.mark_account_activity_unknown()
+	with pytest.raises(PolicyError) as error:
+		source.require_capability(Capability.ENGINE_RECOMMENDATIONS)
+	assert error.value.reason_code is PolicyReasonCode.ACCOUNT_ACTIVITY_UNKNOWN
+	guard.policy_service.reconcile_active_competitive_games(set())
 	source.require_capability(Capability.ENGINE_RECOMMENDATIONS)
 	guard.policy_service.register_active_competitive_game("other1ab")
-	source.require_capability(Capability.ENGINE_RECOMMENDATIONS)
-	guard.policy_service.register_active_competitive_game("abcd1234")
 	with pytest.raises(PolicyError) as error:
 		source.require_capability(Capability.ENGINE_RECOMMENDATIONS)
 	assert error.value.reason_code is PolicyReasonCode.ACCOUNT_ACTIVE_COMPETITIVE_GAME

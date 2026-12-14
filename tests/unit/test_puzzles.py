@@ -95,10 +95,11 @@ def test_retry_restarts_as_practice_and_preserves_failed_move_for_review() -> No
 def test_pgn_reconstruction_uses_initial_ply_when_fen_omitted() -> None:
 	payload = {
 		"game": {"id": "g", "pgn": "1. e4 e5 2. Nf3 Nc6"},
-		"puzzle": {"id": "p", "initialPly": 2, "solution": ["g1f3"], "themes": []},
+		"puzzle": {"id": "p", "initialPly": 3, "solution": ["d2d4"], "themes": []},
 	}
 	puzzle = puzzle_from_payload(payload)
 	board = chess.Board(puzzle.fen)
 	assert board.turn == chess.WHITE
 	assert board.piece_at(chess.E5) == chess.Piece(chess.PAWN, chess.BLACK)
+	assert board.piece_at(chess.C6) == chess.Piece(chess.KNIGHT, chess.BLACK)
 	assert puzzle.mode is PuzzleSource.TRAINING

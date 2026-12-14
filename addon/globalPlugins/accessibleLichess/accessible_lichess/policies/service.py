@@ -207,12 +207,13 @@ class PolicyService:
 			return decision.policy_revision == self._revision
 
 	def engine_authorization_revision(self, context: GameContext | str) -> int:
-		"""Only an online-playing source follows account activity revisions."""
+		"""Every engine-capable source follows account-wide activity revisions."""
 		return self.revision if self.engine_authorization_uses_account_activity(context) else 0
 
 	@staticmethod
 	def engine_authorization_uses_account_activity(context: GameContext | str) -> bool:
-		return GameContext(context) in {GameContext.ACTIVE_COMPETITIVE_GAME, GameContext.CORRESPONDENCE_GAME}
+		GameContext(context)
+		return True
 
 	def is_engine_decision_current(
 		self,
