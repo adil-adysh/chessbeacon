@@ -19,10 +19,16 @@ catalogue description when Lichess publishes one. It also has the five
 documented relative difficulty options. Lichess defines difficulty
 relative to the signed-in player's puzzle rating, or 1500 when anonymous.
 ChessBeacon remembers the last theme and difficulty in NVDA preferences and
-keeps the five most recently used themes at the top of the picker. The board can
-be explored with labeled square controls. Select a piece and destination, or
-type a UCI move such as `e2e4` in the move field. UCI notation also permits
-underpromotion, for example `a7a8n`.
+keeps the five most recently used themes at the top of the picker. **Continue
+training** uses those preferences and is the default focus. **Choose training**
+opens its own configuration page; **Open puzzle** has a separate ID/URL page;
+offline management, Storm and Racer are under **More options**. Escape from a
+page returns to puzzle selection and Escape from selection returns to the main
+menu. The board can be explored with labeled square controls. Select a piece
+and destination, or focus the unified move/command input with **I** and enter
+SAN such as `Nf3` or UCI such as `e2e4`. UCI notation also permits
+underpromotion, for example `a7a8n`. Accepted typed moves leave focus in the
+input for the next move.
 
 After the first personalized puzzle loads, ChessBeacon requests a batch of up to
 three puzzles in a worker. The queue is bounded, removes duplicate IDs, and is
@@ -49,8 +55,9 @@ focused square; **L** reads the last move; **C** reports the last capture; **M**
 reads legal moves and **Shift+M** legal captures from the focused square; and
 **K/Q/R/B/N/P** cycle focus through that piece type (Shift reverses direction).
 At puzzle launch, **L** identifies the preceding game move and its actual moving
-color from the puzzle's zero-based `initialPly`.
-Press **I** for the shared command input and View-mode grammar. It accepts
+color from the puzzle's zero-based `initialPly`. When the API omits `lastMove`,
+the move is reconstructed from the source game PGN when available.
+Press **I** for the unified move and shared View-mode command input. It accepts
 `b [square]`, `p [piece]`, `s [rank or file]`, `last`, `status`, `context`,
 `readmoves`, deterministic board inspections such as `value`, `threats`,
 `mobility`, `compare`, `pieces`, `weakpieces`, `control`, `access`, `files`,
@@ -58,22 +65,37 @@ Press **I** for the shared command input and View-mode grammar. It accepts
 entry. It uses the shared command history, error presentation, verbosity and
 read-only report viewer. Engine and analysis-mode commands are excluded.
 Inspection commands read the current puzzle position; move commands submit a
-puzzle attempt.
+puzzle attempt. With a board square focused, **H** requests a hint, **Shift+H**
+reveals the solution, **Ctrl+R** retries as practice, **Ctrl+Enter** requests
+the next puzzle, and **Ctrl+I** reads non-solution puzzle information. Tab
+moves directly to the move or command input; Shift+Tab moves to Puzzle
+selection. Arrow keys navigate among squares; unhandled and modified gestures
+pass through to normal wx/NVDA processing.
 
 ChessBeacon checks puzzle solution legality before displaying a puzzle. A
 legal incorrect move leaves the position unchanged and is recorded locally;
 an illegal move is not recorded. The official reply is played locally after a
 correct move. Hint and solution actions mark the current session as practice.
-The dialog offers progressive hints (theme, piece, source, destination, move,
-then line) and solution reveal. It confirms the switch from independent solving
-to practice first. Independent results from personalized training are sent once through
+Square-selected promotions offer Queen, Rook, Bishop, and Knight; Escape
+cancels without submitting a move. Progressive hints give one known tactical
+idea, piece, source square, destination square, then a fully described move.
+Unavailable theme hints are skipped, move-specific progression resets after a
+correct ply, and further hints direct the user to the separate solution reveal.
+Show solution moves the board to the puzzle's initial position and starts a
+step-by-step review of the complete line. Page Down advances, Page Up reverses,
+Home and End jump to the endpoints, and **L** repeats the move at the displayed
+position. The existing `readmoves` command presents the complete described
+solution in a read-only viewer.
+Independent results from personalized training are sent once through
 the documented batch submission endpoint. ChessBeacon reports rating change
 only when the response includes Lichess's confirmed `ratingDiff`; a request
 failure is treated as an uncertain outcome and is never automatically retried.
 Daily and ID-opened puzzles currently remain local practice.
-On completion, the board uses ChessBeacon's shared move wording and reports
-the solver's move count and the puzzle's known theme labels. Theme information
-is withheld until the attempt is complete or the user requests assistance.
+Move feedback uses ChessBeacon's shared wording. Completion speech distinguishes
+independent success, completion after a mistake, assisted completion, and
+practice success, then reports the solver's move count and known theme labels.
+Theme information is withheld until the attempt is complete or the user requests
+assistance.
 
 **Replay mistakes** requests the remaining replay IDs for the selected theme
 and selected 7, 30, 90, or 365-day period, then loads each puzzle from the public ID endpoint. Moving to the next
@@ -169,8 +191,9 @@ timestamp may not all be reachable through `before` paging.
 Keyboard/speech acceptance beyond the smoke run below still needs both
 orientations, wrong and correct move focus, capture/check/promotion positions,
 Escape, closure during pending work, and personalized-result reconciliation.
-Typed UCI is the current promotion choice mechanism; square-click promotion
-defaults to queen.
+Both typed UCI and square selection support all four promotion choices. Square
+selection uses an accessible choice dialog; cancelling it leaves the board and
+attempt unchanged.
 
 The online puzzle API does not supply every database field: missing opening,
 popularity and rating-deviation values remain unknown. Themes are never

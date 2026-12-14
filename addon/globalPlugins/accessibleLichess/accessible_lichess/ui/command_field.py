@@ -17,12 +17,14 @@ class CommandField:
 		present: Callable[[CommandResult], None],
 		*,
 		generic_error_message: str | None = None,
+		on_submit_text: Callable[[str], None] | None = None,
 	):
 		self.control = control
 		self._dispatch = dispatch
 		self._focus_board = focus_board
 		self._present = present
 		self._generic_error_message = generic_error_message
+		self._on_submit_text = on_submit_text
 		self._history = CommandHistory()
 		control.SetName("Command input")
 		control.SetHint("Enter a board command. Type help for commands.")
@@ -50,6 +52,8 @@ class CommandField:
 		self._history.reset_navigation()
 		result = CommandResult(False, False)
 		try:
+			if text.strip() and self._on_submit_text is not None:
+				self._on_submit_text(text)
 			result = execute_board_command(text, self._dispatch)
 			if (
 				self._generic_error_message is not None

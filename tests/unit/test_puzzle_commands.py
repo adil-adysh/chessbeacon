@@ -1,8 +1,10 @@
 import chess
 from globalPlugins.accessibleLichess.accessible_lichess.application.commands import parse_board_command
 from globalPlugins.accessibleLichess.accessible_lichess.application.puzzle_navigation import (
-	execute_puzzle_navigation_command,
 	resolve_puzzle_move_command,
+)
+from globalPlugins.accessibleLichess.accessible_lichess.presentation.puzzle_navigation import (
+	execute_puzzle_navigation_command,
 )
 
 

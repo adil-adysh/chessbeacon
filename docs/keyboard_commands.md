@@ -5,24 +5,38 @@ While a ChessBeacon modal dialog is open, the shortcut brings that dialog forwar
 
 ## Puzzles
 
-Choose **Puzzles** from the main menu. Use the Daily puzzle, Continue training
-puzzle, or Open ID controls. Set a Lichess theme/angle and relative difficulty
-before requesting the next training puzzle. Theme and difficulty choices are
-saved for the next visit. The puzzle board uses labeled square buttons:
-arrow keys move between adjacent squares, Space/Enter selects a piece and
-destination, and the move field accepts UCI notation such as `e2e4` or `a7a8n`
-for an underpromotion. `F1` reads puzzle help; `Escape` from an unfinished
-independent attempt asks before returning to puzzle selection, and Escape from
-the picker returns to the main menu. Hint and Show solution move the active attempt into practice. Current
-limits are listed in [puzzle training](puzzle_training.md).
-Press **I** to open the shared View-mode command input: it accepts board,
-piece, rank/file, status, context, last-move, move-history, deterministic
-inspection and SAN/UCI move commands. Engine commands are unavailable in
-puzzle training. Move descriptions use the shared speech verbosity. **Shift+M**
+Choose **Puzzles** from the main menu. Use Daily puzzle, Continue training, or
+Open ID. Set a Lichess theme/angle and relative difficulty under Choose
+training; those choices are saved for the next visit. Continue training is
+focused when the activity opens. The labeled puzzle board supports spatial
+arrow navigation and Space/Enter to select a piece and destination. Press
+**I** to focus the unified move or command input. It accepts SAN (such as
+`Nf3`) and UCI (such as `e2e4` or `a7a8n` for underpromotion), plus shared
+View-mode board, piece, rank/file, status, context, last-move, move-history and
+deterministic inspection commands. Engine commands are unavailable in puzzle
+training. Accepted typed moves leave focus in the input.
+From a board square, Tab moves directly to move or command input; Shift+Tab
+moves to Puzzle selection. Arrow keys navigate among board squares.
+Choose training includes an opt-in **Automatically load next puzzle after an
+independent success** setting, off by default. It advances after a successful
+independent solve, but never after a mistake, assistance, or a practice retry.
+When the next puzzle is already prefetched, **Ctrl+Enter** opens it immediately;
+if the batch is still loading, that Next request completes automatically.
+
+While a square has focus, **H** requests a hint, **Shift+H** reveals the
+solution, **Ctrl+R** retries as practice, **Ctrl+Enter** loads the next puzzle,
+and **Ctrl+I** reads non-solution puzzle information. **F1** reads contextual
+help; **Escape** from an unfinished eligible attempt asks before returning to
+puzzle selection, and Escape from the picker returns to the main menu. **Shift+M**
 reads legal captures from the focused square. After solving, assistance, or
 solution reveal, choose **Review and analyze** to open the solution and legal
-failed attempts in the shared analysis workspace; **Return to puzzle** resumes
-the same training session.
+failed attempts in the shared analysis workspace; **Return to puzzle** restores
+the same training session and focus. Current limits are listed in
+[puzzle training](puzzle_training.md).
+After **Show solution**, Page Up/Down steps backward/forward through the
+revealed line, Home/End jumps to its first/last position, and **L** repeats the
+move at the displayed solution position. Type `readmoves` for the complete
+described line.
 While the puzzle board has focus, **Ctrl+F** reads the current FEN. Context
 buttons copy the FEN or puzzle URL, open the puzzle on Lichess, and open its
 original game when the source game ID is available.
@@ -35,6 +49,14 @@ Lichess rating. The offline dataset is selected and browsed in background
 workers; no puzzle database scan runs on the NVDA UI thread. **Open Puzzle
 Racer on Lichess** is a clearly labeled website handoff because the documented
 API does not expose native race solving or timing.
+Local history distinguishes untouched openings, explored skips, independent
+solves, completions after an incorrect legal move, and assisted solves.
+Untouched openings are excluded from attempt and accuracy totals. Skipping a
+puzzle does not erase an earlier mistake that is still eligible for replay.
+Retry starts a fresh practice attempt while retaining the original independent
+result and legal incorrect moves for review.
+Older local history cannot distinguish a legal error from an unfinished exit;
+those entries are reported as unknown and are not replayed as verified mistakes.
 
 ## Open and navigate the board
 
