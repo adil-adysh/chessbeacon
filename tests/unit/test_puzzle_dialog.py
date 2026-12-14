@@ -217,6 +217,69 @@ def test_san_command_move_preserves_input_focus_target(puzzle_dialog_module) -> 
 	assert dialog._command_focus_target == "f3"
 
 
+def test_correct_ply_resets_move_specific_hint_progression(puzzle_dialog_module) -> None:
+	from accessible_lichess.presentation.move_speech import Verbosity
+	from accessible_lichess.puzzles.models import Puzzle
+	from accessible_lichess.puzzles.session import PuzzleSession
+
+	_, dialog = _dialog(puzzle_dialog_module)
+	dialog._session = PuzzleSession(Puzzle("p1", None, chess.STARTING_FEN, ("e2e4", "e7e5", "g1f3")))
+	dialog._loading = False
+	dialog._selection = chess.E2
+	dialog._hint_step = 3
+	dialog._hint_theme_given = True
+	dialog._current_verbosity = lambda: Verbosity.STANDARD
+	dialog._say = lambda *_args, **_kwargs: None
+	dialog._render_board = lambda: None
+	dialog._action_available = lambda _action: True
+
+	assert dialog._play("e2e4")
+	assert dialog._session.solution_progress == 2
+	assert dialog._hint_step == 0
+	assert dialog._hint_theme_given is False
+
+
+def test_theme_hint_is_followed_by_piece_hint_without_skipping(puzzle_dialog_module, monkeypatch) -> None:
+	from accessible_lichess.presentation.move_speech import Verbosity
+	from accessible_lichess.puzzles.models import Puzzle
+	from accessible_lichess.puzzles.session import PuzzleSession
+
+	module, dialog = _dialog(puzzle_dialog_module)
+	dialog._session = PuzzleSession(Puzzle("p1", None, chess.STARTING_FEN, ("g1f3",), themes=("fork",)))
+	dialog._action_available = lambda _action: True
+	dialog._current_verbosity = lambda: Verbosity.STANDARD
+	dialog._hint_step = 0
+	dialog._hint_theme_given = False
+	dialog._review_button = SimpleNamespace(Show=lambda: None)
+	dialog._layout_puzzle_panel = lambda: None
+	announcements = []
+	dialog._say = lambda text, **_kwargs: announcements.append(text)
+
+	class FakeConfirmation:
+		def __init__(self, *_args):
+			pass
+
+		def ShowModal(self):
+			return 5101
+
+		def Destroy(self):
+			pass
+
+	monkeypatch.setattr(module.wx, "MessageDialog", FakeConfirmation, raising=False)
+	monkeypatch.setattr(module.wx, "ID_YES", 5101, raising=False)
+	monkeypatch.setattr(module.wx, "YES_NO", 1, raising=False)
+	monkeypatch.setattr(module.wx, "NO_DEFAULT", 2, raising=False)
+	monkeypatch.setattr(module.wx, "ICON_QUESTION", 4, raising=False)
+
+	dialog._hint()
+	dialog._hint()
+
+	assert announcements == [
+		"Practice hint. Look for a fork.",
+		"Practice hint. Consider moving a knight.",
+	]
+
+
 @pytest.mark.parametrize(
 	("interaction_mode", "expected_focus"),
 	[("board", ("board", "g1")), ("input", ("input", None))],
@@ -288,3 +351,46 @@ def test_initial_load_announcement_reports_the_preceding_black_move(puzzle_dialo
 
 	assert "White to move. Last move: Black pawn from e7 to e5. Find the best move." in announcements
 	assert dialog._last_move_message() == "Last move: Black pawn from e7 to e5."
+
+
+@pytest.mark.parametrize(("choice_result", "selection", "expected_move"), [(5100, 3, "a7a8n"), (5101, 0, None)])
+def test_square_promotion_offers_underpromotion_and_cancel_keeps_position(
+	puzzle_dialog_module, monkeypatch, choice_result, selection, expected_move
+) -> None:
+	from accessible_lichess.puzzles.models import Puzzle
+	from accessible_lichess.puzzles.session import PuzzleSession
+
+	module, dialog = _dialog(puzzle_dialog_module)
+	fen = "7k/P7/8/8/8/8/8/7K w - - 0 1"
+	dialog._session = PuzzleSession(Puzzle("p1", None, fen, ("a7a8n",)))
+	dialog._selection = chess.A7
+	dialog._action_available = lambda _action: True
+	dialog._say = lambda *_args, **_kwargs: None
+	played = []
+	choices_seen = []
+	dialog._play = played.append
+
+	class FakePromotionDialog:
+		def __init__(self, _parent, _message, _title, choices):
+			self.choices = choices
+			choices_seen.extend(choices)
+
+		def ShowModal(self):
+			return choice_result
+
+		def GetSelection(self):
+			return selection
+
+		def Destroy(self):
+			pass
+
+	monkeypatch.setattr(module.wx, "SingleChoiceDialog", FakePromotionDialog, raising=False)
+	monkeypatch.setattr(module.wx, "ID_OK", 5100, raising=False)
+	monkeypatch.setattr(module.wx, "ID_CANCEL", 5101, raising=False)
+
+	dialog._on_square("a8")
+
+	assert dialog._selection is None
+	assert dialog._session.position_fen == fen
+	assert choices_seen == ["Queen", "Rook", "Bishop", "Knight"]
+	assert played == ([expected_move] if expected_move else [])

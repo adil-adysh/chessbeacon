@@ -76,16 +76,21 @@ ChessBeacon checks puzzle solution legality before displaying a puzzle. A
 legal incorrect move leaves the position unchanged and is recorded locally;
 an illegal move is not recorded. The official reply is played locally after a
 correct move. Hint and solution actions mark the current session as practice.
-The dialog offers progressive hints (theme, piece, source, destination, move,
-then line) and solution reveal. It confirms the switch from independent solving
-to practice first. Independent results from personalized training are sent once through
+Square-selected promotions offer Queen, Rook, Bishop, and Knight; Escape
+cancels without submitting a move. Progressive hints give one known tactical
+idea, piece, source square, destination square, then a fully described move.
+Unavailable theme hints are skipped, move-specific progression resets after a
+correct ply, and further hints direct the user to the separate solution reveal.
+Independent results from personalized training are sent once through
 the documented batch submission endpoint. ChessBeacon reports rating change
 only when the response includes Lichess's confirmed `ratingDiff`; a request
 failure is treated as an uncertain outcome and is never automatically retried.
 Daily and ID-opened puzzles currently remain local practice.
-On completion, the board uses ChessBeacon's shared move wording and reports
-the solver's move count and the puzzle's known theme labels. Theme information
-is withheld until the attempt is complete or the user requests assistance.
+Move feedback uses ChessBeacon's shared wording. Completion speech distinguishes
+independent success, completion after a mistake, assisted completion, and
+practice success, then reports the solver's move count and known theme labels.
+Theme information is withheld until the attempt is complete or the user requests
+assistance.
 
 **Replay mistakes** requests the remaining replay IDs for the selected theme
 and selected 7, 30, 90, or 365-day period, then loads each puzzle from the public ID endpoint. Moving to the next
@@ -181,8 +186,9 @@ timestamp may not all be reachable through `before` paging.
 Keyboard/speech acceptance beyond the smoke run below still needs both
 orientations, wrong and correct move focus, capture/check/promotion positions,
 Escape, closure during pending work, and personalized-result reconciliation.
-Typed UCI is the current promotion choice mechanism; square-click promotion
-defaults to queen.
+Both typed UCI and square selection support all four promotion choices. Square
+selection uses an accessible choice dialog; cancelling it leaves the board and
+attempt unchanged.
 
 The online puzzle API does not supply every database field: missing opening,
 popularity and rating-deviation values remain unknown. Themes are never

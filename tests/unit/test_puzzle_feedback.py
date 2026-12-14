@@ -3,11 +3,17 @@ import pytest
 from globalPlugins.accessibleLichess.accessible_lichess.presentation.move_speech import Verbosity
 from globalPlugins.accessibleLichess.accessible_lichess.presentation.puzzle_feedback import (
 	describe_puzzle_completion,
+	describe_puzzle_outcome,
 	describe_puzzle_previous_move,
 	first_solver_square,
+	puzzle_hint_messages,
 	puzzle_links,
 )
-from globalPlugins.accessibleLichess.accessible_lichess.puzzles.models import Puzzle
+from globalPlugins.accessibleLichess.accessible_lichess.puzzles.models import (
+	Puzzle,
+	PuzzleAttempt,
+	PuzzleTrainingMode,
+)
 
 
 def test_initial_focus_square_belongs_to_side_to_move() -> None:
@@ -100,6 +106,44 @@ def test_puzzle_links_quote_ids_and_original_game_is_optional() -> None:
 		"https://lichess.org/training/p1",
 		None,
 	)
+
+
+def test_puzzle_hints_skip_missing_theme_and_describe_moves_without_raw_uci() -> None:
+	puzzle = Puzzle("p1", None, chess.STARTING_FEN, ("g1f3",))
+	hints = puzzle_hint_messages(puzzle, chess.Board(), 0, Verbosity.BEGINNER)
+
+	assert hints[:3] == (
+		"Consider moving a knight.",
+		"Look at the knight on g1.",
+		"Consider f3.",
+	)
+	assert "g1f3" not in hints[-1]
+	assert "knight" in hints[-1]
+
+
+def test_puzzle_hint_announces_only_one_available_tactical_idea() -> None:
+	puzzle = Puzzle("p1", None, chess.STARTING_FEN, ("g1f3",), themes=("middlegame", "fork", "pin"))
+	hints = puzzle_hint_messages(puzzle, chess.Board(), 0, Verbosity.STANDARD)
+
+	assert hints[0] == "Look for a fork."
+	assert len(hints) == 5
+	assert all("pin" not in hint and "middlegame" not in hint for hint in hints)
+
+
+@pytest.mark.parametrize(
+	("attempt", "expected"),
+	[
+		(PuzzleAttempt("p1", PuzzleTrainingMode.INDEPENDENT), "Puzzle solved."),
+		(PuzzleAttempt("p1", PuzzleTrainingMode.INDEPENDENT, failed=True), "Completed after a mistake."),
+		(PuzzleAttempt("p1", PuzzleTrainingMode.PRACTICE, assisted=True), "Completed with assistance."),
+		(PuzzleAttempt("p1", PuzzleTrainingMode.PRACTICE), "Practice puzzle solved."),
+	],
+)
+def test_puzzle_outcome_speech_distinguishes_independent_mistake_assistance_and_practice(
+	attempt: PuzzleAttempt, expected: str
+) -> None:
+	assert describe_puzzle_outcome(attempt) == expected
+	assert describe_puzzle_completion(Puzzle("p1", None, chess.STARTING_FEN, ("e2e4",)), 1, attempt).startswith(expected[:-1])
 
 
 def test_preceding_move_uses_last_uci_when_game_history_is_missing() -> None:

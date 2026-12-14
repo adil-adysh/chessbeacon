@@ -33,6 +33,7 @@ from ..presentation.puzzle_feedback import (
 	describe_puzzle_completion,
 	describe_puzzle_previous_move,
 	first_solver_square,
+	puzzle_hint_messages,
 	puzzle_links,
 )
 from ..presentation.puzzle_insights import format_puzzle_insights, format_puzzle_storm_dashboard
@@ -165,6 +166,7 @@ class PuzzlesDialog(wx.Dialog):
 		self._prefetch_worker_lock = threading.Lock()
 		self._submission_sent = False
 		self._hint_step = 0
+		self._hint_theme_given = False
 		self._source = PuzzleSource.TRAINING
 		self._replay_ids: tuple[str, ...] = ()
 		self._replay_index = 0
@@ -1271,6 +1273,7 @@ class PuzzlesDialog(wx.Dialog):
 		self._loading = False
 		self._submission_sent = False
 		self._hint_step = 0
+		self._hint_theme_given = False
 		self._selection = None
 		self._board_panel.Show()
 		self._picker_panel.Hide()
@@ -1346,8 +1349,28 @@ class PuzzlesDialog(wx.Dialog):
 			return
 		move = chess.Move(self._selection, square)
 		self._selection = None
-		if move.promotion is None and origin_piece.piece_type == chess.PAWN and chess.square_rank(square) in (0, 7):
-			move.promotion = chess.QUEEN
+		promotion_moves = [
+			candidate
+			for candidate in self._session.board.legal_moves
+			if candidate.from_square == move.from_square
+			and candidate.to_square == move.to_square
+			and candidate.promotion is not None
+		]
+		if promotion_moves:
+			promotion_choices = (("Queen", chess.QUEEN), ("Rook", chess.ROOK), ("Bishop", chess.BISHOP), ("Knight", chess.KNIGHT))
+			promotion_dialog = wx.SingleChoiceDialog(
+				self,
+				"Promote pawn to:",
+				"Pawn promotion",
+				[label for label, _piece_type in promotion_choices],
+			)
+			try:
+				if promotion_dialog.ShowModal() != wx.ID_OK:
+					return
+				piece_type = promotion_choices[promotion_dialog.GetSelection()][1]
+				move = next(candidate for candidate in promotion_moves if candidate.promotion == piece_type)
+			finally:
+				promotion_dialog.Destroy()
 		self._play(move.uci())
 
 	def _play(self, uci: str) -> bool:
@@ -1378,6 +1401,8 @@ class PuzzlesDialog(wx.Dialog):
 				kind=FeedbackKind.MOVE_EVENT,
 			)
 			return True
+		self._hint_step = 0
+		self._hint_theme_given = False
 		moves = describe_uci_line(position_fen, (uci, *replies))
 		player_move = describe_move(moves[0], self._current_verbosity())
 		self._render_board()
@@ -1386,7 +1411,7 @@ class PuzzlesDialog(wx.Dialog):
 			self._layout_puzzle_panel()
 			self._status.SetLabel("Puzzle solved.")
 			solver_moves = (len(self._session.puzzle.solution) + 1) // 2
-			completion = describe_puzzle_completion(self._session.puzzle, solver_moves)
+			completion = describe_puzzle_completion(self._session.puzzle, solver_moves, self._session.attempt)
 			self._say(f"Correct. {player_move}. {completion}", kind=FeedbackKind.MOVE_EVENT)
 			self._record_offline_attempt()
 			self._submit_result(won=True)
@@ -1484,22 +1509,30 @@ class PuzzlesDialog(wx.Dialog):
 		self._session.mark_assisted()
 		self._review_button.Show()
 		self._layout_puzzle_panel()
-		move = chess.Move.from_uci(self._session.puzzle.solution[self._session.solution_progress])
-		self._hint_step += 1
-		if self._hint_step == 1 and self._session.puzzle.themes:
-			message = "Practice hint. Theme: " + ", ".join(self._session.puzzle.themes) + "."
-		elif self._hint_step <= 2:
-			piece = self._session.board.piece_at(move.from_square)
-			message = f"Practice hint. Move the {chess.COLOR_NAMES[self._session.board.turn]} {chess.piece_name(piece.piece_type)}."
-		elif self._hint_step == 3:
-			message = "Practice hint. The move starts from " + chess.square_name(move.from_square) + "."
-		elif self._hint_step == 4:
-			message = "Practice hint. The move goes to " + chess.square_name(move.to_square) + "."
-		elif self._hint_step == 5:
-			message = "Practice hint. The next move is " + self._uci_words(move.uci()) + "."
+		move_hints = puzzle_hint_messages(
+			self._session.puzzle,
+			self._session.board,
+			self._session.solution_progress,
+			self._current_verbosity(),
+			include_theme=False,
+		)
+		theme_hints = puzzle_hint_messages(
+			self._session.puzzle,
+			self._session.board,
+			self._session.solution_progress,
+			self._current_verbosity(),
+			include_theme=True,
+		)
+		if not self._hint_theme_given and len(theme_hints) > len(move_hints):
+			self._hint_theme_given = True
+			message = theme_hints[0]
+		elif self._hint_step >= len(move_hints):
+			self._say("No further hints are available. Use Show solution to reveal the line.")
+			return
 		else:
-			message = "Practice solution: " + ", ".join(self._session.puzzle.solution) + "."
-		self._say(message)
+			message = move_hints[self._hint_step]
+			self._hint_step += 1
+		self._say("Practice hint. " + message)
 
 	def _reveal(self) -> None:
 		if not self._action_available(PuzzleAction.REVEAL):
@@ -1544,6 +1577,7 @@ class PuzzlesDialog(wx.Dialog):
 			self._offline_attempt_id = uuid4().hex
 			self._offline_attempt_recorded = False
 		self._hint_step = 0
+		self._hint_theme_given = False
 		self._selection = None
 		self._render_board()
 		self._layout_puzzle_panel()

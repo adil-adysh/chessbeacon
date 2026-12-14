@@ -9,7 +9,7 @@ import chess
 import chess.pgn
 
 from ..chess_core.move_line import describe_uci_line
-from ..puzzles.models import Puzzle
+from ..puzzles.models import Puzzle, PuzzleAttempt, PuzzleTrainingMode
 from ..puzzles.theme_catalog import THEMES
 from .move_speech import Verbosity, describe_move, describe_move_facts
 
@@ -27,14 +27,19 @@ def first_solver_square(board: chess.Board) -> str:
 	return "e4"
 
 
-def describe_puzzle_completion(puzzle: Puzzle, solver_moves: int) -> str:
+def describe_puzzle_completion(
+	puzzle: Puzzle,
+	solver_moves: int,
+	attempt: PuzzleAttempt | None = None,
+) -> str:
 	"""Describe completed-puzzle facts without leaking them before completion."""
 	if not isinstance(solver_moves, int) or isinstance(solver_moves, bool) or solver_moves < 1:
 		raise ValueError("Solver move count must be a positive integer")
+	status = describe_puzzle_outcome(attempt).removesuffix(".") if attempt is not None else "Puzzle solved"
 	if solver_moves == 1:
-		message = "Puzzle solved in one move."
+		message = f"{status} in one move."
 	else:
-		message = f"Puzzle solved in {solver_moves} moves."
+		message = f"{status} in {solver_moves} moves."
 	labels = {item["slug"]: item["label"] for item in THEMES}
 	themes = tuple(
 		labels.get(theme, theme)
@@ -44,6 +49,64 @@ def describe_puzzle_completion(puzzle: Puzzle, solver_moves: int) -> str:
 	if themes:
 		message += " Themes: " + ", ".join(themes) + "."
 	return message
+
+
+_HINT_IDEAS = {
+	"attraction": "Look for a decoy or attraction.",
+	"deflection": "Look for a way to deflect a defender.",
+	"discoveredAttack": "Look for a discovered attack.",
+	"discoveredCheck": "Look for a discovered check.",
+	"fork": "Look for a fork.",
+	"interference": "Look for an interference move.",
+	"pin": "Look for a pin.",
+	"sacrifice": "Look for a useful sacrifice.",
+	"skewer": "Look for a skewer.",
+	"mateIn1": "Look for a forced checkmate in one.",
+	"mateIn2": "Look for a forced checkmate in two.",
+}
+
+
+def puzzle_hint_messages(
+	puzzle: Puzzle,
+	board: chess.Board,
+	solution_index: int,
+	verbosity: Verbosity,
+	*,
+	include_theme: bool = True,
+) -> tuple[str, ...]:
+	"""Build distinct, progressively specific hints for the current solver position."""
+	if solution_index < 0 or solution_index >= len(puzzle.solution):
+		return ()
+	move = chess.Move.from_uci(puzzle.solution[solution_index])
+	piece = board.piece_at(move.from_square)
+	if piece is None or piece.color != board.turn:
+		return ()
+	hints: list[str] = []
+	if include_theme:
+		idea = next((_HINT_IDEAS[slug] for slug in puzzle.themes if slug in _HINT_IDEAS), None)
+		if idea:
+			hints.append(idea)
+	piece_name = chess.piece_name(piece.piece_type)
+	from_square = chess.square_name(move.from_square)
+	to_square = chess.square_name(move.to_square)
+	hints.extend((
+		f"Consider moving a {piece_name}.",
+		f"Look at the {piece_name} on {from_square}.",
+		f"Consider {to_square}.",
+		describe_move(describe_uci_line(board.fen(), (move.uci(),))[0], verbosity),
+	))
+	return tuple(hints)
+
+
+def describe_puzzle_outcome(attempt: PuzzleAttempt) -> str:
+	"""Name the result without implying independent success after a mistake or hint."""
+	if attempt.assisted:
+		return "Completed with assistance."
+	if attempt.mode is PuzzleTrainingMode.PRACTICE:
+		return "Practice puzzle solved."
+	if attempt.failed:
+		return "Completed after a mistake."
+	return "Puzzle solved."
 
 
 def puzzle_links(puzzle: Puzzle) -> tuple[str, str | None]:
