@@ -1550,10 +1550,16 @@ class PuzzlesDialog(wx.Dialog):
 			finally:
 				confirmation.Destroy()
 		moves = self._session.reveal_solution()
+		self._selection = None
 		self._review_button.Show()
 		self._layout_puzzle_panel()
 		self._status.SetLabel("Solution revealed. This attempt is practice.")
-		self._say("Solution: " + ", ".join(self._uci_words(move) for move in moves))
+		self._render_board()
+		self._say(
+			f"Solution revealed. {len(moves)} half-moves. Page Down steps forward; Page Up steps back; "
+			"Home goes to the initial position and End to the final position. L repeats the current move. "
+			"Type readmoves to read the complete solution."
+		)
 		self._record_offline_attempt()
 
 	def _retry_current(self) -> None:
@@ -1751,6 +1757,11 @@ class PuzzlesDialog(wx.Dialog):
 				"Ctrl+I reads puzzle information. "
 				"Tab moves to move or command input; Shift+Tab moves to puzzle selection. Escape returns to puzzle selection."
 			)
+			if self._session is not None and self._session.state is PuzzleState.REVEALED:
+				message += (
+					" Revealed solution review: Page Up and Page Down step through moves; Home and End jump to the first and last positions. "
+					"L repeats the move at the current position. Type readmoves in the command field to read the complete solution."
+				)
 		elif self._board_panel.IsShown():
 			message = (
 				"Puzzle actions. H requests a hint; Shift+H reveals; Ctrl+R retries; Ctrl+Enter loads the next puzzle; "
@@ -1844,6 +1855,24 @@ class PuzzlesDialog(wx.Dialog):
 		if (
 			board_focused
 			and self._session is not None
+			and self._session.state is PuzzleState.REVEALED
+			and not (event.ShiftDown() or event.ControlDown() or event.AltDown())
+		):
+			if key == wx.WXK_PAGEUP:
+				self._step_solution_review(-1)
+				return
+			if key == wx.WXK_PAGEDOWN:
+				self._step_solution_review(1)
+				return
+			if key == wx.WXK_HOME:
+				self._jump_solution_review(end=False)
+				return
+			if key == wx.WXK_END:
+				self._jump_solution_review(end=True)
+				return
+		if (
+			board_focused
+			and self._session is not None
 			and event.ControlDown()
 			and not event.AltDown()
 			and not event.ShiftDown()
@@ -1889,6 +1918,48 @@ class PuzzlesDialog(wx.Dialog):
 				self._announce_board_shortcut(character)
 				return
 		event.Skip()
+
+	def _solution_move_description(self, ply_index: int) -> str:
+		assert self._session is not None
+		board = chess.Board(self._session.puzzle.fen)
+		for uci in self._session.puzzle.solution[:ply_index]:
+			board.push_uci(uci)
+		record = describe_uci_line(board.fen(), (self._session.puzzle.solution[ply_index],))[0]
+		return describe_move(record, self._current_verbosity())
+
+	def _step_solution_review(self, delta: int) -> None:
+		if self._session is None or self._session.state is not PuzzleState.REVEALED:
+			return
+		cursor = self._session.solution_review_cursor or 0
+		index = cursor if delta > 0 else cursor - 1
+		if index < 0 or index >= len(self._session.puzzle.solution):
+			self._say("At the beginning of the revealed solution." if delta < 0 else "At the end of the revealed solution.")
+			return
+		move = self._session.move_solution_review(delta)
+		if move is None:
+			return
+		self._render_board()
+		description = self._solution_move_description(index)
+		self._say(
+			f"Solution move {index + 1} of {len(self._session.puzzle.solution)}: {description}.",
+			kind=FeedbackKind.MOVE_EVENT,
+		)
+
+	def _jump_solution_review(self, *, end: bool) -> None:
+		if self._session is None or self._session.state is not PuzzleState.REVEALED:
+			return
+		cursor = self._session.solution_review_cursor or 0
+		target = len(self._session.puzzle.solution) if end else 0
+		if cursor == target:
+			self._say("Already at the final solution position." if end else "Already at the initial puzzle position.")
+			return
+		self._session.jump_solution_review(end=end)
+		self._render_board()
+		if end:
+			description = self._solution_move_description(target - 1)
+			self._say(f"Final solution position. Last move: {description}.", kind=FeedbackKind.MOVE_EVENT)
+		else:
+			self._say("Initial puzzle position.", kind=FeedbackKind.MOVE_EVENT)
 
 	def _focused_square(self) -> str | None:
 		focused = self.FindFocus()
@@ -1957,6 +2028,14 @@ class PuzzlesDialog(wx.Dialog):
 	def _puzzle_move_history(self) -> ReadOnlyTextDocument:
 		if self._session is None:
 			return ReadOnlyTextDocument("Puzzle move history", "No puzzle is loaded.")
+		if self._session.state is PuzzleState.REVEALED:
+			records = describe_uci_line(self._session.puzzle.fen, self._session.puzzle.solution)
+			lines = ["Complete revealed solution:"]
+			lines.extend(
+				f"Move {index + 1}: {describe_move(record, self._current_verbosity())}"
+				for index, record in enumerate(records)
+			)
+			return ReadOnlyTextDocument("Complete puzzle solution", "\n".join(lines))
 		board = self._session.board.root()
 		lines: list[str] = []
 		records = describe_uci_line(board.fen(), (move.uci() for move in self._session.board.move_stack))

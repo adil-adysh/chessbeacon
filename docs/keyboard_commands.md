@@ -28,6 +28,10 @@ solution reveal, choose **Review and analyze** to open the solution and legal
 failed attempts in the shared analysis workspace; **Return to puzzle** restores
 the same training session and focus. Current limits are listed in
 [puzzle training](puzzle_training.md).
+After **Show solution**, Page Up/Down steps backward/forward through the
+revealed line, Home/End jumps to its first/last position, and **L** repeats the
+move at the displayed solution position. Type `readmoves` for the complete
+described line.
 While the puzzle board has focus, **Ctrl+F** reads the current FEN. Context
 buttons copy the FEN or puzzle URL, open the puzzle on Lichess, and open its
 original game when the source game ID is available.

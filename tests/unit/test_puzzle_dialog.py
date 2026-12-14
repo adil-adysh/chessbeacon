@@ -50,6 +50,10 @@ def puzzle_dialog_module(monkeypatch):
 		"WXK_UP": 315,
 		"WXK_DOWN": 317,
 		"WXK_TAB": 9,
+		"WXK_PAGEUP": 366,
+		"WXK_PAGEDOWN": 367,
+		"WXK_HOME": 313,
+		"WXK_END": 312,
 	}.items():
 		monkeypatch.setattr(module.wx, key, value, raising=False)
 	yield module
@@ -147,7 +151,7 @@ def test_direct_puzzle_shortcuts_dispatch_only_from_the_board(puzzle_dialog_modu
 	dialog._board = SimpleNamespace(buttons={"e2": button})
 	dialog._command_input = object()
 	dialog.FindFocus = lambda: button
-	dialog._session = object()
+	dialog._session = SimpleNamespace(state=module.PuzzleState.SOLVING)
 	calls = []
 	dialog._hint = lambda: calls.append("hint")
 	dialog._reveal = lambda: calls.append("reveal")
@@ -166,6 +170,31 @@ def test_direct_puzzle_shortcuts_dispatch_only_from_the_board(puzzle_dialog_modu
 		assert not event.skipped
 
 	assert calls == ["hint", "reveal", "retry", "next", "info"]
+
+
+def test_revealed_solution_navigation_keys_are_board_scoped(puzzle_dialog_module) -> None:
+	module, dialog = _dialog(puzzle_dialog_module)
+	button = object()
+	dialog._board = SimpleNamespace(buttons={"e2": button})
+	dialog._command_input = object()
+	dialog.FindFocus = lambda: button
+	dialog._read_context_help = lambda: None
+	dialog._session = SimpleNamespace(state=puzzle_dialog_module.PuzzleState.REVEALED)
+	calls = []
+	dialog._step_solution_review = lambda delta: calls.append(delta)
+	dialog._jump_solution_review = lambda *, end: calls.append("end" if end else "home")
+
+	for key in (
+		module.wx.WXK_PAGEUP,
+		module.wx.WXK_PAGEDOWN,
+		module.wx.WXK_HOME,
+		module.wx.WXK_END,
+	):
+		event = FakeEvent(key)
+		dialog._on_key(event)
+		assert not event.skipped
+
+	assert calls == [-1, 1, "home", "end"]
 
 
 def test_completed_puzzle_rejects_move_without_raising_and_clears_selection(puzzle_dialog_module) -> None:
@@ -278,6 +307,49 @@ def test_theme_hint_is_followed_by_piece_hint_without_skipping(puzzle_dialog_mod
 		"Practice hint. Look for a fork.",
 		"Practice hint. Consider moving a knight.",
 	]
+
+
+def test_revealed_move_history_reads_the_complete_described_solution(puzzle_dialog_module) -> None:
+	from accessible_lichess.presentation.move_speech import Verbosity
+	from accessible_lichess.puzzles.models import Puzzle
+	from accessible_lichess.puzzles.session import PuzzleSession
+
+	_, dialog = _dialog(puzzle_dialog_module)
+	dialog._session = PuzzleSession(Puzzle("p1", None, chess.STARTING_FEN, ("e2e4", "e7e5")))
+	dialog._session.reveal_solution()
+	dialog._current_verbosity = lambda: Verbosity.BEGINNER
+
+	document = dialog._puzzle_move_history()
+
+	assert document.title == "Complete puzzle solution"
+	assert "White pawn from e2 to e4" in document.contents
+	assert "Black pawn from e7 to e5" in document.contents
+	assert "e2e4" not in document.contents
+
+
+def test_revealed_solution_steps_update_position_and_speak_described_moves(puzzle_dialog_module) -> None:
+	from accessible_lichess.presentation.move_speech import Verbosity
+	from accessible_lichess.puzzles.models import Puzzle
+	from accessible_lichess.puzzles.session import PuzzleSession
+
+	_, dialog = _dialog(puzzle_dialog_module)
+	dialog._session = PuzzleSession(Puzzle("p1", None, chess.STARTING_FEN, ("e2e4", "e7e5")))
+	dialog._session.reveal_solution()
+	dialog._current_verbosity = lambda: Verbosity.BEGINNER
+	dialog._render_board = lambda: None
+	announcements = []
+	dialog._say = lambda text, **_kwargs: announcements.append(text)
+
+	dialog._step_solution_review(1)
+	assert dialog._session.solution_review_cursor == 1
+	assert dialog._session.board.piece_at(chess.E4) == chess.Piece(chess.PAWN, chess.WHITE)
+	assert announcements[-1] == "Solution move 1 of 2: White pawn from e2 to e4."
+	dialog._jump_solution_review(end=True)
+	assert dialog._session.solution_review_cursor == 2
+	assert dialog._session.board.piece_at(chess.E5) == chess.Piece(chess.PAWN, chess.BLACK)
+	dialog._jump_solution_review(end=False)
+	assert dialog._session.solution_review_cursor == 0
+	assert dialog._session.position_fen == chess.STARTING_FEN
 
 
 @pytest.mark.parametrize(

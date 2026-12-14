@@ -81,6 +81,11 @@ cancels without submitting a move. Progressive hints give one known tactical
 idea, piece, source square, destination square, then a fully described move.
 Unavailable theme hints are skipped, move-specific progression resets after a
 correct ply, and further hints direct the user to the separate solution reveal.
+Show solution moves the board to the puzzle's initial position and starts a
+step-by-step review of the complete line. Page Down advances, Page Up reverses,
+Home and End jump to the endpoints, and **L** repeats the move at the displayed
+position. The existing `readmoves` command presents the complete described
+solution in a read-only viewer.
 Independent results from personalized training are sent once through
 the documented batch submission endpoint. ChessBeacon reports rating change
 only when the response includes Lichess's confirmed `ratingDiff`; a request
