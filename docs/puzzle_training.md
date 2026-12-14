@@ -19,10 +19,16 @@ catalogue description when Lichess publishes one. It also has the five
 documented relative difficulty options. Lichess defines difficulty
 relative to the signed-in player's puzzle rating, or 1500 when anonymous.
 ChessBeacon remembers the last theme and difficulty in NVDA preferences and
-keeps the five most recently used themes at the top of the picker. The board can
-be explored with labeled square controls. Select a piece and destination, or
-type a UCI move such as `e2e4` in the move field. UCI notation also permits
-underpromotion, for example `a7a8n`.
+keeps the five most recently used themes at the top of the picker. **Continue
+training** uses those preferences and is the default focus. **Choose training**
+opens its own configuration page; **Open puzzle** has a separate ID/URL page;
+offline management, Storm and Racer are under **More options**. Escape from a
+page returns to puzzle selection and Escape from selection returns to the main
+menu. The board can be explored with labeled square controls. Select a piece
+and destination, or focus the unified move/command input with **I** and enter
+SAN such as `Nf3` or UCI such as `e2e4`. UCI notation also permits
+underpromotion, for example `a7a8n`. Accepted typed moves leave focus in the
+input for the next move.
 
 After the first personalized puzzle loads, ChessBeacon requests a batch of up to
 three puzzles in a worker. The queue is bounded, removes duplicate IDs, and is
@@ -49,8 +55,9 @@ focused square; **L** reads the last move; **C** reports the last capture; **M**
 reads legal moves and **Shift+M** legal captures from the focused square; and
 **K/Q/R/B/N/P** cycle focus through that piece type (Shift reverses direction).
 At puzzle launch, **L** identifies the preceding game move and its actual moving
-color from the puzzle's zero-based `initialPly`.
-Press **I** for the shared command input and View-mode grammar. It accepts
+color from the puzzle's zero-based `initialPly`. When the API omits `lastMove`,
+the move is reconstructed from the source game PGN when available.
+Press **I** for the unified move and shared View-mode command input. It accepts
 `b [square]`, `p [piece]`, `s [rank or file]`, `last`, `status`, `context`,
 `readmoves`, deterministic board inspections such as `value`, `threats`,
 `mobility`, `compare`, `pieces`, `weakpieces`, `control`, `access`, `files`,
@@ -58,7 +65,12 @@ Press **I** for the shared command input and View-mode grammar. It accepts
 entry. It uses the shared command history, error presentation, verbosity and
 read-only report viewer. Engine and analysis-mode commands are excluded.
 Inspection commands read the current puzzle position; move commands submit a
-puzzle attempt.
+puzzle attempt. With a board square focused, **H** requests a hint, **Shift+H**
+reveals the solution, **Ctrl+R** retries as practice, **Ctrl+Enter** requests
+the next puzzle, and **Ctrl+I** reads non-solution puzzle information. Tab
+moves directly to the move or command input; Shift+Tab moves to Puzzle
+selection. Arrow keys navigate among squares; unhandled and modified gestures
+pass through to normal wx/NVDA processing.
 
 ChessBeacon checks puzzle solution legality before displaying a puzzle. A
 legal incorrect move leaves the position unchanged and is recorded locally;

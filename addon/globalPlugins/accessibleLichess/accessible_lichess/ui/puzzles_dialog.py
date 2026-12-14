@@ -173,98 +173,176 @@ class PuzzlesDialog(wx.Dialog):
 		self._replay_current_recorded = False
 		self._closed = False
 		self._loading = False
+		self._authorization_needed = False
 		self._storm_loading = False
 		self._storm_cooldown_until = 0.0
+		self._picker_dropdown_open = False
 		self._review_request: PuzzleReviewRequest | None = None
+		self._resume_focus: tuple[str, str | None] | None = None
+		self._last_interaction_mode = "board"
 		panel = wx.Panel(self)
 		self._root_panel = panel
 		layout = wx.BoxSizer(wx.VERTICAL)
 		self._status = wx.StaticText(panel, label="Choose a puzzle source. Daily puzzles are public.")
 		layout.Add(self._status, 0, wx.ALL | wx.EXPAND, 8)
-		actions = wx.BoxSizer(wx.HORIZONTAL)
+		self._picker_panel = wx.Panel(panel)
+		picker_layout = wx.BoxSizer(wx.VERTICAL)
+		self._picker_page = "menu"
+		self._picker_return_focus: wx.Window | None = None
+		self._picker_menu = wx.Panel(self._picker_panel)
+		menu_layout = wx.BoxSizer(wx.VERTICAL)
+		primary_actions = wx.BoxSizer(wx.HORIZONTAL)
 		self._daily_button: wx.Button | None = None
-		for label, action in (("Daily puzzle", self._daily), ("Continue training", self._next)):
-			button = wx.Button(panel, label=label)
+		self._continue_button: wx.Button | None = None
+		for label, action in (("Continue training", self._next), ("Daily puzzle", self._daily)):
+			button = wx.Button(self._picker_menu, label=label)
 			button.Bind(wx.EVT_BUTTON, lambda _event, callback=action: callback())
-			actions.Add(button, 0, wx.RIGHT, 8)
-			if label == "Daily puzzle":
+			primary_actions.Add(button, 0, wx.RIGHT, 8)
+			if label == "Continue training":
+				self._continue_button = button
+			else:
 				self._daily_button = button
-		self._id = wx.TextCtrl(panel, style=wx.TE_PROCESS_ENTER)
+		choose_training = wx.Button(self._picker_menu, label="Choose training")
+		choose_training.Bind(wx.EVT_BUTTON, lambda _event: self._show_picker_page("training", self._theme))
+		primary_actions.Add(choose_training, 0, wx.RIGHT, 8)
+		open_puzzle = wx.Button(self._picker_menu, label="Open puzzle")
+		open_puzzle.Bind(wx.EVT_BUTTON, lambda _event: self._show_picker_page("open", self._id))
+		primary_actions.Add(open_puzzle)
+		menu_layout.Add(primary_actions, 0, wx.ALL | wx.EXPAND, 8)
+		secondary_actions = wx.BoxSizer(wx.HORIZONTAL)
+		replay = wx.Button(self._picker_menu, label="Replay mistakes")
+		replay.Bind(wx.EVT_BUTTON, lambda _event: self._start_replay())
+		secondary_actions.Add(replay, 0, wx.RIGHT, 8)
+		insights = wx.Button(self._picker_menu, label="History and performance")
+		insights.Bind(wx.EVT_BUTTON, lambda _event: self._load_insights())
+		secondary_actions.Add(insights, 0, wx.RIGHT, 8)
+		offline_button = wx.Button(self._picker_menu, label="Offline practice")
+		offline_button.SetName("Solve a puzzle from the imported local database")
+		offline_button.Bind(wx.EVT_BUTTON, lambda _event: self._start_offline_practice())
+		secondary_actions.Add(offline_button, 0, wx.RIGHT, 8)
+		more_options = wx.Button(self._picker_menu, label="More options")
+		more_options.Bind(wx.EVT_BUTTON, lambda _event: self._show_picker_page("more", self._storm_button))
+		self._more_options_button = more_options
+		secondary_actions.Add(more_options)
+		menu_layout.Add(secondary_actions, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 8)
+		period_row = wx.BoxSizer(wx.HORIZONTAL)
+		period_row.Add(wx.StaticText(self._picker_menu, label="History and replay period"), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 8)
+		self._period_choice = wx.ComboBox(
+			self._picker_menu,
+			choices=[f"Last {days} days" for days in _HISTORY_PERIODS],
+			style=wx.CB_READONLY,
+		)
+		self._period_choice.SetSelection(_HISTORY_PERIODS.index(30))
+		self._period_choice.SetName("Lichess puzzle history and mistake replay date range")
+		self._bind_picker_dropdown(self._period_choice)
+		period_row.Add(self._period_choice, 0)
+		menu_layout.Add(period_row, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
+		self._picker_menu.SetSizer(menu_layout)
+		picker_layout.Add(self._picker_menu, 0, wx.EXPAND)
+
+		self._training_panel = wx.Panel(self._picker_panel)
+		training_layout = wx.BoxSizer(wx.VERTICAL)
+		self._open_panel = wx.Panel(self._picker_panel)
+		open_layout = wx.BoxSizer(wx.VERTICAL)
+		self._id = wx.TextCtrl(self._open_panel, style=wx.TE_PROCESS_ENTER)
 		self._id.SetHint("Lichess puzzle ID or training URL")
 		self._id.Bind(wx.EVT_TEXT_ENTER, lambda _event: self._open_id())
 		name_field(self._id, "Lichess puzzle ID or training URL")
-		actions.Add(self._id, 1, wx.RIGHT, 6)
-		open_button = wx.Button(panel, label="Open ID")
+		open_row = wx.BoxSizer(wx.HORIZONTAL)
+		open_row.Add(self._id, 1, wx.RIGHT, 6)
+		open_button = wx.Button(self._open_panel, label="Open puzzle")
 		open_button.Bind(wx.EVT_BUTTON, lambda _event: self._open_id())
-		actions.Add(open_button)
-		layout.Add(actions, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 8)
+		open_row.Add(open_button, 0, wx.RIGHT, 8)
+		open_back = wx.Button(self._open_panel, label="Back")
+		open_back.Bind(wx.EVT_BUTTON, lambda _event: self._show_picker_page("menu", open_puzzle))
+		open_row.Add(open_back)
+		open_layout.Add(open_row, 0, wx.ALL | wx.EXPAND, 8)
+		self._open_panel.SetSizer(open_layout)
+		self._open_panel.Hide()
+		picker_layout.Add(self._open_panel, 0, wx.EXPAND)
 		training = wx.BoxSizer(wx.HORIZONTAL)
-		training.Add(wx.StaticText(panel, label="Theme"), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
+		training.Add(wx.StaticText(self._training_panel, label="Theme"), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
 		theme_options = _theme_options(stored_preferences.recent_themes if stored_preferences else ())
-		self._theme = wx.ComboBox(panel, choices=theme_options, style=wx.CB_DROPDOWN | wx.TE_PROCESS_ENTER)
+		self._theme = wx.ComboBox(self._training_panel, choices=theme_options, style=wx.CB_DROPDOWN | wx.TE_PROCESS_ENTER)
 		stored_theme = stored_preferences.theme if stored_preferences else "mix"
 		self._theme.SetValue(next((option for option in theme_options if _option_theme_slug(option) == stored_theme), "Training — Mix (mix)"))
 		self._theme.SetName("Lichess puzzle theme or angle")
+		self._bind_picker_dropdown(self._theme)
 		training.Add(self._theme, 1, wx.RIGHT, 10)
-		theme_info = wx.Button(panel, label="Theme info")
+		theme_info = wx.Button(self._training_panel, label="Theme info")
 		theme_info.Bind(wx.EVT_BUTTON, lambda _event: self._read_theme_info())
 		training.Add(theme_info, 0, wx.RIGHT, 10)
-		training.Add(wx.StaticText(panel, label="Difficulty"), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
-		self._difficulty = wx.Choice(panel, choices=_DIFFICULTIES)
+		training.Add(wx.StaticText(self._training_panel, label="Difficulty"), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
+		self._difficulty = wx.ComboBox(
+			self._training_panel,
+			choices=_DIFFICULTIES,
+			style=wx.CB_READONLY,
+		)
 		self._difficulty.SetSelection(
 			_DIFFICULTIES.index(stored_preferences.difficulty.title()) if stored_preferences else 2
 		)
 		self._difficulty.SetName("Lichess relative puzzle difficulty")
+		self._bind_picker_dropdown(self._difficulty)
 		training.Add(self._difficulty, 0)
-		layout.Add(training, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 8)
+		training_layout.Add(training, 0, wx.ALL | wx.EXPAND, 8)
+		training_actions = wx.BoxSizer(wx.HORIZONTAL)
+		start_training = wx.Button(self._training_panel, label="Start training")
+		start_training.Bind(wx.EVT_BUTTON, lambda _event: self._next())
+		training_actions.Add(start_training, 0, wx.RIGHT, 8)
+		training_back = wx.Button(self._training_panel, label="Back")
+		training_back.Bind(wx.EVT_BUTTON, lambda _event: self._show_picker_page("menu", choose_training))
+		training_actions.Add(training_back)
+		training_layout.Add(training_actions, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
+		self._training_panel.SetSizer(training_layout)
+		self._training_panel.Hide()
+		picker_layout.Add(self._training_panel, 0, wx.EXPAND)
+
+		self._more_panel = wx.Panel(self._picker_panel)
+		more_layout = wx.BoxSizer(wx.VERTICAL)
 		secondary = wx.BoxSizer(wx.HORIZONTAL)
-		replay = wx.Button(panel, label="Replay mistakes")
-		replay.Bind(wx.EVT_BUTTON, lambda _event: self._start_replay())
-		secondary.Add(replay, 0, wx.RIGHT, 8)
-		insights = wx.Button(panel, label="History and performance")
-		insights.Bind(wx.EVT_BUTTON, lambda _event: self._load_insights())
-		secondary.Add(insights, 0)
-		storm = wx.Button(panel, label="Puzzle Storm stats")
+		storm = wx.Button(self._more_panel, label="Puzzle Storm stats")
 		self._storm_button = storm
 		storm.SetName("Read public Lichess Puzzle Storm statistics")
 		storm.Bind(wx.EVT_BUTTON, lambda _event: self._load_storm_stats())
-		secondary.Add(storm, 0, wx.LEFT, 8)
-		layout.Add(secondary, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
-		period_row = wx.BoxSizer(wx.HORIZONTAL)
-		period_row.Add(wx.StaticText(panel, label="History and replay period"), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 8)
-		self._period_choice = wx.Choice(panel, choices=[f"Last {days} days" for days in _HISTORY_PERIODS])
-		self._period_choice.SetSelection(_HISTORY_PERIODS.index(30))
-		self._period_choice.SetName("Lichess puzzle history and mistake replay date range")
-		period_row.Add(self._period_choice, 0)
-		layout.Add(period_row, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
+		secondary.Add(storm, 0, wx.RIGHT, 8)
 		offline_actions = wx.BoxSizer(wx.HORIZONTAL)
 		self._offline_controls: list[wx.Window] = []
-		import_button = wx.Button(panel, label="Import offline CSV")
+		import_button = wx.Button(self._more_panel, label="Import offline CSV")
 		import_button.SetName("Import a decompressed Lichess puzzle database CSV")
 		import_button.Bind(wx.EVT_BUTTON, lambda _event: self._import_offline_database())
 		offline_actions.Add(import_button, 0, wx.RIGHT, 8)
 		self._offline_controls.append(import_button)
-		offline_button = wx.Button(panel, label="Offline practice")
-		offline_button.SetName("Solve a puzzle from the imported local database")
-		offline_button.Bind(wx.EVT_BUTTON, lambda _event: self._start_offline_practice())
-		offline_actions.Add(offline_button, 0, wx.RIGHT, 8)
-		self._offline_controls.append(offline_button)
-		offline_stats = wx.Button(panel, label="Local performance and mistakes")
+		offline_stats = wx.Button(self._more_panel, label="Local performance and mistakes")
 		offline_stats.SetName("Read local offline puzzle statistics or retry mistakes")
 		offline_stats.Bind(wx.EVT_BUTTON, lambda _event: self._show_offline_history())
 		offline_actions.Add(offline_stats)
 		self._offline_controls.append(offline_stats)
-		layout.Add(offline_actions, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
-		self._racer_button = wx.Button(panel, label="Create Puzzle Racer")
+		more_layout.Add(secondary, 0, wx.ALL | wx.EXPAND, 8)
+		more_layout.Add(offline_actions, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 8)
+		self._racer_button = wx.Button(self._more_panel, label="Create Puzzle Racer")
 		self._racer_button.SetName("Create a Lichess puzzle race, then open Lichess to join and start it")
 		self._racer_button.Bind(wx.EVT_BUTTON, lambda _event: self._request_puzzle_racer())
 		self._offline_controls.append(self._racer_button)
-		layout.Add(self._racer_button, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
-		racer_site = wx.Button(panel, label="Open Puzzle Racer website")
+		more_layout.Add(self._racer_button, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
+		racer_site = wx.Button(self._more_panel, label="Open Puzzle Racer website")
 		racer_site.SetName("Open the official Lichess Puzzle Racer website")
 		racer_site.Bind(wx.EVT_BUTTON, lambda _event: self._open_puzzle_racer_website())
 		self._offline_controls.append(racer_site)
-		layout.Add(racer_site, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
+		more_layout.Add(racer_site, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
+		more_back = wx.Button(self._more_panel, label="Back")
+		more_back.Bind(wx.EVT_BUTTON, lambda _event: self._show_picker_page("menu", more_options))
+		more_layout.Add(more_back, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
+		authorize = wx.Button(self._more_panel, label="Authorize puzzle permissions")
+		authorize.SetName("Authorize Lichess puzzle permissions after a denied action")
+		authorize.Bind(wx.EVT_BUTTON, lambda _event: self._authorize())
+		self._authorize_button = authorize
+		more_layout.Add(authorize, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
+		authorize.Hide()
+		self._more_panel.SetSizer(more_layout)
+		self._more_panel.Hide()
+		picker_layout.Add(self._more_panel, 0, wx.EXPAND)
+		self._picker_panel.SetSizer(picker_layout)
+		layout.Add(self._picker_panel, 0, wx.LEFT | wx.RIGHT | wx.EXPAND, 8)
 		self._board_panel = wx.Panel(panel)
 		self._board = BoardGrid(
 			self._board_panel,
@@ -273,24 +351,15 @@ class PuzzlesDialog(wx.Dialog):
 			on_square=self._on_square,
 			min_size=(62, 42),
 		)
+		self._last_board_focus_square: str | None = None
+		for square, button in self._board.buttons.items():
+			button.Bind(wx.EVT_SET_FOCUS, lambda event, square=square: self._remember_board_focus(event, square))
 		self._board_panel.SetSizer(wx.BoxSizer(wx.VERTICAL))
 		self._board_panel.GetSizer().Add(self._board.panel, 1, wx.EXPAND)
 		self._board_panel.Hide()
 		layout.Add(self._board_panel, 1, wx.LEFT | wx.RIGHT | wx.EXPAND, 8)
-		move_row = wx.BoxSizer(wx.HORIZONTAL)
-		self._move = wx.TextCtrl(panel, style=wx.TE_PROCESS_ENTER)
-		self._move.SetHint("Move in UCI, for example e2e4")
-		self._move.SetName("Puzzle move in UCI notation")
-		self._move.Bind(wx.EVT_TEXT_ENTER, lambda _event: self._submit_typed_move())
-		move_row.Add(self._move, 1, wx.RIGHT, 8)
-		move_button = wx.Button(panel, label="Enter move")
-		self._move_button = move_button
-		move_button.Bind(wx.EVT_BUTTON, lambda _event: self._submit_typed_move())
-		move_row.Add(move_button)
-		layout.Add(move_row, 0, wx.ALL | wx.EXPAND, 8)
-		self._move.Hide()
-		move_button.Hide()
 		self._command_input = wx.TextCtrl(panel, style=wx.TE_PROCESS_ENTER)
+		self._command_input.Bind(wx.EVT_SET_FOCUS, self._remember_input_focus)
 		self._command_field = CommandField(
 			self._command_input,
 			self._dispatch_puzzle_command,
@@ -301,9 +370,9 @@ class PuzzlesDialog(wx.Dialog):
 				"a SAN/UCI move, or a deterministic inspection command. Type help for details."
 			),
 		)
-		self._command_input.SetName("Command input")
+		self._command_input.SetName("Puzzle move or command")
 		self._command_input.SetHint(
-			"Enter a View mode board command, such as b e4, p N, s 1, value e4, or a SAN/UCI move. "
+			"Enter a chess move in SAN or UCI, or a View board command such as b e4, p N, s 1, or value e4. "
 			"Engine commands are unavailable in puzzle training."
 		)
 		layout.Add(self._command_input, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 8)
@@ -347,10 +416,6 @@ class PuzzlesDialog(wx.Dialog):
 		self._review_button.Bind(wx.EVT_BUTTON, lambda _event: self._request_review())
 		self._review_button.Hide()
 		controls.Add(self._review_button, 0, wx.RIGHT, 8)
-		authorize = wx.Button(panel, label="Authorize puzzle permissions")
-		authorize.SetName("Authorize the optional Lichess puzzle permissions")
-		authorize.Bind(wx.EVT_BUTTON, lambda _event: self._authorize())
-		controls.Add(authorize, 0, wx.RIGHT, 8)
 		back = wx.Button(panel, wx.ID_CANCEL, label="Main menu")
 		back.SetName("Return to the main menu or puzzle selection")
 		self._back_button = back
@@ -371,8 +436,15 @@ class PuzzlesDialog(wx.Dialog):
 		if self._speech is not None:
 			self._speech.set_foreground_session(self._speech_session_id)
 		try:
-			if self._daily_button is not None:
-				wx.CallAfter(self._daily_button.SetFocus)
+			if self._resume_focus is not None:
+				kind, square = self._resume_focus
+				self._resume_focus = None
+				if kind == "input" and self._command_input.IsShown():
+					wx.CallAfter(self._command_input.SetFocus)
+				elif square in self._board.buttons:
+					wx.CallAfter(self._board.buttons[square].SetFocus)
+			elif self._continue_button is not None:
+				wx.CallAfter(self._continue_button.SetFocus)
 			self.ShowModal()
 		finally:
 			if self._speech is not None and self._speech.foreground_session == self._speech_session_id:
@@ -381,6 +453,38 @@ class PuzzlesDialog(wx.Dialog):
 
 	def _daily(self) -> None:
 		self._load(self._api.daily, PuzzleSource.DAILY)
+
+	def _show_picker_page(self, page: str, focus: wx.Window | None = None) -> None:
+		pages = {
+			"menu": self._picker_menu,
+			"training": self._training_panel,
+			"open": self._open_panel,
+			"more": self._more_panel,
+		}
+		if page not in pages or self._board_panel.IsShown():
+			return
+		if self._picker_page == "menu" and page != "menu":
+			self._picker_return_focus = self.FindFocus()
+		for name, page_panel in pages.items():
+			page_panel.Show(name == page)
+		self._picker_page = page
+		self._authorize_button.Show(page == "more" and self._authorization_needed)
+		self.Layout()
+		self._root_panel.Layout()
+		if focus is not None:
+			wx.CallAfter(focus.SetFocus)
+
+	def _bind_picker_dropdown(self, control: wx.ComboBox) -> None:
+		control.Bind(wx.EVT_COMBOBOX_DROPDOWN, self._picker_dropdown_opened)
+		control.Bind(wx.EVT_COMBOBOX_CLOSEUP, self._picker_dropdown_closed)
+
+	def _picker_dropdown_opened(self, event: wx.CommandEvent) -> None:
+		self._picker_dropdown_open = True
+		event.Skip()
+
+	def _picker_dropdown_closed(self, event: wx.CommandEvent) -> None:
+		self._picker_dropdown_open = False
+		event.Skip()
 
 	def _next(self) -> None:
 		if self._session is not None and not self._action_available(PuzzleAction.NEXT):
@@ -1131,6 +1235,7 @@ class PuzzlesDialog(wx.Dialog):
 			return
 		if error is not None or puzzle is None:
 			self._loading = False
+			self._authorization_needed = isinstance(error, PermissionError) or getattr(error, "status_code", None) == 403
 			self._layout_puzzle_panel()
 			if source is PuzzleSource.OFFLINE:
 				self._pending_offline_mistake_index = None
@@ -1168,14 +1273,10 @@ class PuzzlesDialog(wx.Dialog):
 		self._hint_step = 0
 		self._selection = None
 		self._board_panel.Show()
+		self._picker_panel.Hide()
 		self._review_button.Hide()
-		self._storm_button.Hide()
-		for control in self._offline_controls:
-			control.Hide()
 		self._back_button.SetLabel("Puzzle selection")
 		self._back_button.SetName("Return to puzzle selection")
-		self._move.Show()
-		self._move_button.Show()
 		self._command_input.Show()
 		self._layout_puzzle_panel()
 		self._render_board()
@@ -1248,12 +1349,6 @@ class PuzzlesDialog(wx.Dialog):
 		if move.promotion is None and origin_piece.piece_type == chess.PAWN and chess.square_rank(square) in (0, 7):
 			move.promotion = chess.QUEEN
 		self._play(move.uci())
-
-	def _submit_typed_move(self) -> None:
-		move = self._move.GetValue().strip()
-		self._move.SetValue("")
-		if move:
-			self._play(move)
 
 	def _play(self, uci: str) -> bool:
 		self._selection = None
@@ -1510,11 +1605,15 @@ class PuzzlesDialog(wx.Dialog):
 		"""Relayout the panel that owns the controls after visibility changes."""
 		availability = puzzle_action_availability(self._session, loading=self._loading)
 		board_is_active = self._board_panel.IsShown()
+		self._picker_panel.Show(not board_is_active)
 		for action, button in self._action_buttons.items():
 			button.Show(board_is_active and action in availability.visible)
 			button.Enable(action in availability.enabled)
 		self._review_button.Show(board_is_active and PuzzleAction.REVIEW in availability.visible)
 		self._review_button.Enable(PuzzleAction.REVIEW in availability.enabled)
+		self._authorize_button.Show(
+			not board_is_active and self._picker_page == "more" and self._authorization_needed
+		)
 		puzzle = self._session.puzzle if self._session is not None else None
 		for name, button in self._context_buttons.items():
 			button.Show(board_is_active and puzzle is not None and (name != "open_game" or puzzle.game_id is not None))
@@ -1605,40 +1704,46 @@ class PuzzlesDialog(wx.Dialog):
 		focused = self.FindFocus()
 		if focused is self._command_input:
 			message = (
-				"Puzzle command input. Enter a SAN or UCI move, or use View commands such as board, pieces, "
+				"Puzzle move or command input. Enter a SAN or UCI move, or use View commands such as board, pieces, "
 				"rank or file, status, context, last, readmoves, or deterministic inspections. "
 				"Escape returns to the board; Alt+Up or Alt+Down recalls a command. Engine commands are unavailable."
 			)
 		elif focused in self._board.buttons.values():
 			message = (
-				"Puzzle board. Arrow keys explore squares; Space or Enter selects a move. F flips orientation. "
+				"Puzzle board. Arrow keys explore squares; Space or Enter selects a piece or destination. F flips orientation. "
 				"O reads the square, L the last move, C the last capture, M legal moves, and Shift+M legal captures. "
-				"K, Q, R, B, N, or P cycles through that piece type. I opens View commands; Ctrl+F reads the FEN. "
-				"Type UCI in the move field and press Enter or use Enter move. Tab reaches hints, solution, retry, "
-				"next, review, permission authorization, puzzle context actions to open or copy the puzzle URL, copy "
-				"FEN or open its source game when available, and puzzle selection."
-			)
-		elif focused is self._move:
-			message = (
-				"Puzzle move entry. Type a UCI move such as e2e4 or a promotion such as a7a8n, then press Enter, "
-				"or Tab to the Enter move button and press Enter. To use SAN or View commands, return to the board "
-				"and open the command input with I."
+				"K, Q, R, B, N, or P cycles through that piece type. I opens move or command entry; Ctrl+F reads the FEN. "
+				"H requests a hint; Shift+H reveals the solution; Ctrl+R retries; Ctrl+Enter loads the next puzzle; "
+				"Ctrl+I reads puzzle information. "
+				"Tab moves to move or command input; Shift+Tab moves to puzzle selection. Escape returns to puzzle selection."
 			)
 		elif self._board_panel.IsShown():
 			message = (
-				"Puzzle actions. Tab moves between the available hint, solution, retry, next, review, and context "
-				"buttons, move entry, permission authorization, and puzzle selection."
+				"Puzzle actions. H requests a hint; Shift+H reveals; Ctrl+R retries; Ctrl+Enter loads the next puzzle; "
+				"Ctrl+I reads puzzle information. "
+				"Tab moves to the first available board action; Shift+Tab moves to puzzle selection. Escape returns to puzzle selection."
 			)
 		else:
-			message = (
-				"Puzzle selection. Choose Daily puzzle or Continue training, open a puzzle ID or URL, choose a theme "
-				"and difficulty, or read Theme info. Choose a history and replay period, replay mistakes, or open "
-				"History and performance. Offline actions import a CSV, start practice, or read local stats. "
-				"Authorize puzzle permissions to enable Lichess puzzle features. Create Puzzle Racer to make a race, or "
-				"open its website to browse existing races. "
-				"Tab moves through the controls; Escape returns to the main menu."
+			message = {
+				"training": "Choose training. Select a theme and relative difficulty, read Theme info, then Start training. Back returns to puzzle selection.",
+				"open": "Open puzzle. Enter a Lichess puzzle ID or training URL, then choose Open puzzle. Escape returns to puzzle selection.",
+				"more": "More puzzle options include offline database management, local performance, Puzzle Storm statistics, Puzzle Racer and contextual Lichess authorization. Back returns to puzzle selection.",
+			}.get(
+				self._picker_page,
+				"Puzzle selection. Continue training is the default action. You can also open the daily puzzle, choose training, replay mistakes, read history and performance, open a puzzle, start offline practice or open More options.",
 			)
 		self._say(message)
+
+	def _read_puzzle_info(self) -> None:
+		if self._session is None:
+			self._say("No puzzle is loaded.")
+			return
+		puzzle = self._session.puzzle
+		details = [f"Puzzle {puzzle.id.removeprefix('local:')}.", f"Source: {self._source.value}."]
+		details.append(f"Rating {puzzle.rating}." if puzzle.rating is not None else "Puzzle rating unavailable.")
+		if puzzle.themes and (self._session.attempt.assisted or self._session.attempt.completed):
+			details.append("Themes: " + ", ".join(puzzle.themes) + ".")
+		self._say(" ".join(details))
 
 	def _on_key(self, event: wx.KeyEvent) -> None:
 		key = event.GetKeyCode()
@@ -1654,11 +1759,27 @@ class PuzzlesDialog(wx.Dialog):
 			self._read_context_help()
 			return
 		if key == wx.WXK_ESCAPE and not (event.ShiftDown() or event.ControlDown() or event.AltDown()):
+			if self._picker_dropdown_open:
+				event.Skip()
+				return
 			if self._selection is not None:
 				self._selection = None
 				self._say("Piece selection canceled.")
 				return
+			if not self._board_panel.IsShown() and self._picker_page != "menu":
+				self._show_picker_page("menu", self._picker_return_focus)
+				return
 			self._exit_or_return()
+			return
+		if (
+			board_focused
+			and key == wx.WXK_TAB
+			and not (event.ControlDown() or event.AltDown())
+		):
+			if event.ShiftDown():
+				self._back_button.SetFocus()
+			else:
+				self._command_input.SetFocus()
 			return
 		if (
 			board_focused
@@ -1686,10 +1807,27 @@ class PuzzlesDialog(wx.Dialog):
 			if target is not None:
 				self._board.buttons[target].SetFocus()
 			return
-		if board_focused and event.ControlDown() and not event.AltDown() and key in (ord("f"), ord("F")):
-			if self._session is not None:
-				self._say("FEN: " + self._session.board.fen())
+		if (
+			board_focused
+			and self._session is not None
+			and event.ControlDown()
+			and not event.AltDown()
+			and not event.ShiftDown()
+			and key in (ord("f"), ord("F"))
+		):
+			self._say("FEN: " + self._session.board.fen())
 			return
+		if board_focused and event.ControlDown() and not event.AltDown() and not event.ShiftDown():
+			character = chr(key).lower() if 0 <= key < 128 else ""
+			if character == "r":
+				self._retry_current()
+				return
+			if character == "i":
+				self._read_puzzle_info()
+				return
+			if key == wx.WXK_RETURN:
+				self._next()
+				return
 		if board_focused and not (event.ControlDown() or event.AltDown()):
 			character = chr(key).lower() if 0 <= key < 128 else ""
 			if character == "i" and not event.ShiftDown():
@@ -1704,6 +1842,12 @@ class PuzzlesDialog(wx.Dialog):
 			if character == "f" and not event.ShiftDown():
 				self._flip_board()
 				return
+			if character == "h" and self._session is not None:
+				if event.ShiftDown():
+					self._reveal()
+				else:
+					self._hint()
+				return
 			if self._session is not None and character == "m":
 				self._announce_board_shortcut(character, captures_only=event.ShiftDown())
 				return
@@ -1715,6 +1859,15 @@ class PuzzlesDialog(wx.Dialog):
 	def _focused_square(self) -> str | None:
 		focused = self.FindFocus()
 		return next((square for square, button in self._board.buttons.items() if button is focused), None)
+
+	def _remember_board_focus(self, event: wx.FocusEvent, square: str) -> None:
+		self._last_interaction_mode = "board"
+		self._last_board_focus_square = square
+		event.Skip()
+
+	def _remember_input_focus(self, event: wx.FocusEvent) -> None:
+		self._last_interaction_mode = "input"
+		event.Skip()
 
 	def _focus_command_board_square(self) -> None:
 		square = self._command_focus_target or self._command_origin_square
@@ -1735,7 +1888,7 @@ class PuzzlesDialog(wx.Dialog):
 				return CommandResult(False, False)
 			self._command_focus_target = focus_square
 			accepted = self._play(move_uci)
-			return CommandResult(accepted, accepted, focus_target="board" if accepted else None)
+			return CommandResult(accepted, accepted)
 		if command.inspection is not None or command.spatial_query is not None:
 			try:
 				inspection = inspect_position(board.fen(), command.spatial_query or command.inspection)
@@ -1932,9 +2085,12 @@ class PuzzlesDialog(wx.Dialog):
 			self._selection = None
 			self._return_to_picker()
 		if missing_scopes:
+			self._authorization_needed = True
 			self._say("Lichess did not grant " + ", ".join(missing_scopes) + ". Some puzzle actions will remain unavailable.")
 		else:
+			self._authorization_needed = False
 			self._say("Lichess puzzle permissions are ready. Try the next training puzzle.")
+		self._layout_puzzle_panel()
 
 	def _return_to_picker(self, *, confirm_abandon: bool = False) -> bool:
 		if confirm_abandon and not self._confirm_abandon_current():
@@ -1961,18 +2117,18 @@ class PuzzlesDialog(wx.Dialog):
 		self._board_panel.Hide()
 		self._review_button.Hide()
 		self._review_request = None
-		self._storm_button.Show()
-		for control in self._offline_controls:
-			control.Show()
-		self._move.Hide()
-		self._move_button.Hide()
+		self._picker_page = "menu"
+		self._picker_menu.Show()
+		self._training_panel.Hide()
+		self._open_panel.Hide()
+		self._more_panel.Hide()
 		self._command_input.Hide()
 		self._status.SetLabel("Choose a puzzle source. Daily puzzles are public.")
 		self._back_button.SetLabel("Main menu")
 		self._back_button.SetName("Return to the ChessBeacon main menu")
 		self._layout_puzzle_panel()
-		if self._daily_button is not None and self._daily_button.IsShown():
-			self._daily_button.SetFocus()
+		if self._continue_button is not None and self._continue_button.IsShown():
+			self._continue_button.SetFocus()
 		return True
 
 	def _confirm_abandon_current(self) -> bool:
@@ -2010,4 +2166,13 @@ class PuzzlesDialog(wx.Dialog):
 			return
 		self._review_request = PuzzleReviewRequest(self._session.puzzle.id, pgn)
 		self._record_offline_attempt()
+		if self.FindFocus() is self._command_input or self._last_interaction_mode == "input":
+			self._resume_focus = ("input", None)
+		else:
+			self._resume_focus = (
+				"board",
+				self._focused_square()
+				or self._last_board_focus_square
+				or first_solver_square(self._session.board),
+			)
 		self.EndModal(wx.ID_OK)

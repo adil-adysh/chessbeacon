@@ -56,8 +56,6 @@ def puzzle_links(puzzle: Puzzle) -> tuple[str, str | None]:
 
 def describe_puzzle_previous_move(puzzle: Puzzle, verbosity: Verbosity) -> str | None:
 	"""Describe the opponent's preceding move with ChessBeacon's shared move wording."""
-	if puzzle.last_move is None:
-		return None
 	if puzzle.game_pgn is not None and puzzle.initial_ply is not None and puzzle.initial_ply >= 0:
 		game = chess.pgn.read_game(StringIO(puzzle.game_pgn))
 		if game is not None and not game.errors:
@@ -71,6 +69,8 @@ def describe_puzzle_previous_move(puzzle: Puzzle, verbosity: Verbosity) -> str |
 					pass
 				else:
 					return describe_move(records[-1], verbosity)
+	if puzzle.last_move is None:
+		return None
 	try:
 		move = chess.Move.from_uci(puzzle.last_move)
 		board = chess.Board(puzzle.fen)

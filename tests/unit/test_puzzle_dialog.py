@@ -49,6 +49,7 @@ def puzzle_dialog_module(monkeypatch):
 		"WXK_RIGHT": 316,
 		"WXK_UP": 315,
 		"WXK_DOWN": 317,
+		"WXK_TAB": 9,
 	}.items():
 		monkeypatch.setattr(module.wx, key, value, raising=False)
 	yield module
@@ -75,11 +76,9 @@ def test_unhandled_board_keys_propagate_and_enter_space_activate_square(puzzle_d
 	dialog._selection = None
 
 	for event in (
-		FakeEvent(9),
-		FakeEvent(9, shift=True),
 		FakeEvent(ord("x")),
 		FakeEvent(module.wx.WXK_SPACE, shift=True),
-		FakeEvent(module.wx.WXK_RETURN, control=True),
+		FakeEvent(module.wx.WXK_RETURN, alt=True),
 		FakeEvent(module.wx.WXK_NUMPAD_ENTER, alt=True),
 		FakeEvent(module.wx.WXK_LEFT, shift=True),
 		FakeEvent(module.wx.WXK_ESCAPE, control=True),
@@ -94,11 +93,86 @@ def test_unhandled_board_keys_propagate_and_enter_space_activate_square(puzzle_d
 	assert activated == ["e2", "e2", "e2"]
 
 
+def test_tab_leaves_board_for_input_and_shift_tab_for_back_button(puzzle_dialog_module) -> None:
+	module, dialog = _dialog(puzzle_dialog_module)
+	square, command_input, back_button = object(), object(), object()
+	focused = [square]
+	dialog._board = SimpleNamespace(buttons={"e2": square})
+	dialog._command_input = SimpleNamespace(SetFocus=lambda: focused.__setitem__(0, command_input))
+	dialog._back_button = SimpleNamespace(SetFocus=lambda: focused.__setitem__(0, back_button))
+	dialog.FindFocus = lambda: focused[0]
+	dialog._session = None
+	dialog._selection = None
+
+	for event, expected in (
+		(FakeEvent(module.wx.WXK_TAB), command_input),
+		(FakeEvent(module.wx.WXK_TAB, shift=True), back_button),
+	):
+		dialog._on_key(event)
+		assert focused[0] is expected
+		assert not event.skipped
+		focused[0] = square
+
+
+def test_escape_closes_picker_dropdown_before_navigating_back(puzzle_dialog_module) -> None:
+	module, dialog = _dialog(puzzle_dialog_module)
+	dialog.FindFocus = lambda: object()
+	dialog._command_input = object()
+	dialog._board = SimpleNamespace(buttons={})
+	dialog._selection = None
+	dialog._picker_dropdown_open = False
+	dialog._read_context_help = lambda: None
+	dialog._board_panel = SimpleNamespace(IsShown=lambda: False)
+	dialog._picker_page = "training"
+	dialog._picker_return_focus = None
+	page_changes = []
+	dialog._show_picker_page = lambda *args: page_changes.append(args)
+	dialog._picker_dropdown_opened(FakeEvent(0))
+	event = FakeEvent(module.wx.WXK_ESCAPE)
+
+	dialog._on_key(event)
+
+	assert dialog._picker_dropdown_open
+	assert event.skipped
+	assert page_changes == []
+	dialog._picker_dropdown_closed(FakeEvent(0))
+	dialog._on_key(FakeEvent(module.wx.WXK_ESCAPE))
+	assert not dialog._picker_dropdown_open
+	assert page_changes == [("menu", None)]
+
+
+def test_direct_puzzle_shortcuts_dispatch_only_from_the_board(puzzle_dialog_module) -> None:
+	module, dialog = _dialog(puzzle_dialog_module)
+	button = object()
+	dialog._board = SimpleNamespace(buttons={"e2": button})
+	dialog._command_input = object()
+	dialog.FindFocus = lambda: button
+	dialog._session = object()
+	calls = []
+	dialog._hint = lambda: calls.append("hint")
+	dialog._reveal = lambda: calls.append("reveal")
+	dialog._retry_current = lambda: calls.append("retry")
+	dialog._next = lambda: calls.append("next")
+	dialog._read_puzzle_info = lambda: calls.append("info")
+
+	for event in (
+		FakeEvent(ord("h")),
+		FakeEvent(ord("h"), shift=True),
+		FakeEvent(ord("r"), control=True),
+		FakeEvent(module.wx.WXK_RETURN, control=True),
+		FakeEvent(ord("i"), control=True),
+	):
+		dialog._on_key(event)
+		assert not event.skipped
+
+	assert calls == ["hint", "reveal", "retry", "next", "info"]
+
+
 def test_completed_puzzle_rejects_move_without_raising_and_clears_selection(puzzle_dialog_module) -> None:
 	from accessible_lichess.puzzles.models import Puzzle
 	from accessible_lichess.puzzles.session import PuzzleSession
 
-	_, dialog = _dialog(puzzle_dialog_module)
+	_module, dialog = _dialog(puzzle_dialog_module)
 	dialog._session = PuzzleSession(Puzzle("p1", None, chess.STARTING_FEN, ("e2e4",)))
 	dialog._session.play("e2e4")
 	dialog._loading = False
@@ -128,3 +202,89 @@ def test_typed_move_uses_shared_pipeline_and_invalidates_square_selection(puzzle
 	dialog._on_square("f2")
 	assert dialog._selection == chess.F2
 	assert dialog._session.board.piece_at(chess.E2) is None
+
+
+def test_san_command_move_preserves_input_focus_target(puzzle_dialog_module) -> None:
+	from accessible_lichess.application.commands import parse_board_command
+
+	_, dialog = _dialog(puzzle_dialog_module)
+	dialog._session = SimpleNamespace(board=chess.Board(), state=None, puzzle=SimpleNamespace(id="p1"))
+	dialog._play = lambda _move: True
+	result = dialog._dispatch_puzzle_command(parse_board_command("Nf3"))
+
+	assert result.accepted
+	assert result.focus_target is None
+	assert dialog._command_focus_target == "f3"
+
+
+@pytest.mark.parametrize(
+	("interaction_mode", "expected_focus"),
+	[("board", ("board", "g1")), ("input", ("input", None))],
+)
+def test_review_button_restores_last_interaction_mode(
+	puzzle_dialog_module, monkeypatch, interaction_mode, expected_focus
+) -> None:
+	from accessible_lichess.puzzles.models import Puzzle
+	from accessible_lichess.puzzles.session import PuzzleSession
+
+	module, dialog = _dialog(puzzle_dialog_module)
+	dialog._session = PuzzleSession(Puzzle("p1", None, chess.STARTING_FEN, ("e2e4",)))
+	dialog._review_button = object()
+	dialog._command_input = object()
+	dialog._board = SimpleNamespace(buttons={})
+	dialog._last_board_focus_square = "g1"
+	dialog._last_interaction_mode = interaction_mode
+	dialog.FindFocus = lambda: dialog._review_button
+	dialog._action_available = lambda _action: True
+	dialog._record_offline_attempt = lambda: None
+	dialog.EndModal = lambda _result: None
+	monkeypatch.setattr(module.wx, "ID_OK", 5100, raising=False)
+
+	dialog._request_review()
+
+	assert dialog._resume_focus == expected_focus
+
+
+def test_initial_load_announcement_reports_the_preceding_black_move(puzzle_dialog_module) -> None:
+	from accessible_lichess.presentation.move_speech import Verbosity
+	from accessible_lichess.puzzles.models import Puzzle, PuzzleSource
+
+	_module, dialog = _dialog(puzzle_dialog_module)
+	puzzle = Puzzle(
+		"p1",
+		"g1",
+		"rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq e6 0 2",
+		("g1f3",),
+		initial_ply=1,
+		game_pgn="1. e4 e5",
+	)
+	setters = SimpleNamespace(
+		Show=lambda: None,
+		Hide=lambda: None,
+		SetLabel=lambda _value: None,
+		SetName=lambda _value: None,
+	)
+	announcements = []
+	dialog._closed = False
+	dialog._generation = 4
+	dialog._account_context = lambda: ("user", 2)
+	dialog._session = None
+	dialog._record_offline_attempt = lambda: None
+	dialog._board_panel = setters
+	dialog._picker_panel = setters
+	dialog._review_button = setters
+	dialog._back_button = setters
+	dialog._command_input = setters
+	dialog._layout_puzzle_panel = lambda: None
+	dialog._render_board = lambda: None
+	dialog._status = setters
+	dialog._current_verbosity = lambda: Verbosity.BEGINNER
+	dialog._board = SimpleNamespace(
+		buttons={square: SimpleNamespace(SetFocus=lambda: None) for square in chess.SQUARE_NAMES}
+	)
+	dialog._offline_mistake_ids = ()
+	dialog._say = lambda text, **_kwargs: announcements.append(text)
+	dialog._loaded(4, ("user", 2), PuzzleSource.DAILY, puzzle, None)
+
+	assert "White to move. Last move: Black pawn from e7 to e5. Find the best move." in announcements
+	assert dialog._last_move_message() == "Last move: Black pawn from e7 to e5."

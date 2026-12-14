@@ -54,6 +54,19 @@ def test_preceding_puzzle_move_uses_zero_based_initial_ply_including_black_move(
 	assert describe_puzzle_previous_move(puzzle, Verbosity.BEGINNER) == "Black knight from b8 to c6"
 
 
+def test_preceding_move_uses_game_history_when_api_last_move_is_omitted() -> None:
+	puzzle = Puzzle(
+		"p1",
+		"g1",
+		"rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq e6 0 2",
+		("g1f3",),
+		initial_ply=1,
+		game_pgn="1. e4 e5",
+	)
+
+	assert describe_puzzle_previous_move(puzzle, Verbosity.BEGINNER) == "Black pawn from e7 to e5"
+
+
 def test_puzzle_completion_reports_solver_move_count_and_catalogue_themes() -> None:
 	puzzle = Puzzle(
 		"p1", None, chess.STARTING_FEN, ("e2e4", "e7e5", "g1f3"), themes=("fork", "backRankMate")
