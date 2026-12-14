@@ -14,6 +14,7 @@ class PuzzleTrainingPreferences:
 	theme: str = "mix"
 	difficulty: str = "normal"
 	recent_themes: tuple[str, ...] = ()
+	auto_next: bool = False
 
 
 def validate_puzzle_training_filter(theme: str, difficulty: str) -> tuple[str, str]:
@@ -39,7 +40,7 @@ class PuzzleTrainingPreferencesStore:
 		if not isinstance(difficulty, str) or difficulty not in _DIFFICULTIES:
 			difficulty = "normal"
 		recent_themes = self._read_recent()
-		return PuzzleTrainingPreferences(theme, difficulty, recent_themes)
+		return PuzzleTrainingPreferences(theme, difficulty, recent_themes, self._storage.get("autoNext") is True)
 
 	@property
 	def offline_database_path(self) -> str | None:
@@ -59,7 +60,12 @@ class PuzzleTrainingPreferencesStore:
 		self._storage["theme"] = valid_theme
 		self._storage["difficulty"] = difficulty
 		self._storage["recentThemes"] = json.dumps(recent, separators=(",", ":"))
-		return PuzzleTrainingPreferences(valid_theme, difficulty, recent)
+		return PuzzleTrainingPreferences(valid_theme, difficulty, recent, self.current().auto_next)
+
+	def set_auto_next(self, enabled: bool) -> None:
+		if not isinstance(enabled, bool):
+			raise TypeError("Automatic next-puzzle preference must be boolean")
+		self._storage["autoNext"] = enabled
 
 	def _read_recent(self) -> tuple[str, ...]:
 		value = self._storage.get("recentThemes", "")

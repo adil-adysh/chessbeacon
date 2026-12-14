@@ -425,6 +425,252 @@ def test_initial_load_announcement_reports_the_preceding_black_move(puzzle_dialo
 	assert dialog._last_move_message() == "Last move: Black pawn from e7 to e5."
 
 
+def _ready_next_dialog(module, puzzle, prefetch, key):
+	import threading
+
+	from accessible_lichess.puzzles.models import PuzzleSource
+	from accessible_lichess.puzzles.session import PuzzleSession
+
+	_, dialog = _dialog(module)
+	dialog._session = PuzzleSession(puzzle)
+	dialog._source = PuzzleSource.TRAINING
+	dialog._board_panel = SimpleNamespace(IsShown=lambda: True)
+	dialog._rate_limit_waiting = lambda: False
+	dialog._loading = False
+	dialog._storm_loading = False
+	dialog._action_available = lambda _action: True
+	dialog._confirm_abandon_current = lambda: True
+	dialog._theme = SimpleNamespace(GetValue=lambda: "Training — Mix (mix)")
+	dialog._difficulty = SimpleNamespace(GetSelection=lambda: 2)
+	dialog._remember_training_filter = lambda _theme, _difficulty: True
+	dialog._account_context = lambda: ("account", 3)
+	dialog._prefetch = prefetch
+	dialog._prefetch_worker_count = 1
+	dialog._prefetch_worker_lock = threading.Lock()
+	dialog._prefetch_worker_keys = {key: 1}
+	dialog._pending_prefetch_next = None
+	dialog._pending_auto_next = False
+	dialog._generation = 7
+	dialog._closed = False
+	dialog._loading = False
+	dialog._say = lambda _message: None
+	return dialog
+
+
+def test_next_uses_a_ready_puzzle_while_prefetch_worker_is_active(puzzle_dialog_module) -> None:
+	from accessible_lichess.puzzles.models import Puzzle, PuzzleSource
+	from accessible_lichess.puzzles.prefetch import PuzzlePrefetchQueue, PuzzleQueueKey
+
+	module = puzzle_dialog_module
+	key = PuzzleQueueKey("account", 3, "mix", "normal")
+	queue = PuzzlePrefetchQueue()
+	ticket = queue.begin_prefetch(key)
+	prefetched = Puzzle("cached", None, chess.STARTING_FEN, ("e2e4",), mode=PuzzleSource.TRAINING)
+	assert queue.complete(key, ticket, (prefetched,))
+	dialog = _ready_next_dialog(module, Puzzle("current", None, chess.STARTING_FEN, ("e2e4",)), queue, key)
+	loaded = []
+	dialog._loaded = lambda *args: loaded.append(args)
+
+	dialog._next()
+
+	assert len(loaded) == 1
+	assert loaded[0][2:5] == (PuzzleSource.TRAINING, prefetched, None)
+	assert queue.size == 0
+	assert dialog._pending_prefetch_next is None
+
+
+def test_next_waiting_for_prefetch_completes_automatically(puzzle_dialog_module) -> None:
+	from accessible_lichess.puzzles.models import Puzzle, PuzzleSource
+	from accessible_lichess.puzzles.prefetch import PuzzlePrefetchQueue, PuzzleQueueKey
+
+	module = puzzle_dialog_module
+	key = PuzzleQueueKey("account", 3, "mix", "normal")
+	queue = PuzzlePrefetchQueue()
+	ticket = queue.begin_prefetch(key)
+	current = Puzzle("current", None, chess.STARTING_FEN, ("e2e4",))
+	prefetched = Puzzle("cached", None, chess.STARTING_FEN, ("e2e4",), mode=PuzzleSource.TRAINING)
+	dialog = _ready_next_dialog(module, current, queue, key)
+	loaded = []
+	dialog._loaded = lambda *args: loaded.append(args)
+
+	dialog._next()
+	assert loaded == []
+	assert dialog._pending_prefetch_next == (key, ("account", 3), 7, dialog._session)
+	assert queue.complete(key, ticket, (prefetched,))
+	dialog._prefetch_worker_keys.clear()
+
+	dialog._prefetch_next_ready(key)
+
+	assert len(loaded) == 1
+	assert loaded[0][2:5] == (PuzzleSource.TRAINING, prefetched, None)
+	assert dialog._pending_prefetch_next is None
+
+
+def test_old_same_key_prefetch_worker_does_not_hide_a_newer_worker(puzzle_dialog_module) -> None:
+	import threading
+
+	from accessible_lichess.puzzles.prefetch import PuzzleQueueKey
+
+	_module, dialog = _dialog(puzzle_dialog_module)
+	key = PuzzleQueueKey("account", 3, "mix", "normal")
+	dialog._prefetch_worker_lock = threading.Lock()
+	dialog._prefetch_worker_count = 2
+	dialog._prefetch_worker_keys = {key: 2}
+
+	dialog._finish_prefetch_worker(key)
+
+	assert dialog._prefetch_worker_active(key)
+	assert dialog._prefetch_worker_count == 1
+	dialog._finish_prefetch_worker(key)
+	assert not dialog._prefetch_worker_active(key)
+	assert dialog._prefetch_worker_count == 0
+
+
+def test_stale_same_key_worker_cannot_consume_pending_next(puzzle_dialog_module) -> None:
+	from accessible_lichess.puzzles.models import Puzzle, PuzzleSource
+	from accessible_lichess.puzzles.prefetch import PuzzlePrefetchQueue, PuzzleQueueKey
+
+	module = puzzle_dialog_module
+	key = PuzzleQueueKey("account", 3, "mix", "normal")
+	queue = PuzzlePrefetchQueue()
+	queue.begin_prefetch(key)
+	queue.invalidate()
+	new_ticket = queue.begin_prefetch(key)
+	current = Puzzle("current", None, chess.STARTING_FEN, ("e2e4",))
+	dialog = _ready_next_dialog(module, current, queue, key)
+	dialog._prefetch_worker_count = 2
+	dialog._prefetch_worker_keys[key] = 2
+	dialog._pending_prefetch_next = (key, ("account", 3), 7, dialog._session)
+	loads = []
+	dialog._load = lambda *args, **kwargs: loads.append((args, kwargs))
+	dialog._loaded = lambda *args: loads.append((args, {}))
+
+	dialog._finish_prefetch_worker(key)
+	dialog._prefetch_next_ready(key)
+
+	assert dialog._pending_prefetch_next is not None
+	assert loads == []
+	prefetched = Puzzle("ready", None, chess.STARTING_FEN, ("e2e4",), mode=PuzzleSource.TRAINING)
+	assert queue.complete(key, new_ticket, (prefetched,))
+	dialog._finish_prefetch_worker(key)
+	dialog._prefetch_next_ready(key)
+
+	assert len(loads) == 1
+	assert loads[0][0][2] is PuzzleSource.TRAINING
+	assert loads[0][0][3] == prefetched
+	assert dialog._pending_prefetch_next is None
+
+
+def test_ready_new_worker_satisfies_next_while_old_same_key_worker_remains(puzzle_dialog_module) -> None:
+	from accessible_lichess.puzzles.models import Puzzle, PuzzleSource
+	from accessible_lichess.puzzles.prefetch import PuzzlePrefetchQueue, PuzzleQueueKey
+
+	module = puzzle_dialog_module
+	key = PuzzleQueueKey("account", 3, "mix", "normal")
+	queue = PuzzlePrefetchQueue()
+	queue.begin_prefetch(key)
+	queue.invalidate()
+	new_ticket = queue.begin_prefetch(key)
+	current = Puzzle("current", None, chess.STARTING_FEN, ("e2e4",))
+	prefetched = Puzzle("ready", None, chess.STARTING_FEN, ("e2e4",), mode=PuzzleSource.TRAINING)
+	dialog = _ready_next_dialog(module, current, queue, key)
+	dialog._prefetch_worker_count = 2
+	dialog._prefetch_worker_keys[key] = 2
+	dialog._pending_prefetch_next = (key, ("account", 3), 7, dialog._session)
+	loaded = []
+	dialog._loaded = lambda *args: loaded.append(args)
+	assert queue.complete(key, new_ticket, (prefetched,))
+
+	# The current worker finishes before an invalidated older worker.
+	dialog._finish_prefetch_worker(key)
+	dialog._prefetch_next_ready(key)
+
+	assert len(loaded) == 1
+	assert loaded[0][3] == prefetched
+	assert dialog._prefetch_worker_active(key)
+	assert dialog._pending_prefetch_next is None
+
+
+def test_review_cancels_a_pending_next_and_auto_next(puzzle_dialog_module, monkeypatch) -> None:
+	from accessible_lichess.puzzles.models import Puzzle
+	from accessible_lichess.puzzles.session import PuzzleSession
+
+	module, dialog = _dialog(puzzle_dialog_module)
+	board_focus = object()
+	dialog._session = PuzzleSession(Puzzle("p1", None, chess.STARTING_FEN, ("e2e4",)))
+	dialog._action_available = lambda _action: True
+	dialog._pending_prefetch_next = (object(), ("account", 3), 7, dialog._session)
+	dialog._pending_auto_next = True
+	dialog._record_offline_attempt = lambda: None
+	dialog._command_input = object()
+	dialog._last_interaction_mode = "board"
+	dialog._last_board_focus_square = "e2"
+	dialog.FindFocus = lambda: board_focus
+	dialog._focused_square = lambda: "e2"
+	modal_results = []
+	dialog.EndModal = modal_results.append
+	monkeypatch.setattr(module.wx, "ID_OK", 5100, raising=False)
+
+	dialog._request_review()
+
+	assert dialog._pending_prefetch_next is None
+	assert dialog._pending_auto_next is False
+	assert modal_results == [5100]
+
+
+def test_retry_cancels_a_pending_next(puzzle_dialog_module) -> None:
+	from accessible_lichess.puzzles.models import Puzzle
+	from accessible_lichess.puzzles.session import PuzzleSession
+
+	_module, dialog = _dialog(puzzle_dialog_module)
+	dialog._session = PuzzleSession(Puzzle("p1", None, chess.STARTING_FEN, ("e2e4",)))
+	dialog._action_available = lambda _action: True
+	dialog._pending_prefetch_next = (object(), ("account", 3), 7, dialog._session)
+	dialog._pending_auto_next = True
+	dialog._record_offline_attempt = lambda: None
+	dialog._hint_step = 0
+	dialog._hint_theme_given = False
+	dialog._selection = None
+	dialog._render_board = lambda: None
+	dialog._layout_puzzle_panel = lambda: None
+	dialog._status = SimpleNamespace(SetLabel=lambda _value: None)
+	dialog._board = SimpleNamespace(
+		buttons={square: SimpleNamespace(SetFocus=lambda: None) for square in chess.SQUARE_NAMES}
+	)
+	dialog._say = lambda *_args, **_kwargs: None
+
+	dialog._retry_current()
+
+	assert dialog._pending_prefetch_next is None
+	assert dialog._pending_auto_next is False
+	assert dialog._session.mode.value == "practice"
+
+
+def test_auto_next_requires_opt_in_independent_success(puzzle_dialog_module) -> None:
+	from accessible_lichess.puzzles.models import Puzzle, PuzzleTrainingMode
+	from accessible_lichess.puzzles.session import PuzzleSession
+
+	_module, dialog = _dialog(puzzle_dialog_module)
+	dialog._auto_next_enabled = False
+	dialog._session = PuzzleSession(Puzzle("p1", None, chess.STARTING_FEN, ("e2e4",)))
+	dialog._session.play("e2e4")
+	assert not dialog._automatic_next_is_eligible()
+
+	dialog._auto_next_enabled = True
+	assert dialog._automatic_next_is_eligible()
+
+	failed = PuzzleSession(Puzzle("p2", None, chess.STARTING_FEN, ("e2e4",)))
+	failed.play("d2d4")
+	failed.play("e2e4")
+	dialog._session = failed
+	assert not dialog._automatic_next_is_eligible()
+
+	failed.retry_as_practice()
+	failed.play("e2e4")
+	assert failed.attempt.mode is PuzzleTrainingMode.PRACTICE
+	assert not dialog._automatic_next_is_eligible()
+
+
 @pytest.mark.parametrize(("choice_result", "selection", "expected_move"), [(5100, 3, "a7a8n"), (5101, 0, None)])
 def test_square_promotion_offers_underpromotion_and_cancel_keeps_position(
 	puzzle_dialog_module, monkeypatch, choice_result, selection, expected_move

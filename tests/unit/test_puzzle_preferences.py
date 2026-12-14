@@ -26,6 +26,7 @@ def test_invalid_preference_values_fall_back_or_are_rejected() -> None:
 	assert store.current().theme == "mix"
 	assert store.current().difficulty == "normal"
 	assert store.current().recent_themes == ("mix", "fork")
+	assert store.current().auto_next is False
 	try:
 		store.record_selection("../secret", "normal")
 	except ValueError as error:
@@ -63,3 +64,20 @@ def test_offline_database_location_is_persisted_and_validated() -> None:
 			pass
 		else:
 			raise AssertionError("invalid offline database path accepted")
+
+
+def test_auto_next_preference_defaults_off_and_survives_filter_changes() -> None:
+	storage: dict[str, object] = {}
+	store = PuzzleTrainingPreferencesStore(storage)
+	assert store.current().auto_next is False
+	store.set_auto_next(True)
+	store.record_selection("fork", "harder")
+	assert PuzzleTrainingPreferencesStore(storage).current().auto_next is True
+	store.set_auto_next(False)
+	assert store.current().auto_next is False
+	try:
+		store.set_auto_next(1)  # type: ignore[arg-type]
+	except TypeError:
+		pass
+	else:
+		raise AssertionError("non-boolean auto-next preference accepted")

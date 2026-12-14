@@ -166,6 +166,10 @@ class PuzzlesDialog(wx.Dialog):
 		self._prefetch = PuzzlePrefetchQueue(capacity=3)
 		self._prefetch_worker_count = 0
 		self._prefetch_worker_lock = threading.Lock()
+		self._prefetch_worker_keys: dict[PuzzleQueueKey, int] = {}
+		self._pending_prefetch_next: tuple[PuzzleQueueKey, tuple[str | None, int], int, PuzzleSession | None] | None = None
+		self._pending_auto_next = False
+		self._auto_next_enabled = stored_preferences.auto_next if stored_preferences else False
 		self._submission_sent = False
 		self._hint_step = 0
 		self._hint_theme_given = False
@@ -289,6 +293,14 @@ class PuzzlesDialog(wx.Dialog):
 		self._bind_picker_dropdown(self._difficulty)
 		training.Add(self._difficulty, 0)
 		training_layout.Add(training, 0, wx.ALL | wx.EXPAND, 8)
+		self._auto_next_checkbox = wx.CheckBox(
+			self._training_panel,
+			label="Automatically load next puzzle after an independent success",
+		)
+		self._auto_next_checkbox.SetName("Automatically load the next puzzle after an independent success")
+		self._auto_next_checkbox.SetValue(self._auto_next_enabled)
+		self._auto_next_checkbox.Bind(wx.EVT_CHECKBOX, self._auto_next_changed)
+		training_layout.Add(self._auto_next_checkbox, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
 		training_actions = wx.BoxSizer(wx.HORIZONTAL)
 		start_training = wx.Button(self._training_panel, label="Start training")
 		start_training.Bind(wx.EVT_BUTTON, lambda _event: self._next())
@@ -492,6 +504,7 @@ class PuzzlesDialog(wx.Dialog):
 		event.Skip()
 
 	def _next(self) -> None:
+		self._pending_auto_next = False
 		if self._session is not None and not self._action_available(PuzzleAction.NEXT):
 			return
 		if self._source is PuzzleSource.OFFLINE and self._board_panel.IsShown():
@@ -499,14 +512,12 @@ class PuzzlesDialog(wx.Dialog):
 			return
 		if self._rate_limit_waiting():
 			return
-		if self._wait_for_prefetch_worker():
-			return
 		if self._loading or self._storm_loading:
 			self._say("A puzzle is already loading.")
 			return
-		if self._board_panel.IsShown() and not self._confirm_abandon_current():
-			return
 		if self._source is PuzzleSource.REPLAY and self._board_panel.IsShown():
+			if not self._confirm_abandon_current():
+				return
 			self._next_replay()
 			return
 		theme = self._selected_theme()
@@ -516,6 +527,19 @@ class PuzzlesDialog(wx.Dialog):
 			return
 		context = self._account_context()
 		key = self._training_queue_key(context, theme, difficulty)
+		pending = self._pending_prefetch_next
+		if (
+			pending is not None
+			and pending[0] == key
+			and pending[1] == context
+			and pending[2] == self._generation
+			and pending[3] is self._session
+		):
+			self._say("Next puzzle is already waiting for the training batch.")
+			return
+		if self._board_panel.IsShown() and not self._confirm_abandon_current():
+			return
+		self._pending_prefetch_next = None
 		if key is not None:
 			puzzle = self._prefetch.take(key)
 			if puzzle is not None:
@@ -523,12 +547,60 @@ class PuzzlesDialog(wx.Dialog):
 				self._loading = False
 				self._loaded(self._generation, context, PuzzleSource.TRAINING, puzzle, None, key)
 				return
+			if self._prefetch_worker_active(key):
+				pending = (key, context, self._generation, self._session)
+				self._pending_prefetch_next = pending
+				self._say("Next puzzle will open automatically when the current training batch finishes loading.")
+				return
 		self._load(
 			lambda: self._api.next(angle=theme, difficulty=difficulty),
 			PuzzleSource.TRAINING,
 			prefetch_key=key,
 			confirm_abandon=False,
 		)
+
+	def _prefetch_worker_active(self, key: PuzzleQueueKey) -> bool:
+		with self._prefetch_worker_lock:
+			return self._prefetch_worker_keys.get(key, 0) > 0
+
+	def _finish_prefetch_worker(self, key: PuzzleQueueKey) -> None:
+		with self._prefetch_worker_lock:
+			self._prefetch_worker_count -= 1
+			active_for_key = self._prefetch_worker_keys.get(key, 0) - 1
+			if active_for_key > 0:
+				self._prefetch_worker_keys[key] = active_for_key
+			else:
+				self._prefetch_worker_keys.pop(key, None)
+
+	def _prefetch_next_ready(self, key: PuzzleQueueKey) -> None:
+		pending = self._pending_prefetch_next
+		if pending is None or pending[0] != key:
+			return
+		_, context, generation, session = pending
+		if (
+			self._closed
+			or context != self._account_context()
+			or generation != self._generation
+			or session is not self._session
+		):
+			self._pending_prefetch_next = None
+			return
+		puzzle = self._prefetch.take(key)
+		if puzzle is None:
+			if self._prefetch_worker_active(key):
+				return
+			self._pending_prefetch_next = None
+			self._load(
+				lambda: self._api.next(angle=key.angle, difficulty=key.difficulty),
+				PuzzleSource.TRAINING,
+				prefetch_key=key,
+				confirm_abandon=False,
+			)
+			return
+		self._pending_prefetch_next = None
+		self._generation += 1
+		self._loading = False
+		self._loaded(self._generation, context, PuzzleSource.TRAINING, puzzle, None, key)
 
 	def _import_offline_database(self) -> None:
 		if self._loading or self._storm_loading:
@@ -1148,6 +1220,12 @@ class PuzzlesDialog(wx.Dialog):
 		self._theme.SetValue(next(option for option in options if _option_theme_slug(option) == preferences.theme))
 		return True
 
+	def _auto_next_changed(self, event: wx.CommandEvent) -> None:
+		self._auto_next_enabled = bool(self._auto_next_checkbox.GetValue())
+		if self._preferences is not None:
+			self._preferences.set_auto_next(self._auto_next_enabled)
+		event.Skip()
+
 	def _read_theme_info(self) -> None:
 		slug = self._selected_theme()
 		theme = next((item for item in THEMES if item["slug"] == slug), None)
@@ -1185,6 +1263,8 @@ class PuzzlesDialog(wx.Dialog):
 			return
 		if confirm_abandon and self._board_panel.IsShown() and not self._confirm_abandon_current():
 			return
+		self._pending_prefetch_next = None
+		self._pending_auto_next = False
 		self._generation += 1
 		generation = self._generation
 		self._loading = True
@@ -1318,6 +1398,7 @@ class PuzzlesDialog(wx.Dialog):
 			return
 		with self._prefetch_worker_lock:
 			self._prefetch_worker_count += 1
+			self._prefetch_worker_keys[key] = self._prefetch_worker_keys.get(key, 0) + 1
 		# Keep the request bound to the account client that owns this key even if
 		# OAuth replaces the dialog's client before the worker gets scheduled.
 		api = self._api
@@ -1332,8 +1413,8 @@ class PuzzlesDialog(wx.Dialog):
 			else:
 				self._prefetch.complete(key, ticket, puzzles)
 			finally:
-				with self._prefetch_worker_lock:
-					self._prefetch_worker_count -= 1
+				self._finish_prefetch_worker(key)
+				wx.CallAfter(self._prefetch_next_ready, key)
 
 		threading.Thread(target=worker, name="ChessBeaconPuzzlePrefetch", daemon=True).start()
 
@@ -1423,7 +1504,10 @@ class PuzzlesDialog(wx.Dialog):
 			completion = describe_puzzle_completion(self._session.puzzle, solver_moves, self._session.attempt)
 			self._say(f"Correct. {player_move}. {completion}", kind=FeedbackKind.MOVE_EVENT)
 			self._record_offline_attempt()
+			self._pending_auto_next = self._automatic_next_is_eligible()
 			self._submit_result(won=True)
+			if self._pending_auto_next and not self._submission_sent:
+				self._continue_auto_next_if_pending()
 		elif replies:
 			opponent_moves = ", ".join(describe_move(move, self._current_verbosity()) for move in moves[1:])
 			self._say(
@@ -1488,6 +1572,7 @@ class PuzzlesDialog(wx.Dialog):
 			else:
 				self._status.SetLabel("Lichess could not confirm the recorded puzzle attempt.")
 				self._say("Lichess could not confirm the recorded puzzle attempt.")
+			self._continue_auto_next_if_pending()
 			return
 		self._session.set_submission_state("confirmed")
 		rounds = response.get("rounds")
@@ -1500,6 +1585,24 @@ class PuzzlesDialog(wx.Dialog):
 				self._say("Lichess confirmed the puzzle result.")
 		else:
 			self._say("Lichess confirmed the puzzle result.")
+		self._continue_auto_next_if_pending()
+
+	def _automatic_next_is_eligible(self) -> bool:
+		session = self._session
+		return bool(
+			self._auto_next_enabled
+			and session is not None
+			and session.state is PuzzleState.SOLVED
+			and session.mode is PuzzleTrainingMode.INDEPENDENT
+			and not session.attempt.assisted
+			and not session.attempt.failed
+		)
+
+	def _continue_auto_next_if_pending(self) -> None:
+		if not self._pending_auto_next or self._closed:
+			return
+		self._pending_auto_next = False
+		self._next()
 
 	def _hint(self) -> None:
 		if not self._action_available(PuzzleAction.HINT):
@@ -1575,6 +1678,8 @@ class PuzzlesDialog(wx.Dialog):
 	def _retry_current(self) -> None:
 		if not self._action_available(PuzzleAction.RETRY) or self._session is None:
 			return
+		self._pending_auto_next = False
+		self._pending_prefetch_next = None
 		if self._rated_independent_attempt_can_be_affected():
 			confirmation = wx.MessageDialog(
 				self,
@@ -2190,6 +2295,8 @@ class PuzzlesDialog(wx.Dialog):
 				event.Skip()
 			return
 		self._record_offline_attempt()
+		self._pending_auto_next = False
+		self._pending_prefetch_next = None
 		self._closed = True
 		if self._offline_cancel is not None:
 			self._offline_cancel.set()
@@ -2254,6 +2361,8 @@ class PuzzlesDialog(wx.Dialog):
 	def _return_to_picker(self, *, confirm_abandon: bool = False) -> bool:
 		if confirm_abandon and not self._confirm_abandon_current():
 			return False
+		self._pending_auto_next = False
+		self._pending_prefetch_next = None
 		self._record_offline_attempt()
 		if self._offline_cancel is not None:
 			self._offline_cancel.set()
@@ -2320,6 +2429,8 @@ class PuzzlesDialog(wx.Dialog):
 			self._say("Could not prepare this puzzle for review. The puzzle position remains available.")
 			return
 		self._review_request = PuzzleReviewRequest(self._session.puzzle.id, pgn)
+		self._pending_auto_next = False
+		self._pending_prefetch_next = None
 		self._record_offline_attempt()
 		if self.FindFocus() is self._command_input or self._last_interaction_mode == "input":
 			self._resume_focus = ("input", None)

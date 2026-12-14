@@ -17,6 +17,11 @@ deterministic inspection commands. Engine commands are unavailable in puzzle
 training. Accepted typed moves leave focus in the input.
 From a board square, Tab moves directly to move or command input; Shift+Tab
 moves to Puzzle selection. Arrow keys navigate among board squares.
+Choose training includes an opt-in **Automatically load next puzzle after an
+independent success** setting, off by default. It advances after a successful
+independent solve, but never after a mistake, assistance, or a practice retry.
+When the next puzzle is already prefetched, **Ctrl+Enter** opens it immediately;
+if the batch is still loading, that Next request completes automatically.
 
 While a square has focus, **H** requests a hint, **Shift+H** reveals the
 solution, **Ctrl+R** retries as practice, **Ctrl+Enter** loads the next puzzle,
