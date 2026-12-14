@@ -28,6 +28,7 @@ class Activity(str, Enum):
 	HELP = "help"
 	WATCH_LIVE = "watchLive"
 	OFFICIAL_BROADCASTS = "officialBroadcasts"
+	PUZZLES = "puzzles"
 
 
 class MenuKeyAction(str, Enum):
@@ -176,6 +177,7 @@ def _remaining_time(seconds: int) -> str:
 
 
 MAIN_MENU_ENTRIES = (
+	MenuEntry(Activity.PUZZLES, "Puzzles", "Solve Lichess tactics, review mistakes, or practise offline"),
 	MenuEntry(Activity.CONTINUE_GAME, "Continue a game", "Resume an unfinished local, online, or saved game"),
 	MenuEntry(Activity.OFFLINE, "New offline game", "Choose settings and start a local chess game"),
 	MenuEntry(Activity.ONLINE, "Play online", "Manage active Lichess games and challenges"),
@@ -293,6 +295,11 @@ def context_help_text(activity: Activity) -> str:
 			"its read-only live PGN stream. Public event discovery works while signed out; remote search and live game "
 			"updates require a connected account with the study:read scope. Arena tournaments remain under Watch Live."
 		),
+		Activity.PUZZLES: (
+			"Puzzles: load the daily puzzle, request a personalised Lichess puzzle, or enter a public puzzle ID. "
+			"The board accepts square selection and typed UCI moves. Incorrect legal moves leave the position unchanged; "
+			"illegal moves do not count as failures. Hints and solution reveal switch the attempt to practice."
+		),
 	}
 	return help_text[activity]
 
@@ -377,6 +384,20 @@ _CONTEXT_HELP_DETAILS: dict[Activity, tuple[str, tuple[str, ...], tuple[str, ...
 			"F1: open this help",
 		),
 		("events [live|upcoming|completed] [text]", "player <name> [color white|black]", "games, round, sort recent, open <Lichess URL>"),
+	),
+	Activity.PUZZLES: (
+		"ChessBeacon Help — Puzzles",
+		(
+			"Arrow keys: explore puzzle squares",
+			"Space / Enter: select a source square or destination square",
+			"Type UCI such as e2e4: enter a move",
+			"Daily puzzle: load the public daily puzzle",
+			"Next puzzle: use authenticated Lichess training when puzzle permissions are available",
+			"Hint or solution: assisted practice; no independent rating submission",
+			"Escape: return to the main menu",
+			"F1: open this help",
+		),
+		("e2e4",),
 	),
 }
 

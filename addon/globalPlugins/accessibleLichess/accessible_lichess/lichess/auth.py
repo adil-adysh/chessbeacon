@@ -42,8 +42,9 @@ REQUIRED_SCOPES = ("board:play", "challenge:read", "challenge:write", "study:rea
 # Social permissions are requested with every new authorization, but an older
 # saved token that predates them must keep working for gameplay and challenges.
 SOCIAL_SCOPES = ("follow:read", "follow:write")
+PUZZLE_SCOPES = ("puzzle:read", "puzzle:write")
 
-AUTHORIZATION_SCOPES = REQUIRED_SCOPES + SOCIAL_SCOPES
+AUTHORIZATION_SCOPES = REQUIRED_SCOPES + SOCIAL_SCOPES + PUZZLE_SCOPES
 
 
 class Credentials(Protocol):

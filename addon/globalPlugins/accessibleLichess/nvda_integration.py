@@ -40,7 +40,9 @@ from .accessible_lichess.engine.selection import EngineSelectionService
 from .accessible_lichess.engine.settings import EngineSettingsStore
 from .accessible_lichess.lichess.async_client import AsyncAuthenticatedLichessClient
 from .accessible_lichess.lichess.async_streams import AsyncBroadcastRoundStreamService
+from .accessible_lichess.lichess.auth import PUZZLE_SCOPES
 from .accessible_lichess.lichess.broadcast_stream import BroadcastRoundStreamService
+from .accessible_lichess.lichess.client import LichessClient
 from .accessible_lichess.lichess.credentials import WindowsCredentialStore
 from .accessible_lichess.lichess.persistent_store import StorageReadiness
 from .accessible_lichess.lichess.streaming import retirement
@@ -55,6 +57,7 @@ from .accessible_lichess.presentation.speech import (
 	SpeechCoordinator,
 	announce_speech_text,
 )
+from .accessible_lichess.puzzles.api import PuzzleApi
 from .accessible_lichess.sessions.broadcast_round import BroadcastRoundSession
 from .accessible_lichess.ui.account_control_state import account_control_state_from_snapshot
 from .accessible_lichess.ui.account_dialog import LichessAccountDialog
@@ -75,6 +78,7 @@ from .accessible_lichess.ui.navigation import (
 	continue_game_choices,
 )
 from .accessible_lichess.ui.nvda_speech import deliver_speech_message as _deliver_speech_message
+from .accessible_lichess.ui.puzzles_dialog import PuzzlesDialog
 from .accessible_lichess.ui.settings_adapter import (
 	create_broadcast_preferences as _create_broadcast_preferences,
 )
@@ -683,7 +687,9 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		self._coordinator.return_to_previous_activity()
 
 	def _activate_menu_item(self, activity: Activity) -> None:
-		if activity is Activity.CONTINUE_GAME:
+		if activity is Activity.PUZZLES:
+			self._open_puzzles()
+		elif activity is Activity.CONTINUE_GAME:
 			self._continue_game()
 		elif activity is Activity.MY_GAMES:
 			self._open_my_games()
@@ -701,6 +707,54 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			self._show_context_help(Activity.MAIN_MENU)
 		else:
 			self._show_workspace(activity)
+
+	def _open_puzzles(self) -> None:
+		if self._terminated or self._menu is None:
+			return
+		try:
+			platform = self._ensure_platform()
+			self._navigation.open(Activity.PUZZLES)
+			self._menu.hide()
+			api = PuzzleApi(LichessClient(), platform.account_service.authenticated_client())
+			dialog = PuzzlesDialog(
+				gui.mainFrame,
+				api,
+				self._announce_application,
+			account_context=lambda: (platform.account_service.account_id, platform.account_service.session_generation),
+			)
+			dialog.set_authorize_callback(lambda: self._authorize_puzzle_access(dialog))
+			dialog.start()
+		except Exception:
+			log.exception("Could not open Puzzles")
+			if not self._terminated:
+				self._announce_application("Unable to open Puzzles.")
+		finally:
+			if self._navigation.current_activity is Activity.PUZZLES:
+				self._navigation.close_current_dialog()
+			if self._menu is not None and not self._terminated:
+				self._menu.set_return_action(self._navigation.can_return_to_previous_activity)
+				self._menu.show()
+				wx.CallAfter(self._menu.focus)
+
+	def _authorize_puzzle_access(self, dialog: PuzzlesDialog) -> None:
+		platform = self._ensure_platform()
+		account = platform.account_service
+		self._announce_application("Opening Lichess to authorize puzzle training and result submission.")
+
+		def authorized(snapshot) -> None:
+			if not self._terminated and not dialog._closed:
+				missing = sorted(set(PUZZLE_SCOPES) - set(snapshot.granted_scopes))
+				wx.CallAfter(
+					dialog.set_api,
+					PuzzleApi(LichessClient(), account.authenticated_client()),
+					tuple(missing),
+				)
+
+		def failed(message: str) -> None:
+			if not self._terminated and not dialog._closed:
+				self._announce_application(message)
+
+		account.reauthorize(on_success=authorized, on_failure=failed)
 
 	def _account_policy(self) -> PolicyService:
 		if self._account_policy_service is None:

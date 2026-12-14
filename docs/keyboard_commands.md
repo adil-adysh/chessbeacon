@@ -3,6 +3,17 @@
 Pressing **NVDA+Alt+C** again reuses the existing ChessBeacon main menu.
 While a ChessBeacon modal dialog is open, the shortcut brings that dialog forward.
 
+## Puzzles
+
+Choose **Puzzles** from the main menu. Use the Daily puzzle, Next training
+puzzle, or Open ID controls. Set a Lichess theme/angle and relative difficulty
+before requesting the next training puzzle. The puzzle board uses labeled square buttons:
+arrow keys move between adjacent squares, Space/Enter selects a piece and
+destination, and the move field accepts UCI notation such as `e2e4` or `a7a8n`
+for an underpromotion. `F1` reads puzzle help; `Escape` returns to the main
+menu. Hint and Show solution move the active attempt into practice. Current
+limits are listed in [puzzle training](puzzle_training.md).
+
 ## Open and navigate the board
 
 Press **NVDA+Alt+C** in any application to open the ChessBeacon main menu. Use Up/Down to choose an activity; Enter on the activity list or the Open button activates it. Tab/Shift+Tab uses native control traversal. Escape or **Close menu** dismisses the main menu from any control. Use **Return to previous activity** to resume a ChessBeacon screen when available. F1 or Help opens contextual help in the native read-only viewer (arrow keys read lines, Tab reaches Copy all or Close, Escape closes and returns focus). The menu shows centralized Lichess account status; open **Chess engines** to download Stockfish, register local UCI engines, configure per-engine settings, and choose default analysis/opponent engines, **Lichess account** for sign-in, verification status, or sign-out. **My games** browses locally cached and incrementally synchronized Lichess games with filters, search, PGN save, and review without needing game IDs. **New offline game** opens setup and focuses the Opponent choice. Cancel returns to the offline workspace without replacing its current game or analysis state. **Review a game or analyze a position** opens a separate local board for opening a PGN or analyzing a position. Play Online loads ongoing games and challenges automatically when signed in, with optional Refresh. **Watch an Arena game** browses current Arena tournaments. **Browse official broadcasts** opens Lichess broadcast events, including the World Chess Championship when listed. Cached and public events can be browsed and locally filtered while signed out; remote search and round PGN streams use the central Lichess account session (`study:read`) and automatically resume after sign-in. The workspace exposes the chessboard as an 8×8 grid of labeled square buttons. Board commands are captured only while a board square has focus; text controls retain their normal typing behavior.

@@ -10,6 +10,7 @@ from urllib.request import urlopen
 import pytest
 from globalPlugins.accessibleLichess.accessible_lichess.lichess.auth import (
 	AUTHORIZATION_SCOPES,
+	PUZZLE_SCOPES,
 	REQUIRED_SCOPES,
 	SOCIAL_SCOPES,
 	LichessOAuth,
@@ -41,7 +42,7 @@ def test_authorization_url_uses_pkce_s256_and_minimum_online_scopes() -> None:
 	assert query["code_challenge_method"] == ["S256"]
 	assert query["code_challenge"]
 	assert query["scope"] == [
-		"board:play challenge:read challenge:write study:read follow:read follow:write"
+		"board:play challenge:read challenge:write study:read follow:read follow:write puzzle:read puzzle:write"
 	]
 	assert query["state"] == [request.state]
 
@@ -324,3 +325,5 @@ def test_social_scopes_are_requested_but_not_required() -> None:
 	assert set(SOCIAL_SCOPES) <= set(AUTHORIZATION_SCOPES)
 	assert set(SOCIAL_SCOPES).isdisjoint(REQUIRED_SCOPES)
 	assert "board:play" in REQUIRED_SCOPES
+	assert set(PUZZLE_SCOPES) <= set(AUTHORIZATION_SCOPES)
+	assert set(PUZZLE_SCOPES).isdisjoint(REQUIRED_SCOPES)

@@ -334,6 +334,7 @@ def test_non_workspace_destinations_do_not_map_to_a_workspace_page(activity: Act
 
 def test_main_menu_exposes_a_tournament_watching_destination() -> None:
 	assert [entry.activity for entry in MAIN_MENU_ENTRIES] == [
+		Activity.PUZZLES,
 		Activity.CONTINUE_GAME,
 		Activity.OFFLINE,
 		Activity.ONLINE,
@@ -356,12 +357,13 @@ def test_main_menu_exposes_a_tournament_watching_destination() -> None:
 def test_menu_list_item_names_include_a_concise_purpose_once() -> None:
 	labels = menu_accessible_labels()
 
-	assert labels[1] == "New offline game — Choose settings and start a local chess game"
-	assert labels[2] == "Play online — Manage active Lichess games and challenges"
-	assert labels[3] == "Friends and following — See followed players, online presence, and find Lichess players"
-	assert labels[4] == "My games — Browse, filter, and review your Lichess games"
-	assert labels[8] == "Lichess account — Sign in, view account status, or sign out"
-	assert len(labels) == len(set(labels)) == 12
+	assert labels[0] == "Puzzles — Solve Lichess tactics, review mistakes, or practise offline"
+	assert labels[2] == "New offline game — Choose settings and start a local chess game"
+	assert labels[3] == "Play online — Manage active Lichess games and challenges"
+	assert labels[4] == "Friends and following — See followed players, online presence, and find Lichess players"
+	assert labels[5] == "My games — Browse, filter, and review your Lichess games"
+	assert labels[9] == "Lichess account — Sign in, view account status, or sign out"
+	assert len(labels) == len(set(labels)) == 13
 
 
 def test_account_status_shows_username_or_signed_out_state_without_secrets() -> None:

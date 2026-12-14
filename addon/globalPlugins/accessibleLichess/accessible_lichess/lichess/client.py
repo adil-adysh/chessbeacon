@@ -88,6 +88,18 @@ class LichessClient:
 			raise ValueError("Lichess user response contains an invalid title")
 		return PublicUser(data["id"], data["username"], title)
 
+	def get_json(self, path: str) -> Any:
+		"""Read a public JSON API response on a worker thread."""
+		with self._open_request(path) as response:
+			try:
+				return json.loads(response.read().decode("utf-8"))
+			except TimeoutError as error:
+				raise LichessTimeoutError("Lichess response timed out") from error
+			except OSError as error:
+				raise LichessConnectionError("Could not read Lichess response") from error
+			except (UnicodeDecodeError, json.JSONDecodeError) as error:
+				raise ValueError("Lichess response contains invalid JSON") from error
+
 	def get_text(self, path: str, *, accept: str = "text/plain") -> str:
 		"""Read a public text export from Lichess on a worker thread."""
 		with self._open_request(path, accept=accept) as response:
