@@ -337,3 +337,27 @@ The shared clock implementation adds a read-only two-sample broadcast probe and 
 | Connection loss | Interrupt and restore the public stream under controlled conditions | Last reading is marked stale; replayed duplicate does not reset baseline | Headless lifecycle tests pass; installed test pending | |
 | Clock query/focus | Press `T`, then `clock live` from command input | Useful speech; focus stays on originating board square or field; no repeated tick speech | Pending installed package test | |
 | Low-time alert | Use a test environment with the user's fresh clock below 60/30/10 seconds | Each configured own-clock threshold alerts once; spectator estimates do not generate alerts | Tracker unit tests pass; installed test pending | |
+
+## Puzzle training acceptance — installed build, 2026-12-14
+
+Installed `accessibleLichess-0.1.0.nvda-addon` in NVDA 2026.3.1 and restarted
+NVDA. MCP reported the add-on running with zero errors. The Puzzles activity
+opened and loaded daily puzzle `KzuXs`; the board exposed labeled square
+buttons with piece names. On the puzzle's initial position, **L** spoke
+“Last move: Black king from c6 to d7,” matching Lichess's `lastMove` and game
+PGN. This confirms the launch-time last-move color and square for that puzzle.
+The rows marked Pending still require manual NVDA validation; unit tests do not
+replace these checks.
+
+| Scenario | Action | Expected result | Observed result | Pass |
+| --- | --- | --- | --- | --- |
+| Puzzle board opens | Open Puzzles and load daily puzzle `KzuXs` | A labeled 64-square board appears with initial focus on the side to move; piece names are present in square labels | Live 2026-12-14: board appeared; MCP exposed labeled square buttons and piece names; initial focus was A2, a white pawn | Pass |
+| Launch last move | Press **L** immediately after puzzle load | Announce the preceding game move with the correct moving color and squares | Live 2026-12-14: “Last move: Black king from c6 to d7,” matching API `lastMove` and PGN | Pass |
+| View navigation and reports | Use arrows, **F**, **O**, **C**, **M**, **Shift+M**, piece cycling, **Ctrl+F**, and command input **I** | View-mode square navigation and shared inspection/speech are available; engine commands are absent; text controls retain normal typing | Automated command/navigation coverage exists; installed NVDA run pending | Pending |
+| Solve and feedback | Enter a correct move, an incorrect legal move, and an illegal move; retry, request hint, reveal solution | Correct move advances and speaks shared move feedback; legal mistake is recorded without changing position; illegal move is rejected; assistance marks practice | Automated puzzle-session tests exist; installed NVDA run pending | Pending |
+| Orientation and focus | Flip orientation and repeat edge navigation, wrong/correct moves, Retry, Escape and return | Spatial arrows follow displayed orientation; focus remains useful and is restored on return | Automated state coverage exists; installed NVDA run pending | Pending |
+| Special moves | Solve positions requiring castling, en passant, check/capture and all promotion choices using UCI | Legal moves are accepted and spoken correctly; promotion choice follows entered UCI | Core legality uses python-chess; installed NVDA run pending | Pending |
+| Personalized result | Complete one independent personalized attempt and inspect Lichess-confirmed result | Submit once; speak a rating change only when confirmed; assisted/retried practice is not rated again | No personalized result was submitted during installed smoke run | Pending |
+| Review handoff and fair play | Open Review & Analyze and return; with an active competitive game, attempt engine analysis | Puzzle context/focus returns; shared account policy blocks engine assistance during active play | Automated policy and workspace tests pass; active-game NVDA scenario pending | Pending |
+| Offline and Racer paths | Select an imported CSV puzzle; create a Puzzle Racer and follow the official handoff | Offline outcomes remain local; Racer opens the Lichess race page for join/start | Not exercised in installed smoke run | Pending |
+| Pending work and shutdown | Close the activity while a request is pending, then reopen | No stale speech, leaked work or corrupted puzzle state | Generation-fence and lifecycle tests exist; installed NVDA scenario pending | Pending |

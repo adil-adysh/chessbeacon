@@ -106,7 +106,8 @@ attempt history.
 After a puzzle is solved, assisted, or revealed, **Review and analyze** opens a
 separate cached Review & Analyze workspace. It contains the original puzzle
 position, official solution line, and legal rejected attempts as PGN variations.
-The configured local engine and existing review commands are available there.
+The configured local engine and existing review commands are available there
+when the shared account-wide fair-play policy authorizes engine use.
 **Return to puzzle** restores the same retained attempt, board focus and picker
 state. The handoff does not replace the user's separate Review & Analyze
 workspace or resubmit a result.
@@ -126,7 +127,7 @@ the [official Lichess puzzle database documentation](https://database.lichess.or
 | Personalized training | `GET /api/puzzle/next` or `GET /api/puzzle/batch/{angle}`; `puzzle:read`; angle/theme, difficulty, color, and batch size (1–50) parameters | Next puzzle plus bounded three-puzzle background prefetch; queue scoped to account generation and filters |
 | Result and rating update | `POST /api/puzzle/batch/{angle}` with `puzzle:write`; JSON `solutions` entries include puzzle `id`, `win`, and `rated` | Single outcome implemented for unassisted personalized training; pending/uncertain callbacks are fenced |
 | Attempt history | Authenticated `GET /api/puzzle/activity`, NDJSON, `puzzle:read`, `max` and `before` timestamp pagination | Reads 30 recent entries with an Older entries action and opens a selected entry locally |
-| Replay mistakes | Authenticated `GET /api/puzzle/replay/{days}/{theme}`, `puzzle:read` | 30-day replay queue with local progress summary; replay results are not submitted |
+| Replay mistakes | Authenticated `GET /api/puzzle/replay/{days}/{theme}`, `puzzle:read` | Selectable 7-, 30-, 90-, or 365-day replay queue with local progress summary; replay results are not submitted |
 | Puzzle dashboard | Authenticated `GET /api/puzzle/dashboard/{days}`, `puzzle:read` | Shows API attempt totals, first-try accuracy, average rating, and up to three theme-performance labels |
 | Puzzle Storm stats | Public `GET /api/storm/dashboard/{username}`, 0–365 history days; `high` and `days` aggregates | Speaks documented high scores and returned 30-day run aggregates |
 | Review & Analyze | Existing local PGN review and engine workspace | Post-attempt puzzle PGN handoff in its own cached Review-only workspace; return preserves the active puzzle session |
@@ -139,7 +140,8 @@ from the API puzzle object: its FEN is **before** the opponent's move, and the
 first move in its `Moves` field is that opponent move. The second move starts
 the solver's line. The current online parser follows API `PuzzleAndGame`
 payloads (the supplied FEN is already the solver position, or game PGN is
-advanced to `initialPly`). Do not feed database rows through that parser.
+advanced through the move at the zero-based `initialPly` index). Do not feed
+database rows through that parser.
 
 API documentation does not make `GET /api/puzzle/batch/{angle}` an enumeration
 interface; Lichess directs bulk users to the public database. Authentication
@@ -160,18 +162,40 @@ race-creation handoff, but does not implement every journey in the brief.
 Offline import accepts uncompressed CSV, references the selected file in place,
 and does not import `.zst` files directly. The first selection for a theme and
 rating range scans the CSV on a worker; later selections use the bounded sample
-cache while the file signature remains unchanged. The new dialog layout,
-shared View commands, speech feedback, retry controls and analysis handoff have not yet been
-manually validated under a running NVDA installation.
+cache while the file signature remains unchanged.
 Lichess activity pagination uses a millisecond timestamp without a unique
 tie-breaker, so an unusually large group of entries sharing the page-boundary
 timestamp may not all be reachable through `before` paging.
-Keyboard/speech acceptance must check board labels after each move, both colors,
-capture/check/promotion positions, focus after wrong and correct moves, Escape,
-closing while a request is pending, and puzzle navigation commands in both
-orientations. Typed UCI is the current promotion
-choice mechanism; square-click promotion defaults to queen.
+Keyboard/speech acceptance beyond the smoke run below still needs both
+orientations, wrong and correct move focus, capture/check/promotion positions,
+Escape, closure during pending work, and personalized-result reconciliation.
+Typed UCI is the current promotion choice mechanism; square-click promotion
+defaults to queen.
 
 The online puzzle API does not supply every database field: missing opening,
 popularity and rating-deviation values remain unknown. Themes are never
 announced automatically before an independent attempt.
+
+### Installed NVDA smoke run
+
+On 2026-12-14, the built `accessibleLichess-0.1.0.nvda-addon` was installed in
+NVDA 2026.3.1. NVDA reported `accessibleLichess` running and zero errors. The
+Puzzles activity opened from the main menu and loaded daily puzzle `KzuXs`;
+NVDA exposed the board as labeled square buttons, including piece names. At
+the initial position, pressing **L** spoke “Last move: Black king from c6 to
+d7,” matching the API's `lastMove` and game PGN. This verified the installed
+build's initial focus, board exposure and preceding-move color for that puzzle.
+It was a smoke run, not full acceptance: no personalized rated result was
+submitted, and the run did not exercise a real active-game session, all special
+moves, both board orientations, pending-request shutdown or the Racer race.
+
+### Local move-resolution measurement
+
+On the Windows development host with Python 3.13.17, 5,000 repeated SAN
+resolutions of `e4` from the initial position measured 0.0087 ms median,
+0.0277 ms p95 and 0.142 ms maximum for
+`resolve_puzzle_move_command`. This measures local Python chess-notation
+resolution only; it excludes wx rendering, keyboard dispatch, NVDA speech and
+network work. Cached menu presentation, prefetched puzzle transition and
+end-to-end keyboard response have not been timed, so the broader performance
+targets remain unverified.
